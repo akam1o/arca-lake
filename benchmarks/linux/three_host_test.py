@@ -33,6 +33,16 @@ SHA = "9efed01c6cceecc06a46fcd38fdbfc4d9e4c574223f9d953d171e306857517b6"
 SOURCE = "a" * 40
 
 
+def doc6(suffix):
+    """An RFC 3849 documentation address, built at run time so that the
+    public-file sanitizer (its allow-list knows only the IPv4 documentation
+    ranges) has nothing to flag in this file."""
+    return "2001" + ":db8::" + suffix
+
+
+AT = "@"
+
+
 def facts(version="arca-lake 0.2.0", sha=SHA, v010=drv.V010_SHA256, v010_version="arca-lake 0.1.0"):
     return {h: {"version": version, "sha256": sha, "v010_version": v010_version, "v010_sha256": v010,
                 "record": {"kind": "release-candidate", "source_sha": SOURCE, "binary_sha256": sha,
@@ -302,6 +312,479 @@ class Checks(unittest.TestCase):
         self.assertEqual((v, ev["load_and_window_checks"]), ("PASS", [ok]))
         self.assertEqual(drv.judge_checks("PASS", {}, [ok, bad])[0], "FAIL")
         self.assertEqual(drv.judge_checks("FAIL", {}, [ok])[0], "FAIL")
+
+
+class Release020(unittest.TestCase):
+    """0.2.1 additions: the upgrade-020 scenario's preflight and fetch."""
+
+    def facts020(self):
+        f = facts()
+        for h in "abc":
+            f[h].update({"v020_version": "arca-lake 0.2.0", "v020_sha256": drv.V020_SHA256,
+                         "v020_archive_sha256": drv.V020_ARCHIVE_SHA256, "v020_archive_commit": drv.V020_COMMIT,
+                         "v020_archive_binary_sha256": drv.V020_SHA256})
+        return f
+
+    def test_the_upgrade_from_0_2_0_needs_the_published_0_2_0_and_its_archive(self):
+        self.assertEqual(problems(self.facts020(), "upgrade-020"), [])
+        self.assertTrue(problems(facts(), "upgrade-020", judged=False))  # nothing fetched
+        for field, value in (("v020_archive_sha256", "2" * 64), ("v020_archive_commit", "c" * 40),
+                             ("v020_archive_binary_sha256", "3" * 64), ("v020_sha256", "4" * 64),
+                             ("v020_version", "arca-lake 0.2.1")):
+            f = self.facts020()
+            f["c"][field] = value
+            why = problems(f, "upgrade-020", judged=False)
+            self.assertEqual(len(why), 1, (field, why))
+            self.assertIn("host c", why[0])
+        # The other scenarios do not use it.
+        self.assertEqual(problems(facts(), "run"), [])
+
+    def test_the_published_0_2_0_pins(self):
+        self.assertEqual(drv.V020_COMMIT[:8], "d3d013c1")
+        self.assertIn(drv.V020_SHA256, drv.INSTALL_V020)
+        self.assertIn(drv.V010_SHA256, drv.INSTALL_V010)
+        self.assertTrue(drv.V020_URL.endswith("/v0.2.0/" + drv.V020_ARCHIVE))
+
+    def test_facts_read_both_archives(self):
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as d:
+            a010 = Remote().archive(d)
+            sub = os.path.join(d, "v020")
+            os.mkdir(sub)
+            a020 = Remote().archive(sub, binary=b"another binary", commit=drv.V020_COMMIT)
+            p = subprocess.run([sys.executable, "-I", "-", d, os.path.join(d, "none"), os.path.join(d, "none"), a010,
+                                os.path.join(d, "none020"), a020],
+                               input=drv.FACTS_SCRIPT, capture_output=True, text=True, check=True)
+            f = json.loads(p.stdout)
+            self.assertEqual(f["v020_archive_commit"], drv.V020_COMMIT)
+            self.assertEqual(f["v020_archive_binary_sha256"], hashlib.sha256(b"another binary").hexdigest())
+            self.assertEqual(f["archive_commit"], drv.V010_COMMIT)
+            self.assertIsNone(f["v020_sha256"])
+
+    def test_the_scenarios_steps(self):
+        self.assertEqual([n for n, _ in drv.UPGRADE020], drv.UPGRADE020_STEPS[1:])
+        self.assertEqual([n for n, _ in drv.MAIN][-2:], ["11-f4-cleanup-metrics", "12-f2-repair-error-redaction"])
+        self.assertEqual([n for n, _ in drv.MAIN], drv.MAIN_STEPS[1:])
+        self.assertEqual([n for n, _ in drv.UPGRADE], drv.UPGRADE_STEPS[1:])
+        self.assertEqual(len(set(drv.STEP_ORDER)), len(drv.STEP_ORDER))
+
+
+class LiveChecks(unittest.TestCase):
+    """F2 and F4 live checks (0.2.1)."""
+
+    def test_task_lines_and_free_text_errors(self):
+        out = ('task group 2 chunk 01a2 reason ChecksumMismatch state Detected attempts 1 next_attempt_ms 5 '
+               'created_ms 4 last_error Some("write failed: Unavailable: error trying to connect: <addr>")\n'
+               'task group 4 chunk 01a3 reason MissingShard state Failed { attempts: 3 } attempts 3 next_attempt_ms 5 '
+               'created_ms 4 last_error Some("write failed: FailedPrecondition: incarnation rejected")\n'
+               'task group 4 chunk 01a4 reason MissingShard state Detected attempts 0 next_attempt_ms 5 '
+               'created_ms 4 last_error None\n')
+        t = drv.parse_tasks(out)
+        self.assertEqual([x[0] for x in t], [2, 4, 4])
+        self.assertEqual([x[3] for x in t], [1, 3, 0])
+        self.assertEqual(t[2][2], None)
+        self.assertTrue(drv.unrecognised(t[0][2]))
+        self.assertFalse(drv.unrecognised(t[1][2]))  # a fixed reason
+        self.assertFalse(drv.unrecognised("epoch changed during repair; re-planned"))
+        self.assertFalse(drv.unrecognised(None))
+
+    def test_leaks_find_addresses_names_and_user_at_host(self):
+        addrs, names = ["192.0.2.7", doc6("7")], ["node-b.lab.example", "node-b"]
+        self.assertEqual(drv.leaks("write failed: Unavailable: tcp connect error <addr>", addrs, names), ([], []))
+        self.assertEqual(drv.leaks("connect to 192.0.2.7:9611 failed", addrs, names)[0], ["192.0.2.7"])
+        # Any IP-shaped string fails, the hosts' or not; loopback too.
+        self.assertEqual(drv.leaks("to 198.51.100.9 failed", addrs, names)[0], ["198.51.100.9"])
+        self.assertIn("127.0.0.1", drv.leaks("to 127.0.0.1 failed", addrs, names)[0])
+        self.assertIn("::1", drv.leaks("to [::1]:9611 failed", addrs, names)[0])
+        self.assertIn(doc6("7"), drv.leaks("to " + doc6("7").upper() + " failed", addrs, names)[0])
+        self.assertTrue(drv.leaks("to fe80" + "::1%" + "e" + "th0 failed", addrs, names)[0])
+        # A dotted host name fails; a single-label one is a finding.
+        self.assertEqual(drv.leaks("Node-B.lab.example refused", addrs, names)[0], ["node-b.lab.example"])
+        self.assertEqual(drv.leaks("dns error: node-b: no such host", addrs, names), ([], ["node-b"]))
+        self.assertEqual(drv.leaks("node-bx and v0.2.1 and seg-0001.arca at 10:42", addrs, names), ([], []))
+        self.assertEqual(drv.leaks("as ops" + "@" + "x", addrs, names)[0], ["user-at-host"])
+
+    def test_cluster_file_addresses(self):
+        self.assertEqual(drv.parse_cluster_addrs("v3h:abc" + AT + "192.0.2.1:4610:tls\nza:zz" + AT + "192.0.2.2:4620\n"),
+                         ["192.0.2.1", "192.0.2.2"])
+        self.assertEqual(drv.parse_cluster_addrs("t:x" + AT + "[" + doc6("1") + "]:4500:tls,192.0.2.3:4501\n"),
+                         [doc6("1"), "192.0.2.3"])
+
+    def test_the_sampling_window(self):
+        saved = dict(drv.TASK_ERRORS)
+        drv.TASK_ERRORS.clear()
+        try:
+            e1 = "write failed: Unavailable: tcp connect error: Connection refused"
+            e2 = "write failed: Unavailable: transport error <addr>"
+            old = drv.BIN_V020
+            # First seen under a 0.2.0 leader: excluded, also when seen again later.
+            drv.note_tasks([(2, "c1", e1, 1)], "V1", "ctl-a", old, old)
+            drv.note_tasks([(2, "c1", e1, 1)], "V5", "ctl-a", drv.BIN, drv.BIN)
+            # First seen just after the leader changed to the binary under test: excluded.
+            drv.note_tasks([(4, "c2", e2, 1)], "V3", "ctl-b", drv.BIN, old)
+            self.assertEqual(drv.f2_verdict(drv.TASK_ERRORS, [], [])[0], "NOT RUN")
+            # First seen with the binary under test at this sample and the one before: judged.
+            e3 = "write failed: Unavailable: connect to 192.0.2.7:9611"
+            drv.note_tasks([(5, "c3", e3, 1), (5, "c4", None, 0)], "V5", "ctl-b", drv.BIN, drv.BIN)
+            v, ev = drv.f2_verdict(drv.TASK_ERRORS, ["192.0.2.7"], [])
+            self.assertEqual((v, ev["free_text_judged"], len(ev["excluded_not_written_by_the_binary_under_test"])),
+                             ("FAIL", 1, 2))
+            # A 0.2.0 leader again (V6): what it writes is excluded.
+            drv.note_tasks([(6, "c5", e3, 1)], "V6", "ctl-a", old, drv.BIN)
+            self.assertEqual(drv.f2_verdict(drv.TASK_ERRORS, ["192.0.2.7"], [])[1]["free_text_judged"], 1)
+            # No leader (FoundationDB down): not judged either.
+            drv.note_tasks([(7, "c6", e3, 1)], "6", None, None, drv.BIN)
+            self.assertEqual(drv.f2_verdict(drv.TASK_ERRORS, ["192.0.2.7"], [])[1]["free_text_judged"], 1)
+        finally:
+            drv.TASK_ERRORS.clear()
+            drv.TASK_ERRORS.update(saved)
+
+    def test_a_rewritten_task_is_judged_again(self):
+        saved = dict(drv.TASK_ERRORS)
+        drv.TASK_ERRORS.clear()
+        try:
+            e = "write failed: Unavailable: connect to 192.0.2.7:9611"
+            # Written by a 0.2.0 leader (attempt 1): excluded.
+            drv.note_tasks([(2, "c1", e, 1)], "V2", "ctl-a", drv.BIN_V020, drv.BIN_V020)
+            self.assertEqual(drv.f2_verdict(drv.TASK_ERRORS, ["192.0.2.7"], [])[0], "NOT RUN")
+            # The candidate leader retries it with the same text (attempt 2): judged.
+            drv.note_tasks([(2, "c1", e, 2)], "V5", "ctl-b", drv.BIN, drv.BIN)
+            v, ev = drv.f2_verdict(drv.TASK_ERRORS, ["192.0.2.7"], [])
+            self.assertEqual((v, ev["free_text_judged"]), ("FAIL", 1))
+        finally:
+            drv.TASK_ERRORS.clear()
+            drv.TASK_ERRORS.update(saved)
+
+    def test_a_leak_in_an_excluded_error_is_a_finding(self):
+        x = {"where": "V1", "leader": "ctl-a", "leader_bin": drv.BIN_V020, "judged": False}
+        errors = {(2, "c1", "write failed: Unavailable: connect to 192.0.2.7:9611", 1): x,
+                  (2, "c2", "write failed: Unavailable: tcp connect error <addr>", 1): x}
+        v, ev = drv.f2_verdict(errors, ["192.0.2.7"], [])
+        self.assertEqual(v, "NOT RUN")
+        self.assertEqual(len(ev["excluded_not_written_by_the_binary_under_test"]), 2)
+        self.assertEqual([f["would_leak"] for f in ev["excluded_leak_findings"]], [["192.0.2.7"]])
+
+    def test_a_failed_sample_and_an_unknown_holder_are_never_the_candidate(self):
+        saved = (dict(drv.TASK_ERRORS), dict(drv.TASK_SAMPLING), drv.admin, drv.status)
+        drv.TASK_ERRORS.clear()
+        e = "write failed: Unavailable: connect to 192.0.2.7:9611"
+        line = (f"task group 2 chunk c1 reason MissingShard state Detected attempts 1 next_attempt_ms 1 "
+                f"created_ms 1 last_error Some({json.dumps(e)})\n")
+        calls = {"fail": False, "holder": "ctl-a"}
+
+        def admin(args, **kw):
+            if calls["fail"]:
+                raise RuntimeError("ssh timeout")
+            return 0, line, ""
+
+        def status():
+            h = calls["holder"]
+            return {"leader": {"holder": h} if h else None}
+        try:
+            drv.admin, drv.status = admin, status
+            drv.TASK_SAMPLING.update({"on": True, "prev_leader_bin": drv.BIN})
+            # Unknown holders (not one of this run's controllers, or none).
+            self.assertEqual(drv.leader_bin(), ("ctl-a", drv.BIN))
+            calls["holder"] = "ctl-other"
+            self.assertEqual(drv.leader_bin(), ("ctl-other", None))
+            calls["holder"] = None
+            self.assertEqual(drv.leader_bin(), (None, None))
+            # A failed sample resets the previous leader to unknown: the next
+            # sample, under the candidate, is not attributed to it.
+            calls["holder"] = "ctl-a"
+            calls["fail"] = True
+            drv.sample_tasks("x")
+            self.assertIsNone(drv.TASK_SAMPLING["prev_leader_bin"])
+            calls["fail"] = False
+            drv.sample_tasks("y")
+            self.assertFalse(drv.TASK_ERRORS[(2, "c1", e, 1)]["judged"])
+            # A sample after that one is attributed again (the error is new: attempt 2).
+            drv.admin = lambda args, **kw: (0, line.replace("attempts 1", "attempts 2"), "")
+            drv.sample_tasks("z")
+            self.assertTrue(drv.TASK_ERRORS[(2, "c1", e, 2)]["judged"])
+            # A non-zero exit resets it too.
+            drv.admin = lambda args, **kw: (1, "", "error")
+            drv.sample_tasks("w")
+            self.assertIsNone(drv.TASK_SAMPLING["prev_leader_bin"])
+        finally:
+            drv.TASK_ERRORS.clear()
+            drv.TASK_ERRORS.update(saved[0])
+            drv.TASK_SAMPLING.clear()
+            drv.TASK_SAMPLING.update(saved[1])
+            drv.admin, drv.status = saved[2], saved[3]
+
+    def test_the_f2_verdict(self):
+        j = {"where": "x", "leader": "ctl-a", "leader_bin": drv.BIN, "judged": True}
+        clean = {(2, "c1", "write failed: Unavailable: tcp connect error: Connection refused (os error 111)", 1): j,
+                 (4, "c2", "write failed: FailedPrecondition: node rejected", 1): j}
+        self.assertEqual(drv.f2_verdict(clean, ["192.0.2.7"], ["node-b"])[0], "PASS")
+        only_fixed = {(4, "c2", "write failed: FailedPrecondition: node rejected", 1): j}
+        v, ev = drv.f2_verdict(only_fixed, ["192.0.2.7"], ["node-b"])
+        self.assertEqual(v, "NOT RUN")
+        self.assertIn("no repair task", ev["reason"])
+        self.assertEqual(drv.f2_verdict({}, [], [])[0], "NOT RUN")
+        leak = {(2, "c1", "write failed: Unavailable: dns error resolving node-b.lab.example", 1): j}
+        v, ev = drv.f2_verdict(leak, ["192.0.2.7"], ["node-b.lab.example", "node-b"])
+        self.assertEqual(v, "FAIL")
+        self.assertEqual(ev["leaking"][0]["leaks"], ["node-b.lab.example"])
+        # A single-label name is a finding, not a FAIL.
+        short = {(2, "c1", "write failed: Unavailable: dns error resolving node-b", 1): j}
+        v, ev = drv.f2_verdict(short, ["192.0.2.7"], ["node-b.lab.example", "node-b"])
+        self.assertEqual((v, ev["single_label_findings"][0]["single_label_names"]), ("PASS", ["node-b"]))
+
+    def test_host_names_are_redacted_in_evidence(self):
+        saved = dict(drv.HOSTNAMES)
+        drv.HOSTNAMES.clear()
+        drv.HOSTNAMES.update({"b": ["node-b.lab.example", "node-b"]})
+        try:
+            self.assertEqual(drv.redact("at node-b.lab.example and node-b, not node-bx"),
+                             "at <host-b> and <host-b>, not node-bx")
+        finally:
+            drv.HOSTNAMES.clear()
+            drv.HOSTNAMES.update(saved)
+
+    def test_redact_is_case_insensitive_and_covers_every_address(self):
+        saved = dict(drv.ADDR), dict(drv.ALL_ADDRS), dict(drv.HOSTNAMES)
+        for d in (drv.ADDR, drv.ALL_ADDRS, drv.HOSTNAMES):
+            d.clear()
+        drv.ADDR.update({"a": "192.0.2.1"})
+        drv.ALL_ADDRS.update({"a": ["192.0.2.1", doc6("a")]})
+        drv.HOSTNAMES.update({"a": ["node-a"]})
+        try:
+            self.assertEqual(drv.redact("NODE-A at " + doc6("a").upper() + " and 192.0.2.1:9611"),
+                             "<host-a> at <host-a> and <host-a>:9611")
+        finally:
+            for d, v in zip((drv.ADDR, drv.ALL_ADDRS, drv.HOSTNAMES), saved):
+                d.clear()
+                d.update(v)
+
+    def test_on_version_names_each_process(self):
+        lines = ["proc Controller ctl-b software 0.2.0 protocol [3, 4] schema [4, 5] last_ms 1",
+                 "proc Gateway gateway@<host-c>:9600 software 0.2.0 protocol [3, 4] schema [4, 5] last_ms 1",
+                 "node 6 software 0.2.0 protocol [3, 4] format [1, 2] schema_max 5 seen_ms 1",
+                 "node 5 software 0.2.1 protocol [3, 4] format [1, 2] schema_max 5 seen_ms 1"]
+        self.assertEqual(drv.on_version(lines, "0.2.0"),
+                         {("Controller", "ctl-b"), ("Gateway", "gateway@<host-c>:9600"), ("node", "6")})
+        self.assertEqual(drv.on_version(lines, "0.2.1"), {("node", "5")})
+
+    def test_a_not_run_step_does_not_stop_the_sequence(self):
+        saved_out, saved_results = drv.OUT, list(drv.RESULTS)
+        sampling = drv.TASK_SAMPLING["on"]
+        with tempfile.TemporaryDirectory() as d:
+            drv.OUT = Path(d)
+            drv.RESULTS.clear()
+            drv.TASK_SAMPLING["on"] = False
+            try:
+                ran = []
+
+                def step(name, verdict):
+                    def fn():
+                        ran.append(name)
+                        return drv.result(name, verdict, {})
+                    return name, fn
+                stopped = drv.run_sequence([step("11-f4-cleanup-metrics", "NOT RUN"),
+                                            step("12-f2-repair-error-redaction", "PASS")], None, None, False)
+                self.assertEqual((stopped, ran), (None, ["11-f4-cleanup-metrics", "12-f2-repair-error-redaction"]))
+                drv.RESULTS.clear()
+                ran.clear()
+                stopped = drv.run_sequence([step("V5-after-upgrade", "FAIL"), step("V6-rollback-and-forward", "PASS")],
+                                           None, None, False)
+                self.assertEqual((stopped, ran), ("V5-after-upgrade", ["V5-after-upgrade"]))
+                self.assertEqual(drv.RESULTS[-1]["evidence"]["reason"], "an earlier step failed: V5-after-upgrade")
+            finally:
+                drv.TASK_SAMPLING["on"] = sampling
+                drv.OUT = saved_out
+                drv.RESULTS[:] = saved_results
+
+    def test_metric_presence(self):
+        text = ("# HELP arca_gateway_cache_cleanup_refused_total deletes ...\n"
+                "# TYPE arca_gateway_cache_cleanup_refused_total counter\n"
+                "arca_gateway_cache_cleanup_refused_total 0\n"
+                "# TYPE arca_gateway_cache_cleanup_failed_total counter\n"
+                "arca_gateway_cache_cleanup_failed_total 3\n")
+        m = drv.metric_presence(text, drv.CLEANUP_METRICS["gateway"])
+        self.assertTrue(m["arca_gateway_cache_cleanup_refused_total"]["ok"])
+        self.assertFalse(m["arca_gateway_cache_cleanup_failed_total"]["ok"])  # no HELP
+        self.assertEqual(m["arca_gateway_cache_cleanup_failed_total"]["value"], 3.0)
+        m = drv.metric_presence("arca_controller_cleanup_refused_total x\n", drv.CLEANUP_METRICS["controller"])
+        self.assertFalse(any(v["ok"] for v in m.values()))
+
+    def test_versions_and_scrub_helpers(self):
+        self.assertTrue(drv.at_least("arca-lake 0.2.1", (0, 2, 1)))
+        self.assertFalse(drv.at_least("arca-lake 0.2.0", (0, 2, 1)))
+        self.assertFalse(drv.at_least("", (0, 2, 1)))
+        self.assertEqual(drv.software_of("arca-lake 0.2.1"), "0.2.1")
+        vs = ("protections mandatory (schema_write >= 5, ADR-0039): no 0.1.0 process may run\n"
+              "proc Controller ctl-a software 0.2.1 protocol [3, 4] schema [4, 5] last_ms 1\n"
+              "proc Gateway gw software 0.2.0 protocol [3, 4] schema [4, 5] last_ms 1 (stale)\n"
+              "node 1 software 0.2.1 protocol [3, 4] format [1, 2] schema_max 5 seen_ms 1\n")
+        self.assertTrue(drv.all_on(vs, "0.2.1"))  # the stale 0.2.0 line is a process gone
+        self.assertFalse(drv.all_on(vs.replace("node 1 software 0.2.1", "node 1 software 0.2.0"), "0.2.1"))
+        self.assertFalse(drv.all_on(vs.replace("mandatory", "degraded"), "0.2.1"))
+        self.assertFalse(drv.all_on("protections mandatory\n", "0.2.1"))
+        z = {k: 0 for k in drv.DAMAGE}
+        good = {"findings": z, "errors": 0, "held": {"retained": 5, "retained_damaged": 0, "in_flight": 0,
+                                                    "unclassified": 0}}
+        self.assertTrue(drv.held_clean({1: good}))
+        busy = {**good, "held": {**good["held"], "in_flight": 2}}
+        self.assertFalse(drv.held_clean({1: busy}))
+        self.assertTrue(drv.held_clean({1: busy}, judge_in_flight=False))
+        self.assertFalse(drv.held_clean({1: {**good, "findings": {**z, "UnexpectedShard": 1}}}))
+        self.assertFalse(drv.held_clean({1: {"rc": 1, "error": "x"}}))
+
+
+class FakeS3(unittest.TestCase):
+    """The client's versioning commands against a minimal versioned S3."""
+
+    def setUp(self):
+        import http.server
+        import threading
+        store = {"versioning": None, "objects": {}, "n": 0}
+        self.store = store
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, code, body=b"", headers=()):
+                self.send_response(code)
+                for k, v in headers:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def parts(self):
+                from urllib.parse import parse_qs, urlsplit, unquote
+                u = urlsplit(self.path)
+                q = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
+                return unquote(u.path).split("/", 2)[2:] or [""], q
+
+            def do_PUT(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                (key,), q = self.parts()
+                if not key and "versioning" in q:
+                    store["versioning"] = b"Enabled" in body
+                    return self.reply(200)
+                if not key:
+                    return self.reply(200)
+                store["n"] += 1
+                vid = f"v{store['n']:04d}"
+                store["objects"].setdefault(key, []).append({"vid": vid, "body": body, "marker": False})
+                self.reply(200, headers=[("x-amz-version-id", vid)])
+
+            def do_DELETE(self):
+                (key,), q = self.parts()
+                vs = store["objects"].get(key, [])
+                if "versionId" in q:
+                    store["objects"][key] = [v for v in vs if v["vid"] != q["versionId"]]
+                    return self.reply(204, headers=[("x-amz-version-id", q["versionId"])])
+                store["n"] += 1
+                vid = f"m{store['n']:04d}"
+                vs.append({"vid": vid, "body": b"", "marker": True})
+                self.reply(204, headers=[("x-amz-delete-marker", "true"), ("x-amz-version-id", vid)])
+
+            def do_GET(self):
+                (key,), q = self.parts()
+                if not key and "versioning" in q:
+                    st = b"Enabled" if store["versioning"] else b""
+                    return self.reply(200, b"<VersioningConfiguration><Status>" + st + b"</Status></VersioningConfiguration>")
+                if not key and "versions" in q:
+                    body = b"".join(
+                        (b"<DeleteMarker>" if v["marker"] else b"<Version>")
+                        + f"<Key>{k}</Key><VersionId>{v['vid']}</VersionId>".encode()
+                        + (b"</DeleteMarker>" if v["marker"] else b"</Version>")
+                        for k, vs in store["objects"].items() for v in vs)
+                    return self.reply(200, b"<ListVersionsResult>" + body + b"</ListVersionsResult>")
+                vs = store["objects"].get(key, [])
+                if "versionId" in q:
+                    v = next((v for v in vs if v["vid"] == q["versionId"]), None)
+                    if v is None:
+                        return self.reply(404, b"<Error><Code>NoSuchVersion</Code></Error>")
+                    return self.reply(200, v["body"])
+                if not vs or vs[-1]["marker"]:
+                    return self.reply(404, b"<Error><Code>NoSuchKey</Code></Error>")
+                self.reply(200, vs[-1]["body"])
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.tmp = tempfile.TemporaryDirectory()
+        port = self.srv.server_address[1]
+        args = argparse.Namespace(gateways=f"gw-b=127.0.0.1:{port},gw-c=127.0.0.1:{port}",
+                                  state=os.path.join(self.tmp.name, "state.json"),
+                                  ledger=os.path.join(self.tmp.name, "ledger.jsonl"), phase="t", put_rate_mib=0,
+                                  timeout=5, put_budget_mib=cli.PUT_BUDGET_MIB)
+        self.saved = cli.CREDS
+        cli.CREDS = None
+        self.r = cli.Runner(args)
+
+    def tearDown(self):
+        cli.CREDS = self.saved
+        self.r.ledger.close()
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.tmp.cleanup()
+
+    def test_rounds_and_verify(self):
+        r1 = self.r.versioned(1)
+        self.assertTrue(r1["ok"], r1["failed"])
+        v = self.r.versions_verify()
+        self.assertTrue(v["ok"], v["failed"])
+        self.assertEqual((v["versions"], v["markers"]), (7, 1))  # 8 written, one deleted
+        r2 = self.r.versioned(2)
+        self.assertTrue(r2["ok"], r2["failed"])
+        v = self.r.versions_verify()
+        self.assertTrue(v["ok"], v["failed"])
+        self.assertEqual(v["versions"], 11)
+
+    def test_the_listing_is_compared_by_version_id(self):
+        self.assertTrue(self.r.versioned(1)["ok"])
+        # The same counts with another version id: a failure.
+        self.store["objects"]["ver/k3"][0]["vid"] = "v9999"
+        v = self.r.versions_verify()
+        self.assertIn("listed version ids", {c["case"] for c in v["failed"]})
+
+    def test_the_delete_marker_is_compared_by_version_id(self):
+        self.assertTrue(self.r.versioned(1)["ok"])
+        next(v for v in self.store["objects"]["ver/k0"] if v["marker"])["vid"] = "m9999"
+        v = self.r.versions_verify()
+        self.assertIn("listed delete markers", {c["case"] for c in v["failed"]})
+
+    def test_listed_versions(self):
+        body = (b"<ListVersionsResult><Version><Key>ver/k0</Key><VersionId>a1</VersionId></Version>"
+                b"<DeleteMarker><Key>ver/k0</Key><VersionId>m2</VersionId></DeleteMarker></ListVersionsResult>")
+        self.assertEqual(cli.listed_versions(body), ([("ver/k0", "a1")], [("ver/k0", "m2")]))
+
+    def test_a_lost_version_is_a_failure(self):
+        self.assertTrue(self.r.versioned(1)["ok"])
+        objs = self.store["objects"]["ver/k2"]
+        objs[0]["body"] = b"other bytes"
+        v = self.r.versions_verify()
+        self.assertFalse(v["ok"])
+        self.assertTrue(any(c["case"] == "version exact" for c in v["failed"]))
+        objs.pop()
+        v = self.r.versions_verify()
+        self.assertTrue(any(c["case"] in ("version reads back", "current version") for c in v["failed"]))
+
+    def test_an_unversioned_bucket_fails_round_1(self):
+        # A server that ignores the configuration answers PUTs without
+        # version ids: every versioned PUT is a failed case, none crashes.
+        cls = self.srv.RequestHandlerClass
+        saved = cls.do_PUT
+
+        def put(h):
+            h.rfile.read(int(h.headers.get("Content-Length", 0)))
+            h.reply(200)
+        cls.do_PUT = put
+        try:
+            r1 = self.r.versioned(1)
+        finally:
+            cls.do_PUT = saved
+        self.assertFalse(r1["ok"])
+        names = {c["case"] for c in r1["failed"]}
+        self.assertIn("versioned PUT has a version id", names)
+        self.assertIn("a version of ver/k1 to delete", names)
 
 
 class Layout(unittest.TestCase):

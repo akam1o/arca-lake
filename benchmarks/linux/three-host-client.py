@@ -39,6 +39,7 @@ import threading
 import time
 import traceback
 import zlib
+from urllib.parse import quote
 
 BUCKET = "v3h"
 REGION = "us-east-1"
@@ -653,6 +654,143 @@ class Runner:
                 "ok": all(c["ok"] for c in cases)}
 
 
+    # --- 0.2.1: versioned objects (upgrade-020) ----------------------------
+
+    VBUCKET = f"{BUCKET}-ver"
+    VSIZES = [1024, 70_000, 1 << 20, (4 << 20) + 1]
+
+    def vstate(self):
+        path = os.path.join(os.path.dirname(self.args.state) or ".", "versions.json")
+        if os.path.exists(path):
+            with open(path) as f:
+                return path, json.load(f)
+        return path, {"keys": {}}
+
+    def versioned(self, rnd):
+        """Round 1: bucket VBUCKET with versioning enabled, two versions of
+        each key, then a delete marker on ver/k0 and the permanent delete of
+        ver/k1's first version. Later rounds: one more version of each key
+        (ver/k0 readable again). Every expected answer is a check; what was
+        acknowledged is kept in versions.json for `versions-verify`."""
+        path, vs = self.vstate()
+        cases = []
+        g = self.gws
+        b = f"/{self.VBUCKET}"
+        if rnd == 1:
+            self.expect(cases, "create versioned bucket", g[0], call(g[0], "PUT", b, b"", keep_body=True), {200})
+            cfg = (b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                   b"<Status>Enabled</Status></VersioningConfiguration>")
+            self.expect(cases, "enable versioning", g[0],
+                        call(g[0], "PUT", b, cfg, query="versioning", keep_body=True,
+                             headers={"Content-MD5": b64_md5(cfg)}), {200})
+            res = call(g[1 % len(g)], "GET", b, query="versioning", keep_body=True)
+            self.expect(cases, "versioning enabled", g[1 % len(g)], res, {200})
+            cases.append({"case": "versioning status Enabled", "gw": g[1 % len(g)][0],
+                          "ok": xml_tag(res[5], "Status") == "Enabled"})
+        writes = 2 if rnd == 1 else 1
+        for i, size in enumerate(self.VSIZES):
+            key = f"ver/k{i}"
+            ent = vs["keys"].setdefault(key, {"versions": [], "current": ABSENT})
+            for w in range(writes):
+                gw = g[(i + w) % len(g)]
+                body = body_for(f"{key}#r{rnd}w{w}", size)
+                res = call(gw, "PUT", f"{b}/{key}", body, keep_body=True, timeout=120)
+                vid = (res[5] or {}).get("headers", {}).get("x-amz-version-id")
+                if self.expect(cases, f"versioned PUT r{rnd}", gw, res, {200}) and vid:
+                    ent["versions"].append({"vid": vid, "sha": hashlib.sha256(body).hexdigest(), "size": size,
+                                            "deleted": False})
+                    ent["current"] = vid
+                else:
+                    cases.append({"case": "versioned PUT has a version id", "gw": gw[0], "ok": False})
+        if rnd == 1:
+            gw = g[0]
+            res = call(gw, "DELETE", f"{b}/ver/k0", keep_body=True)
+            ok = self.expect(cases, "delete marker on ver/k0", gw, res, {204})
+            hdr = (res[5] or {}).get("headers", {})
+            cases.append({"case": "delete marker reported", "gw": gw[0],
+                          "ok": ok and hdr.get("x-amz-delete-marker") == "true" and bool(hdr.get("x-amz-version-id"))})
+            if ok and hdr.get("x-amz-version-id"):
+                vs["keys"]["ver/k0"]["current"] = ABSENT
+                vs["keys"]["ver/k0"]["markers"] = vs["keys"]["ver/k0"].get("markers", 0) + 1
+                vs["keys"]["ver/k0"].setdefault("marker_vids", []).append(hdr["x-amz-version-id"])
+            gw = g[1 % len(g)]
+            kept = vs["keys"]["ver/k1"]["versions"]
+            if not kept:
+                cases.append({"case": "a version of ver/k1 to delete", "gw": gw[0], "ok": False})
+            else:
+                first = kept[0]
+                res = call(gw, "DELETE", f"{b}/ver/k1", query=f"versionId={quote(first['vid'], safe='')}",
+                           keep_body=True)
+                if self.expect(cases, "permanent delete of a version", gw, res, {204}):
+                    first["deleted"] = True
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(vs, f)
+        os.replace(tmp, path)
+        return {"round": rnd, "cases": cases, "failed": [c for c in cases if not c["ok"]],
+                "ok": all(c["ok"] for c in cases)}
+
+    def versions_verify(self):
+        """Every acknowledged version reads back exactly by its id, a
+        permanently deleted version answers 404, the current version (or 404
+        under a delete marker) answers without an id, and the version
+        listing counts what was kept."""
+        _, vs = self.vstate()
+        cases = []
+        b = f"/{self.VBUCKET}"
+        n = 0
+        kept = markers = 0
+        for key, ent in sorted(vs["keys"].items()):
+            for v in ent["versions"]:
+                gw = self.gws[n % len(self.gws)]
+                n += 1
+                res = call(gw, "GET", f"{b}/{key}", query=f"versionId={quote(v['vid'], safe='')}", keep_body=True, timeout=120)
+                if v["deleted"]:
+                    self.expect(cases, "deleted version absent", gw, res, {404}, {"NoSuchVersion", "NoSuchKey"})
+                else:
+                    kept += 1
+                    ok = self.expect(cases, "version reads back", gw, res, {200})
+                    cases.append({"case": "version exact", "gw": gw[0],
+                                  "ok": ok and res[1] == v["sha"] and res[2] == v["size"]})
+            markers += ent.get("markers", 0)
+            gw = self.gws[n % len(self.gws)]
+            n += 1
+            res = call(gw, "GET", f"{b}/{key}", keep_body=True, timeout=120)
+            if ent["current"] == ABSENT:
+                self.expect(cases, "current under a delete marker", gw, res, {404}, {"NoSuchKey"})
+            else:
+                cur = next(v for v in ent["versions"] if v["vid"] == ent["current"])
+                ok = self.expect(cases, "current version", gw, res, {200})
+                cases.append({"case": "current version exact", "gw": gw[0], "ok": ok and res[1] == cur["sha"]})
+        gw = self.gws[0]
+        res = call(gw, "GET", b, query="prefix=ver%2F&versions=", keep_body=True)
+        ok = self.expect(cases, "list versions", gw, res, {200})
+        listed_v, listed_m = listed_versions((res[5] or {}).get("body", b""))
+        want_v = sorted((k, v["vid"]) for k, e in vs["keys"].items() for v in e["versions"] if not v["deleted"])
+        want_m = sorted((k, m) for k, e in vs["keys"].items() for m in e.get("marker_vids", []))
+        cases.append({"case": "listed version ids", "gw": gw[0], "missing": sorted(set(want_v) - set(listed_v)),
+                      "extra": sorted(set(listed_v) - set(want_v)), "ok": ok and sorted(listed_v) == want_v})
+        cases.append({"case": "listed delete markers", "gw": gw[0], "listed": listed_m, "want": want_m,
+                      "ok": ok and sorted(listed_m) == want_m and len(want_m) == markers})
+        return {"versions": kept, "markers": markers, "cases": cases,
+                "failed": [c for c in cases if not c["ok"]], "ok": bool(cases) and all(c["ok"] for c in cases)}
+
+
+def listed_versions(body):
+    """ListObjectVersions: ([(key, version id)] of versions, [...] of delete
+    markers)."""
+    text = body.decode("utf-8", "replace")
+
+    def entries(tag):
+        out = []
+        for m in re.finditer(rf"<{tag}>(.*?)</{tag}>", text, re.S):
+            k = re.search(r"<Key>(.*?)</Key>", m.group(1), re.S)
+            v = re.search(r"<VersionId>(.*?)</VersionId>", m.group(1), re.S)
+            out.append((k.group(1) if k else None, v.group(1) if v else None))
+        return out
+    return entries("Version"), entries("DeleteMarker")
+
+
 def load_creds(path):
     """Set CREDS to the owner's key; returns the whole file. Fails without
     botocore: a signed check is never skipped."""
@@ -689,7 +827,8 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "mkbucket":
         return mkbucket(sys.argv[2], sys.argv[4] if len(sys.argv) > 4 and sys.argv[3] == "--creds" else None)
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["load", "verify", "auth-check", "multipart"])
+    p.add_argument("cmd", choices=["load", "verify", "auth-check", "multipart", "versioned", "versions-verify"])
+    p.add_argument("--round", type=int, default=1)
     p.add_argument("state")
     p.add_argument("ledger")
     p.add_argument("phase")
@@ -712,7 +851,7 @@ def main():
     p.add_argument("--creds")
     args = p.parse_args()
     creds = load_creds(args.creds) if args.creds else None
-    if args.cmd in ("auth-check", "multipart") and not creds:
+    if args.cmd in ("auth-check", "multipart", "versioned", "versions-verify") and not creds:
         sys.exit(f"{args.cmd} needs --creds")
     r = Runner(args)
     t0 = now()
@@ -726,7 +865,8 @@ def main():
         out = r.auth_check(creds)
         out["botocore"] = botocore.__version__
     else:
-        out = r.multipart()
+        out = {"versioned": lambda: r.versioned(args.round), "versions-verify": r.versions_verify,
+               "multipart": r.multipart}[args.cmd]()
     r.ledger.close()
     out.update({"phase": args.phase, "cmd": args.cmd, "seconds": round(now() - t0, 1),
                 "put_bytes_total": r.state.put_bytes, "keys": len(r.state.keys), "signed": CREDS is not None,
