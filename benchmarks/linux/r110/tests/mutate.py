@@ -254,13 +254,13 @@ muts = [
  ("0.2.0 run 2: a failed system check's output not kept", "r110/watchdog.py", "        if not ok:\n            out[\"system_fdb_check\"] = {", "        if False:\n            out[\"system_fdb_check\"] = {", "test_guard"),
  ("0.2.0 run 2: a timed-out system check not kept", "r110/watchdog.py", "            raise\n        ok = \"is available\" in r.stdout", "            out.pop(\"system_fdb_check\")\n            raise\n        ok = \"is available\" in r.stdout", "test_guard"),
  # F5 (0.2.1): the fill's live slots reserved before its PUTs start.
- ("F5: the fill checks before it reserves", "r110/load.py", "live_cap=self.budget.limits[\"max_live\"] - headroom)", "live_cap=None) if self.budget.live_count() < self.budget.limits[\"max_live\"] - headroom else (_ for _ in ()).throw(budget_mod.LiveLimit(\"headroom kept\"))", "test_load"),
- ("F5: the reservation not checked", "r110/budget.py", "            if self._live + 1 > min(cap, self.limits[\"max_live\"]):", "            if False:", "test_load"),
- ("F5: a reserved attempt takes a slot of its own", "r110/load.py", "        own_slot = new_live and live is None", "        own_slot = new_live", "test_load"),
- ("F5: a reserved slot given back between attempts", "r110/load.py", "                if own_slot:\n                    self.budget.live_release()", "                self.budget.live_release()", "test_load"),
- ("F5: a reserved slot always given back", "r110/budget.py", "            if not may_exist:\n                self.budget.live_release()", "            self.budget.live_release()", "test_load"),
- ("F5: an unknown fill PUT given back", "r110/load.py", "                    slot.settle(may_exist)", "                    slot.settle(False)", "test_load"),
- ("F5: a handed-over request taken as not sent", "r110/load.py", "(result is None and not handed)", "result is None", "test_load"),
+ ("F5 (0.2.1): the fill checks before it reserves", "r110/load.py", "live_cap=self.budget.limits[\"max_live\"] - headroom)", "live_cap=None) if self.budget.live_count() < self.budget.limits[\"max_live\"] - headroom else (_ for _ in ()).throw(budget_mod.LiveLimit(\"headroom kept\"))", "test_load"),
+ ("F5 (0.2.1): the reservation not checked", "r110/budget.py", "            if self._live + 1 > min(cap, self.limits[\"max_live\"]):", "            if False:", "test_load"),
+ ("F5 (0.2.1): a reserved attempt takes a slot of its own", "r110/load.py", "        own_slot = new_live and live is None", "        own_slot = new_live", "test_load"),
+ ("F5 (0.2.1): a reserved slot given back between attempts", "r110/load.py", "                if own_slot:\n                    self.budget.live_release()", "                self.budget.live_release()", "test_load"),
+ ("F5 (0.2.1): a reserved slot always given back", "r110/budget.py", "            if not may_exist:\n                self.budget.live_release()", "            self.budget.live_release()", "test_load"),
+ ("F5 (0.2.1): an unknown fill PUT given back", "r110/load.py", "                    slot.settle(may_exist)", "                    slot.settle(False)", "test_load"),
+ ("F5 (0.2.1): a handed-over request taken as not sent", "r110/load.py", "(result is None and not handed)", "result is None", "test_load"),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]
