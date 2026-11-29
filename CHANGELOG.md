@@ -20,6 +20,19 @@ break compatibility).
   the C compiler and the linker. `deploy/release/package.sh` refuses a
   changelog entry without a date or with preparation wording, and build
   settings from outside the sources ([building](docs/release/building.md)).
+- `arca_gateway_cache_cleanup_refused_total` now counts only cache
+  cleanup deletes refused by a check (fence, epoch, identity,
+  incarnation, protocol, authorization: `FAILED_PRECONDITION` or
+  `PERMISSION_DENIED`); in 0.2.0 it also counted deletes that failed
+  otherwise. Those are counted in the new
+  `arca_gateway_cache_cleanup_failed_total` (any other code: a transport
+  error, a timeout, a node out of capacity, an invalid argument, a
+  node's internal error). An alert on the refused counter
+  no longer fires on network errors; add the failed counter to it to
+  keep the 0.2.0 total. The controller exports its own cleanups
+  (evictions, partial copies of cache repairs) in the new
+  `arca_controller_cleanup_refused_total` and
+  `arca_controller_cleanup_failed_total` (ADR-0037 §5, R-117).
 
 ### Fixed
 
@@ -35,6 +48,22 @@ break compatibility).
   placement already did. A pass after the upgrade may name another group
   for a generation than an older controller did; a generation already in
   the target tier is not moved again.
+- A repair task's recorded error (`last_error`) for a message without a
+  fixed reason also redacts bare host names (`storage-1.example`, with
+  `_` in labels, punycode top-level labels), IPv6 addresses written
+  without digits, bracketed addresses with or without a port, `user@`
+  names, and addresses inside punctuation, after `=` or `,`, in ASCII
+  or typographic quotes or before `'s`, keeping the punctuation;
+  abbreviations (`e.g.`), version strings (`v0.2.0`), numbers and file
+  names without a path are kept. The rule is a heuristic (`sanitised`
+  in `crates/controller/src/integrity.rs`), not a guarantee: a
+  single-label host name without a port or `user@` (`localhost`), a
+  host whose last label is a listed file extension, a non-ASCII host
+  name and forms it does not know are not detected. The fixed reasons,
+  the 256-byte bound and the stored type (a string) are unchanged.
+- The `epoch rejected` reason is no longer listed for a repair write's
+  recorded error: an epoch rejection re-plans the task (`epoch changed
+  during repair; re-planned`) and never reached that reason.
 
 ## [0.2.0] - 2026-11-29
 

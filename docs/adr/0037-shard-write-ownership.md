@@ -267,7 +267,18 @@ The same tokens go on the gateway's other cache deletes: invalidations
 have populated, after the placement was removed from metadata. Nodes
 holding an identity refused them all before (an unstamped delete,
 R-100), and the copies stayed until reconciliation; they now pass, and a
-refusal of any of them is counted in the same metric. The cost is one
+refusal of any of them is counted in the same metric. Since 0.2.1 the
+metric counts refusals only (a fence, epoch, identity, incarnation,
+protocol or authorization check: `FAILED_PRECONDITION` or
+`PERMISSION_DENIED`); a cleanup delete that fails otherwise (any other code: a
+transport error, a timeout, a node out of capacity, an invalid argument,
+a node's internal error) is counted in
+`arca_gateway_cache_cleanup_failed_total`, so that a network problem is
+not read as a fence or identity one. In 0.2.0 the refused counter
+counted both. The leader's own cleanups (evictions, partial copies of
+cache repairs) are counted the same way in
+`arca_controller_cleanup_refused_total` and
+`arca_controller_cleanup_failed_total`. The cost is one
 range read of the identity records per gateway per refresh (one small
 record per node), whether anything changed or not: no version key moves
 when an identity is acknowledged, and adding one is not worth a

@@ -1797,9 +1797,10 @@ const REASON_MAX: usize = 256;
 /// A failed repair write as recorded in the task's `last_error`, which
 /// holds no addresses or paths: the status code and, for the refusals
 /// that share one (`FAILED_PRECONDITION`: the node schema check, ADR-0039;
-/// write ownership, ADR-0037; the group epoch), a fixed reason; any other
-/// message with what looks like an address or a path removed, at most
-/// [`REASON_MAX`] bytes.
+/// write ownership, ADR-0037) and for a full node, a fixed reason; any
+/// other message with what looks like an address or a path removed
+/// ([`sanitised`]), at most [`REASON_MAX`] bytes. An epoch rejection never
+/// gets here: the caller re-plans the task instead.
 fn write_failure(s: &tonic::Status) -> String {
     let msg = s.message();
     let fixed = if NodeClients::is_node_schema_refused(s) {
@@ -1808,8 +1809,6 @@ fn write_failure(s: &tonic::Status) -> String {
         Some("incarnation rejected")
     } else if msg.starts_with("node rejected") {
         Some("node rejected")
-    } else if NodeClients::is_epoch_rejected(s) {
-        Some("epoch rejected")
     } else if NodeClients::is_capacity_refused(s) {
         Some("capacity")
     } else {
@@ -1821,22 +1820,117 @@ fn write_failure(s: &tonic::Status) -> String {
     }
 }
 
-/// `msg` without words that look like an address (host:port, an IP, a
-/// URL) or a path, cut to [`REASON_MAX`] bytes at a character boundary.
+/// File name extensions that make a dotted word a file name rather than
+/// a host name (see [`sanitised`]).
+const FILE_EXTENSIONS: &[&str] = &[
+    "arca", "bin", "conf", "crt", "csv", "dat", "db", "gz", "idx", "jsonl", "json", "key", "lock",
+    "log", "pem", "rs", "sst", "tar", "tmp", "toml", "tsv", "txt", "wal", "yaml", "yml", "zst",
+];
+
+/// `msg` without words that look like an address or a path, cut to
+/// [`REASON_MAX`] bytes at a character boundary.
+///
+/// The rule works on whitespace-separated words. A word without `/` or `\`
+/// is split further at `=`, `,` and quotes (`'`, `"`, `“`, `”`, `‘`, `’`;
+/// so `addr=host`, `a,b`, `host's` and `“host”` are read part by part), and
+/// each part has leading `( [ { <` and quotes and trailing `) ] } > . , ; !
+/// ?` and quotes (and `:`, unless part of `fe80::`) set aside, kept around
+/// the replacement (a word with a path is taken whole, punctuation the same). A part is redacted when it holds `/` or `\` (a path or a
+/// URL), a colon and a digit (host:port, an IPv6 address, a time), three
+/// dots and a digit (an IPv4 address), only hex digits, colons and dots with
+/// `::` or two colons (IPv6, also without digits), `user@name` (any name,
+/// also a single label), or a piece (split at `:` and `@`) that is a dotted
+/// host name: two or more labels of letters, digits, `_` and inner `-`, the
+/// last of two or more letters and not a [`FILE_EXTENSIONS`] entry, or a
+/// punycode label (`xn--…`). So `e.g.`, `v0.2.0`, `1.5` and `seg-0001.arca`
+/// stay.
+///
+/// The rule is a heuristic, not a host name parser: a single-label host
+/// without a port or a `user@` (`localhost`, `node1`) stays, so do a host
+/// whose last label is a listed file extension and forms it does not know
+/// (an address split by other punctuation, a non-ASCII host name), and a
+/// dotted identifier such as `self.name` is redacted. Refusals whose source
+/// is known get a fixed reason in [`write_failure`] instead.
 fn sanitised(msg: &str) -> String {
+    let label = |l: &str| {
+        !l.is_empty()
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    let host_name = |w: &str| {
+        let labels: Vec<&str> = w.split('.').collect();
+        labels.len() >= 2
+            && labels.iter().all(|l| label(l))
+            && labels.last().is_some_and(|tld| {
+                let lower = tld.to_ascii_lowercase();
+                (tld.len() >= 2
+                    && tld.chars().all(|c| c.is_ascii_alphabetic())
+                    && !FILE_EXTENSIONS.contains(&lower.as_str()))
+                    || lower.strip_prefix("xn--").is_some_and(|p| !p.is_empty())
+            })
+    };
+    let ipv6 = |w: &str| {
+        let w = w.trim_start_matches('[').trim_end_matches(']');
+        w.chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+            && (w.contains("::") || w.matches(':').count() >= 2)
+    };
     let looks_located = |w: &str| {
         w.contains('/')
             || w.contains('\\')
-            || w.contains("://")
             || (w.contains(':') && w.chars().any(|c| c.is_ascii_digit()))
             || w.matches('.').count() >= 3 && w.chars().any(|c| c.is_ascii_digit())
+            || ipv6(w)
+            || w.split_once('@')
+                .is_some_and(|(user, name)| !user.is_empty() && label(name))
+            || w.split([':', '@']).any(host_name)
     };
+    let redact = |out: &mut String, w: &str| {
+        let quotes = ['\'', '"', '“', '”', '‘', '’', '`'];
+        let rest =
+            w.trim_start_matches(|c| matches!(c, '(' | '[' | '{' | '<') || quotes.contains(&c));
+        let trailing = |c: char| {
+            matches!(c, ')' | ']' | '}' | '>' | '.' | ',' | ';' | '!' | '?') || quotes.contains(&c)
+        };
+        // A trailing colon is punctuation, unless it is part of `fe80::`.
+        let Some(core) = [
+            rest.trim_end_matches(|c| c == ':' || trailing(c)),
+            rest.trim_end_matches(trailing),
+        ]
+        .into_iter()
+        .find(|c| looks_located(c)) else {
+            out.push_str(w);
+            return;
+        };
+        let (mut before, mut after) = (&w[..w.len() - rest.len()], &rest[core.len()..]);
+        // The brackets of `[address]` and `[address]:port` are the address's.
+        if before.ends_with('[') && (core.contains(']') || after.starts_with(']')) {
+            before = &before[..before.len() - 1];
+            after = after.strip_prefix(']').unwrap_or(after);
+        }
+        out.push_str(before);
+        out.push_str("<redacted>");
+        out.push_str(after);
+    };
+    let split_at = |c: char| matches!(c, '=' | ',' | '\'' | '"' | '“' | '”' | '‘' | '’');
     let mut out = String::new();
     for w in msg.split_whitespace() {
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str(if looks_located(w) { "<redacted>" } else { w });
+        if w.contains(['/', '\\']) {
+            redact(&mut out, w);
+            continue;
+        }
+        let mut part = 0;
+        for (i, c) in w.char_indices().filter(|&(_, c)| split_at(c)) {
+            redact(&mut out, &w[part..i]);
+            out.push(c);
+            part = i + c.len_utf8();
+        }
+        redact(&mut out, &w[part..]);
     }
     if out.len() > REASON_MAX {
         let mut end = REASON_MAX;
@@ -1874,10 +1968,6 @@ mod tests {
                 "node rejected",
             ),
             (
-                fp("epoch rejected: group 1 is at epoch 2, request carries 1"),
-                "epoch rejected",
-            ),
-            (
                 tonic::Status::resource_exhausted("insufficient capacity at /var/lib/x"),
                 "capacity",
             ),
@@ -1902,5 +1992,77 @@ mod tests {
         // A cut never splits a character.
         let e = sanitised(&"é".repeat(400));
         assert!(e.len() <= REASON_MAX && e.chars().all(|c| c == 'é'));
+    }
+
+    /// Bare host names, IPv6 forms without digits, bracketed addresses
+    /// and addresses inside punctuation are redacted; the punctuation
+    /// around them is kept.
+    #[test]
+    fn free_text_reasons_redact_host_names_ipv6_and_bracketed_addresses() {
+        let missed = [
+            ("refused by storage-1.example", "refused by <redacted>"),
+            ("node1.internal refused", "<redacted> refused"),
+            ("peer NODE-2.Example.COM.", "peer <redacted>."),
+            ("from storage-1.example: busy", "from <redacted>: busy"),
+            ("peer fe::ab gone", "peer <redacted> gone"),
+            ("peer [::ffff] gone", "peer <redacted> gone"),
+            ("peer ::1 gone", "peer <redacted> gone"),
+            ("peer fe80:: gone", "peer <redacted> gone"),
+            ("peer [fe80::1]:7001 gone", "peer <redacted> gone"),
+            ("peer [storage-1.example] gone", "peer <redacted> gone"),
+            ("peer [10.1.2.3]:9000 gone", "peer <redacted> gone"),
+            ("at (10.1.2.3), retry", "at (<redacted>), retry"),
+            ("at 'host:9100'. retry", "at '<redacted>'. retry"),
+            ("at (storage-1.example), retry", "at (<redacted>), retry"),
+            ("as admin@node1.internal", "as <redacted>"),
+            ("in \"/var/lib/x\".", "in \"<redacted>\"."),
+            ("addr=storage-1.example refused", "addr=<redacted> refused"),
+            ("peer=\"node.example\" gone", "peer=\"<redacted>\" gone"),
+            (
+                "peers a.example,b.example gone",
+                "peers <redacted>,<redacted> gone",
+            ),
+            ("node.example's disk", "<redacted>'s disk"),
+            ("node.example’s disk", "<redacted>’s disk"),
+            ("at “node.example” now", "at “<redacted>” now"),
+            ("at ‘node.example’ now", "at ‘<redacted>’ now"),
+            ("svc_a.internal refused", "<redacted> refused"),
+            ("peer node.xn--p1ai gone", "peer <redacted> gone"),
+            ("peer=fe::ab gone", "peer=<redacted> gone"),
+            ("as admin@node1", "as <redacted>"),
+        ]
+        .into_iter()
+        .map(|(msg, want)| (msg, want, sanitised(msg)))
+        .filter(|(_, want, got)| got != want)
+        .collect::<Vec<_>>();
+        assert!(missed.is_empty(), "{missed:#?}");
+    }
+
+    /// Words that only look dotted or coloned stay: abbreviations,
+    /// version strings, numbers, file names without a path, error words.
+    #[test]
+    fn free_text_reasons_keep_ordinary_words() {
+        let changed = [
+            "checksum mismatch, e.g. a torn write; i.e. retry later, etc.",
+            "node runs v0.2.0, the cluster needs 0.2.1 (schema 5)",
+            "ratio 1.5 above 0.75",
+            "segment seg-0001.arca is corrupt; see quarantine.log and config.toml",
+            "error: shard missing: not found",
+            "std::io::Error kind NotFound",
+            "deadline exceeded after 3 attempts",
+            "member [1] of group 7",
+            "the cluster's schema_write 5, key=value, a,b and “quoted” words",
+            "don't retry; it's the node's own check",
+            "snake_case_name failed",
+            "node schema",
+            "incarnation rejected",
+            "node rejected",
+            "capacity",
+        ]
+        .into_iter()
+        .map(|msg| (msg, sanitised(msg)))
+        .filter(|(msg, got)| got != msg)
+        .collect::<Vec<_>>();
+        assert!(changed.is_empty(), "{changed:#?}");
     }
 }

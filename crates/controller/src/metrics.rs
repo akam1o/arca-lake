@@ -478,6 +478,9 @@ pub struct Metrics {
     pub guard_refusals_total: AtomicU64,
     /// TLS counters of the node clients (ADR-0017); unset = plaintext.
     pub tls: std::sync::OnceLock<std::sync::Arc<arca_lake_protocol::tls::TlsStats>>,
+    /// Counters of the leader's node pools, shared by every term's pool
+    /// (cache cleanup refusals and failures, R-117).
+    pub node_rpc: Arc<arca_lake_protocol::client::RpcStats>,
     /// Groups in `Repairing` at the last repair pass.
     pub groups_repairing: AtomicU64,
     /// Current byte budget of an adaptive scrub (ADR-0018).
@@ -1050,6 +1053,14 @@ impl Metrics {
             "arca_controller_gc_parts_retired_total",
             self.gc.parts_retired.load(Ordering::Relaxed),
         );
+        out += &c(
+            "arca_controller_cleanup_refused_total",
+            self.node_rpc.cleanup_refused.load(Ordering::Relaxed),
+        );
+        out += &c(
+            "arca_controller_cleanup_failed_total",
+            self.node_rpc.cleanup_failed.load(Ordering::Relaxed),
+        );
         out += &arca_lake_protocol::tls::render_metrics(
             "arca_controller",
             self.tls.get().map(|t| &**t),
@@ -1115,5 +1126,37 @@ pub async fn serve_http(
             let _ = socket.write_all(response.as_bytes()).await;
             let _ = socket.shutdown().await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arca_lake_protocol::client::NodeClients;
+
+    /// The leader's pools count cleanup refusals and failures into the
+    /// process's counters, which survive a term's pool and are exported
+    /// apart.
+    #[test]
+    fn cleanup_refusals_and_failures_of_every_terms_pool_are_exported_apart() {
+        let m = Metrics::default();
+        for _term in 0..2 {
+            let pool = NodeClients::new(std::time::Duration::from_secs(1))
+                .with_stats(Arc::clone(&m.node_rpc));
+            pool.note_cleanup_error(&tonic::Status::failed_precondition(
+                "identity rejected: the delete was not decided for this node's disk",
+            ));
+            pool.note_cleanup_error(&tonic::Status::unavailable("transport error"));
+            pool.note_cleanup_error(&tonic::Status::deadline_exceeded("timeout"));
+        }
+        let text = m.render();
+        assert!(
+            text.contains("\narca_controller_cleanup_refused_total 2\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\narca_controller_cleanup_failed_total 4\n"),
+            "{text}"
+        );
     }
 }

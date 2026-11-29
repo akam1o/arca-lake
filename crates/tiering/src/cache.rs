@@ -270,7 +270,7 @@ pub async fn delete_copy(
             Err(s) => {
                 // Left to reconciliation (an eviction's, an invalidation's
                 // or a failed population's delete): counted and logged.
-                clients.note_cleanup_refused();
+                clients.note_cleanup_error(&s);
                 tracing::warn!(
                     node = %addr,
                     group = shard.group_id,
