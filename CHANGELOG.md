@@ -9,6 +9,23 @@ and operators. Detailed implementation history is preserved in the
 [Semantic Versioning](https://semver.org/) (0.x: any minor version may
 break compatibility).
 
+## [Unreleased]
+
+### Fixed
+
+- A repair task's recorded error (`last_error`) for a message without a
+  fixed reason also redacts bare host names (`storage-1.example`), IPv6
+  addresses written without digits, bracketed addresses with or without
+  a port and addresses inside punctuation, keeping the punctuation; abbreviations (`e.g.`), version strings (`v0.2.0`),
+  numbers and file names without a path are kept. The rule is a
+  heuristic (`sanitised` in `crates/controller/src/integrity.rs`): a
+  single-label host name without a port is not detected. The fixed
+  reasons, the 256-byte bound and the stored type (a string) are
+  unchanged.
+- The `epoch rejected` reason is no longer listed for a repair write's
+  recorded error: an epoch rejection re-plans the task (`epoch changed
+  during repair; re-planned`) and never reached that reason.
+
 ## [0.2.0] - 2026-11-29
 
 Second experimental release (tag `v0.2.0`), for evaluation and
