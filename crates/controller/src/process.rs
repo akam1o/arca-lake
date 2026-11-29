@@ -590,6 +590,7 @@ fn start_leader_tasks<S: KvStore + 'static>(
         NodeClients::with_policy(cfg.rpc_policy.clone().unwrap_or_else(|| {
             arca_lake_protocol::client::RpcPolicy::from_timeout(cfg.node_timeout)
         }))
+        .with_stats(Arc::clone(&metrics.node_rpc))
         .with_tls(cfg.tls.clone());
     clients.set_incarnation(Some(incarnation));
     clients.set_required_node_schema(node_schema);

@@ -447,14 +447,15 @@ async fn delete_written(
     // older node) is left to reconciliation rather than deleted
     // unconditionally over a concurrent writer's copy. A refusal (the
     // node's delete fence or epoch, or an identity the pool does not
-    // stamp, R-100) leaves the shard to reconciliation too: counted and
+    // stamp, R-100) or another failure (a transport error) leaves the
+    // shard to reconciliation too: counted, as refused or failed, and
     // logged.
     for (addr, shard, token) in written.iter().filter(|(_, _, t)| t.is_some()) {
         match clients.delete_shard_if(addr, *shard, epoch, *token).await {
             Ok(()) => {}
             Err(s) if s.code() == tonic::Code::NotFound || NodeClients::is_changed(&s) => {}
             Err(s) => {
-                clients.note_cleanup_refused();
+                clients.note_cleanup_error(&s);
                 tracing::warn!(
                     node = %addr,
                     group = shard.group_id,

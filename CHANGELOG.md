@@ -11,6 +11,21 @@ break compatibility).
 
 ## [Unreleased]
 
+### Changed
+
+- `arca_gateway_cache_cleanup_refused_total` now counts only cache
+  cleanup deletes refused by a check (fence, epoch, identity,
+  incarnation, protocol, authorization: `FAILED_PRECONDITION` or
+  `PERMISSION_DENIED`); in 0.2.0 it also counted deletes that failed
+  otherwise. Those are counted in the new
+  `arca_gateway_cache_cleanup_failed_total` (a transport error, a
+  timeout, a node's internal error). An alert on the refused counter
+  no longer fires on network errors; add the failed counter to it to
+  keep the 0.2.0 total. The controller exports its own cleanups
+  (evictions, partial copies of cache repairs) in the new
+  `arca_controller_cleanup_refused_total` and
+  `arca_controller_cleanup_failed_total` (ADR-0037 §5, R-117).
+
 ### Fixed
 
 - A repair task's recorded error (`last_error`) for a message without a

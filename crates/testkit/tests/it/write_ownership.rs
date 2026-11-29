@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use arca_lake_protocol::client::NodeClients;
+use arca_lake_protocol::client::{FaultAction, NodeClients, Rpc};
 use arca_lake_protocol::storage::v1::HealthRequest;
 use arca_lake_storage_node::{NodeConfig, serve};
 use arca_lake_testkit::s3::{self, PutOptions};
@@ -332,7 +332,8 @@ async fn a_cluster_initialised_at_the_strict_schema_is_strict_from_its_first_wri
 /// reconciliation, and the refusal is counted
 /// (`arca_gateway_cache_cleanup_refused_total`). With the identities the
 /// nodes acknowledged, which the gateway now reads with the cluster state,
-/// the same cleanup goes through.
+/// the same cleanup goes through. A cleanup lost in transport is counted
+/// as failed (`arca_gateway_cache_cleanup_failed_total`), not as refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partial_copys_cleanup_needs_the_nodes_identities_and_its_refusals_are_counted() {
     use arca_lake_tiering::durable::write_coded;
@@ -376,16 +377,18 @@ async fn a_partial_copys_cleanup_needs_the_nodes_identities_and_its_refusals_are
             .is_err()
     );
     assert_eq!(bare.stats().cleanup_refused, 2);
+    assert_eq!(bare.stats().cleanup_failed, 0, "a refusal is not a failure");
     assert_eq!(left([0xc1; 16]), 2, "the partial copy is left behind");
     // With them: deleted, nothing counted.
     let stamped = writer();
-    let acknowledged = arca_lake_metadata::ops::node_lifecycle::identities(c.meta.as_ref())
-        .await
-        .unwrap()
-        .into_values()
-        .filter(|i| i.acknowledged)
-        .map(|i| (i.node_id, i.token))
-        .collect();
+    let acknowledged: std::collections::HashMap<_, _> =
+        arca_lake_metadata::ops::node_lifecycle::identities(c.meta.as_ref())
+            .await
+            .unwrap()
+            .into_values()
+            .filter(|i| i.acknowledged)
+            .map(|i| (i.node_id, i.token))
+            .collect();
     stamped.note_acknowledged_identities(&acknowledged);
     assert!(
         write_coded(&stamped, &g, &addr_of, [0xc2; 16], &shards, None)
@@ -393,7 +396,31 @@ async fn a_partial_copys_cleanup_needs_the_nodes_identities_and_its_refusals_are
             .is_err()
     );
     assert_eq!(stamped.stats().cleanup_refused, 0);
+    assert_eq!(stamped.stats().cleanup_failed, 0);
     assert_eq!(left([0xc2; 16]), 0, "the partial copy was deleted");
+    // The same cleanup lost in transport (no node refused it): counted as
+    // failed, not as refused, and the copy is left behind.
+    let unreachable = writer();
+    unreachable.note_acknowledged_identities(&acknowledged);
+    unreachable.set_fault_hook(Some(std::sync::Arc::new(|ctx| {
+        if ctx.rpc == Rpc::DeleteShard {
+            FaultAction::FailBefore(tonic::Code::Unavailable, "transport error".into())
+        } else {
+            FaultAction::None
+        }
+    })));
+    assert!(
+        write_coded(&unreachable, &g, &addr_of, [0xc3; 16], &shards, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        unreachable.stats().cleanup_refused,
+        0,
+        "a transport failure is not a refusal"
+    );
+    assert_eq!(unreachable.stats().cleanup_failed, 2);
+    assert_eq!(left([0xc3; 16]), 2, "the partial copy is left behind");
     c.shutdown().await;
 }
 

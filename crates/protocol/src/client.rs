@@ -391,10 +391,14 @@ pub struct RpcStats {
     /// (RFC-014 §5.2).
     pub incompatible: AtomicU64,
     /// Deletes of cache copies (this process's partial copies, evictions,
-    /// invalidations) that a node refused (identity, fence, epoch): the
-    /// copies stay until reconciliation removes them
-    /// ([`NodeClients::note_cleanup_refused`]).
+    /// invalidations) refused by a fence, epoch, identity, incarnation,
+    /// protocol or authorization check ([`NodeClients::is_cleanup_refusal`]):
+    /// the copies stay until reconciliation removes them
+    /// ([`NodeClients::note_cleanup_error`]).
     pub cleanup_refused: AtomicU64,
+    /// The same deletes failed otherwise (transport error, timeout, a
+    /// node's internal error): the copies stay until reconciliation too.
+    pub cleanup_failed: AtomicU64,
 }
 
 /// What a node reported in `Health` (RFC-014 §5.1) and the protocol
@@ -486,6 +490,8 @@ pub struct RpcStatsSnapshot {
     pub incompatible: u64,
     /// See [`RpcStats::cleanup_refused`].
     pub cleanup_refused: u64,
+    /// See [`RpcStats::cleanup_failed`].
+    pub cleanup_failed: u64,
 }
 
 /// How a fault hook shapes a shard stream (see [`FaultAction`]).
@@ -614,6 +620,14 @@ impl NodeClients {
             identities: Arc::default(),
             required_node_schema: Arc::default(),
         }
+    }
+
+    /// Count into `stats` (shared with pools created before or after this
+    /// one, for counters that outlive a pool) instead of the pool's own.
+    #[must_use]
+    pub fn with_stats(mut self, stats: Arc<RpcStats>) -> Self {
+        self.stats = stats;
+        self
     }
 
     /// Use mutual TLS for every connection (ADR-0017). Call before the
@@ -891,16 +905,32 @@ impl NodeClients {
             exhausted: self.stats.exhausted.load(Relaxed),
             incompatible: self.stats.incompatible.load(Relaxed),
             cleanup_refused: self.stats.cleanup_refused.load(Relaxed),
+            cleanup_failed: self.stats.cleanup_failed.load(Relaxed),
         }
     }
 
+    /// Whether a failed delete was refused by a check rather than lost: a
+    /// node's (or this process's own) fence, epoch, identity, incarnation
+    /// or protocol check (`FAILED_PRECONDITION`) or the node's
+    /// authorization table (`PERMISSION_DENIED`).
+    #[must_use]
+    pub fn is_cleanup_refusal(status: &tonic::Status) -> bool {
+        matches!(
+            status.code(),
+            tonic::Code::FailedPrecondition | tonic::Code::PermissionDenied
+        )
+    }
+
     /// Count a delete of a cache copy (a partial copy, an eviction, an
-    /// invalidation) that a node refused (the copy is left to
-    /// reconciliation).
-    pub fn note_cleanup_refused(&self) {
-        self.stats
-            .cleanup_refused
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    /// invalidation) that did not happen, the copy left to reconciliation:
+    /// as refused ([`Self::is_cleanup_refusal`]) or as failed.
+    pub fn note_cleanup_error(&self, status: &tonic::Status) {
+        let counter = if Self::is_cleanup_refusal(status) {
+            &self.stats.cleanup_refused
+        } else {
+            &self.stats.cleanup_failed
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Install (or remove) the fault hook. Shared by every clone.
@@ -2257,6 +2287,33 @@ impl NodeClients {
 mod tests {
     use super::*;
     use prost::Message as _;
+
+    /// A cleanup delete refused by a check counts as refused; one lost in
+    /// transport, timed out or failed on the node counts as failed only.
+    #[test]
+    fn cleanup_errors_are_counted_as_refused_or_failed() {
+        let pool = NodeClients::new(Duration::from_secs(1));
+        for s in [
+            tonic::Status::failed_precondition("delete fence: closed"),
+            tonic::Status::failed_precondition("epoch rejected: group 1 is at epoch 2"),
+            tonic::Status::failed_precondition("identity rejected: another disk"),
+            tonic::Status::permission_denied("not authorized"),
+        ] {
+            assert!(NodeClients::is_cleanup_refusal(&s), "{s}");
+            pool.note_cleanup_error(&s);
+        }
+        for s in [
+            tonic::Status::unavailable("transport error"),
+            tonic::Status::deadline_exceeded("timeout"),
+            tonic::Status::internal("i/o error"),
+            tonic::Status::unknown("reset"),
+        ] {
+            assert!(!NodeClients::is_cleanup_refusal(&s), "{s}");
+            pool.note_cleanup_error(&s);
+        }
+        let s = pool.stats();
+        assert_eq!((s.cleanup_refused, s.cleanup_failed), (4, 4));
+    }
 
     /// A 0.1.0 node's scrub page (fields 1 to 6 of `ShardScrub`, 1 to 4 of
     /// the response) decodes without retirement: its records are never
