@@ -116,6 +116,38 @@ test that fails before it and passes after it.
   the metric registry test lists the controller counter.
 - **Dependencies:** none.
 
+### F5. Flaky R-110 tooling test `test_integration.LiveSet.test_the_hold_sends_its_attempts_after_a_fill_to_the_limit`
+
+- **Evidence:** failed once on CI of #74:
+  [run 46208775240](https://github.com/akam1o/arca-lake/actions/runs/46208775240)
+  (head `3283c569`), attempt 1, job "licenses, secrets, DCO, links",
+  step "R-110 retest tooling tests": `AssertionError: 27 not less than or
+  equal to 26` at `benchmarks/linux/r110/tests/test_integration.py` line
+  144 (the live count after `put-until-refused` with `max_live` 30 and
+  `live_headroom` 4); attempt 2 of the job passed. The PR changed no file
+  under `benchmarks/`.
+- **Impact:** CI noise; the failure stops the job before its DCO and
+  link checks. If the cause is in the tool rather than the test, the
+  fill can leave fewer free live slots than `live_headroom` for the
+  hold's and the probes' attempts. The failed assertion is about that
+  headroom (26 = 30 − 4), not about the `max_live` limit itself.
+- **Scope:** test timing against the limiter's bound. `put_new` in
+  `benchmarks/linux/r110/load.py` checks the live count before it starts
+  a PUT, and up to `concurrency` (4) PUTs run at once, so several
+  workers can pass the check before the others' PUTs take their slots;
+  find whether the overshoot of one comes from that window (then bounded
+  by the concurrency) or from the test's timing alone.
+- **Acceptance:** a deterministic test (for example a fake clock or a
+  barrier that controls when the PUTs take their slots), or a bound in
+  the test justified from the tool's concurrency and its headroom check,
+  documented in the test; if the tool overshoots, the headroom check
+  made to count the slots of PUTs it has started. No loosening of the
+  tool's live-set limit (`max_live`) or of the headroom it keeps.
+- **Tests:** the test itself in a loop (for example 200 runs) and under
+  CPU load; if the tool changes, a test that the fill never leaves fewer
+  than `live_headroom` slots with `concurrency` workers.
+- **Dependencies:** none; tooling only, no product change.
+
 ## Next feature release
 
 ### N1. S3 request digest gaps
