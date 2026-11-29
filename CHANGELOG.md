@@ -21,6 +21,21 @@ break compatibility).
   changelog entry without a date or with preparation wording, and build
   settings from outside the sources ([building](docs/release/building.md)).
 
+### Fixed
+
+- Tier moves chose the target group from a generation id's low bytes as
+  they are, whose lowest bits are UUID v7 counter bits fixed for every
+  generation a gateway process made in one millisecond, followed by the
+  fixed variant bits. Within one millisecond the choice's residue modulo
+  the power-of-two factor of the group count (up to 64) was therefore
+  fixed: with 2 groups a burst of writes later moved to one group, with 6
+  groups to one of 3; with a group count that is a multiple of 128, half
+  of the groups (of 256, three quarters) were never chosen. The choice
+  now mixes every byte of the id, as write
+  placement already did. A pass after the upgrade may name another group
+  for a generation than an older controller did; a generation already in
+  the target tier is not moved again.
+
 ## [0.2.0] - 2026-11-29
 
 Second experimental release (tag `v0.2.0`), for evaluation and

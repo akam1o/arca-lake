@@ -434,6 +434,18 @@ async fn controller_policy_promotes_hot_and_demotes_cold_generations() {
 /// Moves spread over every group of the target tier (Phase 3.4 soak
 /// finding: the first group of a hash map took every move of a controller
 /// process, and a leader change moved all later ones to another group).
+///
+/// Exact: both groups of the target tier are eligible (Active, durable,
+/// the source's scheme and shape), and every generation moves to the group
+/// the rule names, `tier_move_index` of its id over them in id order.
+/// Distribution: the rule mixes every byte of the id, whose random bits
+/// make each choice a fair coin independent of the others (the controller's
+/// `tier_moves_of_one_millisecond_spread_over_the_groups` checks the rule on
+/// 4096 ids of one millisecond), so the moves to one group are
+/// X ~ Binomial(40, 1/2), and P(X <= 4 or X >= 36) = 1.9e-7 (exact sum):
+/// each group gets at least 5, with that false-alarm rate per run. The
+/// earlier bound of a quarter (10) failed a correct spread with probability
+/// 6.8e-4 per run (CI run 45182497123: 8 and 32).
 #[tokio::test]
 async fn tier_moves_spread_over_the_groups_of_the_target_tier() {
     let (c, first) = cluster().await;
@@ -444,6 +456,7 @@ async fn tier_moves_spread_over_the_groups_of_the_target_tier() {
             .remove(0);
     c.backend.refresh_map().await.unwrap();
     let n = 40u64;
+    let mut sources = Vec::new();
     for i in 0..n {
         let k = format!("hot{i}");
         s3::put(
@@ -455,10 +468,36 @@ async fn tier_moves_spread_over_the_groups_of_the_target_tier() {
         )
         .await
         .unwrap();
-        let g = c.manifest(BUCKET, &k).await.pointer.generation;
-        object::record_access(c.meta.as_ref(), &g, now_ms(), 10)
+        let manifest = c.manifest(BUCKET, &k).await;
+        sources.push(manifest.chunks[0].1.placement.group_id);
+        object::record_access(c.meta.as_ref(), &manifest.pointer.generation, now_ms(), 10)
             .await
             .unwrap();
+    }
+    let all: HashMap<u64, GroupRecord> = cluster::list_groups(c.meta.as_ref())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|g| (g.id, g))
+        .collect();
+    let mut pool = vec![first.id, second.id];
+    pool.sort_unstable();
+    for source in &sources {
+        let source = &all[source];
+        let mut eligible: Vec<u64> = all
+            .values()
+            .filter(|g| {
+                g.tier == "fast-durable"
+                    && g.state == GroupState::Active
+                    && !g.is_cache()
+                    && g.scheme == source.scheme
+                    && g.data_shards == source.data_shards
+                    && g.parity_shards == source.parity_shards
+            })
+            .map(|g| g.id)
+            .collect();
+        eligible.sort_unstable();
+        assert_eq!(eligible, pool, "both groups of the tier are eligible");
     }
     let policy = arca_lake_controller::tiering::TieringPolicy {
         tiers: vec!["default".into(), "fast-durable".into()],
@@ -472,17 +511,17 @@ async fn tier_moves_spread_over_the_groups_of_the_target_tier() {
     assert_eq!(r.promoted_chunks, usize::try_from(n).unwrap(), "{r:?}");
     let mut by: HashMap<u64, u64> = HashMap::new();
     for i in 0..n {
-        let g = c.manifest(BUCKET, &format!("hot{i}")).await.chunks[0]
-            .1
-            .placement
-            .group_id;
-        *by.entry(g).or_default() += 1;
+        let manifest = c.manifest(BUCKET, &format!("hot{i}")).await;
+        let group = manifest.chunks[0].1.placement.group_id;
+        let named = pool[arca_lake_controller::tiering::tier_move_index(
+            &manifest.pointer.generation,
+            pool.len(),
+        )];
+        assert_eq!(group, named, "hot{i} moved to the group the rule names");
+        *by.entry(group).or_default() += 1;
     }
-    for id in [first.id, second.id] {
-        assert!(
-            by.get(&id).copied().unwrap_or(0) >= n / 4,
-            "group {id}: {by:?}"
-        );
+    for id in pool {
+        assert!(by.get(&id).copied().unwrap_or(0) >= 5, "group {id}: {by:?}");
     }
     c.backend.refresh_map().await.unwrap();
     for i in 0..n {
