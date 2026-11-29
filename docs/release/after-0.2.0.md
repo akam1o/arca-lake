@@ -24,22 +24,26 @@ test that fails before it and passes after it.
 
 ### F1. Flaky test `tiering::tier_moves_spread_over_the_groups_of_the_target_tier`
 
-- **Evidence:** failed once on CI during #50; the rerun passed; not seen
-  since ([readiness follow-ups](0.2.0-readiness.md#follow-ups)). The test
-  is in `crates/testkit/tests/it/tiering.rs`: 40 promotions over two
-  groups of the target tier, each group must get at least a quarter.
+- **Evidence:** failed once on CI during #50: [run 45182497123](https://github.com/akam1o/arca-lake/actions/runs/45182497123)
+  (head `010f6801`), attempt 1, job "fmt, clippy, test (Linux)":
+  panicked at `crates/testkit/tests/it/tiering.rs:482:9` with
+  `group 2: {2: 8, 3: 32}`; attempt 2 passed; not seen since
+  ([readiness follow-ups](0.2.0-readiness.md#follow-ups)). The test makes
+  40 promotions over two groups of the target tier, and each group must
+  get at least a quarter (`n / 4` = 10).
 - **Impact:** CI noise only, as far as known; no product failure has been
   tied to it. A real skew in tier-move placement would be a placement
   quality issue, not a data-safety one.
-- **Scope:** find whether the failure is the test's assumption (a
-  random spread of 40 moves falling under the 10-move bound, or a
-  refresh race between group creation and the pass) or the placement
-  itself.
-- **Acceptance:** the cause named from evidence (the CI log of the
-  failure if it can be found, or a reproduction under load); a fix that
-  removes the race or makes the bound follow from the placement's
-  guarantee, with no assertion removed; repeated runs (for example 50 in
-  a loop and the full suite under parallel load) pass.
+- **Scope:** a skew, not a missing group: both groups received moves
+  (8 and 32 of 40; all 40 promoted). Find whether it is the tail of a
+  random spread of 40 moves (the test's bound too tight for the
+  placement's distribution) or a placement bias towards one group.
+- **Acceptance:** the cause named from evidence (the distribution of the
+  spread over many runs, or a bias shown in the placement code); either
+  a bound that follows from the placement's guarantee (with the failure
+  probability stated) or a fix of the bias, with no assertion removed;
+  repeated runs (for example 50 in a loop and the full suite under
+  parallel load) pass.
 - **Tests:** the test itself in a loop; if the spread is probabilistic,
   a bound computed from the placement rule rather than a fixed quarter.
 - **Dependencies:** none.
@@ -282,7 +286,11 @@ estimates, not measurements:
 - **Live set:** about 10⁵ objects, about 12 times the plan's limit of
   8,000.
 - **Attempts:** fill about 10⁵; deletes for D1, the drain and its tail
-  about 7 × 10⁴ (run 3 deleted 3,906 of its 5,662 filled objects); churn
+  about 7 × 10⁴ (run 3 deleted 3,906 objects: 1,000 for D1, 2,661 in
+  the drain, 245 probe keys of stage 5; against 5,662 acknowledged fill PUTs:
+  4,000 for L0, 1 baseline object, 1,659 until the refusal and 2
+  acknowledged during the hold, plus the 245 probe PUTs; from the load's
+  `status.json`); churn
   about 10⁴ (1 per second for 5,400 s, as in run 3); verify about
   1.2 × 10⁵ keys: about 3 × 10⁵ attempts, **about 4 times the 70,000
   limit**.
