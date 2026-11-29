@@ -110,6 +110,23 @@ class Permit:
             self.budget._release_slot()
 
 
+class LiveSlot:
+    """A live slot taken for one new key before its operation starts (see
+    ``Budget.reserve_live``), held over all its attempts. ``settle``
+    once at the end: the slot stays the key's if it may have been stored,
+    else it is given back."""
+
+    def __init__(self, budget):
+        self.budget = budget
+        self._settled = False
+
+    def settle(self, may_exist):
+        if not self._settled:
+            self._settled = True
+            if not may_exist:
+                self.budget.live_release()
+
+
 class Budget:
     """The limits of one run. ``limits`` overrides ``DEFAULTS`` (tests use
     small ones); ``stop`` is the run's StopFile (a stop by anyone ends
@@ -204,6 +221,20 @@ class Budget:
     def live_count(self):
         with self._lock:
             return self._live
+
+    def reserve_live(self, cap):
+        """A ``LiveSlot`` for a new key if the live set (with the slots of
+        the attempts and reservations already started) stays at or below
+        ``cap`` (at most ``max_live``), else ``LiveLimit``: checked and
+        taken under one lock, so concurrent callers never pass ``cap``
+        together. Its attempts then take no slot of their own."""
+        with self._lock:
+            if self._stop_reason:
+                raise Stopped(self._stop_reason)
+            if self._live + 1 > min(cap, self.limits["max_live"]):
+                raise LiveLimit(f"live set at {self._live}")
+            self._live += 1
+            return LiveSlot(self)
 
     # -- permits -------------------------------------------------------------
 

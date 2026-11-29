@@ -65,11 +65,11 @@ muts = [
  ("remote: setup reuses directories", "r110/remote.py", "        self.ssh(f\"[ ! -e {Q(self.run_dir)} ] && [ ! -e {Q(self.fdb_data)} ] || \"\n                 f\"{{ echo 'run directories exist' >&2; exit 1; }}; \"\n", "        self.ssh(\"true; \"\n", "test_driver"),
  # Review findings (second round).
  ("load: NaN limits accepted", "r110/budget.py", "    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0", "    return True"),
- ("load: bucket and list not in the ledger", "r110/load.py", "            try:\n                self.ledger.write(rec)\n            except ledger_mod.LedgerFailure:\n                self.stop(\"ledger-failure\")\n                raise budget_mod.Stopped(\"ledger-failure\") from None\n            r = self._client()", "            try:\n                if op in (\"PUT\", \"DELETE\", \"GET\"):\n                    self.ledger.write(rec)\n            except ledger_mod.LedgerFailure:\n                self.stop(\"ledger-failure\")\n                raise budget_mod.Stopped(\"ledger-failure\") from None\n            r = self._client()"),
+ ("load: bucket and list not in the ledger", "r110/load.py", "            try:\n                self.ledger.write(rec)\n            except ledger_mod.LedgerFailure:\n                self.stop(\"ledger-failure\")\n                raise budget_mod.Stopped(\"ledger-failure\") from None\n            handed = True\n            r = self._client()", "            try:\n                if op in (\"PUT\", \"DELETE\", \"GET\"):\n                    self.ledger.write(rec)\n            except ledger_mod.LedgerFailure:\n                self.stop(\"ledger-failure\")\n                raise budget_mod.Stopped(\"ledger-failure\") from None\n            handed = True\n            r = self._client()"),
  ("load: outcome write failure ignored", "r110/load.py", "            try:\n                self.ledger.write(out)\n            except ledger_mod.LedgerFailure:\n                self.stop(\"ledger-failure\")\n                raise budget_mod.Stopped(\"ledger-failure\") from None", "            try:\n                self.ledger.write(out)\n            except ledger_mod.LedgerFailure:\n                pass"),
  ("load: verify ledger failure ignored", "r110/load.py", "                except ledger_mod.LedgerFailure:\n                    self.stop(\"ledger-failure\")\n                    raise budget_mod.Stopped(\"ledger-failure\") from None\n            with lock:", "                except ledger_mod.LedgerFailure:\n                    pass\n            with lock:"),
  ("load: 5xx does not stop", "r110/load.py", "        if r.status >= 500 and r.status != 503:\n            self.stop(\"unexpected-5xx\")", "        pass"),
- ("load: refused new key keeps its slot", "r110/load.py", "            if new_live and result in (None, \"refused\", \"not-sent\"):", "            if new_live and result is None:"),
+ ("load: refused new key keeps its slot", "r110/load.py", "            if new_live and (result in (\"refused\", \"not-sent\") or (result is None and not handed)):", "            if new_live and result is None and not handed:"),
  ("load: connection refused taken as sent", "r110/s3.py", "            if self._c.sock is None:\n                # A failed connection sends nothing: ``not-sent``, not unknown.\n                self._c.connect()\n", ""),
  ("load: probe failures ignored", "r110/load.py", "                if bad >= failures or slow:\n                    self.stop(\"probe\")\n                    return", "                pass"),
  ("watchdog: arguments not quoted", "r110/watchdog.py", "    return \" \".join([\"python3\", \"-I\", \"-\"] + [shlex.quote(str(a)) for a in argv])", "    return \" \".join([\"python3\", \"-I\", \"-\"] + [str(a) for a in argv])", "test_guard"),
@@ -143,7 +143,7 @@ muts = [
  ("L1: a record without its group", "r110/proc.py", "        and isinstance(rec.get(\"pgid\"), int) and not isinstance(rec[\"pgid\"], bool) and rec[\"pgid\"] > 1", "        and True", "test_guard"),
  ("L3: an unconfirmed guard ended", "r110/watchdog.py", "            unconfirmed = res.get(\"group_empty\") is False or res.get(\"services_confirmed\") is False", "            unconfirmed = res.get(\"services_confirmed\") is False", "test_integration"),
  ("P1: a slow probe answer passes", "r110/load.py", "                if bad >= failures or slow:", "                if bad >= failures:", "test_load"),
- ("P1: no live headroom", "r110/load.py", "                if self.budget.live_count() >= self.budget.limits[\"max_live\"] - headroom:", "                if False:", "test_integration"),
+ ("P1: no live headroom", "r110/load.py", "live_cap=self.budget.limits[\"max_live\"] - headroom)", "live_cap=self.budget.limits[\"max_live\"])", "test_integration"),
  ("P1: a full live set ends the hold", "r110/load.py", "                    self._count(f\"{kind}-live-limit\")", "                    break", "test_load"),
  ("P1: protection counters judged only afterwards", "r110/driver.py", "            bad = self.protection(samples)", "            bad = None", "test_driver"),
  ("P1: approval window only at the start", "r110/driver.py", "    if end > w1:", "    if False:", "test_driver"),
@@ -253,6 +253,14 @@ muts = [
  ("0.2.0 run 2: a failing diagnostic log delays the stop", "r110/watchdog.py", "                except OSError:\n                    pass\n\n            def need", "                except ZeroDivisionError:\n                    pass\n\n            def need", "test_guard"),
  ("0.2.0 run 2: a failed system check's output not kept", "r110/watchdog.py", "        if not ok:\n            out[\"system_fdb_check\"] = {", "        if False:\n            out[\"system_fdb_check\"] = {", "test_guard"),
  ("0.2.0 run 2: a timed-out system check not kept", "r110/watchdog.py", "            raise\n        ok = \"is available\" in r.stdout", "            out.pop(\"system_fdb_check\")\n            raise\n        ok = \"is available\" in r.stdout", "test_guard"),
+ # F5 (0.2.1): the fill's live slots reserved before its PUTs start.
+ ("F5: the fill checks before it reserves", "r110/load.py", "live_cap=self.budget.limits[\"max_live\"] - headroom)", "live_cap=None) if self.budget.live_count() < self.budget.limits[\"max_live\"] - headroom else (_ for _ in ()).throw(budget_mod.LiveLimit(\"headroom kept\"))", "test_load"),
+ ("F5: the reservation not checked", "r110/budget.py", "            if self._live + 1 > min(cap, self.limits[\"max_live\"]):", "            if False:", "test_load"),
+ ("F5: a reserved attempt takes a slot of its own", "r110/load.py", "        own_slot = new_live and live is None", "        own_slot = new_live", "test_load"),
+ ("F5: a reserved slot given back between attempts", "r110/load.py", "                if own_slot:\n                    self.budget.live_release()", "                self.budget.live_release()", "test_load"),
+ ("F5: a reserved slot always given back", "r110/budget.py", "            if not may_exist:\n                self.budget.live_release()", "            self.budget.live_release()", "test_load"),
+ ("F5: an unknown fill PUT given back", "r110/load.py", "                    slot.settle(may_exist)", "                    slot.settle(False)", "test_load"),
+ ("F5: a handed-over request taken as not sent", "r110/load.py", "(result is None and not handed)", "result is None", "test_load"),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]
