@@ -13,15 +13,18 @@ RPCs and FoundationDB TLS from one CA per cluster (`arca-lake tls`); S3
 requests SigV4-signed with keys from a credentials file.
 
   HOST_A=user@a HOST_B=user@b HOST_C=user@c [RUN_ID=id] [OUT=dir] \\
-    benchmarks/linux/three-host-validate.py run|upgrade
+    benchmarks/linux/three-host-validate.py run|upgrade|upgrade-020
   HOST_A=... HOST_B=... HOST_C=... RUN_ID=id three-host-validate.py teardown
   HOST_A=... HOST_B=... HOST_C=... SOURCE_SHA=<commit> three-host-validate.py \\
     install-candidate <archive from deploy/release/package.sh> <its sha256>
   HOST_A=... HOST_B=... HOST_C=... SOURCE_SHA=<commit> three-host-validate.py build   # rehearsals only
   HOST_A=... HOST_B=... HOST_C=... three-host-validate.py fetch-v010
+  HOST_A=... HOST_B=... HOST_C=... three-host-validate.py fetch-v020
 
-`run` is the main scenario (steps 0 to 10), `upgrade` the upgrade from the
-published 0.1.0 (steps U0 to U9). A judged run sets JUDGED=1 and
+`run` is the main scenario (steps 0 to 12; 11 and 12 added for 0.2.1),
+`upgrade` the upgrade from the published 0.1.0 (steps U0 to U9),
+`upgrade-020` the upgrade from the published 0.2.0 (steps V0 to V9; plan:
+docs/verification/0.2.1-three-host-validation.md; needs `fetch-v020`). A judged run sets JUDGED=1 and
 SOURCE_SHA and the binary installed by `install-candidate` from the release
 candidate archive (deploy/release/package.sh; `build` is for rehearsals
 only); it refuses to start if CONTINUE_ON_FAIL or STOP_AFTER is set
@@ -63,6 +66,7 @@ R = f"{ROOT}/run-{RUN_ID}"
 TAG = f"{ROOT}/run-{RUN_ID}/"
 BIN = f"{ROOT}/bin/arca-lake"
 BIN_V010 = f"{ROOT}/bin/arca-lake-0.1.0"
+BIN_V020 = f"{ROOT}/bin/arca-lake-0.2.0"
 OUT = Path(os.environ.get("OUT", str(HERE / "results" / f"v3h020-{RUN_ID}")))
 MARKER = "0.2.0 three-host validation"
 TD = "v3h.arca-lake.invalid"
@@ -81,6 +85,8 @@ DAMAGE = ["MissingShard", "ChecksumMismatch", "TruncatedShard", "InvalidHeader",
           "UnexpectedShard", "StalePlacementEpoch", "MetadataDataMismatch", "UnrecoverableStripe"]
 
 ADDR = {}
+HOSTNAMES = {}  # host -> its names (`hostname`, `hostname -f`)
+BIN_VERSION = {}  # "a" -> `--version` of the binary under test
 TEARDOWN = {}  # host -> what the teardown found still running
 IDS = {}  # node name -> node id
 RESULTS = []
@@ -92,11 +98,15 @@ MAIN_STEPS = ["0-setup", "1-placement", "1b-schema5-domains", "1c-transport-secu
               "2b-sigv4-ownership", "2c-multipart", "3a-node-kill", "3b-gateway-restart",
               "3c-host-b-nodes-down", "4-controller-takeover", "5-node-return", "6-fdb-unavailable",
               "7a-scrub-repair-corrupt", "7b-wipe-replace", "7c-final", "8a-r117-other-ca",
-              "8b-r117-same-ca", "8c-new-node-joins", "9-scrub-classes", "10-final"]
+              "8b-r117-same-ca", "8c-new-node-joins", "9-scrub-classes", "10-final", "11-f4-cleanup-metrics",
+              "12-f2-repair-error-redaction"]
 UPGRADE_STEPS = ["U0-setup-0.1.0", "U1-data-0.1.0", "U2-storage-nodes", "U3-controllers",
                  "U4-record-failure-domains", "U5-gateways", "U6-rollback-before-finalize",
                  "U7-finalize", "U8-after-finalize", "U9-final"]
-STEP_ORDER = MAIN_STEPS + UPGRADE_STEPS
+UPGRADE020_STEPS = ["V0-setup-0.2.0", "V1-data-0.2.0", "V2-storage-nodes", "V3-controllers", "V4-gateways",
+                    "V5-after-upgrade", "V6-rollback-and-forward", "V7-final", "V8-f4-cleanup-metrics",
+                    "V9-f2-repair-error-redaction"]
+STEP_ORDER = MAIN_STEPS + UPGRADE_STEPS + UPGRADE020_STEPS
 
 
 # --- plumbing -------------------------------------------------------------
@@ -105,6 +115,9 @@ def redact(text):
     for h, a in ADDR.items():
         if a:
             text = text.replace(a, f"<host-{h}>")
+    for h, names in HOSTNAMES.items():
+        for n in names:
+            text = re.sub(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", f"<host-{h}>", text)
     for h, t in HOSTS.items():
         if t:
             text = text.replace(t, f"<host-{h}>")
@@ -396,6 +409,7 @@ def wait_queue_empty(secs):
     end = time.time() + secs
     last = (None, "")
     while time.time() < end:
+        sample_tasks("queue")
         q_, out = integrity_status()
         last = (q_, out)
         if q_ and q_["depth"] == 0:
@@ -450,9 +464,9 @@ CLIENT = f"python3 {R}/client.py"
 PUT_BUDGET_MIB = 3072  # the client's default, for the free-space preflight
 
 
-def client_sync(cmd, phase, extra="", timeout=900):
+def client_sync(cmd, phase, extra="", timeout=900, spec=None):
     rc, out, err = ssh("c", f"cd {R} && {CLIENT} {cmd} {R}/state.json {R}/ledger.jsonl {phase} "
-                            f"{q(gw_spec())} --creds {R}/creds.json {extra}", timeout=timeout)
+                            f"{q(spec or gw_spec())} --creds {R}/creds.json {extra}", timeout=timeout)
     if rc != 0 or "Traceback" in err:
         raise RuntimeError(f"client {cmd} {phase} rc {rc}: {redact(err)[-800:]}")
     return json.loads(out.strip().splitlines()[-1])
@@ -575,9 +589,9 @@ def samples(recs, n=8):
     return [{k: r.get(k) for k in ("op", "gw", "key", "status", "outcome", "err", "t0", "t1")} for r in recs[:n]]
 
 
-def verify(phase, collapse=False):
+def verify(phase, collapse=False, spec=None):
     """GET every key of the ledger state; violations and unanswered keys."""
-    summary = client_sync("verify", phase, "--collapse" if collapse else "", timeout=1200)
+    summary = client_sync("verify", phase, "--collapse" if collapse else "", timeout=1200, spec=spec)
     recs = ledger(phase)
     by_key = {}
     for r in recs:
@@ -649,7 +663,137 @@ def judge_checks(verdict, evidence, checks):
     return verdict, evidence
 
 
+# --- 0.2.1: F2 and F4 live checks ------------------------------------------
+
+# Repair task errors seen while sampling (F2): only those a leader running
+# the binary under test wrote are judged (TASK_SAMPLING["on"]).
+TASK_SAMPLING = {"on": False}
+TASK_ERRORS = {}  # (group, chunk, last_error) -> where it was first seen
+FIXED_REPAIR_REASONS = ("node schema", "incarnation rejected", "node rejected", "capacity")
+
+
+def parse_tasks(out):
+    """`admin integrity list`: (group, chunk, last_error or None) per task."""
+    tasks = []
+    for line in out.splitlines():
+        m = re.match(r"^task group (\d+) chunk (\S+) .* last_error (None|Some\((.*)\))$", line)
+        if m:
+            err = None
+            if m.group(4) is not None:
+                try:
+                    err = json.loads(m.group(4))
+                except ValueError:
+                    err = m.group(4).strip('"')
+            tasks.append((int(m.group(1)), m.group(2), err))
+    return tasks
+
+
+def unrecognised(last_error):
+    """A free-text repair error (redacted by `sanitised`), not one of the
+    fixed reasons of `write_failure` (crates/controller/src/integrity.rs)."""
+    m = re.match(r"^write failed: [^:]+: (.*)$", last_error or "", re.S)
+    return bool(m) and m.group(1) not in FIXED_REPAIR_REASONS
+
+
+def leaks(text, addrs, names):
+    """The cluster's addresses and host names found in `text` (F2)."""
+    found = [a for a in addrs if a and a in text]
+    for n in names:
+        if n and re.search(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", text, re.I):
+            found.append(n)
+    if re.search(r"\b[A-Za-z_][\w.-]*@[A-Za-z0-9][\w.-]*", text):
+        found.append("user@host")
+    return found
+
+
+def sample_tasks(where):
+    if not TASK_SAMPLING["on"]:
+        return
+    try:
+        rc, out, _ = admin("integrity list", timeout=60)
+    except Exception:  # noqa: BLE001 - sampling never fails a step
+        return
+    if rc != 0:
+        return
+    for g, chunk, err in parse_tasks(out):
+        if err:
+            TASK_ERRORS.setdefault((g, chunk, err), where)
+
+
+def f2_verdict(errors, addrs, names):
+    """PASS / FAIL / NOT RUN of the F2 live check on the sampled errors."""
+    free = [(g, c, e, w) for (g, c, e), w in errors.items() if unrecognised(e)]
+    bad = [{"group": g, "error": e, "leaks": leaks(e, addrs, names), "seen": w} for g, c, e, w in free
+           if leaks(e, addrs, names)]
+    if not free:
+        return "NOT RUN", {"reason": "no repair task with an unrecognised (free-text) error was seen while sampling",
+                           "errors_seen": sorted({e for (_, _, e) in errors}), "free_text": 0}
+    return ("FAIL" if bad else "PASS"), {"free_text": len(free), "leaking": bad,
+                                         "errors_seen": sorted({e for (_, _, e) in errors})}
+
+
+CLEANUP_METRICS = {"gateway": ("arca_gateway_cache_cleanup_refused_total", "arca_gateway_cache_cleanup_failed_total"),
+                   "controller": ("arca_controller_cleanup_refused_total", "arca_controller_cleanup_failed_total")}
+
+
+def metric_presence(text, names):
+    """For each name: its HELP and TYPE lines and a numeric value."""
+    res = {}
+    for n in names:
+        help_ = bool(re.search(rf"^# HELP {n} \S", text, re.M))
+        type_ = bool(re.search(rf"^# TYPE {n} counter$", text, re.M))
+        m = re.search(rf"^{n} (\S+)$", text, re.M)
+        try:
+            value = float(m.group(1)) if m else None
+        except ValueError:
+            value = None
+        res[n] = {"help": help_, "type": type_, "value": value,
+                  "ok": help_ and type_ and value is not None and value >= 0}
+    return res
+
+
+def at_least(version, want):
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", version or "")
+    return bool(m) and tuple(int(x) for x in m.groups()) >= want
+
+
+def step_f4(step):
+    """F4 live check: the four cleanup counters exported by the running
+    gateways and controllers. The scenarios configure no cache tier, so no
+    cache copy is deleted and no refused or failed count is judged: only
+    presence (values recorded)."""
+    if not at_least(BIN_VERSION.get("a"), (0, 2, 1)):
+        return result(step, "NOT RUN", {"reason": f"binary under test is {BIN_VERSION.get('a')}, before 0.2.1"})
+    seen = {}
+    for g, h in GATEWAYS.items():
+        _, out, _ = ssh(h, f"curl -s --max-time 5 http://{GW_METRICS}/metrics")
+        seen[g] = metric_presence(out, CLEANUP_METRICS["gateway"])
+    for c, h in CONTROLLERS.items():
+        _, out, _ = ssh(h, f"curl -s --max-time 5 http://{CTL_HTTP}/metrics")
+        seen[c] = metric_presence(out, CLEANUP_METRICS["controller"])
+    ok = all(m["ok"] for p in seen.values() for m in p.values())
+    return result(step, "PASS" if ok else "FAIL", {"metrics": seen, "cache_tier": "none (no cleanup delete expected)"},
+                  "every gateway exports arca_gateway_cache_cleanup_refused_total and _failed_total, every controller "
+                  "arca_controller_cleanup_refused_total and _failed_total, each with HELP, TYPE counter and a "
+                  "numeric value (no cache tier: counts recorded, not judged)")
+
+
+def step_f2(step):
+    """F2 live check on the repair errors sampled during the run."""
+    if not at_least(BIN_VERSION.get("a"), (0, 2, 1)):
+        return result(step, "NOT RUN", {"reason": f"binary under test is {BIN_VERSION.get('a')}, before 0.2.1"})
+    sample_tasks(step)
+    verdict, ev = f2_verdict(TASK_ERRORS, [a for a in ADDR.values()],
+                             [n for ns in HOSTNAMES.values() for n in ns])
+    ev = json.loads(redact(json.dumps(ev)))
+    return result(step, verdict, ev,
+                  "every repair task error with free text (not a fixed reason) sampled from `admin integrity list` "
+                  "while the leader ran the binary under test holds no address or host name of the cluster and no "
+                  "user@host; NOT RUN if none occurred")
+
+
 def result(step, verdict, evidence, expected=""):
+    sample_tasks(step)
     verdict, evidence = judge_checks(verdict, evidence, CHECKS[:])
     CHECKS.clear()
     RESULTS.append({"step": step, "verdict": verdict, "expected": expected, "evidence": evidence})
@@ -664,6 +808,9 @@ def result(step, verdict, evidence, expected=""):
 def addresses():
     for h in "abc":
         ADDR[h] = ssh(h, "hostname -I | awk '{print $1}'", check=True)[1].strip()
+        # Host names too (F2 check; redacted like the addresses).
+        names = ssh(h, "hostname; hostname -f 2>/dev/null; true", check=True)[1].split()
+        HOSTNAMES[h] = sorted({n for n in names if n}, key=len, reverse=True)
 
 
 def all_procs():
@@ -671,19 +818,20 @@ def all_procs():
             + [(h, g) for g, h in GATEWAYS.items()])
 
 
-def setup(step="0-setup", old=False):
+def setup(step="0-setup", old=False, old_bin=None):
     """The cluster, every process on 0.1.0 when `old`."""
     t_setup = time.time()
-    if old:
+    base = BIN_V010 if old else old_bin
+    if base:
         for n in NODES:
-            BINS[f"n-{n}"] = BIN_V010
+            BINS[f"n-{n}"] = base
         for p in list(CONTROLLERS) + list(GATEWAYS):
-            BINS[p] = BIN_V010
-        ADMIN["bin"] = BIN_V010
+            BINS[p] = base
+        ADMIN["bin"] = base
     env_lines = []
     for h in "abc":
         rc, out, _ = ssh(h, f"cat {ROOT}/.owner 2>/dev/null; test -e {R}")
-        if not out.startswith("0.2.0 v3h"):
+        if not re.match(r"0\.2\.\d+ v3h", out):
             raise RuntimeError(f"{ROOT} on host {h} has no owner marker")
         if rc == 0:
             raise RuntimeError(f"{R} exists on host {h}: pick another RUN_ID")
@@ -771,13 +919,23 @@ def setup(step="0-setup", old=False):
     want_schema = "schema Some(4) schema_write Some(4)" if old else "schema Some(5) schema_write Some(5)"
     if old:
         ok = ok and want_schema in us
+    extra = {}
+    if old_bin:
+        # upgrade-020: a 0.2.0 store is at schema 5 with every group's
+        # failure domain recorded at creation.
+        rc_c, chk = group_check()
+        extra = {"group_check_rc": rc_c, "domains": st["domains"]}
+        ok = (ok and want_schema in us and "protections mandatory" in us and rc_c == 0 and len(st["domains"]) == 4
+              and all(d == {"label": "host", "source": "created"} for d in st["domains"].values()))
     return result(step, "PASS" if ok else "FAIL",
                   {"ready_seconds": ready and round(ready, 1), "processes_running": procs, "probe": pr,
-                   "node_ids": IDS, "binaries": {"admin": ADMIN["bin"], **BINS} if old else "all current",
+                   "node_ids": IDS, "binaries": {"admin": ADMIN["bin"], **BINS} if base else "all current",
                    "upgrade_status": redact(us).strip().splitlines()[:3],
-                   "check_config_tail": redact(cc + cce)[-600:]},
+                   "check_config_tail": redact(cc + cce)[-600:], **extra},
                   "every process running; a signed 2000-byte PUT and DELETE succeed through both gateways "
-                  "within 240 s" + (f"; `{want_schema}`" if old else ""))
+                  "within 240 s" + (f"; `{want_schema}`" if old else "")
+                  + (f"; `{want_schema}`, protections mandatory, group check exit 0, 4 groups `label host source "
+                     "created`" if old_bin else ""))
 
 
 def teardown():
@@ -1676,7 +1834,10 @@ MAIN = [("1-placement", step1), ("1b-schema5-domains", step1b), ("1c-transport-s
         ("4-controller-takeover", step4), ("5-node-return", step5), ("6-fdb-unavailable", step6),
         ("7a-scrub-repair-corrupt", step7a), ("7b-wipe-replace", step7b), ("7c-final", step7c),
         ("8a-r117-other-ca", step8a), ("8b-r117-same-ca", step8b), ("8c-new-node-joins", step8c),
-        ("9-scrub-classes", step9), ("10-final", step10)]
+        ("9-scrub-classes", step9), ("10-final", step10),
+        # 0.2.1 additions (docs/verification/0.2.1-three-host-validation.md).
+        ("11-f4-cleanup-metrics", lambda: step_f4("11-f4-cleanup-metrics")),
+        ("12-f2-repair-error-redaction", lambda: step_f2("12-f2-repair-error-redaction"))]
 
 
 # --- upgrade scenario steps -------------------------------------------------
@@ -1990,6 +2151,293 @@ UPGRADE = [("U1-data-0.1.0", u1), ("U2-storage-nodes", u2), ("U3-controllers", u
            ("U7-finalize", u7), ("U8-after-finalize", u8), ("U9-final", u9)]
 
 
+# --- upgrade-020: from the published 0.2.0 to the binary under test --------
+#
+# Plan: docs/verification/0.2.1-three-host-validation.md. 0.2.0 and 0.2.1
+# share protocol 4, metadata schema 5, record and segment formats: no
+# finalize, and a rollback to 0.2.0 at any point reads what 0.2.1 wrote.
+
+
+def single_spec(g):
+    return f"{g}={ADDR[GATEWAYS[g]]}:{GW_PORT}"
+
+
+def software_of(version):
+    """`arca-lake 0.2.1` -> `0.2.1` (the software string of `status --versions`)."""
+    return (version or "").split()[-1] if version else ""
+
+
+def versions_lines(text):
+    """Fresh `proc`/`node` lines of `status --versions` (stale ones are
+    processes gone)."""
+    return [l for l in text.splitlines() if l.startswith(("proc ", "node ")) and not l.endswith("(stale)")]
+
+
+def all_on(text, software):
+    """Every fresh process and node line reports `software`."""
+    lines = versions_lines(text)
+    return bool(lines) and all(f"software {software} " in l for l in lines) and "protections mandatory" in text
+
+
+def held_clean(sc, judge_in_flight=True):
+    """Scrub classes on an all-0.2.x cluster: no error, no unclassified or
+    damaged retained shard, no finding (UnexpectedShard included), and when
+    quiet no in-flight shard."""
+    return all("findings" in r and r["errors"] == 0 and r.get("held") is not None
+               and r["held"]["unclassified"] == 0 and r["held"]["retained_damaged"] == 0
+               and (r["held"]["in_flight"] == 0 or not judge_in_flight)
+               and not any(r["findings"].values()) for r in sc.values())
+
+
+def v1():
+    c = client_sync("load", "v1", "--ops 400 --cover --put-rate-mib 0", timeout=1200)
+    mp = client_sync("multipart", "v1-mp", timeout=900)
+    vr = client_sync("versioned", "v1-ver", "--round 1", timeout=600)
+    recs = ledger("v1")
+    bad = [r for r in recs if r["outcome"] in BAD or r["outcome"] == "VIOLATION"]
+    dels = sum(1 for r in recs if r["op"] == "DELETE" and r["outcome"] == "ack")
+    v = verify("v1-verify")
+    vv = client_sync("versions-verify", "v1-vv", timeout=600)
+    ok = not bad and dels > 0 and mp["ok"] and vr["ok"] and v["ok"] and vv["ok"]
+    return result("V1-data-0.2.0", "PASS" if ok else "FAIL",
+                  {"ops": counts(recs), "bad_samples": samples(bad), "deletes_acked": dels,
+                   "multipart_failed": mp["failed"], "versioned_failed": vr["failed"],
+                   "versions": {"kept": vv["versions"], "markers": vv["markers"], "failed": vv["failed"]},
+                   "client": c, "verify": v},
+                  "on 0.2.0: 400-op covering load with deletes, 0 errors, 0 violations; a multipart upload with a "
+                  "replaced part exact; versioned bucket: 8 versions, a delete marker, a permanently deleted version, "
+                  "all read back as recorded; verify clean")
+
+
+def v2():
+    phase = "v2"
+    seen, restarts = {}, []
+    with Load(phase):
+        time.sleep(10)
+        for n in NODES:
+            t = restart_with(n[0], f"n-{n}", lambda n=n: node_cmd(n), BIN)
+            restarts.append(t)
+            back = None
+            while ts("c") - t < 60:
+                _, nl = node_state(IDS[n])
+                row = next((l.split() for l in nl.splitlines() if l.split()[:1] == [str(IDS[n])]), [])
+                if row and alive(n[0], f"n-{n}") and int(row[-1]) < 3 and ts("c") - t > 6:
+                    back = round(ts("c") - t, 1)
+                    break
+                time.sleep(2)
+            seen[n] = back
+            time.sleep(max(0.0, 10 + RESTART_WINDOW_S - (ts("c") - t)))
+        t_end = ts("c")
+    recs = ledger(phase)
+    viol = [r for r in recs if r["outcome"] == "VIOLATION"]
+    bounds = restarts + [t_end]
+    late_bad = [r for r in recs if r["outcome"] in BAD and any(
+        bounds[i] + 10 <= r["t0"] and r["t1"] <= bounds[i + 1] for i in range(len(restarts)))]
+    for i, n in enumerate(NODES):
+        need_window(f"after {n}'s restart", recs, bounds[i] + 10, bounds[i + 1])
+    v = verify("v2-verify")
+    ok = not viol and not late_bad and all(x is not None for x in seen.values()) and v["ok"]
+    return result("V2-storage-nodes", "PASS" if ok else "FAIL",
+                  {"seen_after_s": seen, "ops": counts(recs), "errors_10s_after_restarts": samples(late_bad),
+                   "violations": len(viol), "verify": v},
+                  "each node on the binary under test, one at a time, seen again within 60 s; 0 violations; 0 errors "
+                  "from 10 s after each restart until the next stop (windows >= 25 s); verify clean")
+
+
+def v3():
+    phase = "v3"
+    cycles = []
+    with Load(phase):
+        time.sleep(5)
+        lead = status()["leader"]["holder"]
+        follower = next(c for c in CONTROLLERS if c != lead)
+        for cid in (follower, lead):
+            t = restart_with(CONTROLLERS[cid], cid, lambda cid=cid: ctl_cmd(cid), BIN)
+            took = None
+            while ts("a") - t < 30:
+                st = status()
+                if st["leader"] and st["leader"]["lease_until_ms"] / 1000 > ts("a"):
+                    took = ts("a") - t
+                    break
+                time.sleep(1)
+            time.sleep(max(0.0, RESTART_WINDOW_S - (ts("c") - t)))
+            st = status()
+            cycles.append({"upgraded": cid, "was_leader": cid == lead, "leader_within_s": took and round(took, 2),
+                           "leader_after": st["leader"] and st["leader"]["holder"], "alive": alive(CONTROLLERS[cid], cid),
+                           "window": [t, ts("c")]})
+    ADMIN["bin"] = BIN
+    TASK_SAMPLING["on"] = True  # every leader from here on runs the binary under test
+    recs = ledger(phase)
+    for c in cycles:
+        need_window(f"{c['upgraded']} restarted", recs, *c.pop("window"))
+    bad = [r for r in recs if r["outcome"] in BAD or r["outcome"] == "VIOLATION"]
+    rc, chk = group_check()
+    v = verify("v3-verify")
+    ok = (all(c["alive"] and c["leader_after"] in CONTROLLERS for c in cycles)
+          and all(c["leader_within_s"] is not None and c["leader_within_s"] <= 20 for c in cycles)
+          and not bad and rc == 0 and v["ok"])
+    return result("V3-controllers", "PASS" if ok else "FAIL",
+                  {"cycles": cycles, "ops": counts(recs), "bad_samples": samples(bad), "group_check_rc": rc,
+                   "group_check": chk.splitlines(), "verify": v},
+                  "follower then leader on the binary under test; after each restart a controller holds a running "
+                  "lease within 20 s (windows 25 s); 0 client errors; group check exit 0 (every group recorded since "
+                  "0.2.0 created it); verify clean")
+
+
+def v4():
+    phase = "v4"
+    windows = {}
+    with Load(phase):
+        time.sleep(10)
+        for g in ("gw-c", "gw-b"):
+            h = GATEWAYS[g]
+            t_stop = ts(h)
+            t = restart_with(h, g, lambda g=g: gw_cmd(g), BIN)
+            windows[g] = (t_stop, t)
+            time.sleep(25)
+    recs = ledger(phase)
+    viol = [r for r in recs if r["outcome"] == "VIOLATION"]
+    bad = []
+    for g, (t_stop, t) in windows.items():
+        other = next(x for x in GATEWAYS if x != g)
+        bad += [r for r in recs if r["gw"] == other and r["outcome"] in BAD and t_stop - 1 <= r["t0"] <= t + 25]
+        bad += [r for r in recs if r["gw"] == g and r["outcome"] in BAD and t + 5 <= r["t0"] <= t + 25]
+        need_window(f"{g} restarting: {other}", recs, t_stop, t + 25, gws=(other,))
+        need_window(f"{g} restarted", recs, t + 5, t + 25, gws=(g,))
+    v = verify("v4-verify")
+    ok = not viol and not bad and v["ok"]
+    return result("V4-gateways", "PASS" if ok else "FAIL",
+                  {"ops": counts(recs), "bad_samples": samples(bad), "violations": len(viol), "verify": v},
+                  "gw-c then gw-b on the binary under test: the other gateway 0 errors, the restarted one 0 errors from "
+                  "5 s after; verify clean")
+
+
+def v5():
+    time.sleep(5)
+    vs = versions()
+    want = software_of(BIN_VERSION.get("a"))
+    rc, chk = group_check()
+    st = status()
+    v0 = verify("v5-verify-all")
+    vv0 = client_sync("versions-verify", "v5-vv-before", timeout=600)
+    c = client_sync("load", "v5", "--ops 300 --put-rate-mib 0", timeout=1200)
+    recs = ledger("v5")
+    bad = [r for r in recs if r["outcome"] in BAD or r["outcome"] == "VIOLATION"]
+    dels = sum(1 for r in recs if r["op"] == "DELETE" and r["outcome"] == "ack")
+    mp = client_sync("multipart", "v5-mp", timeout=900)
+    vr = client_sync("versioned", "v5-ver", "--round 2", timeout=600)
+    vv = client_sync("versions-verify", "v5-vv", timeout=600)
+    sc = scrub(sorted(st["groups"]))
+    v = verify("v5-verify")
+    ok = (all_on(vs, want) and rc == 0 and len(st["domains"]) == 4
+          and all(d["label"] == "host" for d in st["domains"].values()) and v0["ok"] and vv0["ok"]
+          and not bad and dels > 0 and mp["ok"] and vr["ok"] and vv["ok"] and held_clean(sc, judge_in_flight=False)
+          and v["ok"])
+    return result("V5-after-upgrade", "PASS" if ok else "FAIL",
+                  {"versions": versions_lines(vs), "expected_software": want, "group_check_rc": rc,
+                   "group_check": chk.splitlines(), "domains": st["domains"], "verify_all_before": v0,
+                   "versions_before": {"kept": vv0["versions"], "markers": vv0["markers"], "failed": vv0["failed"]},
+                   "load": counts(recs), "bad_samples": samples(bad), "multipart_failed": mp["failed"],
+                   "versioned_failed": vr["failed"],
+                   "versions_after": {"kept": vv["versions"], "markers": vv["markers"], "failed": vv["failed"]},
+                   "scrub": sc, "verify": v, "client": c},
+                  "status --versions: every fresh process and node on the binary under test, protections mandatory; "
+                  "group check exit 0, 4 groups recorded `host`; every acked object and every recorded version reads "
+                  "back; 300-op load with deletes 0 errors; multipart exact; a new version of each key (ver/k0 readable "
+                  "again); scrub: 0 errors, 0 unclassified, 0 findings (in_flight recorded, not judged under load)")
+
+
+def v6():
+    """Rollback of one node (c1), one controller and one gateway (gw-c) to
+    0.2.0, with the 0.2.0 controller leading; then forward again."""
+    phase = "v6"
+    ev = {}
+    lead = status()["leader"]["holder"]
+    follower = next(c for c in CONTROLLERS if c != lead)
+    back = [("c", "n-c1", lambda: node_cmd("c1")), (CONTROLLERS[follower], follower, lambda: ctl_cmd(follower)),
+            ("c", "gw-c", lambda: gw_cmd("gw-c"))]
+    ev["rolled_back"] = ["n-c1", follower, "gw-c"]
+    with Load(phase):
+        time.sleep(5)
+        for h, name, fn in back:
+            restart_with(h, name, fn, BIN_V020)
+            time.sleep(8)
+        # The 0.2.0 controller leads: the other one is stopped until the
+        # lease has passed, then started again (same binary).
+        stop(CONTROLLERS[lead], lead)
+        t = ts("a")
+        led = None
+        while ts("a") - t < 40:
+            st = status()
+            if st["leader"] and st["leader"]["holder"] == follower and st["leader"]["lease_until_ms"] / 1000 > ts("a"):
+                led = round(ts("a") - t, 1)
+                break
+            time.sleep(1)
+        start(CONTROLLERS[lead], lead, ctl_cmd(lead))
+        ev["rolled_back_controller_leads_after_s"] = led
+        time.sleep(40)  # 0.2.0 leads its passes (health, GC, reconcile) on what 0.2.1 wrote
+        ev["leader_at_end"] = status()["leader"]["holder"]
+        ev["alive_on_0.2.0"] = {name: alive(h, name) for h, name, _ in back}
+        ev["versions"] = versions_lines(versions())
+        t_end = ts("c")
+    recs = ledger(phase)
+    viol = [r for r in recs if r["outcome"] == "VIOLATION"]
+    gwc_puts = sum(1 for r in recs if r["gw"] == "gw-c" and r["op"] == "PUT" and r["outcome"] == "ack")
+    # What 0.2.1 wrote, read by 0.2.0: every key and version through gw-c
+    # (0.2.0) alone, with c1 (0.2.0) serving its shards; 0.2.0's admin on the
+    # metadata.
+    v_old = verify("v6-verify-0.2.0", spec=single_spec("gw-c"))
+    vv_old = client_sync("versions-verify", "v6-vv-0.2.0", timeout=600, spec=single_spec("gw-c"))
+    rc_s, so, se = admin("status", bin=BIN_V020)
+    rc_g, go, ge = admin("group check", bin=BIN_V020)
+    ev["admin_0.2.0"] = {"status_rc": rc_s, "group_check_rc": rc_g,
+                         "group_check": [l for l in redact(go + ge).strip().splitlines() if not l.startswith("20")]}
+    sc = scrub(sorted(status()["groups"]))
+    for h, name, fn in back:
+        restart_with(h, name, fn, BIN)
+        time.sleep(8)
+    time.sleep(20)
+    vs = versions()
+    v = verify("v6-verify")
+    vv = client_sync("versions-verify", "v6-vv", timeout=600)
+    old_lines = [l for l in ev["versions"] if "software 0.2.0 " in l]
+    ok = (all(ev["alive_on_0.2.0"].values()) and led is not None and ev["leader_at_end"] == follower
+          and not viol and gwc_puts > 0 and len(old_lines) >= 3
+          and not [l for l in ev["versions"] if l.endswith("below-schema-5")]
+          and v_old["ok"] and vv_old["ok"] and rc_s == 0 and rc_g == 0
+          and all("findings" in r and r["errors"] == 0 and (r.get("held") or {}).get("unclassified", 1) == 0
+                  and not any(x for k, x in r["findings"].items() if k != "UnexpectedShard") for r in sc.values())
+          and all_on(vs, software_of(BIN_VERSION.get("a"))) and v["ok"] and vv["ok"])
+    ev.update({"window_s": round(t_end - t, 1), "ops": counts(recs), "violations": len(viol),
+               "gw_c_puts_acked_on_0.2.0": gwc_puts, "lines_on_0.2.0": old_lines,
+               "verify_through_0.2.0_gateway": v_old,
+               "versions_through_0.2.0_gateway": {"kept": vv_old["versions"], "markers": vv_old["markers"],
+                                                  "failed": vv_old["failed"]},
+               "scrub_mixed": sc, "versions_after_forward": versions_lines(vs), "verify": v,
+               "versions_after": {"kept": vv["versions"], "failed": vv["failed"]}})
+    return result("V6-rollback-and-forward", "PASS" if ok else "FAIL", ev,
+                  "c1, the follower controller and gw-c back on 0.2.0 serve (PUTs acked through gw-c, 0 violations), "
+                  "the 0.2.0 controller takes the lease within 40 s and still leads 40 s later; status --versions shows "
+                  "the three on 0.2.0, none below schema 5; through gw-c alone every acked object and every recorded "
+                  "version reads back; 0.2.0's admin status and group check exit 0; a scrub: 0 errors, 0 unclassified, "
+                  "no damage; forward again: every process on the binary under test, verify and versions clean")
+
+
+def v7():
+    time.sleep(150)  # quiet: past the orphan age and a reconcile pass, as step 9
+
+    def rule(ev):
+        return held_clean(ev["scrub_all"]) and all_on(versions(), software_of(BIN_VERSION.get("a"))) and \
+            client_sync("versions-verify", "v7-vv", timeout=600)["ok"]
+    return final_check("V7-final", rule)
+
+
+UPGRADE020 = [("V1-data-0.2.0", v1), ("V2-storage-nodes", v2), ("V3-controllers", v3), ("V4-gateways", v4),
+              ("V5-after-upgrade", v5), ("V6-rollback-and-forward", v6), ("V7-final", v7),
+              ("V8-f4-cleanup-metrics", lambda: step_f4("V8-f4-cleanup-metrics")),
+              ("V9-f2-repair-error-redaction", lambda: step_f2("V9-f2-repair-error-redaction"))]
+
+
 def write_md(meta):
     lines = [f"# three-host validation run {RUN_ID} ({meta.get('scenario')})", "", f"source {meta.get('sha')}", "",
              f"driver {meta.get('driver_sha')}" + (f" ({meta['driver_note']})" if meta.get("driver_note") else ""), "",
@@ -2038,6 +2486,12 @@ V010_ARCHIVE = "arca-lake-0.1.0-x86_64-unknown-linux-gnu.tar.gz"
 V010_ARCHIVE_SHA256 = "975c036c6fa0a479b2bd0a0e6c313fd0dc5d83bcfb29ed9a2f730f2611c8de83"
 V010_URL = f"https://github.com/akam1o/arca-lake/releases/download/v0.1.0/{V010_ARCHIVE}"
 V010_COMMIT = "5601018a92b2eb9eb4c9106b43a637545056963c"
+# The published v0.2.0 (scenario upgrade-020).
+V020_ARCHIVE = "arca-lake-0.2.0-x86_64-unknown-linux-gnu.tar.gz"
+V020_ARCHIVE_SHA256 = "ac5e93836f9261bcba75a65f94943f617f3da6418afd135e734283f4dc05e7ef"
+V020_SHA256 = "d2d1dc6d280724b87e459b716a73f0e3676c5d97b9a3bb0f59bbbbbb73ea696f"
+V020_URL = f"https://github.com/akam1o/arca-lake/releases/download/v0.2.0/{V020_ARCHIVE}"
+V020_COMMIT = "d3d013c14671f52a6bdc5391b2f95cf62927fb06"
 FREE_MARGIN = 5 << 30  # free space required beyond the put budget, bytes
 
 # Run on each host with `python3 -I -` (the archive is untrusted data: it is
@@ -2045,6 +2499,7 @@ FREE_MARGIN = 5 << 30  # free space required beyond the put budget, bytes
 FACTS_SCRIPT = r"""
 import hashlib, json, os, re, shutil, subprocess, sys, tarfile
 root, bin_, v010, archive = sys.argv[1:5]
+v020, archive020 = (sys.argv[5:7] + [None, None])[:2]
 def sha(path):
     try:
         with open(path, "rb") as f:
@@ -2062,19 +2517,25 @@ try:
         out["record"] = json.load(f)
 except (OSError, ValueError):
     out["record"] = None
-out["archive_sha256"] = sha(archive)
-out["archive_binary_sha256"] = out["archive_commit"] = None
-if out["archive_sha256"]:
+def read_archive(prefix, path):
+    out[prefix + "sha256"] = sha(path) if path else None
+    out[prefix + "binary_sha256"] = out[prefix + "commit"] = None
+    if not out[prefix + "sha256"]:
+        return
     try:
-        with tarfile.open(archive, "r:gz") as t:
+        with tarfile.open(path, "r:gz") as t:
             for m in t.getmembers():
                 if m.isfile() and m.name.endswith("/arca-lake"):
-                    out["archive_binary_sha256"] = hashlib.sha256(t.extractfile(m).read()).hexdigest()
+                    out[prefix + "binary_sha256"] = hashlib.sha256(t.extractfile(m).read()).hexdigest()
                 elif m.isfile() and m.name.endswith("/BUILD-INFO.txt"):
                     c = re.search(rb"source commit: ([0-9a-f]{40})", t.extractfile(m).read())
-                    out["archive_commit"] = c and c.group(1).decode()
+                    out[prefix + "commit"] = c and c.group(1).decode()
     except (OSError, tarfile.TarError):
         pass
+read_archive("archive_", archive)
+if v020:
+    out["v020_version"], out["v020_sha256"] = version(v020), sha(v020)
+    read_archive("v020_archive_", archive020)
 out["free_bytes"] = shutil.disk_usage(root).free
 out["on_root_fs"] = os.stat(root).st_dev == os.stat("/").st_dev
 print(json.dumps(out))
@@ -2087,8 +2548,8 @@ def binary_facts():
     commit, and the free space of ROOT's file system."""
     facts = {}
     for h in "abc":
-        _, out, err = ssh(h, f"python3 -I - {ROOT} {BIN} {BIN_V010} {ROOT}/v010-dl/{V010_ARCHIVE}",
-                          input=FACTS_SCRIPT)
+        _, out, err = ssh(h, f"python3 -I - {ROOT} {BIN} {BIN_V010} {ROOT}/v010-dl/{V010_ARCHIVE} "
+                             f"{BIN_V020} {ROOT}/v020-dl/{V020_ARCHIVE}", input=FACTS_SCRIPT)
         try:
             facts[h] = json.loads(out.strip().splitlines()[-1])
         except (ValueError, IndexError):
@@ -2131,6 +2592,15 @@ def preflight_problems(facts, scenario, judged, expect_version, source_sha="", b
             if f["v010_sha256"] != V010_SHA256 or f["v010_version"] != "arca-lake 0.1.0":
                 why.append(f"host {h}: the 0.1.0 binary is not the published one ({f['v010_version']}, "
                            f"{str(f['v010_sha256'])[:16]})")
+        if scenario == "upgrade-020":
+            if (f.get("v020_archive_sha256") != V020_ARCHIVE_SHA256 or f.get("v020_archive_commit") != V020_COMMIT
+                    or f.get("v020_archive_binary_sha256") != V020_SHA256):
+                why.append(f"host {h}: the 0.2.0 archive is missing or not the published one "
+                           f"({str(f.get('v020_archive_sha256'))[:16]}, commit {f.get('v020_archive_commit')}): "
+                           "run fetch-v020")
+            if f.get("v020_sha256") != V020_SHA256 or f.get("v020_version") != "arca-lake 0.2.0":
+                why.append(f"host {h}: the 0.2.0 binary is not the published one ({f.get('v020_version')}, "
+                           f"{str(f.get('v020_sha256'))[:16]})")
         if budget_mib is not None:
             need = int(budget_mib * (1 << 20)) + FREE_MARGIN
             if f["free_bytes"] < need:
@@ -2161,10 +2631,13 @@ def run(scenario):
         subprocess.run([sys.executable, str(HERE / "sanitize.py"), str(OUT)])
         sys.exit("refused: " + "; ".join(problems))
     stopped = False
-    first, steps = ("0-setup", MAIN) if scenario == "run" else ("U0-setup-0.1.0", UPGRADE)
+    first, steps = {"run": ("0-setup", MAIN), "upgrade": ("U0-setup-0.1.0", UPGRADE),
+                    "upgrade-020": ("V0-setup-0.2.0", UPGRADE020)}[scenario]
+    BIN_VERSION["a"] = meta["binaries"]["a"].get("version") or ""
+    TASK_SAMPLING["on"] = scenario == "run"  # upgrade-020: from V3 (the leader on the binary under test)
     try:
         try:
-            v = setup(first, old=scenario == "upgrade")
+            v = setup(first, old=scenario == "upgrade", old_bin=BIN_V020 if scenario == "upgrade-020" else None)
         except Exception as e:  # noqa: BLE001
             v = result(first, "FAIL", {"exception": redact(repr(e))[-1500:]})
         if v != "PASS":
@@ -2215,17 +2688,25 @@ def fetch_v010():
     """Download the published v0.1.0 archive on every host, check its
     SHA-256 before anything reads it, and install its binary as BIN_V010
     (read from the archive with `python3 -I`, never extracted)."""
-    dl = f"{ROOT}/v010-dl"
+    fetch_release("0.1.0", f"{ROOT}/v010-dl", V010_ARCHIVE, V010_URL, V010_ARCHIVE_SHA256, INSTALL_V010, BIN_V010)
+
+
+def fetch_v020():
+    """As `fetch_v010` for the published v0.2.0 (BIN_V020)."""
+    fetch_release("0.2.0", f"{ROOT}/v020-dl", V020_ARCHIVE, V020_URL, V020_ARCHIVE_SHA256, INSTALL_V020, BIN_V020)
+
+
+def fetch_release(version, dl, archive, url, archive_sha256, install, dest):
     for h in "abc":
         ssh(h, f"test -f {ROOT}/.owner && mkdir -p {dl} && cd {dl} && "
-               f"{{ test -f {V010_ARCHIVE} || {{ curl -sSfL -o {V010_ARCHIVE}.part {V010_URL} && mv {V010_ARCHIVE}.part {V010_ARCHIVE}; }}; }} && "
-               f"echo '{V010_ARCHIVE_SHA256}  {V010_ARCHIVE}' | sha256sum -c --quiet - || "
-               f"{{ rm -f {V010_ARCHIVE}; echo 'archive SHA-256 mismatch, removed' >&2; exit 1; }}", timeout=600, check=True)
-        ssh(h, f"python3 -I -c {q(INSTALL_V010)} {dl}/{V010_ARCHIVE} {BIN_V010}", check=True)
-        log(f"host {h}: 0.1.0 archive verified, binary installed")
+               f"{{ test -f {archive} || {{ curl -sSfL -o {archive}.part {url} && mv {archive}.part {archive}; }}; }} && "
+               f"echo '{archive_sha256}  {archive}' | sha256sum -c --quiet - || "
+               f"{{ rm -f {archive}; echo 'archive SHA-256 mismatch, removed' >&2; exit 1; }}", timeout=600, check=True)
+        ssh(h, f"python3 -I -c {q(install)} {dl}/{archive} {dest}", check=True)
+        log(f"host {h}: {version} archive verified, binary installed")
 
 
-INSTALL_V010 = """
+INSTALL_BINARY = """
 import hashlib, os, sys, tarfile
 archive, dest = sys.argv[1:3]
 with tarfile.open(archive, "r:gz") as t:
@@ -2236,7 +2717,9 @@ with open(dest + ".new", "wb") as f:
     f.write(data)
 os.chmod(dest + ".new", 0o755)
 os.replace(dest + ".new", dest)
-""" % V010_SHA256
+"""
+INSTALL_V010 = INSTALL_BINARY % V010_SHA256
+INSTALL_V020 = INSTALL_BINARY % V020_SHA256
 
 
 CANDIDATE_SCRIPT = r"""
@@ -2358,12 +2841,12 @@ def main():
     if not all(HOSTS.values()):
         sys.exit("HOST_A, HOST_B and HOST_C are required")
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-    if cmd in ("run", "upgrade"):
+    if cmd in ("run", "upgrade", "upgrade-020"):
         run(cmd)
-    elif cmd == "fetch-v010":
+    elif cmd in ("fetch-v010", "fetch-v020"):
         OUT.mkdir(parents=True, exist_ok=True)
         addresses()
-        fetch_v010()
+        (fetch_v010 if cmd == "fetch-v010" else fetch_v020)()
     elif cmd == "build":
         build()
     elif cmd == "install-candidate" and len(sys.argv) == 4:
