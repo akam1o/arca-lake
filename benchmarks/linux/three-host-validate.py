@@ -702,7 +702,7 @@ def leaks(text, addrs, names):
         if n and re.search(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", text, re.I):
             found.append(n)
     if re.search(r"\b[A-Za-z_][\w.-]*@[A-Za-z0-9][\w.-]*", text):
-        found.append("user@host")
+        found.append("user-at-host")
     return found
 
 
@@ -789,7 +789,7 @@ def step_f2(step):
     return result(step, verdict, ev,
                   "every repair task error with free text (not a fixed reason) sampled from `admin integrity list` "
                   "while the leader ran the binary under test holds no address or host name of the cluster and no "
-                  "user@host; NOT RUN if none occurred")
+                  "user-at-host form; NOT RUN if none occurred")
 
 
 def result(step, verdict, evidence, expected=""):

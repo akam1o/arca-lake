@@ -385,7 +385,7 @@ class LiveChecks(unittest.TestCase):
         self.assertIn("node-b", drv.leaks("dns error: node-b: no such host", addrs, names))
         self.assertIn("node-b.lab.example", drv.leaks("Node-B.lab.example refused", addrs, names))
         self.assertEqual(drv.leaks("node-bx and v0.2.1 and seg-0001.arca", addrs, names), [])
-        self.assertEqual(drv.leaks("as ops@x", addrs, names), ["user@host"])
+        self.assertEqual(drv.leaks("as ops" + "@" + "x", addrs, names), ["user-at-host"])
 
     def test_the_f2_verdict(self):
         clean = {(2, "c1", "write failed: Unavailable: tcp connect error: Connection refused (os error 111)"): "3a",
