@@ -206,7 +206,46 @@ def _d1(records, tl):
     return len(ledger_mod.acknowledged(records, "DELETE", stage="4")), s4
 
 
+# The scheduled attempts a criterion relies on (0.2.1, after-0.2.0 F5):
+# C1a the hold's of stage 4 (the refusal held with one PUT attempt a
+# second), C3a the probes' of stage 5 (every probe PUT of its window). A
+# tick the load skipped because the live set was full sent nothing; the
+# driver records the load's ``hold-live-limit`` / ``probe-live-limit``
+# count in the stage's timeline (None: not read), and marks the timeline
+# ``skipped_ticks_recorded``.
+SCHEDULED = {"C1a": ("4", "hold_live_limit", "hold"), "C3a": ("5", "probe_live_limit", "probe")}
+
+
+def ticks_sent(res, tl):
+    """``res``, never Passed when a tick of the attempts it relies on was
+    skipped for a full live set, or the count is not known (None, or
+    missing from a timeline of a driver that records it). Only a timeline
+    without the mark (the 0.2.0 driver's) and without the count is judged
+    as before."""
+    stage, field, what = SCHEDULED[res["criterion"]]
+    st = tl.get(stage) or {}
+    if res["outcome"] != PASSED:
+        return res
+    if field in st:
+        n = st[field]
+    elif tl.get("skipped_ticks_recorded"):
+        n = None
+    else:
+        return res
+    if n == 0:
+        return res
+    res["outcome"] = INCONCLUSIVE
+    res["reasons"].append(f"the {what}'s live-limit count not read" if n is None
+                          else f"{n} {what} ticks skipped: the live set was full")
+    res["evidence"][field] = n
+    return res
+
+
 def c1a(samples, records, tl, v, nodes):
+    return ticks_sent(_c1a(samples, records, tl, v, nodes), tl)
+
+
+def _c1a(samples, records, tl, v, nodes):
     """C1a, plan v2: GC and reclaim make progress on D1 while writes are
     refused. Over the observed refusal (at least ``c1a_min_refusal_s``;
     no progress fails only on a refusal lasting past D1's chain):
@@ -446,6 +485,10 @@ def _admission_window(samples, t0, t1, v, gateways):
 
 
 def c3a(samples, records, tl, v, gateways=("gateway0",)):
+    return ticks_sent(_c3a(samples, records, tl, v, gateways), tl)
+
+
+def _c3a(samples, records, tl, v, gateways):
     s5 = tl.get("5")
     if not s5:
         return verdict("C3a", NOT_RUN)

@@ -122,10 +122,12 @@ class Load:
     # -- one operation ------------------------------------------------------------
 
     def attempt(self, stage, kind, method, key, op_id, attempt_no, version=None, deadline=None,
-                op=None, path=None):
+                op=None, path=None, live=None):
         """One HTTP attempt: permit, intent, request, outcome. ``op`` is the
         ledger's name of the operation (default ``method``; ``BUCKET-PUT``
         and ``LIST`` for the bucket's own requests, with their ``path``).
+        ``live``: the operation's ``LiveSlot`` for a new key (the attempt
+        then takes no live slot of its own).
         Returns the result (``ack``, ``refused``, ``unknown``,
         ``not-sent``, ``found``, ``missing``, ``unexpected``) and leaves
         the response in ``last_response()``; or raises ``Stopped`` /
@@ -136,8 +138,10 @@ class Load:
         obj_put = op == "PUT"
         size = self.object_size if obj_put else 0
         new_live = obj_put and key not in self.may_exist
-        permit = self.budget.acquire(kind, size, new_live, deadline)
+        own_slot = new_live and live is None
+        permit = self.budget.acquire(kind, size, own_slot, deadline)
         result = None
+        handed = False
         try:
             # Checked again after the waits for a slot and a token, just
             # before anything is written or sent.
@@ -159,6 +163,7 @@ class Load:
             except ledger_mod.LedgerFailure:
                 self.stop("ledger-failure")
                 raise budget_mod.Stopped("ledger-failure") from None
+            handed = True
             r = self._client().request(method, path or f"/{self.bucket}/{key}", data)
             self._local.response = r
             result, detail = self._classify(op, r)
@@ -178,12 +183,16 @@ class Load:
         finally:
             permit.release()
             # A new key's live slot back when it cannot have been stored: the
-            # attempt never sent, refused (503 SlowDown, before any write) or
-            # never connected.
-            if new_live and result in (None, "refused", "not-sent"):
+            # attempt never handed to the client, refused (503 SlowDown,
+            # before any write) or never connected. A request that failed
+            # once handed over may have been sent (its intent has no outcome,
+            # and the ledger keeps it a candidate): its slot stays taken. The
+            # operation's ``live`` slot is given back by the operation.
+            if new_live and (result in ("refused", "not-sent") or (result is None and not handed)):
                 with self._lock:
                     self.may_exist.discard(key)
-                self.budget.live_release()
+                if own_slot:
+                    self.budget.live_release()
         self._count(f"{kind}-{op}-{result}")
         if r.status >= 500 and r.status != 503:
             self.stop("unexpected-5xx")
@@ -225,29 +234,48 @@ class Load:
             return "ack", None
         return "unexpected", f"status {r.status}"
 
-    def operation(self, stage, kind, method, key, deadline=None, retries=RETRIES):
+    def operation(self, stage, kind, method, key, deadline=None, retries=RETRIES, live_cap=None):
         """A logical operation with its retries after a refusal (each a new
-        attempt under the budget). Returns the last attempt's result."""
+        attempt under the budget). Returns the last attempt's result.
+        ``live_cap``: a PUT of a new key first reserves its live slot for
+        the whole operation, only while the live set stays at or below
+        ``live_cap`` (else ``LiveLimit``, nothing sent); the slot is kept
+        if the key may exist at the end, else given back."""
         with self._key_lock(key):
-            op_id = self.ledger.next_operation()
-            version = None
-            if method == "PUT":
+            slot = None
+            if live_cap is not None and method == "PUT":
                 with self._lock:
-                    version = self._versions[key] = self._versions.get(key, 0) + 1
-            first_refusal = None
-            for n in range(retries + 1):
-                result = self.attempt(stage, "retry" if n else kind, method, key, op_id, n + 1,
-                                      version, deadline)
-                if result != "refused" or n == retries:
-                    return result
-                now = self.clock.monotonic()
-                first_refusal = first_refusal or now
-                delay = self.rng.uniform(0, min(RETRY_MAX_S, RETRY_BASE_S * 2 ** n))
-                if now + delay - first_refusal > RETRY_WINDOW_S:
-                    return result
-                if self.clock.sleep(delay, self.budget._cancel):
-                    raise budget_mod.Stopped(self.stopped() or "stopped")
-            return result
+                    new = key not in self.may_exist
+                if new:
+                    slot = self.budget.reserve_live(live_cap)
+            try:
+                return self._operation(stage, kind, method, key, deadline, retries, slot)
+            finally:
+                if slot is not None:
+                    with self._lock:
+                        may_exist = key in self.may_exist
+                    slot.settle(may_exist)
+
+    def _operation(self, stage, kind, method, key, deadline, retries, slot):
+        op_id = self.ledger.next_operation()
+        version = None
+        if method == "PUT":
+            with self._lock:
+                version = self._versions[key] = self._versions.get(key, 0) + 1
+        first_refusal = None
+        for n in range(retries + 1):
+            result = self.attempt(stage, "retry" if n else kind, method, key, op_id, n + 1,
+                                  version, deadline, live=slot)
+            if result != "refused" or n == retries:
+                return result
+            now = self.clock.monotonic()
+            first_refusal = first_refusal or now
+            delay = self.rng.uniform(0, min(RETRY_MAX_S, RETRY_BASE_S * 2 ** n))
+            if now + delay - first_refusal > RETRY_WINDOW_S:
+                return result
+            if self.clock.sleep(delay, self.budget._cancel):
+                raise budget_mod.Stopped(self.stopped() or "stopped")
+        return result
 
     # -- steps ----------------------------------------------------------------
 
@@ -350,11 +378,15 @@ class Load:
             def put_new(k):
                 # The fill keeps ``live_headroom`` live slots free for the
                 # hold's and the probes' attempts (each takes a slot while it
-                # runs; a refused one gives it back).
-                if self.budget.live_count() >= self.budget.limits["max_live"] - headroom:
+                # runs; a refused one gives it back). Each fill PUT reserves
+                # its slot before it starts, against the slots of the PUTs
+                # already started too (the workers run concurrently).
+                try:
+                    r = self.operation(stage, "op", "PUT", k, deadline,
+                                       live_cap=self.budget.limits["max_live"] - headroom)
+                except budget_mod.LiveLimit:
                     state["headroom_reached"] = True
-                    raise budget_mod.LiveLimit("headroom kept")
-                r = self.operation(stage, "op", "PUT", k, deadline)
+                    raise
                 now = self.clock.monotonic()
                 if r == "refused":
                     state["refused_since"] = state["refused_since"] or now

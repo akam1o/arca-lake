@@ -369,6 +369,14 @@ def check_approval(path, config_sha, scope, now, duration_s=0, campaign=None):
 BASE_KEY = "base-probe"
 
 
+def live_limit(result, kind):
+    """A hold or probe step's ticks skipped for a full live set, from its
+    result; None when the result was not read."""
+    if not isinstance(result, dict) or not isinstance(result.get("counts", {}), dict):
+        return None
+    return result.get("counts", {}).get(f"{kind}-live-limit", 0)
+
+
 def stages(cfg):
     """The stages and the load steps each sends (a pure description)."""
     s, mx = cfg["settings"], cfg["stage_max_s"]
@@ -508,7 +516,9 @@ class Run:
         self.collect_kw = dict({"deadline_s": COLLECT_S}, **(collect or {}))
         self.clock = clock or common.Clock()
         self.poll_s = poll_s
-        self.tl = {"clock_offsets": []}
+        # This driver records the hold's and the probes' skipped ticks (a
+        # timeline without the mark is the 0.2.0 driver's: judge.ticks_sent).
+        self.tl = {"clock_offsets": [], "skipped_ticks_recorded": True}
         if campaign_run(cfg["run_id"]) is not None:
             # The judge applies the 0.2.0 plan's amendments to this timeline.
             self.tl["campaign"] = CAMPAIGN
@@ -760,6 +770,7 @@ class Run:
         # D1's reclaims before the refusal do not count for C1 (plan §8).
         tl["reclaimed_before_refusal"] = (at_r - at_d1) if at_r is not None and at_d1 is not None else None
         n = self.c.send_step(dict(hold, stage="4", max_seconds=max(1, deadline - self.clock.monotonic())))
+        tl["hold_live_limit"] = None  # unknown until the hold's result is read
         # Plan v2 §7: the hold lasts while admission refuses; a natural
         # recovery ends the hold (no write is sent to a cluster that accepts
         # again), not the stage. The stage waits for D1's chain to be over
@@ -796,6 +807,8 @@ class Run:
                 tl["refusal_ended_by"] = ("stop" if self.stop is not None else "error" if failed
                                           else "D1's chain over" if quiet else "stage end")
                 self.c.step_done(n)
+        # The hold's ticks skipped for a full live set (C1a, judge.ticks_sent).
+        tl["hold_live_limit"] = live_limit(self.c.wait_step(n, deadline), "hold")
         tl["admission_recovered_early"] = tl.get("refusal_ended_by") == "natural recovery" and \
             tl["refusal_end_ms"] < tl["d1_done_ms"] + CHAIN_S * 1000
         if quiet:
@@ -807,6 +820,7 @@ class Run:
         probe, _ = st["steps"]
         tl = self.tl["5"]
         n = self.c.send_step(dict(probe, stage="5", max_seconds=max(1, deadline - self.clock.monotonic())))
+        tl["probe_live_limit"] = None  # unknown until the probes' result is read
         try:
             s = self.cfg["settings"]
             keys = self.c.stage4_keys() + [f"b{i:05d}" for i in range(s["d1"], s["l0"] - s["l1"])]
@@ -847,7 +861,10 @@ class Run:
             self.c.step_done(n)
         # Every probe of the window has its outcome once the probe step has
         # ended (it stops at done), before C3a is judged.
-        if self.c.wait_step(n, deadline) is None or self._stopped("5"):
+        res = self.c.wait_step(n, deadline)
+        # The probes' ticks skipped for a full live set (C3a, judge.ticks_sent).
+        tl["probe_live_limit"] = live_limit(res, "probe")
+        if res is None or self._stopped("5"):
             return False
         tl["end_ms"] = self.host_ms()
         # Stage 6 starts only when C3a passed (plan §7).
