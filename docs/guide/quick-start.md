@@ -18,10 +18,10 @@ into one directory (the two `curl` commands below do so), check and
 extract it:
 
 ```sh
-curl -LO https://github.com/apple/foundationdb/releases/download/7.3.77/foundationdb-clients_7.3.77-1_amd64.deb
+curl -fLO https://github.com/apple/foundationdb/releases/download/7.3.77/foundationdb-clients_7.3.77-1_amd64.deb
 sudo dpkg -i foundationdb-clients_7.3.77-1_amd64.deb
-curl -LO https://github.com/akam1o/arca-lake/releases/download/v0.2.1/arca-lake-0.2.1-x86_64-unknown-linux-gnu.tar.gz
-curl -LO https://github.com/akam1o/arca-lake/releases/download/v0.2.1/arca-lake-0.2.1-x86_64-unknown-linux-gnu.tar.gz.sha256
+curl -fLO https://github.com/akam1o/arca-lake/releases/download/v0.2.1/arca-lake-0.2.1-x86_64-unknown-linux-gnu.tar.gz
+curl -fLO https://github.com/akam1o/arca-lake/releases/download/v0.2.1/arca-lake-0.2.1-x86_64-unknown-linux-gnu.tar.gz.sha256
 sha256sum -c arca-lake-0.2.1-x86_64-unknown-linux-gnu.tar.gz.sha256
 tar -xzf arca-lake-0.2.1-x86_64-unknown-linux-gnu.tar.gz
 cd arca-lake-0.2.1-x86_64-unknown-linux-gnu
