@@ -117,6 +117,37 @@ class ChangelogCheck(unittest.TestCase):
         self.assertTrue(cc.problems(v010, "0.1.0"))
         self.assertTrue(cc.problems(v020, "0.2.0"))
 
+    def test_preparation_wording_wrapped_over_lines_is_refused(self):
+        entry = GOOD.replace("Maintenance release, for evaluation and development.",
+                             "Maintenance release, in\npreparation, for evaluation and development.")
+        found = self.check(entry)
+        self.assertEqual(found, ["the 0.2.1 entry says 'in preparation'"])
+        preamble = GOOD.replace("(experimental, a pre-release)", "(not\n  yet published)")
+        self.assertEqual(self.check(preamble), ["the text above the first heading says 'not yet published'"])
+
+    def test_an_unreleased_section_with_content_is_refused(self):
+        text = PREAMBLE + "## [Unreleased]\n\n- A change not in 0.2.1.\n\n" + ENTRY_021 + ENTRY_020
+        found = self.check(text)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("[Unreleased] section above the 0.2.1 entry has content", found[0])
+
+    def test_a_heading_in_a_code_block_does_not_end_the_entry(self):
+        entry = GOOD.replace("### Fixed", "```text\n## not a heading\nTBD\n```\n\n### Fixed")
+        found = self.check(entry)
+        self.assertEqual(found, ["the 0.2.1 entry says 'TBD'"])
+        tilde = GOOD.replace("### Fixed", "~~~\n## [0.2.1] - 2026-12-10\n~~~\n\n### Fixed")
+        self.assertEqual(self.check(tilde), [])
+
+    def test_a_date_before_the_previous_entry_is_refused(self):
+        found = self.check(GOOD.replace("2026-12-10", "2026-11-28"))
+        self.assertEqual(found, ["the 0.2.1 entry's date 2026-11-28 is before the 0.2.0 entry's 2026-11-29"])
+        self.assertEqual(self.check(GOOD.replace("2026-12-10", "2026-11-29")), [])
+
+    def test_a_version_is_matched_exactly(self):
+        text = PREAMBLE + ENTRY_021.replace("[0.2.1]", "[0.2.10]") + ENTRY_020
+        self.assertEqual(self.check(text), ["no CHANGELOG entry for 0.2.1 (newest entry: 0.2.10)"])
+        self.assertEqual(self.check(GOOD, version="0.2.10"), ["no CHANGELOG entry for 0.2.10 (newest entry: 0.2.1)"])
+
     def test_the_command_only_reads_the_file(self):
         with tempfile.TemporaryDirectory() as t:
             for text, code in ((GOOD, 0), (GOOD.replace("2026-12-10", "TBD"), 1)):
@@ -135,10 +166,28 @@ FAKE_CARGO = """\
 case "$1" in
   metadata) echo '{"packages": [{"name": "arca-lake", "version": "0.2.1"}]}' ;;
   tree) echo 'arca-lake v0.2.1'; echo 'arca-lake feature "fdb"' ;;
-  build) touch "$FAKE_BUILD_MARK"; exit 99 ;;
+  build) printf '%s\n%s\n' "$RUSTFLAGS" "$CFLAGS" > "$FAKE_BUILD_MARK"; exit 99 ;;
   *) exit 98 ;;
 esac
 """
+FAKE_RUSTUP = """\
+#!/bin/sh
+[ "$1 $2" = "show active-toolchain" ] || exit 98
+echo "1.99.1-x86_64-unknown-linux-gnu (${FAKE_RUSTUP_REASON:-overridden by '$PWD/rust-toolchain.toml'})"
+"""
+
+
+def remapped(path, flags, option):
+    """``path`` as rustc (``--remap-path-prefix=FROM=TO``) or the C
+    compiler (``-ffile-prefix-map=FROM=TO``) writes it: the last matching
+    prefix applies."""
+    out = path
+    for f in flags.split():
+        if f.startswith(option):
+            src, dst = f[len(option):].rsplit("=", 1)
+            if path == src or path.startswith(src + "/"):
+                out = dst + path[len(src):]
+    return out
 
 
 @unittest.skipUnless(gnu_linux(x86_64=True), "package.sh runs on Linux x86_64 only")
@@ -159,18 +208,22 @@ class PackageRefusals(unittest.TestCase):
         (self.home / ".cargo").mkdir(parents=True)
         self.bin = self.t / "bin"
         self.bin.mkdir()
-        (self.bin / "cargo").write_text(FAKE_CARGO)
-        (self.bin / "cargo").chmod(0o755)
+        for name, text in (("cargo", FAKE_CARGO), ("rustup", FAKE_RUSTUP)):
+            (self.bin / name).write_text(text)
+            (self.bin / name).chmod(0o755)
+        (self.repo / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.99.1"\n')
         self.mark = self.t / "build-reached"
 
-    def run_package(self, changelog, sha_length=40, **env):
+    def run_package(self, changelog, sha_length=40, use_git=True, **env):
         (self.repo / "CHANGELOG.md").write_text(changelog)
-        git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-        subprocess.run(git + ["init", "-q"], check=True)
-        subprocess.run(git + ["add", "-A"], check=True)
-        subprocess.run(git + ["commit", "-q", "-m", "t"], check=True)
-        self.sha = subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True,
-                                  text=True).stdout.strip()
+        self.sha = "0" * 40
+        if use_git:
+            git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+            subprocess.run(git + ["init", "-q"], check=True)
+            subprocess.run(git + ["add", "-A"], check=True)
+            subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "t"], check=True)
+            self.sha = subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True,
+                                      text=True).stdout.strip()
         e = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home), "SOURCE_SHA": self.sha[:sha_length],
              "FAKE_BUILD_MARK": str(self.mark), "LANG": "C"}
         e.update(env)
@@ -202,14 +255,55 @@ class PackageRefusals(unittest.TestCase):
         r = self.run_package(GOOD, sha_length=12)
         self.assertRefused(r, "not a full commit id")
 
-    def test_a_compiler_wrapper_is_refused(self):
-        self.assertRefused(self.run_package(GOOD, RUSTC_WRAPPER="sccache"), "RUSTC_WRAPPER is set")
+    def test_build_settings_in_the_environment_are_refused(self):
+        for name, value in (("RUSTC_WRAPPER", "sccache"), ("RUSTFLAGS", "-D warnings"),
+                            ("CARGO_ENCODED_RUSTFLAGS", "-Dwarnings"), ("CARGO_PROFILE_RELEASE_LTO", "false"),
+                            ("CARGO_INCREMENTAL", "1"), ("RUSTUP_TOOLCHAIN", "1.99.1"), ("CC", "clang"),
+                            ("CXX", "clang++"), ("CFLAGS", "-O0"), ("CC_x86_64-unknown-linux-gnu", "clang"),
+                            ("CFLAGS_x86_64_unknown_linux_gnu", "-O0"), ("TARGET_CFLAGS", "-O0"),
+                            ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "clang")):
+            with self.subTest(name=name):
+                self.assertRefused(self.run_package(GOOD, **{name: value}), f"set in the environment: {name}")
 
-    def test_extra_rustflags_are_refused(self):
-        self.assertRefused(self.run_package(GOOD, RUSTFLAGS="-D warnings"), "RUSTFLAGS is set")
+    def test_cargo_incremental_0_is_accepted(self):
+        self.assertEqual(self.run_package(GOOD, CARGO_INCREMENTAL="0").returncode, 99)
 
-    def test_a_profile_override_is_refused(self):
-        self.assertRefused(self.run_package(GOOD, CARGO_PROFILE_RELEASE_LTO="false"), "CARGO_PROFILE_")
+    def test_a_rustup_directory_override_is_refused(self):
+        r = self.run_package(GOOD, FAKE_RUSTUP_REASON=f"directory override for '{self.repo}'")
+        self.assertRefused(r, "not chosen by rust-toolchain.toml")
+
+    def test_a_copy_without_git_needs_a_utc_source_date(self):
+        for date in (None, "2026-12-10T09:00:00", "2026-12-10T09:00:00+09:00", "2026-12-10"):
+            with self.subTest(date=date):
+                env = {} if date is None else {"SOURCE_DATE": date}
+                self.assertRefused(self.run_package(GOOD, use_git=False, **env), "SOURCE_DATE")
+        for date in ("2026-12-10T00:00:00Z", "2026-12-10T00:00:00+00:00"):
+            with self.subTest(date=date):
+                r = self.run_package(GOOD, use_git=False, SOURCE_DATE=date)
+                self.assertEqual(r.returncode, 99, r.stderr)
+                self.mark.unlink()
+
+    def test_the_target_directory_is_remapped_alike_inside_and_outside_the_checkout(self):
+        written = {}
+        for layout in ("inside", "outside"):
+            if self.mark.exists():
+                self.mark.unlink()
+            env = {} if layout == "inside" else {"CARGO_TARGET_DIR": str(self.t / "outside-target")}
+            r = self.run_package(GOOD, **env)
+            self.assertEqual(r.returncode, 99, r.stderr)
+            rustflags, cflags = self.mark.read_text().splitlines()
+            target = self.repo / "target" if layout == "inside" else self.t / "outside-target"
+            paths = {"out dir": f"{target}/x86_64-unknown-linux-gnu/release/build/ring-0/out/x.c",
+                     "source": f"{self.repo}/crates/gateway/src/lib.rs",
+                     "crate": f"{self.home}/.cargo/registry/src/index/ring-0.17/src/lib.rs"}
+            written[layout] = {(k, opt): remapped(v, flags, opt) for k, v in paths.items()
+                               for flags, opt in ((rustflags, "--remap-path-prefix="),
+                                                  (cflags, "-ffile-prefix-map="))}
+        self.assertEqual(written["inside"], written["outside"])
+        self.assertEqual(written["inside"][("out dir", "--remap-path-prefix=")],
+                         "/target/x86_64-unknown-linux-gnu/release/build/ring-0/out/x.c")
+        self.assertEqual(written["inside"][("crate", "-ffile-prefix-map=")],
+                         "/cargo/registry/src/index/ring-0.17/src/lib.rs")
 
     def test_a_used_target_directory_is_refused(self):
         target = self.t / "target"
@@ -217,8 +311,15 @@ class PackageRefusals(unittest.TestCase):
         self.assertRefused(self.run_package(GOOD, CARGO_TARGET_DIR=str(target)), "is not empty")
 
     def test_a_cargo_configuration_file_is_refused(self):
-        (self.home / ".cargo/config.toml").write_text("[build]\nrustc-wrapper = \"sccache\"\n")
-        self.assertRefused(self.run_package(GOOD), "cargo configuration")
+        for where in ("home", "checkout", "parent"):
+            with self.subTest(where=where):
+                d = {"home": self.home / ".cargo", "checkout": self.repo / ".cargo",
+                     "parent": self.t / ".cargo"}[where]
+                d.mkdir(exist_ok=True)
+                (d / "config.toml").write_text("[build]\nrustc-wrapper = \"sccache\"\n")
+                self.assertRefused(self.run_package(GOOD), "cargo configuration")
+                shutil.rmtree(self.repo / ".git", ignore_errors=True)
+                (d / "config.toml").unlink()
 
 
 @unittest.skipUnless(gnu_linux(), "pack.sh needs GNU tar (Linux)")
@@ -267,6 +368,16 @@ class PackIsReproducible(unittest.TestCase):
                 self.assertEqual((oct(m.mode), m.uid, m.gid, m.uname, m.gname, m.mtime),
                                  (oct(want), 0, 0, "", "", epoch), m.name)
             self.assertEqual(gzip.decompress(raw)[:len(self.NAME)].decode(), self.NAME)
+
+    def test_a_time_without_an_offset_is_refused(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = self.stage(Path(t), sorted(self.FILES), 0o644, 0o755, 0o755, 1_600_000_000)
+            for mtime in ("2026-12-10T09:30:00", "2026-12-10", "yesterday"):
+                with self.subTest(mtime=mtime):
+                    r = subprocess.run(["bash", str(HERE / "pack.sh"), str(d), mtime, str(Path(t) / "x.tar.gz")],
+                                       capture_output=True, text=True, timeout=60)
+                    self.assertEqual(r.returncode, 1, r.stderr)
+                    self.assertIn("with an offset", r.stderr)
 
     def test_anything_but_regular_files_is_refused(self):
         for kind in ("subdir", "symlink"):

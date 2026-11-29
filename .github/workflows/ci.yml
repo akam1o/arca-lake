@@ -80,7 +80,7 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: "1.99"
+          toolchain: "1.99.1"
           components: rustfmt, clippy
       # Each job starts on a fresh virtual machine: compiled dependencies
       # come from the Actions cache, saved again by every push to main
@@ -217,7 +217,7 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: "1.99"
+          toolchain: "1.99.1"
       # Each job starts on a fresh virtual machine: compiled dependencies
       # come from the Actions cache, saved again by every push to main
       # (pull requests only restore). The workspace's own crates are rebuilt
@@ -384,7 +384,7 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: "1.99"
+          toolchain: "1.99.1"
       # Dependencies only: the builds' output would take the repository's
       # whole cache quota and evict the other jobs' entries.
       - name: cache cargo registry
@@ -534,7 +534,7 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: "1.99"
+          toolchain: "1.99.1"
       # Dependencies only: the builds' output would take the repository's
       # whole cache quota and evict the other jobs' entries (the 0.1.0
       # archive is cached apart, below).
@@ -696,7 +696,7 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: "1.99"
+          toolchain: "1.99.1"
       # Each job starts on a fresh virtual machine: compiled dependencies
       # come from the Actions cache, saved again by every push to main
       # (pull requests only restore). The workspace's own crates are rebuilt
@@ -833,7 +833,7 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: "1.99"
+          toolchain: "1.99.1"
       # Each job starts on a fresh virtual machine: compiled dependencies
       # come from the Actions cache, saved again by every push to main
       # (pull requests only restore). The workspace's own crates are rebuilt
@@ -963,7 +963,7 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: "1.99"
+          toolchain: "1.99.1"
       # cargo-deny refreshes the advisory database on every check, so the
       # cache only spares the initial clone; a key per run re-uploaded it
       # every time (about a minute).

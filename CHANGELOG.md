@@ -9,6 +9,18 @@ and operators. Detailed implementation history is preserved in the
 [Semantic Versioning](https://semver.org/) (0.x: any minor version may
 break compatibility).
 
+## [Unreleased]
+
+### Changed
+
+- Release build inputs: `rust-toolchain.toml` pins Rust 1.99.1 exactly
+  (was the 1.99 channel; 0.2.0 was built with 1.99.1). The release
+  archive's top directory is mode 0755 whatever the build host's umask
+  (0.2.0's was 0775), and `BUILD-INFO.txt` names the build environment,
+  the C compiler and the linker. `deploy/release/package.sh` refuses a
+  changelog entry without a date or with preparation wording, and build
+  settings from outside the sources ([building](docs/release/building.md)).
+
 ## [0.2.0] - 2026-11-29
 
 Second experimental release (tag `v0.2.0`), for evaluation and
