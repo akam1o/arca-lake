@@ -596,6 +596,26 @@ class C1(unittest.TestCase):
     def test_c1a_a_counter_reset_is_inconclusive(self):
         self.assertEqual(self.judge("c1a", reset=True)["outcome"], judge.INCONCLUSIVE)
 
+    def test_c1a_a_hold_tick_skipped_for_a_full_live_set_is_never_a_pass(self):
+        """Review of #78: the refusal is held with one attempt a second; a
+        tick the load skipped (live set full) sent none."""
+        for n, want in ((0, judge.PASSED), (3, judge.INCONCLUSIVE), (None, judge.INCONCLUSIVE)):
+            S, R, tl = self.build()
+            tl["4"]["hold_live_limit"] = n
+            r = judge.c1a(S, R, tl, judge.VALUES, ["node0", "node1"])
+            self.assertEqual(r["outcome"], want, (n, r))
+            if want != judge.PASSED:
+                self.assertIn("hold", r["reasons"][-1])
+        # An observed failure stays one.
+        S, R, tl = self.build(refused_rises=True)
+        tl["4"]["hold_live_limit"] = 3
+        self.assertEqual(judge.c1a(S, R, tl, judge.VALUES, ["node0", "node1"])["outcome"], judge.FAILED)
+        # C1b does not rely on the hold's attempts (plan §8.3: whether the
+        # refusal held or admission recovered).
+        S, R, tl = self.build()
+        tl["4"]["hold_live_limit"] = 3
+        self.assertEqual(judge.c1b(S, R, tl, judge.VALUES, ["node0", "node1"])["outcome"], judge.PASSED)
+
     # -- C1b: D1 fully reclaimed by the deadline --------------------------------
 
     def test_c1b_pass_whether_the_refusal_held_or_not(self):
@@ -841,7 +861,7 @@ class ReviewFindingsJudge(unittest.TestCase):
             for p in ps:
                 p.stop()
 
-    def c3a(self, probes=60, unknown=0, partial=False):
+    def c3a(self, probes=60, unknown=0, partial=False, **s5):
         t0, hold = 1_000_000, 600_000
         S = []
         for t in range(t0, t0 + hold + 1, 15_000):
@@ -854,7 +874,7 @@ class ReviewFindingsJudge(unittest.TestCase):
                       "kind": "probe", "wall_ms": t0 + 5_000 + k * 9_900})
             if k >= unknown:
                 R.append({"type": "outcome", "op_id": k, "attempt": 1, "result": "ack"})
-        tl = {"5": {"start_ms": 0, "c3a_window_start_ms": t0}}
+        tl = {"5": dict({"start_ms": 0, "c3a_window_start_ms": t0}, **s5)}
         return judge.c3a(S, R, tl, judge.VALUES)["outcome"]
 
     def test_c3a_needs_the_plans_sixty_probes(self):
@@ -865,6 +885,15 @@ class ReviewFindingsJudge(unittest.TestCase):
 
     def test_a_probe_without_an_outcome_is_never_a_pass(self):
         self.assertEqual(self.c3a(unknown=1), judge.INCONCLUSIVE)
+
+    def test_a_probe_tick_skipped_for_a_full_live_set_is_never_a_pass(self):
+        """Review of #78: a skipped tick sends nothing, so the window can
+        still hold its 60 probes; the driver's count of skipped ticks
+        decides. A timeline without it (before 0.2.1) is judged as before."""
+        self.assertEqual(self.c3a(probe_live_limit=0), judge.PASSED)
+        self.assertEqual(self.c3a(probe_live_limit=1), judge.INCONCLUSIVE)
+        self.assertEqual(self.c3a(probe_live_limit=None), judge.INCONCLUSIVE)
+        self.assertEqual(self.c3a(probes=59, probe_live_limit=0), judge.INCONCLUSIVE)
 
     def c3b(self, acks, no_outcome=0, refused=0, unknown=0):
         S = []
@@ -1079,6 +1108,41 @@ class ReviewFindingsEngine(EngineBase):
         c.ledger_records = ledger
         self.assertTrue(engine.stage(driver.stages(self.cfg)[4], engine.s5))
         self.assertEqual(engine.tl["5"]["c3a"], judge.PASSED)
+
+    def test_the_skipped_hold_and_probe_ticks_are_recorded_and_c3a_not_passed(self):
+        """Review of #78: the driver reads the hold's and the probes'
+        live-limit counts from their step results into the timeline; with a
+        probe tick skipped, C3a is not a pass and stage 6 does not start."""
+        c = FakeCluster(self.cfg, self.clock)
+
+        def wait_step(n, deadline):
+            c.step_waited = True
+            kind = c.steps[n - 1]["kind"]
+            return {"attempts": 1, "counts": {f"{kind}-live-limit": 2 if kind == "hold" else 1}}
+
+        c.wait_step = wait_step
+        res, ev = self.go(c)
+        tl = common.read_json(os.path.join(ev.dir, "timeline.json"))
+        self.assertEqual(tl["4"]["hold_live_limit"], 2)
+        c = FakeCluster(self.cfg, self.clock)
+        c.wait_step = wait_step
+        engine = driver.Run(self.cfg, c, driver.Evidence(os.path.join(self.dir, "e"), self.cfg["run_id"]), self.clock)
+
+        def ledger():
+            t0 = engine.tl["5"]["c3a_window_start_ms"]
+            R = []
+            for k in range(61):
+                R.append({"type": "intent", "op_id": k, "attempt": 1, "key": f"q{k}", "op": "PUT", "stage": "5",
+                          "kind": "probe", "wall_ms": t0 + k * 10_000})
+                R.append({"type": "outcome", "op_id": k, "attempt": 1, "result": "ack"})
+            return R
+
+        c.ledger_records = ledger
+        self.assertFalse(engine.stage(driver.stages(self.cfg)[4], engine.s5))
+        self.assertEqual(engine.tl["5"]["probe_live_limit"], 1)
+        self.assertEqual(engine.tl["5"]["c3a"], judge.INCONCLUSIVE)
+        self.assertIsNone(driver.live_limit(None, "probe"))
+        self.assertEqual(driver.live_limit({"attempts": 3}, "hold"), 0)
 
     def test_a_protection_counter_stops_the_run_at_once(self):
         c = FakeCluster(self.cfg, self.clock)

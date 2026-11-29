@@ -103,7 +103,7 @@ muts = [
  ("remote: smoke load reads the heartbeat", "r110/remote.py", "*([\"--heartbeat\", hb, \"--heartbeat-id\", self.cfg[\"run_id\"]] if heartbeat else []),", "\"--heartbeat\", hb, \"--heartbeat-id\", self.cfg[\"run_id\"],", "test_driver"),
  ("guard: SIGTERM ignored", "r110/guard.py", "        if getattr(self, \"terminated\", False):\n            return \"operator\", \"guard\"", "", "test_guard"),
  ("driver: a sampling gap ends the hold", "r110/driver.py", "            if hold_on and self._left(s, 3):", "            if hold_on and not self._admission(s, 3):", "test_driver"),
- ("driver: C3a judged with a probe in flight", "r110/driver.py", "        if self.c.wait_step(n, deadline) is None or self._stopped(\"5\"):\n            return False\n", "", "test_driver"),
+ ("driver: C3a judged with a probe in flight", "r110/driver.py", "        res = self.c.wait_step(n, deadline)\n", "        res = {}\n", "test_driver"),
  # Survives by design, as "driver: looser limits accepted" above.
  ("driver: NaN limits accepted", "r110/driver.py", "        if k not in budget.DEFAULTS or not budget.valid_limit(v) or v > budget.DEFAULTS[k]:", "        if k not in budget.DEFAULTS or v > budget.DEFAULTS[k]:", "test_driver"),
  ("driver: retained record unchecked", "r110/driver.py", "            raise ConfigError(\"retained_record: every host -> {absolute directory -> sha256 of its listing} \"\n                              \"(0.2.0 plan §5)\")", "            pass", "test_driver"),
@@ -261,6 +261,12 @@ muts = [
  ("F5 (0.2.1): a reserved slot always given back", "r110/budget.py", "            if not may_exist:\n                self.budget.live_release()", "            self.budget.live_release()", "test_load"),
  ("F5 (0.2.1): an unknown fill PUT given back", "r110/load.py", "                    slot.settle(may_exist)", "                    slot.settle(False)", "test_load"),
  ("F5 (0.2.1): a handed-over request taken as not sent", "r110/load.py", "(result is None and not handed)", "result is None", "test_load"),
+ ("F5 (0.2.1): skipped ticks ignored by the judge", "r110/judge.py", "    if res[\"outcome\"] != PASSED or field not in st or st[field] == 0:", "    if True:", "test_driver"),
+ ("F5 (0.2.1): an unread count taken as none skipped", "r110/judge.py", "    if res[\"outcome\"] != PASSED or field not in st or st[field] == 0:", "    if res[\"outcome\"] != PASSED or field not in st or not st[field]:", "test_driver"),
+ ("F5 (0.2.1): C1a without the hold's count", "r110/judge.py", "    return ticks_sent(_c1a(samples, records, tl, v, nodes), tl)", "    return _c1a(samples, records, tl, v, nodes)", "test_driver"),
+ ("F5 (0.2.1): C3a without the probes' count", "r110/judge.py", "    return ticks_sent(_c3a(samples, records, tl, v, gateways), tl)", "    return _c3a(samples, records, tl, v, gateways)", "test_driver"),
+ ("F5 (0.2.1): the hold's count not recorded", "r110/driver.py", "        tl[\"hold_live_limit\"] = live_limit(self.c.wait_step(n, deadline), \"hold\")", "        pass", "test_driver"),
+ ("F5 (0.2.1): the probes' count not recorded", "r110/driver.py", "        tl[\"probe_live_limit\"] = live_limit(res, \"probe\")", "        pass", "test_driver"),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

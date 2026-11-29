@@ -369,6 +369,14 @@ def check_approval(path, config_sha, scope, now, duration_s=0, campaign=None):
 BASE_KEY = "base-probe"
 
 
+def live_limit(result, kind):
+    """A hold or probe step's ticks skipped for a full live set, from its
+    result; None when the result was not read."""
+    if not isinstance(result, dict) or not isinstance(result.get("counts", {}), dict):
+        return None
+    return result.get("counts", {}).get(f"{kind}-live-limit", 0)
+
+
 def stages(cfg):
     """The stages and the load steps each sends (a pure description)."""
     s, mx = cfg["settings"], cfg["stage_max_s"]
@@ -796,6 +804,8 @@ class Run:
                 tl["refusal_ended_by"] = ("stop" if self.stop is not None else "error" if failed
                                           else "D1's chain over" if quiet else "stage end")
                 self.c.step_done(n)
+        # The hold's ticks skipped for a full live set (C1a, judge.ticks_sent).
+        tl["hold_live_limit"] = live_limit(self.c.wait_step(n, deadline), "hold")
         tl["admission_recovered_early"] = tl.get("refusal_ended_by") == "natural recovery" and \
             tl["refusal_end_ms"] < tl["d1_done_ms"] + CHAIN_S * 1000
         if quiet:
@@ -847,7 +857,10 @@ class Run:
             self.c.step_done(n)
         # Every probe of the window has its outcome once the probe step has
         # ended (it stops at done), before C3a is judged.
-        if self.c.wait_step(n, deadline) is None or self._stopped("5"):
+        res = self.c.wait_step(n, deadline)
+        # The probes' ticks skipped for a full live set (C3a, judge.ticks_sent).
+        tl["probe_live_limit"] = live_limit(res, "probe")
+        if res is None or self._stopped("5"):
             return False
         tl["end_ms"] = self.host_ms()
         # Stage 6 starts only when C3a passed (plan §7).
