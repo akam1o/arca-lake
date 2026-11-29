@@ -86,6 +86,8 @@ DAMAGE = ["MissingShard", "ChecksumMismatch", "TruncatedShard", "InvalidHeader",
 
 ADDR = {}
 HOSTNAMES = {}  # host -> its names (`hostname`, `hostname -f`)
+ALL_ADDRS = {}  # host -> every address of `hostname -I`
+LOOPBACK = ("127.0.0.1", "::1")
 BIN_VERSION = {}  # "a" -> `--version` of the binary under test
 TEARDOWN = {}  # host -> what the teardown found still running
 IDS = {}  # node name -> node id
@@ -114,10 +116,13 @@ STEP_ORDER = MAIN_STEPS + UPGRADE_STEPS + UPGRADE020_STEPS
 def redact(text):
     for h, a in ADDR.items():
         if a:
-            text = text.replace(a, f"<host-{h}>")
+            text = re.sub(re.escape(a), f"<host-{h}>", text, flags=re.I)
+    for h, addrs in ALL_ADDRS.items():
+        for a in addrs:
+            text = re.sub(rf"(?<![\w:.]){re.escape(a)}(?![\w:])", f"<host-{h}>", text, flags=re.I)
     for h, names in HOSTNAMES.items():
         for n in names:
-            text = re.sub(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", f"<host-{h}>", text)
+            text = re.sub(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", f"<host-{h}>", text, flags=re.I)
     for h, t in HOSTS.items():
         if t:
             text = text.replace(t, f"<host-{h}>")
@@ -665,11 +670,16 @@ def judge_checks(verdict, evidence, checks):
 
 # --- 0.2.1: F2 and F4 live checks ------------------------------------------
 
-# Repair task errors seen while sampling (F2): only those a leader running
-# the binary under test wrote are judged (TASK_SAMPLING["on"]).
-TASK_SAMPLING = {"on": False}
-TASK_ERRORS = {}  # (group, chunk, last_error) -> where it was first seen
+# Repair task errors seen while sampling (F2). Every sample records the
+# leader at that moment and its binary; an error is judged only if it was
+# first seen with a leader on the binary under test that also led at the
+# sample before (so it cannot have been written by an earlier leader, a
+# 0.2.0 one in V6 or before V3 included). Sampling runs throughout.
+TASK_SAMPLING = {"on": False, "prev_leader_bin": None}
+TASK_ERRORS = {}  # (group, chunk, last_error) -> {"where", "leader", "leader_bin", "judged"}
 FIXED_REPAIR_REASONS = ("node schema", "incarnation rejected", "node rejected", "capacity")
+IPV4_RE = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])")
+IPV6_RE = re.compile(r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\w:])")
 
 
 def parse_tasks(out):
@@ -696,14 +706,42 @@ def unrecognised(last_error):
 
 
 def leaks(text, addrs, names):
-    """The cluster's addresses and host names found in `text` (F2)."""
-    found = [a for a in addrs if a and a in text]
+    """What of the cluster `text` reveals (F2): (failures, findings).
+    Failures: any of the hosts' addresses (loopback included), any
+    IP-shaped string, a dotted host name of a host, a user-at-host form.
+    Findings, not failures: a host's single-label name (`sanitised` keeps
+    single-label words by design, a documented limit of the rule)."""
+    fail, find = [], []
+    for a in list(addrs) + list(LOOPBACK):
+        if a and re.search(rf"(?<![\w:.]){re.escape(a)}(?![\w:])", text, re.I):
+            fail.append(a)
+    for m in IPV4_RE.findall(text) + [x for x in IPV6_RE.findall(text) if x.count(":") >= 2 and x.strip(":")]:
+        if m not in fail:
+            fail.append(m)
     for n in names:
         if n and re.search(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", text, re.I):
-            found.append(n)
+            (fail if "." in n else find).append(n)
     if re.search(r"\b[A-Za-z_][\w.-]*@[A-Za-z0-9][\w.-]*", text):
-        found.append("user-at-host")
-    return found
+        fail.append("user-at-host")
+    return fail, find
+
+
+def leader_bin():
+    """The leader now and the binary it runs, or (None, None)."""
+    try:
+        st = status()
+    except Exception:  # noqa: BLE001 - FoundationDB may be down (step 6)
+        return None, None
+    holder = st["leader"]["holder"] if st["leader"] else None
+    return holder, (BINS.get(holder, BIN) if holder else None)
+
+
+def note_tasks(tasks, where, leader, lbin, prev_lbin):
+    """Record the errors of one sample (pure: see `sample_tasks`)."""
+    judged = lbin == BIN and prev_lbin == BIN
+    for g, chunk, err in tasks:
+        if err and (g, chunk, err) not in TASK_ERRORS:
+            TASK_ERRORS[(g, chunk, err)] = {"where": where, "leader": leader, "leader_bin": lbin, "judged": judged}
 
 
 def sample_tasks(where):
@@ -713,23 +751,32 @@ def sample_tasks(where):
         rc, out, _ = admin("integrity list", timeout=60)
     except Exception:  # noqa: BLE001 - sampling never fails a step
         return
-    if rc != 0:
-        return
-    for g, chunk, err in parse_tasks(out):
-        if err:
-            TASK_ERRORS.setdefault((g, chunk, err), where)
+    leader, lbin = leader_bin()
+    if rc == 0:
+        note_tasks(parse_tasks(out), where, leader, lbin, TASK_SAMPLING["prev_leader_bin"])
+    TASK_SAMPLING["prev_leader_bin"] = lbin
 
 
 def f2_verdict(errors, addrs, names):
-    """PASS / FAIL / NOT RUN of the F2 live check on the sampled errors."""
-    free = [(g, c, e, w) for (g, c, e), w in errors.items() if unrecognised(e)]
-    bad = [{"group": g, "error": e, "leaks": leaks(e, addrs, names), "seen": w} for g, c, e, w in free
-           if leaks(e, addrs, names)]
-    if not free:
-        return "NOT RUN", {"reason": "no repair task with an unrecognised (free-text) error was seen while sampling",
-                           "errors_seen": sorted({e for (_, _, e) in errors}), "free_text": 0}
-    return ("FAIL" if bad else "PASS"), {"free_text": len(free), "leaking": bad,
-                                         "errors_seen": sorted({e for (_, _, e) in errors})}
+    """PASS / FAIL / NOT RUN of the F2 live check on the sampled errors:
+    only free-text errors first seen under a leader on the binary under
+    test are judged."""
+    judged = [(g, c, e, i) for (g, c, e), i in errors.items() if unrecognised(e) and i["judged"]]
+    excluded = [{"error": e, **i} for (g, c, e), i in errors.items() if unrecognised(e) and not i["judged"]]
+    bad, findings = [], []
+    for g, c, e, i in judged:
+        fail, find = leaks(e, addrs, names)
+        if fail:
+            bad.append({"group": g, "error": e, "leaks": fail, "seen": i["where"]})
+        if find:
+            findings.append({"group": g, "error": e, "single_label_names": find, "seen": i["where"]})
+    ev = {"free_text_judged": len(judged), "leaking": bad, "single_label_findings": findings,
+          "excluded_not_written_by_the_binary_under_test": excluded,
+          "errors_seen": sorted({e for (_, _, e) in errors})}
+    if not judged:
+        return "NOT RUN", {"reason": "no repair task with an unrecognised (free-text) error was written by a leader "
+                                     "on the binary under test while sampling", **ev}
+    return ("FAIL" if bad else "PASS"), ev
 
 
 CLEANUP_METRICS = {"gateway": ("arca_gateway_cache_cleanup_refused_total", "arca_gateway_cache_cleanup_failed_total"),
@@ -778,18 +825,41 @@ def step_f4(step):
                   "numeric value (no cache tier: counts recorded, not judged)")
 
 
+def cluster_file_addrs():
+    """The addresses of the FoundationDB cluster files of this run."""
+    _, out, _ = ssh("a", f"cat {R}/fdb.cluster 2>/dev/null; cat {R}/fdb2*.cluster 2>/dev/null; true")
+    _, out2, _ = ssh("b", f"cat {R}/fdb2*.cluster 2>/dev/null; true")
+    return parse_cluster_addrs(out + "\n" + out2)
+
+
+def parse_cluster_addrs(text):
+    """Cluster file lines (a description and id, an at sign, then
+    comma-separated `address:port[:tls]`) -> the addresses."""
+    found = []
+    for line in text.splitlines():
+        if "@" in line:
+            for c in line.split("@", 1)[1].split(","):
+                a = c.strip().rsplit(":tls", 1)[0].rsplit(":", 1)[0].strip("[]")
+                if a and a not in found:
+                    found.append(a)
+    return found
+
+
 def step_f2(step):
     """F2 live check on the repair errors sampled during the run."""
     if not at_least(BIN_VERSION.get("a"), (0, 2, 1)):
         return result(step, "NOT RUN", {"reason": f"binary under test is {BIN_VERSION.get('a')}, before 0.2.1"})
     sample_tasks(step)
-    verdict, ev = f2_verdict(TASK_ERRORS, [a for a in ADDR.values()],
-                             [n for ns in HOSTNAMES.values() for n in ns])
+    addrs = sorted({a for a in ADDR.values() if a} | {a for v in ALL_ADDRS.values() for a in v}
+                   | set(cluster_file_addrs()))
+    verdict, ev = f2_verdict(TASK_ERRORS, addrs, [n for ns in HOSTNAMES.values() for n in ns])
     ev = json.loads(redact(json.dumps(ev)))
     return result(step, verdict, ev,
-                  "every repair task error with free text (not a fixed reason) sampled from `admin integrity list` "
-                  "while the leader ran the binary under test holds no address or host name of the cluster and no "
-                  "user-at-host form; NOT RUN if none occurred")
+                  "every repair task error with free text (not a fixed reason), first seen while the leader ran the "
+                  "binary under test at that sample and the one before, holds none of the hosts' addresses (every "
+                  "`hostname -I` address, loopback, the cluster files' addresses), no IP-shaped string, no dotted "
+                  "host name of the hosts and no user-at-host form; a single-label host name is a finding, not a "
+                  "FAIL; NOT RUN if no such error occurred")
 
 
 def result(step, verdict, evidence, expected=""):
@@ -811,6 +881,8 @@ def addresses():
         # Host names too (F2 check; redacted like the addresses).
         names = ssh(h, "hostname; hostname -f 2>/dev/null; true", check=True)[1].split()
         HOSTNAMES[h] = sorted({n for n in names if n}, key=len, reverse=True)
+        # Every address the host has (IPv4 and IPv6), for the F2 check.
+        ALL_ADDRS[h] = sorted(set(ssh(h, "hostname -I", check=True)[1].split()), key=len, reverse=True)
 
 
 def all_procs():
@@ -2189,6 +2261,50 @@ def held_clean(sc, judge_in_flight=True):
                and not any(r["findings"].values()) for r in sc.values())
 
 
+def transport_recheck():
+    """Step 1c's refusals again after an upgrade: every node strict with an
+    acknowledged identity; every process's latest start logs mutual TLS;
+    plaintext and foreign-CA admin calls get `does not answer` from every
+    node, each node counting handshake failures; a plaintext FoundationDB
+    client does not succeed."""
+    nodes, ok = {}, True
+    for n in NODES:
+        st = node_status(IDS[n])
+        good = "write ownership strict" in st and "identity given (acknowledged: true)" in st
+        nodes[n] = good
+        ok = ok and good
+    tls = {}
+    for h, p in all_procs()[1:]:
+        _, c, _ = ssh(h, f"tac {R}/logs/{p}.log | sed '/^=== start /q' | grep -c 'mutual TLS enabled'")
+        tls[p] = int(c.strip() or 0)
+    ok = ok and all(v > 0 for v in tls.values())
+    port = {n: 9621 + int(n[1]) for n in NODES}
+    hs0 = {n: node_metric(n[0], port[n], "arca_node_tls_handshake_failures_total") or 0 for n in NODES}
+    plain = {n: node_status(IDS[n], env=f"ARCA_INSECURE_PLAINTEXT=1 {fdb_tls('admin')}") for n in NODES}
+    foreign = {n: node_status(IDS[n], env=f"{node_tls('admin-other')} {fdb_tls('admin')}") for n in NODES}
+    hs1 = {n: node_metric(n[0], port[n], "arca_node_tls_handshake_failures_total") or 0 for n in NODES}
+    rc, out, err = admin("status", timeout=30, env=f"ARCA_FDB_INSECURE_PLAINTEXT=1 {node_tls('admin')}")
+    ok = (ok and all("does not answer" in v for v in plain.values())
+          and all("does not answer" in v for v in foreign.values())
+          and all(hs1[n] > hs0[n] for n in NODES) and rc != 0)
+    return ok, {"nodes_strict_acknowledged": nodes, "mutual_tls_since_last_start": tls,
+                "plaintext_refused": {n: "does not answer" in v for n, v in plain.items()},
+                "foreign_ca_refused": {n: "does not answer" in v for n, v in foreign.items()},
+                "handshake_failures_before_after": {n: [hs0[n], hs1[n]] for n in NODES},
+                "fdb_plaintext_rc": rc, "fdb_plaintext_tail": redact(out + err).strip()[-200:]}
+
+
+def on_version(lines, software):
+    """The processes and nodes `status --versions` reports on `software`:
+    ("Controller", id), ("Gateway", id) or ("node", id)."""
+    found = set()
+    for l in lines:
+        m = re.match(r"^proc (\w+) (\S+) software (\S+) ", l) or re.match(r"^(node) (\d+) software (\S+) ", l)
+        if m and m.group(3) == software:
+            found.add((m.group(1), m.group(2)))
+    return found
+
+
 def v1():
     c = client_sync("load", "v1", "--ops 400 --cover --put-rate-mib 0", timeout=1200)
     mp = client_sync("multipart", "v1-mp", timeout=900)
@@ -2266,7 +2382,6 @@ def v3():
                            "leader_after": st["leader"] and st["leader"]["holder"], "alive": alive(CONTROLLERS[cid], cid),
                            "window": [t, ts("c")]})
     ADMIN["bin"] = BIN
-    TASK_SAMPLING["on"] = True  # every leader from here on runs the binary under test
     recs = ledger(phase)
     for c in cycles:
         need_window(f"{c['upgraded']} restarted", recs, *c.pop("window"))
@@ -2329,8 +2444,10 @@ def v5():
     vv = client_sync("versions-verify", "v5-vv", timeout=600)
     sc = scrub(sorted(st["groups"]))
     v = verify("v5-verify")
-    ok = (all_on(vs, want) and rc == 0 and len(st["domains"]) == 4
-          and all(d["label"] == "host" for d in st["domains"].values()) and v0["ok"] and vv0["ok"]
+    t_ok, t_ev = transport_recheck()
+    ok = (all_on(vs, want) and rc == 0 and len(st["domains"]) == 4 and t_ok
+          and all(d == {"label": "host", "source": "created"} for d in st["domains"].values())
+          and v0["ok"] and vv0["ok"]
           and not bad and dels > 0 and mp["ok"] and vr["ok"] and vv["ok"] and held_clean(sc, judge_in_flight=False)
           and v["ok"])
     return result("V5-after-upgrade", "PASS" if ok else "FAIL",
@@ -2340,9 +2457,11 @@ def v5():
                    "load": counts(recs), "bad_samples": samples(bad), "multipart_failed": mp["failed"],
                    "versioned_failed": vr["failed"],
                    "versions_after": {"kept": vv["versions"], "markers": vv["markers"], "failed": vv["failed"]},
-                   "scrub": sc, "verify": v, "client": c},
+                   "scrub": sc, "verify": v, "client": c, "transport": t_ev},
                   "status --versions: every fresh process and node on the binary under test, protections mandatory; "
-                  "group check exit 0, 4 groups recorded `host`; every acked object and every recorded version reads "
+                  "group check exit 0, 4 groups `label host source created`; step 1c's refusals again (plaintext and "
+                  "foreign-CA admin refused by every node, handshake failures counted, plaintext FoundationDB "
+                  "refused, every node strict, mutual TLS since each process's restart); every acked object and every recorded version reads "
                   "back; 300-op load with deletes 0 errors; multipart exact; a new version of each key (ver/k0 readable "
                   "again); scrub: 0 errors, 0 unclassified, 0 findings (in_flight recorded, not judged under load)")
 
@@ -2375,7 +2494,10 @@ def v6():
             time.sleep(1)
         start(CONTROLLERS[lead], lead, ctl_cmd(lead))
         ev["rolled_back_controller_leads_after_s"] = led
+        # F2 samples while 0.2.0 leads: what it writes is never judged.
+        sample_tasks("V6 0.2.0 leads")
         time.sleep(40)  # 0.2.0 leads its passes (health, GC, reconcile) on what 0.2.1 wrote
+        sample_tasks("V6 0.2.0 leads")
         ev["leader_at_end"] = status()["leader"]["holder"]
         ev["alive_on_0.2.0"] = {name: alive(h, name) for h, name, _ in back}
         ev["versions"] = versions_lines(versions())
@@ -2401,8 +2523,10 @@ def v6():
     v = verify("v6-verify")
     vv = client_sync("versions-verify", "v6-vv", timeout=600)
     old_lines = [l for l in ev["versions"] if "software 0.2.0 " in l]
+    want_old = {("node", str(IDS["c1"])), ("Controller", follower), ("Gateway", f"gateway@<host-c>:{GW_PORT}")}
+    ev["on_0.2.0"] = sorted(on_version(ev["versions"], "0.2.0"))
     ok = (all(ev["alive_on_0.2.0"].values()) and led is not None and ev["leader_at_end"] == follower
-          and not viol and gwc_puts > 0 and len(old_lines) >= 3
+          and not viol and gwc_puts > 0 and on_version(ev["versions"], "0.2.0") == want_old
           and not [l for l in ev["versions"] if l.endswith("below-schema-5")]
           and v_old["ok"] and vv_old["ok"] and rc_s == 0 and rc_g == 0
           and all("findings" in r and r["errors"] == 0 and (r.get("held") or {}).get("unclassified", 1) == 0
@@ -2418,7 +2542,7 @@ def v6():
     return result("V6-rollback-and-forward", "PASS" if ok else "FAIL", ev,
                   "c1, the follower controller and gw-c back on 0.2.0 serve (PUTs acked through gw-c, 0 violations), "
                   "the 0.2.0 controller takes the lease within 40 s and still leads 40 s later; status --versions shows "
-                  "the three on 0.2.0, none below schema 5; through gw-c alone every acked object and every recorded "
+                  "exactly c1, that controller and gw-c on 0.2.0 (nothing else), none below schema 5; through gw-c alone every acked object and every recorded "
                   "version reads back; 0.2.0's admin status and group check exit 0; a scrub: 0 errors, 0 unclassified, "
                   "no damage; forward again: every process on the binary under test, verify and versions clean")
 
@@ -2611,6 +2735,27 @@ def preflight_problems(facts, scenario, judged, expect_version, source_sha="", b
     return why
 
 
+def run_sequence(steps, stopped, only, go_on):
+    """Run `steps` in order. A FAIL stops the sequence (the later steps are
+    NOT RUN, naming it); a step that is NOT RUN for its own reason does
+    not."""
+    for name, fn in steps:
+        if only and STEP_ORDER.index(name) > STEP_ORDER.index(only):
+            result(name, "NOT RUN", {"reason": f"STOP_AFTER={only} (script debugging)"})
+            continue
+        if stopped:
+            result(name, "NOT RUN", {"reason": f"an earlier step failed: {stopped}"})
+            continue
+        log(f"step {name}")
+        try:
+            v = fn()
+        except Exception as e:  # noqa: BLE001
+            v = result(name, "FAIL", {"exception": redact(repr(e))[-1500:]})
+        if v == "FAIL" and not go_on:
+            stopped = name
+    return stopped
+
+
 def run(scenario):
     judged = bool(os.environ.get("JUDGED"))
     refused = judged_refusal(os.environ)
@@ -2630,41 +2775,30 @@ def run(scenario):
         save("meta.json", json.dumps(meta, indent=1))
         subprocess.run([sys.executable, str(HERE / "sanitize.py"), str(OUT)])
         sys.exit("refused: " + "; ".join(problems))
-    stopped = False
+    stopped = None  # the step whose FAIL stopped the sequence
     first, steps = {"run": ("0-setup", MAIN), "upgrade": ("U0-setup-0.1.0", UPGRADE),
                     "upgrade-020": ("V0-setup-0.2.0", UPGRADE020)}[scenario]
     BIN_VERSION["a"] = meta["binaries"]["a"].get("version") or ""
-    TASK_SAMPLING["on"] = scenario == "run"  # upgrade-020: from V3 (the leader on the binary under test)
+    # F2 sampling from the start; each sample records the leader's binary
+    # (upgrade-020: only what a leader on the binary under test wrote is judged).
+    TASK_SAMPLING["on"] = scenario in ("run", "upgrade-020")
     try:
         try:
             v = setup(first, old=scenario == "upgrade", old_bin=BIN_V020 if scenario == "upgrade-020" else None)
         except Exception as e:  # noqa: BLE001
             v = result(first, "FAIL", {"exception": redact(repr(e))[-1500:]})
-        if v != "PASS":
-            stopped = True
+        if v == "FAIL":
+            stopped = first
         only = os.environ.get("STOP_AFTER")
         # Script debugging only: go on after a FAIL to exercise the later
         # steps' code. Such a run is not a validation: every verdict after
         # the first FAIL is unjudged (results.md says so).
         go_on = bool(os.environ.get("CONTINUE_ON_FAIL"))
         meta["continue_on_fail"] = go_on
-        for name, fn in steps:
-            if only and STEP_ORDER.index(name) > STEP_ORDER.index(only):
-                result(name, "NOT RUN", {"reason": f"STOP_AFTER={only} (script debugging)"})
-                continue
-            if stopped:
-                result(name, "NOT RUN", {"reason": "an earlier step failed"})
-                continue
-            log(f"step {name}")
-            try:
-                v = fn()
-            except Exception as e:  # noqa: BLE001
-                v = result(name, "FAIL", {"exception": redact(repr(e))[-1500:]})
-            if v != "PASS" and not go_on:
-                stopped = True
+        run_sequence(steps, stopped, only, go_on)
         try:
-            subprocess.run(f"ssh -o BatchMode=yes {HOSTS['c']} 'cat {R}/ledger.jsonl' > {OUT}/ledger.jsonl",
-                           shell=True, timeout=300)
+            _, led, _ = ssh("c", f"cat {R}/ledger.jsonl", timeout=300)
+            save("ledger.jsonl", led)
             save("final-status.txt", status()["raw"])
         except Exception as e:  # noqa: BLE001
             log(f"evidence: {e}")

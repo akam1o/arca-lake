@@ -709,9 +709,10 @@ class Runner:
             hdr = (res[5] or {}).get("headers", {})
             cases.append({"case": "delete marker reported", "gw": gw[0],
                           "ok": ok and hdr.get("x-amz-delete-marker") == "true" and bool(hdr.get("x-amz-version-id"))})
-            if ok:
+            if ok and hdr.get("x-amz-version-id"):
                 vs["keys"]["ver/k0"]["current"] = ABSENT
                 vs["keys"]["ver/k0"]["markers"] = vs["keys"]["ver/k0"].get("markers", 0) + 1
+                vs["keys"]["ver/k0"].setdefault("marker_vids", []).append(hdr["x-amz-version-id"])
             gw = g[1 % len(g)]
             kept = vs["keys"]["ver/k1"]["versions"]
             if not kept:
@@ -764,12 +765,30 @@ class Runner:
         gw = self.gws[0]
         res = call(gw, "GET", b, query="prefix=ver%2F&versions=", keep_body=True)
         ok = self.expect(cases, "list versions", gw, res, {200})
-        listing = (res[5] or {}).get("body", b"")
-        got = (listing.count(b"<Version>"), listing.count(b"<DeleteMarker>"))
-        cases.append({"case": "listed versions and markers", "gw": gw[0], "listed": got, "want": [kept, markers],
-                      "ok": ok and got == (kept, markers)})
+        listed_v, listed_m = listed_versions((res[5] or {}).get("body", b""))
+        want_v = sorted((k, v["vid"]) for k, e in vs["keys"].items() for v in e["versions"] if not v["deleted"])
+        want_m = sorted((k, m) for k, e in vs["keys"].items() for m in e.get("marker_vids", []))
+        cases.append({"case": "listed version ids", "gw": gw[0], "missing": sorted(set(want_v) - set(listed_v)),
+                      "extra": sorted(set(listed_v) - set(want_v)), "ok": ok and sorted(listed_v) == want_v})
+        cases.append({"case": "listed delete markers", "gw": gw[0], "listed": listed_m, "want": want_m,
+                      "ok": ok and sorted(listed_m) == want_m and len(want_m) == markers})
         return {"versions": kept, "markers": markers, "cases": cases,
                 "failed": [c for c in cases if not c["ok"]], "ok": bool(cases) and all(c["ok"] for c in cases)}
+
+
+def listed_versions(body):
+    """ListObjectVersions: ([(key, version id)] of versions, [...] of delete
+    markers)."""
+    text = body.decode("utf-8", "replace")
+
+    def entries(tag):
+        out = []
+        for m in re.finditer(rf"<{tag}>(.*?)</{tag}>", text, re.S):
+            k = re.search(r"<Key>(.*?)</Key>", m.group(1), re.S)
+            v = re.search(r"<VersionId>(.*?)</VersionId>", m.group(1), re.S)
+            out.append((k.group(1) if k else None, v.group(1) if v else None))
+        return out
+    return entries("Version"), entries("DeleteMarker")
 
 
 def load_creds(path):
