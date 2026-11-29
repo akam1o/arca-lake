@@ -4,6 +4,12 @@
 > setting descriptions below apply to that review. They are not a current
 > publication clearance. Follow [public repository readiness](public-readiness.md)
 > for the remaining work and recheck the actual publication candidate.
+>
+> For every release candidate since 0.2.0: the candidate commit carries
+> the dated `CHANGELOG.md` entry and publish-ready wording, and the
+> candidate is built twice and compared byte for byte before it is
+> tested ([building](building.md#release-candidate-the-dated-changelog),
+> [reproducibility](building.md#reproducibility-two-builds)).
 
 State at the end of Phase 3.7. **No release, tag, image or publication
 has been made**; the items under "needs approval" are the maintainer's.
