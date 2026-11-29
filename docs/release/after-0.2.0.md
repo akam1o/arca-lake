@@ -1,0 +1,332 @@
+# After 0.2.0: candidates for the next releases
+
+Open items left after the 0.2.0 publication, collected from the
+[0.2.0 readiness](0.2.0-readiness.md) follow-ups and known limitations,
+the [risk register](../architecture/risks.md) and the reviews of the
+0.2.0 preparation. This is a list of candidates, not a plan: no version
+number, date or budget is committed here, and nothing in it is approved
+work. Items closed during the 0.2.0 preparation (#44 to #73) are not
+repeated; they are in the readiness tracker.
+
+Grouping:
+
+- **Fix release:** small, local corrections with no format, protocol or
+  schema change and no change of documented S3 behaviour.
+- **Next feature release:** changes of documented behaviour or design
+  (an S3 answer, a reconciliation rule), and the next R-110 step.
+- **Release procedure:** applies to whichever release comes next.
+
+Each item gives its evidence, impact, scope, acceptance criteria, the
+tests it needs and its dependencies. A product fix needs a regression
+test that fails before it and passes after it.
+
+## Fix release
+
+### F1. Flaky test `tiering::tier_moves_spread_over_the_groups_of_the_target_tier`
+
+- **Evidence:** failed once on CI during #50; the rerun passed; not seen
+  since ([readiness follow-ups](0.2.0-readiness.md#follow-ups)). The test
+  is in `crates/testkit/tests/it/tiering.rs`: 40 promotions over two
+  groups of the target tier, each group must get at least a quarter.
+- **Impact:** CI noise only, as far as known; no product failure has been
+  tied to it. A real skew in tier-move placement would be a placement
+  quality issue, not a data-safety one.
+- **Scope:** find whether the failure is the test's assumption (a
+  random spread of 40 moves falling under the 10-move bound, or a
+  refresh race between group creation and the pass) or the placement
+  itself.
+- **Acceptance:** the cause named from evidence (the CI log of the
+  failure if it can be found, or a reproduction under load); a fix that
+  removes the race or makes the bound follow from the placement's
+  guarantee, with no assertion removed; repeated runs (for example 50 in
+  a loop and the full suite under parallel load) pass.
+- **Tests:** the test itself in a loop; if the spread is probabilistic,
+  a bound computed from the placement rule rather than a fixed quarter.
+- **Dependencies:** none.
+
+### F2. Redaction of free-text repair errors
+
+- **Evidence:** review of #55 (readiness follow-ups). A repair task's
+  `last_error` for an unrecognised refusal is the status message with
+  words that look like an address or a path replaced
+  (`sanitised` in `crates/controller/src/integrity.rs`): a word with `/`,
+  `\`, `://`, a colon with a digit, or three dots with a digit. A bare
+  host name (`storage-1.example`) and an IPv6 address written without
+  digits in a form the rule misses are kept.
+- **Impact:** Low. The record's documentation promises no addresses or
+  paths; a leaked host name in `admin` output or a support bundle is an
+  information leak, not a safety issue.
+- **Scope:** the `sanitised` rule (host names with a dot, IPv6 forms,
+  bracketed addresses); no change to the fixed reasons.
+- **Acceptance:** every example class from the review redacted; fixed
+  reasons unchanged; messages without addresses unchanged (no
+  over-redaction of ordinary words such as `e.g.`), 256-byte bound kept.
+- **Tests:** extend
+  `integrity::tests::write_failures_are_recorded_without_addresses_or_paths`
+  with bare host names and digit-free IPv6 forms (fail before, pass
+  after), and cases that must stay unredacted.
+- **Dependencies:** none.
+
+### F3. Unreachable `epoch rejected` arm of `write_failure`
+
+- **Evidence:** review of #55 (readiness follow-ups). In
+  `crates/controller/src/integrity.rs` the repair write's result is
+  matched for `NodeClients::is_epoch_rejected` before `write_failure` is
+  called (the task is re-planned), so the `epoch rejected` arm inside
+  `write_failure` is never taken.
+- **Impact:** Low: dead code and a reason token that the documentation
+  lists but no task records from this path.
+- **Scope:** remove the arm (and the token from the list of reasons this
+  path records), or route a case to it that is reachable; no behaviour
+  change for the re-plan.
+- **Acceptance:** no unreachable arm; the documented reasons match what
+  can be recorded.
+- **Tests:** the existing unit test adjusted; a test that an epoch
+  rejection still re-plans the task (it exists in
+  `repair_retarget.rs`/`repair.rs`; keep it passing).
+- **Dependencies:** none.
+
+### F4. Cleanup refusal metrics
+
+- **Evidence:** review of #55 (readiness follow-ups).
+  `arca_gateway_cache_cleanup_refused_total` (registered in
+  `crates/cli/src/main.rs`, counted by `note_cleanup_refused` in
+  `crates/tiering/src/cache.rs` and `durable.rs`) also counts cleanup
+  failures that are not refusals (for example a transport error). The
+  controller's node pool counts cleanup refusals too
+  (`RpcStats::cleanup_refused` in `crates/protocol/src/client.rs`), but
+  no controller metric exports it.
+- **Impact:** Low: an operator reading the gateway counter as "refused by
+  a node" may chase a fence or identity problem that is a network error;
+  controller-side refusals are invisible.
+- **Scope:** either count refusals only (and failures separately, or not
+  at all), or keep the count and change its help text to say what it
+  counts; export the controller pool's counter under a controller name.
+  A metric rename is a documented operator-visible change: prefer
+  narrowing plus a new counter over renaming.
+- **Acceptance:** each counter's help text matches what increments it;
+  the controller counter in the metric registry; ADR-0037's description
+  of the gateway counter (its §5) and R-117's row updated to match.
+- **Tests:** in `write_ownership.rs`, a transport failure during cleanup
+  is not counted as a refusal (fails before if narrowed), a refusal is;
+  the metric registry test lists the controller counter.
+- **Dependencies:** none.
+
+## Next feature release
+
+### N1. S3 request digest gaps
+
+- **Evidence:** from #59 and the readiness known limitations; the
+  [S3 compatibility guide](../guide/s3-compatibility.md) says that
+  DeleteObjects requires neither `Content-MD5` nor a checksum;
+  [RFC-007 §10](../rfcs/RFC-007-s3-gateway-compatibility.md#10-open-questions).
+  Three separate items:
+  1. DeleteObjects without any digest is accepted (AWS answers `400`).
+  2. An empty `Content-MD5` header is treated as absent.
+  3. Shards of a partly sent body (a PUT or UploadPart that fails
+     mid-body) are removed only by reconciliation.
+- **Impact:** (1) and (2) are compatibility differences; a client
+  relying on arca-lake accepting them would break when the answer
+  changes, so they are behaviour changes, not fixes. (3) holds capacity
+  until the next reconciliation pass after the minimum orphan age (and,
+  under capacity pressure, delays the space's return); no data at risk.
+- **Scope:** decide per item: (1) answer `400` as AWS does, possibly with
+  a transition flag; (2) answer `InvalidDigest` (check the AWS answer
+  first); (3) whether the failed request's own placements may be
+  deleted directly (they are its own, never committed), or stay
+  reconciliation's, as RFC-007 §10 and RFC-004 §5.10 decide now.
+- **Acceptance:** each decision recorded (an ADR or an RFC-007 update)
+  with the AWS behaviour it follows; the compatibility guide and the
+  changelog updated; for (3), no shard of a committed generation can be
+  removed by the new path.
+- **Tests:** testkit `s3_content_md5.rs` and `s3_xml_checksums.rs` cases
+  for (1) and (2) (fail before, pass after); for (3) a mid-body failure
+  test in `membership_faults.rs`/`io_faults_cluster.rs` that the node
+  holds no shard of the failed write after the request is answered, and
+  a race test against a concurrent commit of the same key.
+- **Dependencies:** an AWS SDK client check for each new answer; (3) may
+  need a reconciliation rule review (ADR-0033).
+
+### N2. R-110 next step
+
+See [R-110 next step](#r-110-next-step) below: a resource estimate and a
+test-plan outline only.
+
+### N3. Open risks carried from the register
+
+Unchanged by 0.2.0 and still open (each with its row in the
+[risk register](../architecture/risks.md)); none is scheduled here:
+
+- R-104 (Medium, the rest): reconciliation ends its pass on a backend
+  error; GC entries of unreachable members hold rebalancing; a second
+  failure in a group with one parity waits for a node.
+- R-106 (Medium): deferred reclamation's operating requirements.
+- R-109 (Medium): access-record cost on GET throughput (7–14 %).
+- R-110 (Medium): background passes at object scale (below).
+- R-111 (Medium): small-object capacity overhead (about 24 KiB per 1 KiB
+  object with three records).
+- R-112 (reduced in 0.2.0): the commit queue's latency cost on a hot key.
+- R-108 (Low): a completed 24-hour soak is still missing.
+- R-115 (Low): the `RUSTSEC-2026-0543` exception (`chrono` through
+  `s3s`).
+- R-116 (Low): a gateway left running through a metadata restore.
+- Residuals of R-117 and R-119 before the finalize, and 0.1.0 nodes'
+  `unclassified` retained records (readiness known limitations): they
+  end with the upgrade, not with a fix.
+
+## Release procedure
+
+### P1. Archive reproducibility by two independent builds
+
+- **Evidence:** 0.2.0 was built once; reproducibility is Not run in the
+  [readiness](0.2.0-readiness.md#candidate) (0.1.0's archive was
+  reproduced with the same script).
+- **Impact:** without a second build, nobody can show that the published
+  binary follows from the tagged source alone.
+- **Scope:** for the next release candidate, two builds of the candidate
+  commit with `deploy/release/package.sh`, in different directories and
+  fresh target directories, preferably on different hosts, before the
+  candidate is tested.
+- **Acceptance:** both archives byte-identical (same archive and binary
+  sha256), recorded in the readiness tracker as Passed; any difference
+  explained and fixed before the candidate is judged, or recorded as
+  Failed.
+- **Tests:** none in CI (the archive build is not a CI job); the check is
+  the two digests.
+- **Dependencies:** disk space for two release builds on the build hosts
+  (about 160 MB binary plus target directories), within the host rules.
+
+### P2. Dated changelog and release wording in the candidate commit
+
+- **Evidence:** the 0.2.0 archive's `CHANGELOG.md` says "[0.2.0] - TBD"
+  and "in preparation" (checked after the download,
+  [publication](0.2.0-readiness.md#publication)); the dated entry and the
+  final records landed on main after the tag (#73).
+- **Impact:** a reader of the archive sees an undated, "in preparation"
+  release; the archive and main disagree on the release record.
+- **Scope:** a release procedure change: the candidate commit carries the
+  changelog entry with its planned release date and the published
+  wording ("published", "pre-release"), and a new candidate is built if
+  the date or the wording must change; only the verification results
+  that need the candidate itself land after the tag. Write the step into
+  [building](building.md) or the
+  [release checklist](experimental-checklist.md).
+- **Acceptance:** the procedure document states the step; at the next
+  release the archive's `CHANGELOG.md` names the release with its date,
+  checked by the download-and-compare step after publication.
+- **Tests:** a docs check is possible (for example the packaging script
+  refusing a `TBD` date in the changelog entry of the version it
+  packages); if added, a test of the script with a `TBD` entry.
+- **Dependencies:** a fixed date before the candidate build, or the
+  acceptance of rebuilding the candidate when it moves.
+
+## R-110 next step
+
+**Status:** the 0.2.0 campaign used **3 of 3** allowed main runs (run 1
+Inconclusive, run 2 not judged, run 3 Passed;
+[results](../verification/0.2.0-r110-results.md)). Any further R-110 run
+needs a **new plan and a new approval**; this section is neither, and it
+implies no new budget of runs, host time or load.
+
+Run 3 verified the small-allotment step only (C1a to C5 on four 1 GiB
+nodes, every process on HOST_B, a small live set). Not verified: object
+scale, a real full file system or `ENOSPC`, larger allotments, more
+hosts, long runs, an independent physical host failure (the three test
+hosts are VMs on one virtualisation host), physical devices, more than
+one FoundationDB process.
+
+### Measured in run 3 (`r110-020-3-20261128T175812Z`)
+
+From its `result.json`, `events.jsonl`, `timeline.json`, the load's
+`status.json` and `samples.json` (9,053 samples, one round every 15 s):
+
+| Quantity | Run 3 | Plan limit |
+| --- | --- | --- |
+| Wall time | 3 h 26 min; stages 1–7: 0.1, 2.6, 20.8, 25.9, 41.1, 90.0, 25.3 min | 7.5 h; stage maxima 30, 30, 60, 60, 60, 100, 60 min |
+| HTTP attempts | 35,895 | 70,000 |
+| Logical bytes written | 3.21 GB (3,213,361,152 B) | 5 GiB |
+| Fill rate | 4,000 PUTs of 256 KiB in 391.9 s (10.2 PUT/s at concurrency 4) | 20 requests/s, burst 5 |
+| Verify rate (stage 7) | 12,110 keys in 611.7 s (19.8 keys/s) | as above |
+| Live records per node at the refusal | 5,915 on node0 and node1, about 2,800–3,000 on node2 and node3 | live set ≤ 8,000 objects |
+| Node allocation at the refusal | node0 and node1: 815 MB allocated, 228 MB reserved, of 1,074 MB; node2 and node3 about 410 MB allocated | allotment 1 GiB |
+| Node reserve | 196 MiB per node with no records, 218 MiB at 5,915 live records (about 4 KiB per record: the delete reserve) | — |
+| Reclaim backlog | at most 2,661 pending records per node; GC backlog at most 2,661 | — |
+| Controller passes (longest single pass) | reclaim 3.8 s, reconcile 0.8 s, scrub 0.7 s, repair 0.5 s, GC 0.4 s | — |
+| Node data directories, peak total | 2.45 GB (four nodes) | allotments + 3 GiB |
+| HOST_B free space at the preflight | 24.1 GB on the data file system, 52.3 GB on `/` | ≥ 12.2 GiB data, ≥ 3 GiB `/` |
+| Evidence on the operator's machine | 77 MB, 109 files; ledger 17.9 MB (about 475 B per attempt), samples 16.4 MB (about 20 KB per round) | — |
+
+Not measured in run 3: per-process memory and CPU (only the watchdog's
+host floors, which never triggered), the private FoundationDB's data
+size, and client latency per background pass.
+
+One observation for the next plan, not a finding: node0 and node1 held
+about twice the records of node2 and node3 (each object had a record on
+both), so the busiest nodes reached the admission boundary at about
+76 % allocated while the others stayed below 40 %. A plan that sizes the
+fill by the cluster's total allotment must size it by the busiest node.
+
+### Estimate for the second step (small objects, record-bound)
+
+The [retest plan](../verification/phase-4.1-r110-retest-plan.md) §3
+names a second step at a larger object count with small objects, where
+the delete reserve dominates. Estimated from run 3's reserve figures and
+the R-111 measurement (about 8 KiB of node capacity per small record: a
+4 KiB-aligned record and a 4 KiB tombstone reserve); these are
+estimates, not measurements:
+
+- **Objects to reach the boundary** with 1 GiB allotments and the run 3
+  layout: about (1 GiB − 196 MiB) / 8 KiB ≈ 10⁵ records on the busiest
+  node, so about 10⁵ objects (one record of each on the busiest node, as
+  in run 3).
+- **Live set:** about 10⁵ objects, about 12 times the plan's limit of
+  8,000.
+- **Attempts:** fill about 10⁵; deletes for D1, the drain and its tail
+  about 7 × 10⁴ (run 3 deleted 3,906 of its 5,662 filled objects); churn
+  about 10⁴ (1 per second for 5,400 s, as in run 3); verify about
+  1.2 × 10⁵ keys: about 3 × 10⁵ attempts, **about 4 times the 70,000
+  limit**.
+- **Time at the current request limit** (20 per second; run 3 reached
+  10 to 20 per second): fill 1.4–2.8 h, deletes about 1 h, churn 1.5 h,
+  verify about 1.7 h, the holds and settle waits about 1 h, plus a scrub
+  of 10⁵ objects (not measured): about 7–8 h or more, at or above the
+  7.5 h run limit.
+- **Evidence:** about 140 MB of ledger and about 50 MB of samples for a
+  10 h run; well within the operator's machine.
+- **Disk:** node directories stay within the allotments (4 GiB); the
+  private FoundationDB's size for 10⁵ objects must be measured in a
+  rehearsal before the limit for the test directories is set.
+- **Smaller allotments** (the plan allows 768 MiB) lower the object count
+  by about a quarter, but the base reserve then takes a larger share and
+  the step is less record-bound.
+
+The object scale of R-110 (10⁶ objects) is a different order: 10⁶ PUTs
+and 10⁶ verify reads at 20 per second take about 14 h each, about 30
+times the attempt limit. It is not an extension of run 3 and needs its
+own load design (rate, concurrency, gateways, hosts).
+
+### Test-plan outline (for a new plan, not approved)
+
+1. **Plan and approval first:** a new plan document with its own limits
+   (attempts, run time, stage maxima, test-directory bound) derived from
+   the estimate above and stated before any run; a new approval by the
+   maintainer; a new campaign identifier and run ledger. The 0.2.0
+   campaign's approvals and runs are not reused.
+2. **Rehearsal without a judged run:** measure on the release binary the
+   fill rate of small objects, the private FoundationDB's size and the
+   scrub's time at the target object count, and per-process memory
+   (add per-process RSS and CPU sampling to the sampler); set the
+   limits from these before the judged run.
+3. **Criteria:** C1a to C5 of plan version 3 unchanged in meaning
+   (refusal with GC and reclaim progress, D1 reclaimed, space returned,
+   admission recovered, steady state, integrity with the scrub classes),
+   with the fill sized by the busiest node; no criterion loosened from
+   run 3's values.
+4. **Placement:** as run 3 (every test process on HOST_B, HOST_A and
+   HOST_C read only) unless the plan states otherwise; more hosts or a
+   real full file system are separate steps with their own plans.
+5. **Stop rules and evidence:** the 0.2.0 plan's watchdog, guard and
+   sentinel rules and evidence-before-teardown (#54, #69) unchanged.
+6. **What it would not verify:** object scale (10⁶), a real `ENOSPC`,
+   physical devices, independent physical host failure, long runs; R-110
+   stays open after a pass of this step too.
