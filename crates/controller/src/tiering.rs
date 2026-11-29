@@ -587,10 +587,13 @@ fn target_group<'a>(
 /// The index, among `pool_len` eligible groups in id order, of the group a
 /// generation's tier move goes to: its id's salt
 /// ([`arca_lake_placement::id_salt`]) modulo `pool_len`. The id's low bytes
-/// taken as they were (before 0.2.1) start with the UUID v7 counter, the
-/// same for every generation of one millisecond of a gateway process, so
-/// with a power-of-two number of groups those all went to one group, and
-/// with 128 or more the fixed variant bits left some groups never chosen.
+/// taken as they were (before 0.2.1) start with six UUID v7 counter bits,
+/// fixed for every generation of one millisecond of a gateway process,
+/// then the variant bits (`0`, `1`), fixed for every id. So within one
+/// millisecond the index modulo the power-of-two factor of `pool_len`
+/// (up to 64) was fixed (2 groups: one reachable; 6 groups: 3), and with
+/// `pool_len` a multiple of 128 half of the groups were never chosen (of
+/// 256, three quarters).
 #[must_use]
 pub fn tier_move_index(generation: &[u8; 16], pool_len: usize) -> usize {
     if pool_len == 0 {
@@ -688,6 +691,26 @@ mod tests {
             })
             .is_err()
         );
+        // The low-bytes rule over two groups is the counter's bit 24: one
+        // group for the whole millisecond, and over 6 groups 3 of them,
+        // unless the counter carried into bit 24 during the `N` ids
+        // (probability (N - 1) / 2^24 = 2.4e-4 per run), which splits the
+        // ids at the carry into two runs, each of one group.
+        let high = |g: &[u8; 16]| g[8] & 0x3f;
+        match ids.iter().position(|g| high(g) != high(&ids[0])) {
+            None => {
+                assert!(split_check(&ids, low_bytes_rule).is_err());
+                let reached: std::collections::BTreeSet<usize> =
+                    ids.iter().map(|g| low_bytes_rule(g, 6)).collect();
+                assert_eq!(reached.len(), 3, "{reached:?}");
+            }
+            Some(at) => {
+                for run in [&ids[..at], &ids[at..]] {
+                    let one = low_bytes_rule(&run[0], 2);
+                    assert!(run.iter().all(|g| low_bytes_rule(g, 2) == one));
+                }
+            }
+        }
     }
 
     /// The chunk a generation is judged by is the first at its tier, as the

@@ -33,6 +33,7 @@ tempfile.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+arca-lake-placement.workspace = true
 tracing-subscriber.workspace = true
 tracing.workspace = true
 aws-sdk-s3.workspace = true

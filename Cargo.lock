@@ -338,6 +338,7 @@ dependencies = [
  "arca-lake-controller",
  "arca-lake-gateway",
  "arca-lake-metadata",
+ "arca-lake-placement",
  "arca-lake-protocol",
  "arca-lake-storage",
  "arca-lake-storage-node",
