@@ -8,6 +8,10 @@ number, date or budget is committed here, and nothing in it is approved
 work. Items closed during the 0.2.0 preparation (#44 to #73) are not
 repeated; they are in the readiness tracker.
 
+Status (2026-11-29): F1 to F5, P1 and P2 are addressed in 0.2.1 (each
+item says by which PR; kept here as the record of what was asked). N1 to
+N3 and the follow-ups from the review of #78 (under F5) stay open.
+
 Grouping:
 
 - **Fix release:** small, local corrections with no format, protocol or
@@ -23,6 +27,8 @@ test that fails before it and passes after it.
 ## Fix release
 
 ### F1. Flaky test `tiering::tier_moves_spread_over_the_groups_of_the_target_tier`
+
+**Addressed in 0.2.1** by [#76](https://github.com/akam1o/arca-lake/pull/76) (merge `1823f4f`): a placement bias found and fixed, the test's bound derived from the rule ([0.2.1 readiness](0.2.1-readiness.md)).
 
 - **Evidence:** failed once on CI during #50: [run 45182497123](https://github.com/akam1o/arca-lake/actions/runs/45182497123)
   (head `010f6801`), attempt 1, job "fmt, clippy, test (Linux)":
@@ -50,6 +56,8 @@ test that fails before it and passes after it.
 
 ### F2. Redaction of free-text repair errors
 
+**Addressed in 0.2.1** by [#77](https://github.com/akam1o/arca-lake/pull/77) (merge `ad409f6`); the rule stays a heuristic ([0.2.1 readiness](0.2.1-readiness.md)).
+
 - **Evidence:** review of #55 (readiness follow-ups). A repair task's
   `last_error` for an unrecognised refusal is the status message with
   words that look like an address or a path replaced
@@ -73,6 +81,8 @@ test that fails before it and passes after it.
 
 ### F3. Unreachable `epoch rejected` arm of `write_failure`
 
+**Addressed in 0.2.1** by [#77](https://github.com/akam1o/arca-lake/pull/77) (merge `ad409f6`): the arm and its token removed ([0.2.1 readiness](0.2.1-readiness.md)).
+
 - **Evidence:** review of #55 (readiness follow-ups). In
   `crates/controller/src/integrity.rs` the repair write's result is
   matched for `NodeClients::is_epoch_rejected` before `write_failure` is
@@ -91,6 +101,8 @@ test that fails before it and passes after it.
 - **Dependencies:** none.
 
 ### F4. Cleanup refusal metrics
+
+**Addressed in 0.2.1** by [#77](https://github.com/akam1o/arca-lake/pull/77) (merge `ad409f6`): the gateway counter narrowed, failure and controller counters added ([0.2.1 readiness](0.2.1-readiness.md)).
 
 - **Evidence:** review of #55 (readiness follow-ups).
   `arca_gateway_cache_cleanup_refused_total` (registered in
@@ -117,6 +129,8 @@ test that fails before it and passes after it.
 - **Dependencies:** none.
 
 ### F5. Flaky R-110 tooling test `test_integration.LiveSet.test_the_hold_sends_its_attempts_after_a_fill_to_the_limit`
+
+**Addressed in 0.2.1** by [#78](https://github.com/akam1o/arca-lake/pull/78) (merge `4bf8ae9`): the cause was in the tool, fixed with deterministic tests ([0.2.1 readiness](0.2.1-readiness.md)). The two follow-ups found in its review (below) stay open.
 
 - **Evidence:** failed once on CI of #74:
   [run 46208775240](https://github.com/akam1o/arca-lake/actions/runs/46208775240)
@@ -228,6 +242,8 @@ Unchanged by 0.2.0 and still open (each with its row in the
 
 ### P1. Archive reproducibility by two independent builds
 
+**Addressed in 0.2.1** by [#75](https://github.com/akam1o/arca-lake/pull/75) (merge `080489a`): deterministic packaging and the two-build procedure; the check itself is made on the 0.2.1 candidate ([0.2.1 readiness](0.2.1-readiness.md)).
+
 - **Evidence:** 0.2.0 was built once; reproducibility is Not run in the
   [readiness](0.2.0-readiness.md#candidate) (0.1.0's archive was
   reproduced with the same script).
@@ -247,6 +263,8 @@ Unchanged by 0.2.0 and still open (each with its row in the
   (about 160 MB binary plus target directories), within the host rules.
 
 ### P2. Dated changelog and release wording in the candidate commit
+
+**Addressed in 0.2.1** by [#75](https://github.com/akam1o/arca-lake/pull/75) (merge `080489a`): `changelog_check.py` and the procedure in [building](building.md) ([0.2.1 readiness](0.2.1-readiness.md)).
 
 - **Evidence:** the 0.2.0 archive's `CHANGELOG.md` says "[0.2.0] - TBD"
   and "in preparation" (checked after the download,

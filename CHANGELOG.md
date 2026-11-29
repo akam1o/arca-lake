@@ -64,6 +64,17 @@ toolchain. Operators see the narrowed meaning of
   data, the documented upgrade order, a rollback of one node, the leading
   controller and one gateway to 0.2.0 and forward again), and live checks
   of the cleanup counters and of the redaction of repair errors.
+- R-110 harness (tooling only, for future runs; F5): the fill reserves
+  each new key's live slot under the budget's lock before its PUT
+  starts and holds it over the PUT's retries, so the fill no longer
+  leaves fewer than `live_headroom` free slots with several workers
+  (the flaky `test_the_hold_sends_its_attempts_after_a_fill_to_the_limit`);
+  a PUT whose request fails after it was handed to the client keeps its
+  slot. The judge never passes C1a or C3a when a hold or probe tick was
+  skipped on a full live set, or the count is unknown (Inconclusive;
+  [plan §8](docs/verification/0.2.0-r110-plan.md), 2026-11-29). The
+  0.2.0 campaign's runs and verdicts are unchanged; no R-110 run was made
+  for 0.2.1.
 
 ### Fixed
 
