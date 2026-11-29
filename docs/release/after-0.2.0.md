@@ -241,10 +241,12 @@ Unchanged by 0.2.0 and still open (each with its row in the
 - **Impact:** a reader of the archive sees an undated, "in preparation"
   release; the archive and main disagree on the release record.
 - **Scope:** a release procedure change: the candidate commit carries the
-  changelog entry with its planned release date and the published
-  wording ("published", "pre-release"), and a new candidate is built if
-  the date or the wording must change; only the verification results
-  that need the candidate itself land after the tag. Write the step into
+  changelog entry with its planned release date and publish-ready
+  wording ("pre-release"; not "in preparation", and not "published"
+  either: the publication state lands after the tag), and a moved date
+  is an explicit choice between a new candidate and keeping the date;
+  only the publication state and the verification results that need the
+  candidate itself land after the tag. Write the step into
   [building](building.md) or the
   [release checklist](experimental-checklist.md).
 - **Acceptance:** the procedure document states the step; at the next
