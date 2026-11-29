@@ -264,7 +264,7 @@ Unchanged by 0.2.0 and still open (each with its row in the
 
 ### P2. Dated changelog and release wording in the candidate commit
 
-**Addressed in 0.2.1** by [#75](https://github.com/akam1o/arca-lake/pull/75) (merge `080489a`): `changelog_check.py` and the procedure in [building](building.md) ([0.2.1 readiness](0.2.1-readiness.md)).
+**Addressed in 0.2.1** by [#75](https://github.com/akam1o/arca-lake/pull/75) (merge `080489a`): `changelog_check.py` and the procedure in [building](building.md) ([0.2.1 readiness](0.2.1-readiness.md)). **Met at 0.2.1:** the published 0.2.1 archive's `CHANGELOG.md` names `## [0.2.1] - 2026-11-30`, with no TBD or "in preparation" wording, checked after the download ([publication](0.2.1-readiness.md#publication)).
 
 - **Evidence:** the 0.2.0 archive's `CHANGELOG.md` says "[0.2.0] - TBD"
   and "in preparation" (checked after the download,
