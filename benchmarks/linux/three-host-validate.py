@@ -2267,10 +2267,68 @@ def versions_lines(text):
             if re.match(r"^(proc \S+ \S+|node \d+) software \S+ ", l) and not l.endswith("(stale)")]
 
 
-def all_on(text, software):
-    """Every fresh process and node line reports `software`."""
+MEMBERSHIP_LINE = re.compile(r"^node \d+ \S+ labels ")
+# Other lines `admin status --versions` prints that are not version lines:
+# the plain status's lifecycle lines (`node <id> lifecycle <state> blocked
+# …`, crates/cli/src/main.rs:2596-2599) and the process's own log lines on
+# stderr, which versions() reads too (review of #83).
+LIFECYCLE_LINE = re.compile(r"^node \d+ lifecycle ")
+LOG_LINE = re.compile(r"^\d{4}-\d\d-\d\dT\S+\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s")
+VERSION_ID = re.compile(r"^(?:proc (\S+) (\S+)|(node) (\d+)) software (\S+) ")
+
+
+def odd_version_lines(text):
+    """`proc …` and `node …` lines that are neither a version line the
+    filter keeps (`versions_lines`), a stale one, a node membership line, a
+    lifecycle line nor a log line: an empty software field or another
+    shape. They fail the check
+    instead of being ignored (review of #81)."""
+    return [l for l in text.splitlines()
+            if l.startswith(("proc ", "node ")) and not l.endswith("(stale)")
+            and not MEMBERSHIP_LINE.match(l) and not LIFECYCLE_LINE.match(l) and not LOG_LINE.match(l)
+            and not VERSION_ID.match(l)]
+
+
+def version_ids(lines):
+    """("Controller"|"Gateway"|…, id) or ("node", id) of version lines."""
+    ids = set()
+    for l in lines:
+        m = VERSION_ID.match(l)
+        if m:
+            ids.add((m.group(1), m.group(2)) if m.group(1) else ("node", m.group(4)))
+    return ids
+
+
+def expected_processes(nodes):
+    """The processes and nodes `status --versions` must list fresh: the two
+    controllers, the two gateways (process id `gateway@<listen>`, redacted
+    as the output is) and every node of the cluster at that step."""
+    exp = {("Controller", c) for c in CONTROLLERS}
+    exp |= {("Gateway", f"gateway@{redact(ADDR.get(h, ''))}:{GW_PORT}") for h in GATEWAYS.values()}
+    return exp | {("node", str(n)) for n in nodes}
+
+
+def version_check(text, software, expected=None):
+    """(ok, detail): every fresh version line reports `software`, with
+    `protections mandatory`; no odd `proc`/`node` line; with `expected`,
+    the fresh version lines are exactly those processes and nodes (a
+    missing, stale-only or extra one fails)."""
     lines = versions_lines(text)
-    return bool(lines) and all(f"software {software} " in l for l in lines) and "protections mandatory" in text
+    ids = version_ids(lines)
+    odd = odd_version_lines(text)
+    detail = {"version_lines": len(lines), "not_on_software": [l for l in lines if f"software {software} " not in l],
+              "odd_lines": odd, "protections_mandatory": "protections mandatory" in text}
+    if expected is not None:
+        detail.update({"missing": sorted(expected - ids), "unexpected": sorted(ids - expected)})
+    ok = (bool(lines) and not detail["not_on_software"] and not odd and detail["protections_mandatory"]
+          and (expected is None or (not detail["missing"] and not detail["unexpected"])))
+    return ok, detail
+
+
+def all_on(text, software, expected=None):
+    """Every fresh process and node line reports `software` (see
+    `version_check`)."""
+    return version_check(text, software, expected)[0]
 
 
 def held_clean(sc, judge_in_flight=True):
@@ -2467,20 +2525,24 @@ def v5():
     sc = scrub(sorted(st["groups"]))
     v = verify("v5-verify")
     t_ok, t_ev = transport_recheck()
-    ok = (all_on(vs, want) and rc == 0 and len(st["domains"]) == 4 and t_ok
+    v_ok, v_detail = version_check(vs, want, expected_processes(st["nodes"]))
+    ok = (v_ok and rc == 0 and len(st["domains"]) == 4 and t_ok
           and all(d == {"label": "host", "source": "created"} for d in st["domains"].values())
           and v0["ok"] and vv0["ok"]
           and not bad and dels > 0 and mp["ok"] and vr["ok"] and vv["ok"] and held_clean(sc, judge_in_flight=False)
           and v["ok"])
     return result("V5-after-upgrade", "PASS" if ok else "FAIL",
-                  {"versions": versions_lines(vs), "expected_software": want, "group_check_rc": rc,
+                  {"versions": versions_lines(vs), "versions_raw": vs.splitlines(), "version_check": v_detail,
+                   "expected_software": want, "group_check_rc": rc,
                    "group_check": chk.splitlines(), "domains": st["domains"], "verify_all_before": v0,
                    "versions_before": {"kept": vv0["versions"], "markers": vv0["markers"], "failed": vv0["failed"]},
                    "load": counts(recs), "bad_samples": samples(bad), "multipart_failed": mp["failed"],
                    "versioned_failed": vr["failed"],
                    "versions_after": {"kept": vv["versions"], "markers": vv["markers"], "failed": vv["failed"]},
                    "scrub": sc, "verify": v, "client": c, "transport": t_ev},
-                  "status --versions: every fresh process and node on the binary under test, protections mandatory; "
+                  "status --versions: every fresh process and node on the binary under test, protections mandatory, "
+                  "no odd proc/node line, and the fresh version lines exactly the 2 controllers, 2 gateways and "
+                  "every node; "
                   "group check exit 0, 4 groups `label host source created`; step 1c's refusals again (plaintext and "
                   "foreign-CA admin refused by every node, handshake failures counted, plaintext FoundationDB "
                   "refused, every node strict, mutual TLS since each process's restart); every acked object and every recorded version reads "
@@ -2542,6 +2604,9 @@ def v6():
         time.sleep(8)
     time.sleep(20)
     vs = versions()
+    fwd_ok, fwd_detail = version_check(vs, software_of(BIN_VERSION.get("a")), expected_processes(status()["nodes"]))
+    ev["forward_version_check"] = fwd_detail
+    ev["versions_raw_after_forward"] = vs.splitlines()
     v = verify("v6-verify")
     vv = client_sync("versions-verify", "v6-vv", timeout=600)
     old_lines = [l for l in ev["versions"] if "software 0.2.0 " in l]
@@ -2553,7 +2618,7 @@ def v6():
           and v_old["ok"] and vv_old["ok"] and rc_s == 0 and rc_g == 0
           and all("findings" in r and r["errors"] == 0 and (r.get("held") or {}).get("unclassified", 1) == 0
                   and not any(x for k, x in r["findings"].items() if k != "UnexpectedShard") for r in sc.values())
-          and all_on(vs, software_of(BIN_VERSION.get("a"))) and v["ok"] and vv["ok"])
+          and fwd_ok and v["ok"] and vv["ok"])
     ev.update({"window_s": round(t_end - t, 1), "ops": counts(recs), "violations": len(viol),
                "gw_c_puts_acked_on_0.2.0": gwc_puts, "lines_on_0.2.0": old_lines,
                "verify_through_0.2.0_gateway": v_old,
@@ -2573,8 +2638,11 @@ def v7():
     time.sleep(150)  # quiet: past the orphan age and a reconcile pass, as step 9
 
     def rule(ev):
-        return held_clean(ev["scrub_all"]) and all_on(versions(), software_of(BIN_VERSION.get("a"))) and \
-            client_sync("versions-verify", "v7-vv", timeout=600)["ok"]
+        vs = versions()
+        v_ok, ev["version_check"] = version_check(vs, software_of(BIN_VERSION.get("a")),
+                                                  expected_processes(status()["nodes"]))
+        ev["versions_raw"] = vs.splitlines()
+        return held_clean(ev["scrub_all"]) and v_ok and client_sync("versions-verify", "v7-vv", timeout=600)["ok"]
     return final_check("V7-final", rule)
 
 

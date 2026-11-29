@@ -564,6 +564,76 @@ class LiveChecks(unittest.TestCase):
         # Only membership lines (no version lines at all): not "all on".
         self.assertFalse(drv.all_on("protections mandatory\n" + vs.splitlines()[5], "0.2.1"))
 
+    VS = "\n".join([
+        "protections mandatory (schema_write >= 5, ADR-0039): no 0.1.0 process may run",
+        "proc Controller ctl-a software 0.2.1 protocol [3, 4] schema [4, 5] incarnation 01a2 last_ms 1",
+        "proc Controller ctl-b software 0.2.1 protocol [3, 4] schema [4, 5] incarnation 01a2 last_ms 1",
+        "proc Gateway gateway@<host-b>:9600 software 0.2.1 protocol [3, 4] schema [4, 5] incarnation 01a2 last_ms 1",
+        "proc Gateway gateway@<host-c>:9600 software 0.2.1 protocol [3, 4] schema [4, 5] incarnation 01a2 last_ms 1",
+    ] + [f"node {i} software 0.2.1 protocol [3, 4] format [1, 2] format_write 2 schema_max 5 incarnation 01a2 "
+         "epochs [] seen_ms 1" for i in range(1, 7)]
+      + [f'node {i} <host-a>:9611 labels [("host", "a")] last_seen_ms 1' for i in range(1, 7)])
+    EXPECTED = ({("Controller", "ctl-a"), ("Controller", "ctl-b"), ("Gateway", "gateway@<host-b>:9600"),
+                 ("Gateway", "gateway@<host-c>:9600")} | {("node", str(i)) for i in range(1, 7)})
+
+    def test_a_dropped_version_like_line_fails(self):
+        # Review of #81: a line that looks like a version line but is not
+        # one the filter keeps (an empty software field, another shape) must
+        # fail, not be ignored.
+        self.assertTrue(drv.all_on(self.VS, "0.2.1", self.EXPECTED))
+        for odd in ("proc Gateway gateway@<host-c>:9600 software  protocol [3, 4] last_ms 1",
+                    "proc Controller ctl-a version 0.2.1 protocol [3, 4] last_ms 1",
+                    "node 3 software protocol [3, 4] seen_ms 1",
+                    "node 3 sw 0.2.1 protocol [3, 4] seen_ms 1"):
+            self.assertFalse(drv.all_on(self.VS + "\n" + odd, "0.2.1", self.EXPECTED), odd)
+        # A membership line and a stale version line are not odd.
+        stale = "proc Gateway gateway@<host-c>:9601 software 0.2.0 protocol [3, 4] last_ms 1 (stale)"
+        self.assertTrue(drv.all_on(self.VS + "\n" + stale, "0.2.1", self.EXPECTED))
+
+    def test_lifecycle_and_log_lines_are_not_version_lines(self):
+        # Review of #83: `admin status --versions` also prints the plain
+        # status's lifecycle lines (crates/cli/src/main.rs:2596-2599), and
+        # versions() reads stderr, where the process logs.
+        other = "\n".join([
+            "node 6 lifecycle Active blocked None",
+            'node 5 lifecycle Draining { since_ms: 1 } blocked Some("group 2")',
+            "2026-11-29T16:36:22.657163Z  INFO arca_lake: metadata connection uses FoundationDB TLS ca=<path>",
+            "2026-11-29T16:36:22.659000Z  WARN arca_lake: node RPCs run in PLAINTEXT",
+        ])
+        text = self.VS + "\n" + other
+        self.assertEqual(drv.odd_version_lines(text), [])
+        self.assertTrue(drv.all_on(text, "0.2.1", self.EXPECTED))
+        # An empty software field still fails among them.
+        bad = text + "\nnode 3 software  protocol [3, 4] seen_ms 1"
+        self.assertEqual(drv.odd_version_lines(bad), ["node 3 software  protocol [3, 4] seen_ms 1"])
+        self.assertFalse(drv.all_on(bad, "0.2.1", self.EXPECTED))
+
+    def test_the_version_lines_must_be_the_runs_processes_and_nodes(self):
+        self.assertTrue(drv.all_on(self.VS, "0.2.1", self.EXPECTED))
+        lines = self.VS.splitlines()
+        # A missing controller, gateway or node fails.
+        for drop in (1, 3, 9):
+            missing = "\n".join(l for i, l in enumerate(lines) if i != drop)
+            self.assertFalse(drv.all_on(missing, "0.2.1", self.EXPECTED), lines[drop])
+        # So does a process that is only there as a stale line.
+        stale = self.VS.replace("gateway@<host-c>:9600 software 0.2.1 protocol [3, 4] schema [4, 5] incarnation 01a2 "
+                                "last_ms 1", "gateway@<host-c>:9600 software 0.2.1 protocol [3, 4] schema [4, 5] "
+                                "incarnation 01a2 last_ms 1 (stale)")
+        self.assertFalse(drv.all_on(stale, "0.2.1", self.EXPECTED))
+        # And an extra fresh process the run did not expect.
+        extra = self.VS + "\nproc Controller ctl-old software 0.2.1 protocol [3, 4] last_ms 1"
+        self.assertFalse(drv.all_on(extra, "0.2.1", self.EXPECTED))
+
+    def test_expected_processes_of_the_run(self):
+        saved = dict(drv.ADDR)
+        drv.ADDR.clear()
+        drv.ADDR.update({"a": "192.0.2.1", "b": "192.0.2.2", "c": "192.0.2.3"})
+        try:
+            self.assertEqual(drv.expected_processes({1: {}, 2: {}, 3: {}, 4: {}, 5: {}, 6: {}}), self.EXPECTED)
+        finally:
+            drv.ADDR.clear()
+            drv.ADDR.update(saved)
+
     def test_redact_is_case_insensitive_and_covers_every_address(self):
         saved = dict(drv.ADDR), dict(drv.ALL_ADDRS), dict(drv.HOSTNAMES)
         for d in (drv.ADDR, drv.ALL_ADDRS, drv.HOSTNAMES):
