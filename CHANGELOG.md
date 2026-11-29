@@ -18,9 +18,11 @@ development; **not production-ready**. It fixes the tier-move target
 choice (a bias towards some groups within one millisecond), extends the
 redaction of free-text repair errors, makes the cleanup metrics count
 what their names say (with new failure counters and controller
-counters), and makes the release archive reproducible from the pinned
-toolchain. Operators see the narrowed meaning of
-`arca_gateway_cache_cleanup_refused_total` and four new counters
+counters), and removes known sources of differences between release
+builds and pins the toolchain (the two-build check of this archive is
+recorded in the [0.2.1 readiness](docs/release/0.2.1-readiness.md)).
+Operators see the narrowed meaning of
+`arca_gateway_cache_cleanup_refused_total` and three new counters
 (below).
 
 - Artifacts: as for 0.2.0, a Linux x86_64 (glibc) binary built with
