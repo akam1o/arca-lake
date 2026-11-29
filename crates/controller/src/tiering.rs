@@ -553,9 +553,10 @@ fn tier_span<T: Copy>(placed: &[(usize, T)]) -> Option<((usize, T), (usize, T))>
 
 /// The group of `tier` a generation moves to: the Active durable groups of
 /// the tier with the source group's scheme and shape (any of the tier when
-/// none has it), in id order, chosen by the generation id. Taking the
-/// first group of a hash map sent every move of a controller process to
-/// one group, and the next leader to another (Phase 3.4 soak).
+/// none has it), in id order, chosen by the generation id
+/// ([`tier_move_index`]). Taking the first group of a hash map sent every
+/// move of a controller process to one group, and the next leader to
+/// another (Phase 3.4 soak).
 fn target_group<'a>(
     groups: &'a HashMap<u64, GroupRecord>,
     tier: &str,
@@ -580,14 +581,114 @@ fn target_group<'a>(
     if pool.is_empty() {
         return None;
     }
-    let salt = u64::from_le_bytes(generation[8..].try_into().unwrap_or_default());
-    let i = usize::try_from(salt % pool.len() as u64).unwrap_or(0);
-    Some(pool[i])
+    Some(pool[tier_move_index(generation, pool.len())])
+}
+
+/// The index, among `pool_len` eligible groups in id order, of the group a
+/// generation's tier move goes to: its id's salt
+/// ([`arca_lake_placement::id_salt`]) modulo `pool_len`. The id's low bytes
+/// taken as they were (before 0.2.1) start with the UUID v7 counter, the
+/// same for every generation of one millisecond of a gateway process, so
+/// with a power-of-two number of groups those all went to one group, and
+/// with 128 or more the fixed variant bits left some groups never chosen.
+#[must_use]
+pub fn tier_move_index(generation: &[u8; 16], pool_len: usize) -> usize {
+    if pool_len == 0 {
+        return 0;
+    }
+    usize::try_from(arca_lake_placement::id_salt(generation) % pool_len as u64).unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::tier_span;
+    use super::{tier_move_index, tier_span};
+
+    /// `N` generation ids of one millisecond, as one gateway process makes
+    /// them: one UUID v7 context, so the counter is seeded once and then
+    /// incremented, and only the trailing random bits differ freely.
+    fn ids_of_one_millisecond() -> Vec<[u8; 16]> {
+        let ctx = uuid::timestamp::context::ContextV7::new();
+        (0..N)
+            .map(|_| {
+                let ts = uuid::Timestamp::from_unix(&ctx, 1_795_000_000, 0);
+                *uuid::Uuid::new_v7(ts).as_bytes()
+            })
+            .collect()
+    }
+
+    const N: usize = 4096;
+    /// Bounds on the moves to the first of two groups among `N`: with the
+    /// choice a fair coin per generation, X ~ Binomial(4096, 1/2) and
+    /// P(X < 1880 or X > 2216) = 1.4e-7 (exact binomial sum), the
+    /// false-alarm rate of [`split_check`] per run. A 60/40 chooser passes
+    /// with probability 1.1e-14.
+    const LOW: usize = 1880;
+    const HIGH: usize = N - LOW;
+
+    type Chooser = fn(&[u8; 16], usize) -> usize;
+
+    fn split_check(ids: &[[u8; 16]], choose: Chooser) -> Result<(), String> {
+        let first = ids.iter().filter(|g| choose(g, 2) == 0).count();
+        if (LOW..=HIGH).contains(&first) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{first} of {N} to the first group, not in {LOW}..={HIGH}"
+            ))
+        }
+    }
+
+    /// Every one of 128 groups is chosen. With the choice uniform and
+    /// independent, a given group is missed by all `N` ids with probability
+    /// (127/128)^4096, so some group is with at most 128 (127/128)^4096 =
+    /// 1.4e-12 per run.
+    fn reach_check(ids: &[[u8; 16]], choose: Chooser) -> Result<(), String> {
+        let mut hit = [false; 128];
+        for g in ids {
+            hit[choose(g, 128)] = true;
+        }
+        let missed = hit.iter().filter(|h| !**h).count();
+        if missed == 0 {
+            Ok(())
+        } else {
+            Err(format!("{missed} of 128 groups never chosen"))
+        }
+    }
+
+    /// The rule before 0.2.1: the id's low 8 bytes as they are.
+    fn low_bytes_rule(g: &[u8; 16], n: usize) -> usize {
+        let salt = u64::from_le_bytes(g[8..].try_into().unwrap());
+        usize::try_from(salt % n as u64).unwrap()
+    }
+
+    /// Generations of one millisecond of one process spread over the groups
+    /// of the target tier like independent fair choices, and every group of
+    /// a tier of 128 is reached. Fails on the low-bytes rule (before
+    /// 0.2.1): its two-group choice is the UUID v7 counter's bit 24, the
+    /// same for the whole millisecond, and its bit 6 of byte 8 is the
+    /// variant's, always 0, so half of 128 groups are never chosen.
+    #[test]
+    fn tier_moves_of_one_millisecond_spread_over_the_groups() {
+        let ids = ids_of_one_millisecond();
+        split_check(&ids, tier_move_index).unwrap();
+        reach_check(&ids, tier_move_index).unwrap();
+    }
+
+    /// Negative controls: the checks above reject a biased chooser.
+    #[test]
+    fn the_spread_checks_reject_a_biased_choice() {
+        let ids = ids_of_one_millisecond();
+        // Exact: the variant bit is never set.
+        assert!(reach_check(&ids, low_bytes_rule).is_err());
+        assert!(split_check(&ids, |_, _| 0).is_err());
+        // 60/40 between two groups.
+        assert!(
+            split_check(&ids, |g, n| {
+                usize::from(n == 2 && arca_lake_placement::id_salt(g) % 5 >= 3)
+            })
+            .is_err()
+        );
+    }
 
     /// The chunk a generation is judged by is the first at its tier, as the
     /// first chunk was before ADR-0040 for a generation in one tier (review).
