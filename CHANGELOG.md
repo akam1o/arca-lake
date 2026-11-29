@@ -1,6 +1,6 @@
 # Changelog
 
-0.2.0 is the second experimental release (in preparation; to be marked
+0.2.0 is the second experimental release (published 2026-11-29, marked
 pre-release). 0.1.0, the first, was published on 2026-11-23.
 This page summarizes what each release contains and the changes that affect users
 and operators. Detailed implementation history is preserved in the
@@ -9,10 +9,10 @@ and operators. Detailed implementation history is preserved in the
 [Semantic Versioning](https://semver.org/) (0.x: any minor version may
 break compatibility).
 
-## [0.2.0] - TBD
+## [0.2.0] - 2026-11-29
 
-Second experimental release, for evaluation and development; **not
-production-ready**. It closes the misdirected-write and failure-domain
+Second experimental release (tag `v0.2.0`), for evaluation and
+development; **not production-ready**. It closes the misdirected-write and failure-domain
 gaps found in the 0.1.0 validation (R-117, R-119), makes scrub tell
 retained, in-flight and unclassified shards apart (ADR-0036), fixes the
 tiering access reset (R-118) and a repair task dropped during a
@@ -104,9 +104,13 @@ release with a supported upgrade predecessor: 0.1.0.
   mutual TLS for node RPCs and TLS to FoundationDB, SigV4-signed S3
   requests, new steps for multipart uploads, R-117, R-119, the scrub
   classes and a new node joining, and a separate upgrade scenario from
-  the published 0.1.0 archive through the finalize. The hot-key driver
-  runs the on/off control in one binary and stops a campaign when a host
-  is unreachable.
+  the published 0.1.0 archive through the finalize; the new node of step
+  8c gets the same allotment as the others, restart windows last at
+  least 25 s, and each run records its driver commit
+  ([results](docs/verification/0.2.0-three-host-validation.md#summary)).
+  The hot-key driver runs the on/off control in one binary and stops a
+  campaign when a host is unreachable. The R-110 watchdog records what a
+  failed system FoundationDB check saw (diagnostic only).
 - Metadata schema 5
   ([ADR-0039](docs/adr/0039-schema-5-and-the-0.1.0-upgrade.md)). 0.2.0
   reads schemas 4 and 5 and initialises new stores at 5. A cluster
@@ -259,10 +263,14 @@ release with a supported upgrade predecessor: 0.1.0.
 
 ### Limitations
 
-This remains experimental. Not verified for 0.2.0 at the time of
-writing: the final three-host validation and an R-110 run (its 0.2.0
-plan is under review). A segment that 0.1.0 reported as corrupt after a
-torn write stays reported until it is compacted (see Fixed). See the [0.2.0 readiness](docs/release/0.2.0-readiness.md),
+This remains experimental. Verified on the release binary: the
+three-host functional validation (main and upgrade scenarios) and one
+passed R-110 run of the small-allotment step; R-110 stays open
+([0.2.0 R-110 results](docs/verification/0.2.0-r110-results.md)). A
+segment that 0.1.0 reported as corrupt after a torn write stays reported
+until it is compacted (see Fixed). The `CHANGELOG.md` inside the release
+archive predates this entry's date. See the
+[0.2.0 readiness](docs/release/0.2.0-readiness.md),
 [known limitations](docs/guide/known-limitations.md) and the
 [risk register](docs/architecture/risks.md).
 

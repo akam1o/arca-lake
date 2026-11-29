@@ -7,20 +7,21 @@ Every example here uses plaintext on loopback: for local evaluation only.
 
 ## From the 0.2.0 binary archive
 
-0.2.0 is the second experimental release. Until its release is
-published, the [0.1.0 release](https://github.com/akam1o/arca-lake/releases/tag/v0.1.0)
-works the same way with `0.1.0` in the names below.
+0.2.0 is the second experimental release.
 Its archive holds a Linux x86_64 (glibc) binary built with the `fdb`
 feature ([Supported platforms](supported-platforms.md)). The binary links
 the FoundationDB 7.3 client library dynamically, so install it first,
 even for the in-memory example. Download
 `arca-lake-0.2.0-x86_64-unknown-linux-gnu.tar.gz` and its `.sha256` from
 the [0.2.0 release](https://github.com/akam1o/arca-lake/releases/tag/v0.2.0)
-into one directory, then:
+into one directory (the two `curl` commands below do so), check and
+extract it:
 
 ```sh
 curl -LO https://github.com/apple/foundationdb/releases/download/7.3.77/foundationdb-clients_7.3.77-1_amd64.deb
 sudo dpkg -i foundationdb-clients_7.3.77-1_amd64.deb
+curl -LO https://github.com/akam1o/arca-lake/releases/download/v0.2.0/arca-lake-0.2.0-x86_64-unknown-linux-gnu.tar.gz
+curl -LO https://github.com/akam1o/arca-lake/releases/download/v0.2.0/arca-lake-0.2.0-x86_64-unknown-linux-gnu.tar.gz.sha256
 sha256sum -c arca-lake-0.2.0-x86_64-unknown-linux-gnu.tar.gz.sha256
 tar -xzf arca-lake-0.2.0-x86_64-unknown-linux-gnu.tar.gz
 cd arca-lake-0.2.0-x86_64-unknown-linux-gnu
@@ -161,8 +162,8 @@ Check startup before sending data:
 ```
 
 Wait for a controller leader, node health observations and an `Active` group.
-`check-config` should print `OK`; also check that the `default` tier has no
-excluded groups and is in `normal` or `warning` state. An `OK` alone checks
+`check-config` should print `OK`; also check that its `tier default` line
+shows `excluded_groups []` and the reason `normal` or `warning`. An `OK` alone checks
 configuration and admission-record freshness, not every readiness condition.
 The first health passes can take time; repeat the checks if capacity has not
 yet been evaluated. If startup fails, inspect the `*.log` files in
