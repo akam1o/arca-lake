@@ -676,25 +676,30 @@ def judge_checks(verdict, evidence, checks):
 # sample before (so it cannot have been written by an earlier leader, a
 # 0.2.0 one in V6 or before V3 included). Sampling runs throughout.
 TASK_SAMPLING = {"on": False, "prev_leader_bin": None}
-TASK_ERRORS = {}  # (group, chunk, last_error) -> {"where", "leader", "leader_bin", "judged"}
+# (group, chunk, last_error, attempts) -> {"where", "leader", "leader_bin", "judged"}: a
+# rewrite of a task (its attempts changed) is a new error, judged on its own
+# sample even if its text is the same.
+TASK_ERRORS = {}
 FIXED_REPAIR_REASONS = ("node schema", "incarnation rejected", "node rejected", "capacity")
 IPV4_RE = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])")
 IPV6_RE = re.compile(r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\w:])")
 
 
 def parse_tasks(out):
-    """`admin integrity list`: (group, chunk, last_error or None) per task."""
+    """`admin integrity list`: (group, chunk, last_error or None, attempts)
+    per task."""
     tasks = []
     for line in out.splitlines():
-        m = re.match(r"^task group (\d+) chunk (\S+) .* last_error (None|Some\((.*)\))$", line)
+        m = re.match(r"^task group (\d+) chunk (\S+) .* attempts (\d+) next_attempt_ms .* "
+                     r"last_error (None|Some\((.*)\))$", line)
         if m:
             err = None
-            if m.group(4) is not None:
+            if m.group(5) is not None:
                 try:
-                    err = json.loads(m.group(4))
+                    err = json.loads(m.group(5))
                 except ValueError:
-                    err = m.group(4).strip('"')
-            tasks.append((int(m.group(1)), m.group(2), err))
+                    err = m.group(5).strip('"')
+            tasks.append((int(m.group(1)), m.group(2), err, int(m.group(3))))
     return tasks
 
 
@@ -733,15 +738,18 @@ def leader_bin():
     except Exception:  # noqa: BLE001 - FoundationDB may be down (step 6)
         return None, None
     holder = st["leader"]["holder"] if st["leader"] else None
-    return holder, (BINS.get(holder, BIN) if holder else None)
+    # Only this run's own controllers have a known binary; any other holder
+    # (none, or one this run did not start) is unknown: never the candidate.
+    return holder, (BINS.get(holder, BIN) if holder in CONTROLLERS else None)
 
 
 def note_tasks(tasks, where, leader, lbin, prev_lbin):
     """Record the errors of one sample (pure: see `sample_tasks`)."""
     judged = lbin == BIN and prev_lbin == BIN
-    for g, chunk, err in tasks:
-        if err and (g, chunk, err) not in TASK_ERRORS:
-            TASK_ERRORS[(g, chunk, err)] = {"where": where, "leader": leader, "leader_bin": lbin, "judged": judged}
+    for g, chunk, err, attempts in tasks:
+        if err and (g, chunk, err, attempts) not in TASK_ERRORS:
+            TASK_ERRORS[(g, chunk, err, attempts)] = {"where": where, "leader": leader, "leader_bin": lbin,
+                                                      "judged": judged}
 
 
 def sample_tasks(where):
@@ -750,10 +758,14 @@ def sample_tasks(where):
     try:
         rc, out, _ = admin("integrity list", timeout=60)
     except Exception:  # noqa: BLE001 - sampling never fails a step
+        rc, out = None, ""
+    if rc != 0:
+        # A failed sample: who led since the last one is unknown, so the
+        # next sample cannot be attributed to the candidate.
+        TASK_SAMPLING["prev_leader_bin"] = None
         return
     leader, lbin = leader_bin()
-    if rc == 0:
-        note_tasks(parse_tasks(out), where, leader, lbin, TASK_SAMPLING["prev_leader_bin"])
+    note_tasks(parse_tasks(out), where, leader, lbin, TASK_SAMPLING["prev_leader_bin"])
     TASK_SAMPLING["prev_leader_bin"] = lbin
 
 
@@ -761,8 +773,13 @@ def f2_verdict(errors, addrs, names):
     """PASS / FAIL / NOT RUN of the F2 live check on the sampled errors:
     only free-text errors first seen under a leader on the binary under
     test are judged."""
-    judged = [(g, c, e, i) for (g, c, e), i in errors.items() if unrecognised(e) and i["judged"]]
-    excluded = [{"error": e, **i} for (g, c, e), i in errors.items() if unrecognised(e) and not i["judged"]]
+    judged = [(g, c, e, i) for (g, c, e, _), i in errors.items() if unrecognised(e) and i["judged"]]
+    excluded = []
+    for (g, c, e, a), i in errors.items():
+        if unrecognised(e) and not i["judged"]:
+            # Not judged, never silent: what it would leak is a finding.
+            fail, find = leaks(e, addrs, names)
+            excluded.append({"group": g, "error": e, "attempts": a, **i, "would_leak": fail + find})
     bad, findings = [], []
     for g, c, e, i in judged:
         fail, find = leaks(e, addrs, names)
@@ -772,7 +789,8 @@ def f2_verdict(errors, addrs, names):
             findings.append({"group": g, "error": e, "single_label_names": find, "seen": i["where"]})
     ev = {"free_text_judged": len(judged), "leaking": bad, "single_label_findings": findings,
           "excluded_not_written_by_the_binary_under_test": excluded,
-          "errors_seen": sorted({e for (_, _, e) in errors})}
+          "excluded_leak_findings": [x for x in excluded if x["would_leak"]],
+          "errors_seen": sorted({e for (_, _, e, _) in errors})}
     if not judged:
         return "NOT RUN", {"reason": "no repair task with an unrecognised (free-text) error was written by a leader "
                                      "on the binary under test while sampling", **ev}

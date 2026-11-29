@@ -382,6 +382,7 @@ class LiveChecks(unittest.TestCase):
                'created_ms 4 last_error None\n')
         t = drv.parse_tasks(out)
         self.assertEqual([x[0] for x in t], [2, 4, 4])
+        self.assertEqual([x[3] for x in t], [1, 3, 0])
         self.assertEqual(t[2][2], None)
         self.assertTrue(drv.unrecognised(t[0][2]))
         self.assertFalse(drv.unrecognised(t[1][2]))  # a fixed reason
@@ -418,43 +419,117 @@ class LiveChecks(unittest.TestCase):
             e2 = "write failed: Unavailable: transport error <addr>"
             old = drv.BIN_V020
             # First seen under a 0.2.0 leader: excluded, also when seen again later.
-            drv.note_tasks([(2, "c1", e1)], "V1", "ctl-a", old, old)
-            drv.note_tasks([(2, "c1", e1)], "V5", "ctl-a", drv.BIN, drv.BIN)
+            drv.note_tasks([(2, "c1", e1, 1)], "V1", "ctl-a", old, old)
+            drv.note_tasks([(2, "c1", e1, 1)], "V5", "ctl-a", drv.BIN, drv.BIN)
             # First seen just after the leader changed to the binary under test: excluded.
-            drv.note_tasks([(4, "c2", e2)], "V3", "ctl-b", drv.BIN, old)
+            drv.note_tasks([(4, "c2", e2, 1)], "V3", "ctl-b", drv.BIN, old)
             self.assertEqual(drv.f2_verdict(drv.TASK_ERRORS, [], [])[0], "NOT RUN")
             # First seen with the binary under test at this sample and the one before: judged.
             e3 = "write failed: Unavailable: connect to 192.0.2.7:9611"
-            drv.note_tasks([(5, "c3", e3), (5, "c4", None)], "V5", "ctl-b", drv.BIN, drv.BIN)
+            drv.note_tasks([(5, "c3", e3, 1), (5, "c4", None, 0)], "V5", "ctl-b", drv.BIN, drv.BIN)
             v, ev = drv.f2_verdict(drv.TASK_ERRORS, ["192.0.2.7"], [])
             self.assertEqual((v, ev["free_text_judged"], len(ev["excluded_not_written_by_the_binary_under_test"])),
                              ("FAIL", 1, 2))
             # A 0.2.0 leader again (V6): what it writes is excluded.
-            drv.note_tasks([(6, "c5", e3)], "V6", "ctl-a", old, drv.BIN)
+            drv.note_tasks([(6, "c5", e3, 1)], "V6", "ctl-a", old, drv.BIN)
             self.assertEqual(drv.f2_verdict(drv.TASK_ERRORS, ["192.0.2.7"], [])[1]["free_text_judged"], 1)
             # No leader (FoundationDB down): not judged either.
-            drv.note_tasks([(7, "c6", e3)], "6", None, None, drv.BIN)
+            drv.note_tasks([(7, "c6", e3, 1)], "6", None, None, drv.BIN)
             self.assertEqual(drv.f2_verdict(drv.TASK_ERRORS, ["192.0.2.7"], [])[1]["free_text_judged"], 1)
         finally:
             drv.TASK_ERRORS.clear()
             drv.TASK_ERRORS.update(saved)
 
+    def test_a_rewritten_task_is_judged_again(self):
+        saved = dict(drv.TASK_ERRORS)
+        drv.TASK_ERRORS.clear()
+        try:
+            e = "write failed: Unavailable: connect to 192.0.2.7:9611"
+            # Written by a 0.2.0 leader (attempt 1): excluded.
+            drv.note_tasks([(2, "c1", e, 1)], "V2", "ctl-a", drv.BIN_V020, drv.BIN_V020)
+            self.assertEqual(drv.f2_verdict(drv.TASK_ERRORS, ["192.0.2.7"], [])[0], "NOT RUN")
+            # The candidate leader retries it with the same text (attempt 2): judged.
+            drv.note_tasks([(2, "c1", e, 2)], "V5", "ctl-b", drv.BIN, drv.BIN)
+            v, ev = drv.f2_verdict(drv.TASK_ERRORS, ["192.0.2.7"], [])
+            self.assertEqual((v, ev["free_text_judged"]), ("FAIL", 1))
+        finally:
+            drv.TASK_ERRORS.clear()
+            drv.TASK_ERRORS.update(saved)
+
+    def test_a_leak_in_an_excluded_error_is_a_finding(self):
+        x = {"where": "V1", "leader": "ctl-a", "leader_bin": drv.BIN_V020, "judged": False}
+        errors = {(2, "c1", "write failed: Unavailable: connect to 192.0.2.7:9611", 1): x,
+                  (2, "c2", "write failed: Unavailable: tcp connect error <addr>", 1): x}
+        v, ev = drv.f2_verdict(errors, ["192.0.2.7"], [])
+        self.assertEqual(v, "NOT RUN")
+        self.assertEqual(len(ev["excluded_not_written_by_the_binary_under_test"]), 2)
+        self.assertEqual([f["would_leak"] for f in ev["excluded_leak_findings"]], [["192.0.2.7"]])
+
+    def test_a_failed_sample_and_an_unknown_holder_are_never_the_candidate(self):
+        saved = (dict(drv.TASK_ERRORS), dict(drv.TASK_SAMPLING), drv.admin, drv.status)
+        drv.TASK_ERRORS.clear()
+        e = "write failed: Unavailable: connect to 192.0.2.7:9611"
+        line = (f"task group 2 chunk c1 reason MissingShard state Detected attempts 1 next_attempt_ms 1 "
+                f"created_ms 1 last_error Some({json.dumps(e)})\n")
+        calls = {"fail": False, "holder": "ctl-a"}
+
+        def admin(args, **kw):
+            if calls["fail"]:
+                raise RuntimeError("ssh timeout")
+            return 0, line, ""
+
+        def status():
+            h = calls["holder"]
+            return {"leader": {"holder": h} if h else None}
+        try:
+            drv.admin, drv.status = admin, status
+            drv.TASK_SAMPLING.update({"on": True, "prev_leader_bin": drv.BIN})
+            # Unknown holders (not one of this run's controllers, or none).
+            self.assertEqual(drv.leader_bin(), ("ctl-a", drv.BIN))
+            calls["holder"] = "ctl-other"
+            self.assertEqual(drv.leader_bin(), ("ctl-other", None))
+            calls["holder"] = None
+            self.assertEqual(drv.leader_bin(), (None, None))
+            # A failed sample resets the previous leader to unknown: the next
+            # sample, under the candidate, is not attributed to it.
+            calls["holder"] = "ctl-a"
+            calls["fail"] = True
+            drv.sample_tasks("x")
+            self.assertIsNone(drv.TASK_SAMPLING["prev_leader_bin"])
+            calls["fail"] = False
+            drv.sample_tasks("y")
+            self.assertFalse(drv.TASK_ERRORS[(2, "c1", e, 1)]["judged"])
+            # A sample after that one is attributed again (the error is new: attempt 2).
+            drv.admin = lambda args, **kw: (0, line.replace("attempts 1", "attempts 2"), "")
+            drv.sample_tasks("z")
+            self.assertTrue(drv.TASK_ERRORS[(2, "c1", e, 2)]["judged"])
+            # A non-zero exit resets it too.
+            drv.admin = lambda args, **kw: (1, "", "error")
+            drv.sample_tasks("w")
+            self.assertIsNone(drv.TASK_SAMPLING["prev_leader_bin"])
+        finally:
+            drv.TASK_ERRORS.clear()
+            drv.TASK_ERRORS.update(saved[0])
+            drv.TASK_SAMPLING.clear()
+            drv.TASK_SAMPLING.update(saved[1])
+            drv.admin, drv.status = saved[2], saved[3]
+
     def test_the_f2_verdict(self):
         j = {"where": "x", "leader": "ctl-a", "leader_bin": drv.BIN, "judged": True}
-        clean = {(2, "c1", "write failed: Unavailable: tcp connect error: Connection refused (os error 111)"): j,
-                 (4, "c2", "write failed: FailedPrecondition: node rejected"): j}
+        clean = {(2, "c1", "write failed: Unavailable: tcp connect error: Connection refused (os error 111)", 1): j,
+                 (4, "c2", "write failed: FailedPrecondition: node rejected", 1): j}
         self.assertEqual(drv.f2_verdict(clean, ["192.0.2.7"], ["node-b"])[0], "PASS")
-        only_fixed = {(4, "c2", "write failed: FailedPrecondition: node rejected"): j}
+        only_fixed = {(4, "c2", "write failed: FailedPrecondition: node rejected", 1): j}
         v, ev = drv.f2_verdict(only_fixed, ["192.0.2.7"], ["node-b"])
         self.assertEqual(v, "NOT RUN")
         self.assertIn("no repair task", ev["reason"])
         self.assertEqual(drv.f2_verdict({}, [], [])[0], "NOT RUN")
-        leak = {(2, "c1", "write failed: Unavailable: dns error resolving node-b.lab.example"): j}
+        leak = {(2, "c1", "write failed: Unavailable: dns error resolving node-b.lab.example", 1): j}
         v, ev = drv.f2_verdict(leak, ["192.0.2.7"], ["node-b.lab.example", "node-b"])
         self.assertEqual(v, "FAIL")
         self.assertEqual(ev["leaking"][0]["leaks"], ["node-b.lab.example"])
         # A single-label name is a finding, not a FAIL.
-        short = {(2, "c1", "write failed: Unavailable: dns error resolving node-b"): j}
+        short = {(2, "c1", "write failed: Unavailable: dns error resolving node-b", 1): j}
         v, ev = drv.f2_verdict(short, ["192.0.2.7"], ["node-b.lab.example", "node-b"])
         self.assertEqual((v, ev["single_label_findings"][0]["single_label_names"]), ("PASS", ["node-b"]))
 
