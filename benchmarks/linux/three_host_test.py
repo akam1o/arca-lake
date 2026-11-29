@@ -590,6 +590,24 @@ class LiveChecks(unittest.TestCase):
         stale = "proc Gateway gateway@<host-c>:9601 software 0.2.0 protocol [3, 4] last_ms 1 (stale)"
         self.assertTrue(drv.all_on(self.VS + "\n" + stale, "0.2.1", self.EXPECTED))
 
+    def test_lifecycle_and_log_lines_are_not_version_lines(self):
+        # Review of #83: `admin status --versions` also prints the plain
+        # status's lifecycle lines (crates/cli/src/main.rs:2596-2599), and
+        # versions() reads stderr, where the process logs.
+        other = "\n".join([
+            "node 6 lifecycle Active blocked None",
+            'node 5 lifecycle Draining { since_ms: 1 } blocked Some("group 2")',
+            "2026-11-29T16:36:22.657163Z  INFO arca_lake: metadata connection uses FoundationDB TLS ca=<path>",
+            "2026-11-29T16:36:22.659000Z  WARN arca_lake: node RPCs run in PLAINTEXT",
+        ])
+        text = self.VS + "\n" + other
+        self.assertEqual(drv.odd_version_lines(text), [])
+        self.assertTrue(drv.all_on(text, "0.2.1", self.EXPECTED))
+        # An empty software field still fails among them.
+        bad = text + "\nnode 3 software  protocol [3, 4] seen_ms 1"
+        self.assertEqual(drv.odd_version_lines(bad), ["node 3 software  protocol [3, 4] seen_ms 1"])
+        self.assertFalse(drv.all_on(bad, "0.2.1", self.EXPECTED))
+
     def test_the_version_lines_must_be_the_runs_processes_and_nodes(self):
         self.assertTrue(drv.all_on(self.VS, "0.2.1", self.EXPECTED))
         lines = self.VS.splitlines()

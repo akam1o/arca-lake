@@ -2268,17 +2268,25 @@ def versions_lines(text):
 
 
 MEMBERSHIP_LINE = re.compile(r"^node \d+ \S+ labels ")
+# Other lines `admin status --versions` prints that are not version lines:
+# the plain status's lifecycle lines (`node <id> lifecycle <state> blocked
+# …`, crates/cli/src/main.rs:2596-2599) and the process's own log lines on
+# stderr, which versions() reads too (review of #83).
+LIFECYCLE_LINE = re.compile(r"^node \d+ lifecycle ")
+LOG_LINE = re.compile(r"^\d{4}-\d\d-\d\dT\S+\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s")
 VERSION_ID = re.compile(r"^(?:proc (\S+) (\S+)|(node) (\d+)) software (\S+) ")
 
 
 def odd_version_lines(text):
     """`proc …` and `node …` lines that are neither a version line the
-    filter keeps (`versions_lines`), a stale one, nor a node membership
-    line: an empty software field or another shape. They fail the check
+    filter keeps (`versions_lines`), a stale one, a node membership line, a
+    lifecycle line nor a log line: an empty software field or another
+    shape. They fail the check
     instead of being ignored (review of #81)."""
     return [l for l in text.splitlines()
             if l.startswith(("proc ", "node ")) and not l.endswith("(stale)")
-            and not MEMBERSHIP_LINE.match(l) and not VERSION_ID.match(l)]
+            and not MEMBERSHIP_LINE.match(l) and not LIFECYCLE_LINE.match(l) and not LOG_LINE.match(l)
+            and not VERSION_ID.match(l)]
 
 
 def version_ids(lines):
