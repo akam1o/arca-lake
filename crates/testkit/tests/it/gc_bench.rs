@@ -317,8 +317,10 @@ fn fake_chunk(group: u64, epoch: u64) -> (u32, ChunkRecord) {
     )
 }
 
+/// 64 bits mixed from a fresh id (its low bytes alone start with the UUID
+/// v7 counter, consecutive values within one millisecond).
 fn rand_u64() -> u64 {
-    u64::from_le_bytes(new_gen_id()[8..].try_into().unwrap())
+    arca_lake_placement::id_salt(&new_gen_id())
 }
 
 /// Metadata-only upload of `parts` parts; returns its id.

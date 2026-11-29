@@ -191,6 +191,23 @@ pub fn pick_group_for_write(groups: &[WritableGroup], salt: u64) -> Option<u64> 
     Some(eligible[idx].id)
 }
 
+/// Group-choice salt of a 16-byte id (a generation or chunk id): a mix of
+/// all its bytes. A generation id is a UUID v7: its low bytes start with
+/// counter bits that are fixed for every id of one millisecond of a
+/// process, then the fixed variant bits, so taking those bytes as they are
+/// would fix the choice modulo the power-of-two factor of the group count
+/// within a millisecond; the mix makes the id's random bits decide.
+#[must_use]
+pub fn id_salt(id: &[u8; 16]) -> u64 {
+    let a = u64::from_le_bytes(id[..8].try_into().unwrap_or_default());
+    let b = u64::from_le_bytes(id[8..].try_into().unwrap_or_default());
+    // splitmix64 finalizer
+    let mut z = a ^ b.rotate_left(29);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

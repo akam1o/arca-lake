@@ -923,7 +923,7 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
                 // Spread by the chunk id (random bits of the generation id),
                 // not by the chunk index: index 0 of every object would
                 // otherwise always land in the same group.
-                placement_salt(&cid).wrapping_add(u64::from(attempt)),
+                arca_lake_placement::id_salt(&cid).wrapping_add(u64::from(attempt)),
             ) else {
                 if all_capacity && (last_reason.is_some() || excluded > 0) {
                     return Err(self.capacity_exhausted(index, last_reason.as_deref()));
@@ -1152,16 +1152,4 @@ enum WriteError {
     /// Every failed member refused for capacity (Phase 3.6).
     Capacity(String),
     Failed(String),
-}
-
-/// Group-choice salt of a chunk: a mix of its id's bytes (the generation id
-/// carries random bits), so that chunks spread over the eligible groups.
-fn placement_salt(cid: &[u8; 16]) -> u64 {
-    let a = u64::from_le_bytes(cid[..8].try_into().unwrap_or_default());
-    let b = u64::from_le_bytes(cid[8..].try_into().unwrap_or_default());
-    // splitmix64 finalizer
-    let mut z = a ^ b.rotate_left(29);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
 }
