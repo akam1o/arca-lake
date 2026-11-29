@@ -25,7 +25,9 @@ OUT="${1:?output directory}"
 : "${SOURCE_SHA:?commit the sources are from}"
 TARGET=x86_64-unknown-linux-gnu
 FEATURES=fdb
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# The resolved path: the one cargo and rustup see (getcwd), so that the
+# remapping and the toolchain check match a checkout reached by a link.
+ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 cd "$ROOT"
 
 [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || { echo "build on Linux x86_64" >&2; exit 2; }
@@ -59,8 +61,8 @@ SET="$(python3 -I -c '
 import os, re
 fixed = r"RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER" \
     r"|CARGO_BUILD_RUSTC|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_TARGET_DIR" \
-    r"|RUSTUP_TOOLCHAIN"
-c = r"(CC|CXX|AR|CFLAGS|CXXFLAGS)([_-].*)?|(TARGET|HOST)_(CC|CXX|AR|CFLAGS|CXXFLAGS)"
+    r"|RUSTUP_TOOLCHAIN|CRATE_CC_NO_DEFAULTS|LIBRARY_PATH"
+c = r"(CC|CXX|AR|CFLAGS|CXXFLAGS|ARFLAGS)([_-].*)?|(TARGET|HOST)_(CC|CXX|AR|CFLAGS|CXXFLAGS|ARFLAGS)"
 cargo = r"CARGO_PROFILE_.*|CARGO_TARGET_.*_(LINKER|RUSTFLAGS)"
 pat = re.compile(f"({fixed}|{c}|{cargo})")
 names = [n for n in os.environ if pat.fullmatch(n) and os.environ[n] != ""]
@@ -69,7 +71,7 @@ print(" ".join(sorted(names)))')"
 [ -z "$SET" ] || { echo "set in the environment: $SET; unset for a release build" >&2; exit 1; }
 # The toolchain is the one rust-toolchain.toml pins, not a rustup override.
 ACTIVE="$(rustup show active-toolchain 2>&1)" || { echo "rustup show active-toolchain failed: $ACTIVE" >&2; exit 1; }
-grep -qF "$ROOT/rust-toolchain.toml" <<<"$ACTIVE" ||
+grep -qF "(overridden by '$ROOT/rust-toolchain.toml')" <<<"$ACTIVE" ||
   { echo "the active toolchain is not chosen by rust-toolchain.toml: $ACTIVE" >&2; exit 1; }
 
 # The features the binary is built with: none of the test-only ones (the

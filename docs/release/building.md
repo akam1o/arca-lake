@@ -69,6 +69,13 @@ The script:
   copy of the sources without git history needs `SOURCE_DATE`, the
   commit time in UTC (`YYYY-MM-DDTHH:MM:SSZ`).
 
+The checkout's path is taken resolved (`pwd -P`), as cargo and rustup
+see it, so a checkout reached through a symbolic link is remapped and
+checked like any other. A future CI job that builds the archive must
+unset the workflow-wide `RUSTFLAGS` (`-D warnings` in `ci.yml`) and any
+`CARGO_PROFILE_*` or `CARGO_INCREMENTAL` the workflow sets, or the
+script refuses to build.
+
 [`release_test.py`](../../deploy/release/release_test.py) (CI, job
 "licenses, secrets, DCO, links") tests the changelog check, the script's
 refusals before the build (with a fake cargo) and that two packagings of

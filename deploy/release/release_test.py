@@ -173,7 +173,7 @@ esac
 FAKE_RUSTUP = """\
 #!/bin/sh
 [ "$1 $2" = "show active-toolchain" ] || exit 98
-echo "1.99.1-x86_64-unknown-linux-gnu (${FAKE_RUSTUP_REASON:-overridden by '$PWD/rust-toolchain.toml'})"
+echo "1.99.1-x86_64-unknown-linux-gnu (${FAKE_RUSTUP_REASON:-overridden by '$(pwd -P)/rust-toolchain.toml'})"
 """
 
 
@@ -197,7 +197,7 @@ class PackageRefusals(unittest.TestCase):
     reaches the (fake) build, which exits 99."""
 
     def setUp(self):
-        self.t = Path(tempfile.mkdtemp())
+        self.t = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.t)
         self.repo = self.t / "src"
         (self.repo / "deploy/release").mkdir(parents=True)
@@ -264,6 +264,9 @@ class PackageRefusals(unittest.TestCase):
                             ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "clang")):
             with self.subTest(name=name):
                 self.assertRefused(self.run_package(GOOD, **{name: value}), f"set in the environment: {name}")
+        for name, value in (("ARFLAGS", "crs"), ("CRATE_CC_NO_DEFAULTS", "1"), ("LIBRARY_PATH", "/opt/lib")):
+            with self.subTest(name=name):
+                self.assertRefused(self.run_package(GOOD, **{name: value}), f"set in the environment: {name}")
 
     def test_cargo_incremental_0_is_accepted(self):
         self.assertEqual(self.run_package(GOOD, CARGO_INCREMENTAL="0").returncode, 99)
@@ -271,6 +274,30 @@ class PackageRefusals(unittest.TestCase):
     def test_a_rustup_directory_override_is_refused(self):
         r = self.run_package(GOOD, FAKE_RUSTUP_REASON=f"directory override for '{self.repo}'")
         self.assertRefused(r, "not chosen by rust-toolchain.toml")
+
+    def test_a_toolchain_file_elsewhere_is_refused(self):
+        r = self.run_package(GOOD, FAKE_RUSTUP_REASON=f"overridden by '/elsewhere{self.repo}/rust-toolchain.toml'")
+        self.assertRefused(r, "not chosen by rust-toolchain.toml")
+
+    def test_a_checkout_reached_by_a_link_is_accepted_and_remapped(self):
+        link = self.t / "link"
+        link.symlink_to(self.repo)
+        self.assertEqual(self.run_package(GOOD).returncode, 99)  # makes the git checkout
+        self.mark.unlink()
+        e = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home), "SOURCE_SHA": self.sha,
+             "FAKE_BUILD_MARK": str(self.mark), "LANG": "C"}
+        r = subprocess.run(["bash", str(link / "deploy/release/package.sh"), str(self.t / "out")],
+                           cwd=link, env=e, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 99, r.stdout + r.stderr)
+        rustflags, cflags = self.mark.read_text().splitlines()
+        real = self.repo.resolve()
+        for flags, opt in ((rustflags, "--remap-path-prefix="), (cflags, "-ffile-prefix-map=")):
+            with self.subTest(option=opt):
+                self.assertEqual(remapped(f"{real}/crates/gateway/src/lib.rs", flags, opt),
+                                 "/arca-lake/crates/gateway/src/lib.rs")
+                self.assertEqual(
+                    remapped(f"{real}/target/x86_64-unknown-linux-gnu/release/build/ring-0/out/x.c", flags, opt),
+                    "/target/x86_64-unknown-linux-gnu/release/build/ring-0/out/x.c")
 
     def test_a_copy_without_git_needs_a_utc_source_date(self):
         for date in (None, "2026-12-10T09:00:00", "2026-12-10T09:00:00+09:00", "2026-12-10"):
