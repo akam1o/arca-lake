@@ -20,7 +20,8 @@ disclosure timeline, and credit you if you wish.
 
 ## Supported versions
 
-0.2.0 is the second experimental release (0.1.0 was the first).
+0.2.1 is a maintenance release of the experimental 0.2 line (0.1.0 was
+the first experimental release).
 
 | Version | Status |
 | --- | --- |

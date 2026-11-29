@@ -1,7 +1,9 @@
 # Changelog
 
-0.2.0 is the second experimental release (published 2026-11-29, marked
-pre-release). 0.1.0, the first, was published on 2026-11-23.
+0.2.1 is a maintenance release of the experimental 0.2 line, a
+pre-release: fixes on 0.2.0 with no format, protocol or schema change.
+0.2.0, the second experimental release, was published on 2026-11-29;
+0.1.0, the first, on 2026-11-23.
 This page summarizes what each release contains and the changes that affect users
 and operators. Detailed implementation history is preserved in the
 [development archive](docs/archive/README.md). The format follows
@@ -9,7 +11,32 @@ and operators. Detailed implementation history is preserved in the
 [Semantic Versioning](https://semver.org/) (0.x: any minor version may
 break compatibility).
 
-## [Unreleased]
+## [0.2.1] - 2026-11-30
+
+Maintenance release of the experimental 0.2 line, for evaluation and
+development; **not production-ready**. It fixes the tier-move target
+choice (a bias towards some groups within one millisecond), extends the
+redaction of free-text repair errors, makes the cleanup metrics count
+what their names say (with new failure counters and controller
+counters), and removes known sources of differences between release
+builds and pins the toolchain (the two-build check of this archive is
+recorded in the [0.2.1 readiness](docs/release/0.2.1-readiness.md)).
+Operators see the narrowed meaning of
+`arca_gateway_cache_cleanup_refused_total` and three new counters
+(below).
+
+- Artifacts: as for 0.2.0, a Linux x86_64 (glibc) binary built with
+  `cargo build --release --locked -p arca-lake --features fdb --target x86_64-unknown-linux-gnu`
+  and the pinned Rust 1.99.1, and the source; it needs the FoundationDB
+  7.3 client library on every host that runs it.
+- Compatibility: unchanged from 0.2.0 on every axis (wire protocol 4,
+  accepts 3; metadata schema 5, reads 4–5; metadata record version 2;
+  segment format 2, reads 1–2; storage record version 1). No new key,
+  record or field.
+- Upgrade from 0.2.0: replace the binaries in the documented order
+  (storage nodes, controllers with the leader last, gateways); there is
+  no finalize, and every process can return to 0.2.0. From 0.1.0: as
+  for 0.2.0 ([upgrading from 0.1.0](docs/guide/operations.md#upgrading-from-010-to-020)).
 
 ### Changed
 
@@ -33,6 +60,23 @@ break compatibility).
   (evictions, partial copies of cache repairs) in the new
   `arca_controller_cleanup_refused_total` and
   `arca_controller_cleanup_failed_total` (ADR-0037 §5, R-117).
+- Three-host validation for 0.2.1
+  ([plan](docs/verification/0.2.1-three-host-validation.md)): a new
+  scenario `upgrade-020` from the published 0.2.0 archive (versioned
+  data, the documented upgrade order, a rollback of one node, the leading
+  controller and one gateway to 0.2.0 and forward again), and live checks
+  of the cleanup counters and of the redaction of repair errors.
+- R-110 harness (tooling only, for future runs; F5): the fill reserves
+  each new key's live slot under the budget's lock before its PUT
+  starts and holds it over the PUT's retries, so the fill no longer
+  leaves fewer than `live_headroom` free slots with several workers
+  (the flaky `test_the_hold_sends_its_attempts_after_a_fill_to_the_limit`);
+  a PUT whose request fails after it was handed to the client keeps its
+  slot. The judge never passes C1a or C3a when a hold or probe tick was
+  skipped on a full live set, or the count is unknown (Inconclusive;
+  [plan §8](docs/verification/0.2.0-r110-plan.md), 2026-11-29). The
+  0.2.0 campaign's runs and verdicts are unchanged; no R-110 run was made
+  for 0.2.1.
 
 ### Fixed
 
@@ -64,6 +108,15 @@ break compatibility).
 - The `epoch rejected` reason is no longer listed for a repair write's
   recorded error: an epoch rejection re-plans the task (`epoch changed
   during repair; re-planned`) and never reached that reason.
+
+### Limitations
+
+As for 0.2.0: experimental; R-110 stays open (one passed run of its
+small-allotment step, on 0.2.0); long-duration operation, physical
+devices and production-scale load are not verified. See the
+[0.2.1 readiness](docs/release/0.2.1-readiness.md),
+[known limitations](docs/guide/known-limitations.md) and the
+[risk register](docs/architecture/risks.md).
 
 ## [0.2.0] - 2026-11-29
 
