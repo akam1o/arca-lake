@@ -544,6 +544,26 @@ class LiveChecks(unittest.TestCase):
             drv.HOSTNAMES.clear()
             drv.HOSTNAMES.update(saved)
 
+    def test_versions_ignore_the_node_membership_lines(self):
+        # c3-v1: `admin status --versions` also prints each node's membership
+        # line (no software field); every process and node was on 0.2.1.
+        vs = "\n".join([
+            "schema Some(5) schema_write Some(5) format_write Some(2) has_data true",
+            "protections mandatory (schema_write >= 5, ADR-0039): no 0.1.0 process may run",
+            "proc Controller ctl-a software 0.2.1 protocol [3, 4] schema [4, 5] incarnation 01a2 last_ms 1",
+            "proc Gateway gateway@<host-c>:9600 software 0.2.1 protocol [3, 4] schema [4, 5] incarnation 01a2 last_ms 1",
+            "node 1 software 0.2.1 protocol [3, 4] format [1, 2] format_write 2 schema_max 5 incarnation 01a2 "
+            "epochs [] seen_ms 1",
+            'node 1 <host-a>:9611 labels [("host", "a"), ("node", "a0"), ("device_class", "hdd")] last_seen_ms 1',
+            "group 1 tier default rs-gf8-v1 2+1 epoch 1 Active members [1, 2, 3]",
+        ])
+        self.assertEqual(len(drv.versions_lines(vs)), 3)
+        self.assertTrue(drv.all_on(vs, "0.2.1"))
+        # A node version line on another release still fails.
+        self.assertFalse(drv.all_on(vs.replace("node 1 software 0.2.1", "node 1 software 0.2.0"), "0.2.1"))
+        # Only membership lines (no version lines at all): not "all on".
+        self.assertFalse(drv.all_on("protections mandatory\n" + vs.splitlines()[5], "0.2.1"))
+
     def test_redact_is_case_insensitive_and_covers_every_address(self):
         saved = dict(drv.ADDR), dict(drv.ALL_ADDRS), dict(drv.HOSTNAMES)
         for d in (drv.ADDR, drv.ALL_ADDRS, drv.HOSTNAMES):

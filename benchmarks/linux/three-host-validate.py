@@ -2258,9 +2258,13 @@ def software_of(version):
 
 
 def versions_lines(text):
-    """Fresh `proc`/`node` lines of `status --versions` (stale ones are
-    processes gone)."""
-    return [l for l in text.splitlines() if l.startswith(("proc ", "node ")) and not l.endswith("(stale)")]
+    """Fresh version lines of `status --versions`: `proc <kind> <id>
+    software …` and `node <id> software …` (stale ones are processes gone).
+    The node membership lines the command also prints (`node <id> <address>
+    labels …`, no software field) are not version lines (judged attempt
+    c3-v1)."""
+    return [l for l in text.splitlines()
+            if re.match(r"^(proc \S+ \S+|node \d+) software \S+ ", l) and not l.endswith("(stale)")]
 
 
 def all_on(text, software):
