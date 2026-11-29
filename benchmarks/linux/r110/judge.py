@@ -211,19 +211,29 @@ def _d1(records, tl):
 # second), C3a the probes' of stage 5 (every probe PUT of its window). A
 # tick the load skipped because the live set was full sent nothing; the
 # driver records the load's ``hold-live-limit`` / ``probe-live-limit``
-# count in the stage's timeline (None: not read).
+# count in the stage's timeline (None: not read), and marks the timeline
+# ``skipped_ticks_recorded``.
 SCHEDULED = {"C1a": ("4", "hold_live_limit", "hold"), "C3a": ("5", "probe_live_limit", "probe")}
 
 
 def ticks_sent(res, tl):
     """``res``, never Passed when a tick of the attempts it relies on was
-    skipped for a full live set, or the count is not known. A timeline
-    without the field (a driver before 0.2.1) is judged as before."""
+    skipped for a full live set, or the count is not known (None, or
+    missing from a timeline of a driver that records it). Only a timeline
+    without the mark (the 0.2.0 driver's) and without the count is judged
+    as before."""
     stage, field, what = SCHEDULED[res["criterion"]]
     st = tl.get(stage) or {}
-    if res["outcome"] != PASSED or field not in st or st[field] == 0:
+    if res["outcome"] != PASSED:
         return res
-    n = st[field]
+    if field in st:
+        n = st[field]
+    elif tl.get("skipped_ticks_recorded"):
+        n = None
+    else:
+        return res
+    if n == 0:
+        return res
     res["outcome"] = INCONCLUSIVE
     res["reasons"].append(f"the {what}'s live-limit count not read" if n is None
                           else f"{n} {what} ticks skipped: the live set was full")

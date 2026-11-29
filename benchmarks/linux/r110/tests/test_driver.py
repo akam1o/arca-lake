@@ -601,11 +601,20 @@ class C1(unittest.TestCase):
         tick the load skipped (live set full) sent none."""
         for n, want in ((0, judge.PASSED), (3, judge.INCONCLUSIVE), (None, judge.INCONCLUSIVE)):
             S, R, tl = self.build()
+            tl["skipped_ticks_recorded"] = True
             tl["4"]["hold_live_limit"] = n
             r = judge.c1a(S, R, tl, judge.VALUES, ["node0", "node1"])
             self.assertEqual(r["outcome"], want, (n, r))
             if want != judge.PASSED:
                 self.assertIn("hold", r["reasons"][-1])
+        # Re-review of #78: a timeline of this driver without the count (an
+        # error before it was written) is not judged as the 0.2.0 driver's;
+        # only an unmarked timeline (runs 1 to 3) is.
+        S, R, tl = self.build()
+        tl["skipped_ticks_recorded"] = True
+        self.assertEqual(judge.c1a(S, R, tl, judge.VALUES, ["node0", "node1"])["outcome"], judge.INCONCLUSIVE)
+        del tl["skipped_ticks_recorded"]
+        self.assertEqual(judge.c1a(S, R, tl, judge.VALUES, ["node0", "node1"])["outcome"], judge.PASSED)
         # An observed failure stays one.
         S, R, tl = self.build(refused_rises=True)
         tl["4"]["hold_live_limit"] = 3
@@ -874,7 +883,7 @@ class ReviewFindingsJudge(unittest.TestCase):
                       "kind": "probe", "wall_ms": t0 + 5_000 + k * 9_900})
             if k >= unknown:
                 R.append({"type": "outcome", "op_id": k, "attempt": 1, "result": "ack"})
-        tl = {"5": dict({"start_ms": 0, "c3a_window_start_ms": t0}, **s5)}
+        tl = {"5": dict({"start_ms": 0, "c3a_window_start_ms": t0}, **s5), "skipped_ticks_recorded": bool(s5)}
         return judge.c3a(S, R, tl, judge.VALUES)["outcome"]
 
     def test_c3a_needs_the_plans_sixty_probes(self):
@@ -894,6 +903,7 @@ class ReviewFindingsJudge(unittest.TestCase):
         self.assertEqual(self.c3a(probe_live_limit=1), judge.INCONCLUSIVE)
         self.assertEqual(self.c3a(probe_live_limit=None), judge.INCONCLUSIVE)
         self.assertEqual(self.c3a(probes=59, probe_live_limit=0), judge.INCONCLUSIVE)
+        self.assertEqual(self.c3a(), judge.PASSED)  # an unmarked timeline without the count
 
     def c3b(self, acks, no_outcome=0, refused=0, unknown=0):
         S = []
@@ -1143,6 +1153,29 @@ class ReviewFindingsEngine(EngineBase):
         self.assertEqual(engine.tl["5"]["c3a"], judge.INCONCLUSIVE)
         self.assertIsNone(driver.live_limit(None, "probe"))
         self.assertEqual(driver.live_limit({"attempts": 3}, "hold"), 0)
+
+    def test_an_error_in_stage_4s_wait_leaves_the_holds_count_unknown(self):
+        """Re-review of #78: the wait after the hold raises; the timeline
+        still says the hold's count is unknown, so C1a cannot pass."""
+        c = FakeCluster(self.cfg, self.clock)
+        engine = driver.Run(self.cfg, c, driver.Evidence(os.path.join(self.dir, "e"), self.cfg["run_id"]), self.clock)
+        real = engine.wait
+
+        def wait(stage, end, cond):
+            if stage == "4" and engine.tl["4"].get("refusal_start_ms") is not None:
+                raise RuntimeError("sampler read failed")
+            return real(stage, end, cond)
+
+        engine.wait = wait
+        engine.execute()
+        self.assertEqual(engine.tl["4"]["refusal_ended_by"], "error")  # the wait raised
+        self.assertIn("hold_live_limit", engine.tl["4"])
+        self.assertIsNone(engine.tl["4"]["hold_live_limit"])
+        self.assertTrue(engine.tl["skipped_ticks_recorded"])
+        S, R, tl = C1.build(self)
+        tl["skipped_ticks_recorded"] = True
+        tl["4"]["hold_live_limit"] = engine.tl["4"]["hold_live_limit"]
+        self.assertEqual(judge.c1a(S, R, tl, judge.VALUES, ["node0", "node1"])["outcome"], judge.INCONCLUSIVE)
 
     def test_a_protection_counter_stops_the_run_at_once(self):
         c = FakeCluster(self.cfg, self.clock)

@@ -516,7 +516,9 @@ class Run:
         self.collect_kw = dict({"deadline_s": COLLECT_S}, **(collect or {}))
         self.clock = clock or common.Clock()
         self.poll_s = poll_s
-        self.tl = {"clock_offsets": []}
+        # This driver records the hold's and the probes' skipped ticks (a
+        # timeline without the mark is the 0.2.0 driver's: judge.ticks_sent).
+        self.tl = {"clock_offsets": [], "skipped_ticks_recorded": True}
         if campaign_run(cfg["run_id"]) is not None:
             # The judge applies the 0.2.0 plan's amendments to this timeline.
             self.tl["campaign"] = CAMPAIGN
@@ -768,6 +770,7 @@ class Run:
         # D1's reclaims before the refusal do not count for C1 (plan §8).
         tl["reclaimed_before_refusal"] = (at_r - at_d1) if at_r is not None and at_d1 is not None else None
         n = self.c.send_step(dict(hold, stage="4", max_seconds=max(1, deadline - self.clock.monotonic())))
+        tl["hold_live_limit"] = None  # unknown until the hold's result is read
         # Plan v2 §7: the hold lasts while admission refuses; a natural
         # recovery ends the hold (no write is sent to a cluster that accepts
         # again), not the stage. The stage waits for D1's chain to be over
@@ -817,6 +820,7 @@ class Run:
         probe, _ = st["steps"]
         tl = self.tl["5"]
         n = self.c.send_step(dict(probe, stage="5", max_seconds=max(1, deadline - self.clock.monotonic())))
+        tl["probe_live_limit"] = None  # unknown until the probes' result is read
         try:
             s = self.cfg["settings"]
             keys = self.c.stage4_keys() + [f"b{i:05d}" for i in range(s["d1"], s["l0"] - s["l1"])]
