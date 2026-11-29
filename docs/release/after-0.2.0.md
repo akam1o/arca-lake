@@ -147,6 +147,20 @@ test that fails before it and passes after it.
   CPU load; if the tool changes, a test that the fill never leaves fewer
   than `live_headroom` slots with `concurrency` workers.
 - **Dependencies:** none; tooling only, no product change.
+- **Follow-ups found in the review of #78 (not fixed there):**
+  - The baseline probe thread (`Load.start_probe`) ends on any
+    exception other than `Stopped`, `LiveLimit` or `LedgerFailure`
+    without stopping the run. The run then goes on without its baseline
+    GET probe (plan §6.2), and nothing records that the probe has gone.
+  - `churn` ends its loop early on `LiveLimit`. The driver still marks
+    stage 6 `completed`, because the step's deadline was not reached, so
+    C3b and C4 could be judged on a churn shorter than planned. Runs 1
+    to 3 are not affected:
+    - run 1 stopped in stage 5, before any churn;
+    - run 2's churn ended at 2,137 s by the run's stop
+      (`heartbeat-lost`), not by `LiveLimit`;
+    - run 3's churn ran its full 5,400 s (5,262 iterations);
+    - stage 6 had at most 2,002 live in every run.
 
 ## Next feature release
 

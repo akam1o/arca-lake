@@ -200,6 +200,229 @@ class FullLiveSet(Base):
         self.assertIsNone(ld.stop_reason)
 
 
+class GatedClock(common.FakeClock):
+    """A virtual clock whose ``sleep`` first calls ``gate()`` (in the
+    sleeping thread): a test holds a worker's wait until another worker
+    has reached a given point."""
+
+    def __init__(self, gate):
+        super().__init__()
+        self.gate = gate
+
+    def sleep(self, seconds, cancel=None):
+        self.gate()
+        return super().sleep(seconds, cancel)
+
+
+class FillHeadroom(Base):
+    """F5 (CI run 46208775240: 27 live after a fill to 30 - 4): the fill
+    counts the live slots of the PUTs it has started, not only those that
+    have taken their slot, so ``live_headroom`` slots stay free whatever
+    the order in which its workers start, send and are answered."""
+
+    def fill(self, ld, headroom=4, **kw):
+        return ld.step(dict({"kind": "put-until-refused", "stage": "fill", "prefix": "p", "max_new": 100,
+                             "live_headroom": headroom, "max_seconds": 60}, **kw))
+
+    def check_workers_started_together(self, workers):
+        """The worst order: every worker starts its PUT operation before
+        any of them takes a slot (a barrier at the operation's start)."""
+        clock = common.FakeClock()
+        c = fakes.Scripted(clock, fakes.ok)
+        ld = self.load(c, {"max_live": 30, "concurrency": workers, "rate_per_s": 1000, "burst": 50}, clock)
+        ld.step({"kind": "put", "keys": [f"b{i}" for i in range(25)]})
+        self.assertEqual(ld.budget.live_count(), 25)
+        gate = threading.Barrier(workers, timeout=10)
+        first, real = set(), ld.operation
+
+        def operation(stage, *a, **kw):
+            if stage == "fill" and threading.get_ident() not in first:
+                first.add(threading.get_ident())
+                gate.wait()
+            return real(stage, *a, **kw)
+
+        with mock.patch.object(ld, "operation", operation):
+            out = self.fill(ld)
+        self.assertIsNone(ld.stop_reason)  # the barrier did not break
+        self.assertEqual(len(first), workers)
+        self.assertTrue(out["headroom_reached"])
+        self.assertEqual(ld.budget.live_count(), 26)
+        self.assertEqual(ld.counts.get("op-PUT-ack"), 25 + 1)
+
+    def test_workers_that_start_together_leave_the_headroom(self):
+        for workers in (2, 4, 8):
+            with self.subTest(workers=workers):
+                self.tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(self.tmp.cleanup)
+                self.dir = self.tmp.name
+                self.check_workers_started_together(workers)
+
+    def test_a_refused_put_keeps_its_slot_through_its_retry(self):
+        """Worker A's PUT is refused and retried; worker B starts between
+        the two attempts. A's slot stays taken for its retry, so B finds
+        the headroom reached (it may not take the slot A gave back)."""
+        state = {"a": None}
+        a_refused, b_done = threading.Event(), threading.Event()
+
+        def gate():
+            # A in its backoff (its refused attempt ended) waits for B; B's
+            # paced start waits for A's backoff.
+            if threading.get_ident() == state["a"]:
+                a_refused.set()
+                self.assertTrue(b_done.wait(10), "gate")
+            else:
+                self.assertTrue(a_refused.wait(10), "gate")
+
+        def answer(method, path, data):
+            if state["a"] is None:
+                state["a"] = threading.get_ident()
+                return fakes.slow_down()
+            if threading.get_ident() != state["a"]:
+                b_done.set()
+            return fakes.ok(method)
+
+        clock = GatedClock(gate)
+        c = fakes.Scripted(clock, answer)
+        ld = self.load(c, {"max_live": 5, "concurrency": 2, "rate_per_s": 1000, "burst": 50}, clock)
+        real = ld._count
+
+        def count(name, n=1):
+            real(name, n)
+            if name == "live-limit" and threading.get_ident() != state["a"]:
+                b_done.set()
+
+        with mock.patch.object(ld, "_count", count):
+            out = self.fill(ld, rate=1)
+        self.assertIsNone(ld.stop_reason)
+        self.assertTrue(out["headroom_reached"])
+        self.assertEqual(ld.budget.live_count(), 1)
+        self.assertEqual([m for _, m, *_ in c.sent], ["PUT", "PUT"])
+        self.assertEqual(ld.counts.get("retry-PUT-ack"), 1)
+
+    def reserved(self, answers, cap=1, limits=None):
+        """One PUT of a new key with ``live_cap``; ``answers`` in turn,
+        each seeing the live count while its request is sent. Returns
+        (result or exception, live counts seen, live count after)."""
+        seen, it = [], iter(answers)
+        clock = common.FakeClock()
+
+        def answer(method, path, data):
+            seen.append(ld.budget.live_count())
+            a = next(it)
+            if isinstance(a, BaseException):
+                raise a
+            return a
+
+        c = fakes.Scripted(clock, answer)
+        ld = self.load(c, dict({"max_live": 3}, **(limits or {})), clock)
+        try:
+            res = ld.operation("fill", "op", "PUT", "k", live_cap=cap)
+        except Exception as e:  # noqa: BLE001 - the test's subject
+            res = e
+        return res, seen, ld.budget.live_count(), ld
+
+    def test_the_reserved_slot_after_each_outcome(self):
+        ok, refused = fakes.ok("PUT"), fakes.slow_down()
+        lost = s3.Response(0, b"", error="timeout", sent=True)
+        never = s3.Response(0, b"", error="refused", sent=False)
+        unknown = s3.Response(503, b"<Code>ServiceUnavailable</Code>", sent=True)
+        for name, answers, result, after in [
+                ("ack", [ok], "ack", 1),
+                ("refused, retries too", [refused] * 3, "refused", 0),
+                ("refused, then ack", [refused, ok], "ack", 1),
+                ("refused, then reply lost", [refused, lost], "unknown", 1),
+                ("never connected", [never], "not-sent", 0),
+                ("reply lost", [lost], "unknown", 1),
+                ("503 not SlowDown", [unknown], "unknown", 1)]:
+            with self.subTest(name):
+                self.tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(self.tmp.cleanup)
+                self.dir = self.tmp.name
+                res, seen, live, ld = self.reserved(answers)
+                self.assertEqual(res, result)
+                # One slot while each attempt is sent: reserved once, never
+                # counted again by an attempt nor given back between them.
+                self.assertEqual(seen, [1] * len(answers))
+                self.assertEqual(live, after)
+                self.assertEqual("k" in ld.may_exist, bool(after))
+
+    def test_the_reserved_slot_when_the_operation_is_cancelled(self):
+        """Stopped in its backoff after a refused attempt (nothing stored):
+        the slot is given back once; a stopped run reserves none."""
+        clock = common.FakeClock()
+        c = fakes.Scripted(clock, fakes.slow_down)
+        ld = self.load(c, {"max_live": 3}, clock)
+
+        def stop_in_backoff(seconds, cancel=None):
+            ld.stop("operator")
+            return True
+
+        with mock.patch.object(clock, "sleep", stop_in_backoff):
+            with self.assertRaises(budget.Stopped):
+                ld.operation("fill", "op", "PUT", "k", live_cap=1)
+        self.assertEqual((len(c.sent), ld.budget.live_count()), (1, 0))
+        # Stopped before the slot: none taken.
+        with self.assertRaises(budget.Stopped):
+            ld.operation("fill", "op", "PUT", "k2", live_cap=1)
+        self.assertEqual(ld.budget.live_count(), 0)
+
+    def test_a_stage_deadline_in_the_waits_gives_the_reserved_slot_back(self):
+        clock = common.FakeClock()
+        c = fakes.Scripted(clock, fakes.ok)
+        ld = self.load(c, {"max_live": 3, "rate_per_s": 1, "burst": 1}, clock)
+        self.assertEqual(ld.operation("fill", "op", "PUT", "a", live_cap=2), "ack")
+        with self.assertRaises(budget.Stopped):
+            ld.operation("fill", "op", "PUT", "b", deadline=clock.monotonic(), live_cap=2)
+        self.assertEqual((len(c.sent), ld.budget.live_count()), (1, 1))
+        self.assertNotIn("b", ld.may_exist)
+
+    def test_a_request_that_fails_once_handed_over_keeps_its_slot(self):
+        """Its intent has no outcome: the ledger keeps the write a
+        candidate, so the key may be live."""
+        for cap in (None, 1):
+            with self.subTest(live_cap=cap):
+                self.tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(self.tmp.cleanup)
+                self.dir = self.tmp.name
+                clock = common.FakeClock()
+                c = fakes.Scripted(clock, mock.Mock(side_effect=RuntimeError("client bug")))
+                ld = self.load(c, {"max_live": 3}, clock)
+                with self.assertRaises(RuntimeError):
+                    ld.operation("fill", "op", "PUT", "k", live_cap=cap)
+                self.assertEqual(ld.budget.live_count(), 1)
+                self.assertIn("k", ld.may_exist)
+                state, unresolved = ledger.expected(ledger.read(ld.ledger.path)[0])
+                self.assertEqual(len(unresolved), 1)
+                self.assertGreater(len(state["k"]), 1)
+
+    def test_a_key_that_may_exist_takes_no_new_slot(self):
+        lost = s3.Response(0, b"", error="timeout", sent=True)
+        res, _, live, ld = self.reserved([lost])
+        self.assertEqual((res, live), ("unknown", 1))
+        # Its retry by a later operation: the cap is full, yet the key is
+        # already counted, so it is sent and counted once.
+        ld._client().answer = lambda *a: fakes.ok("PUT")
+        self.assertEqual(ld.operation("fill", "op", "PUT", "k", live_cap=1), "ack")
+        self.assertEqual(ld.budget.live_count(), 1)
+        with self.assertRaises(budget.LiveLimit):
+            ld.operation("fill", "op", "PUT", "other", live_cap=1)
+        self.assertEqual(ld.budget.live_count(), 1)
+
+    def test_the_hold_and_the_probes_still_send_after_the_fill(self):
+        clock = common.FakeClock()
+        c = fakes.Scripted(clock, fakes.ok)
+        ld = self.load(c, {"max_live": 30}, clock)
+        out = self.fill(ld)
+        self.assertTrue(out["headroom_reached"])
+        self.assertEqual(ld.budget.live_count(), 26)
+        # Two attempts each: the 4 slots of the headroom.
+        hold = ld.step({"kind": "hold", "prefix": "h", "interval": 1.0, "max_seconds": 2})
+        probe = ld.step({"kind": "probe", "prefix": "q", "put": True, "interval": 1.0, "max_seconds": 2})
+        self.assertEqual(ld.counts.get("hold-live-limit", 0) + ld.counts.get("probe-live-limit", 0), 0)
+        self.assertEqual(hold["attempts"] + probe["attempts"], 4)
+        self.assertEqual(ld.budget.live_count(), 26 + hold["attempts"] + probe["attempts"])
+
+
 class LoadHeartbeat(Base):
     def test_the_load_stops_by_itself_when_the_heartbeat_goes_stale(self):
         """The guard gone too: the load reads the heartbeat itself."""
