@@ -270,8 +270,9 @@ R-100), and the copies stayed until reconciliation; they now pass, and a
 refusal of any of them is counted in the same metric. Since 0.2.1 the
 metric counts refusals only (a fence, epoch, identity, incarnation,
 protocol or authorization check: `FAILED_PRECONDITION` or
-`PERMISSION_DENIED`); a cleanup delete that fails otherwise (a transport
-error, a timeout, a node's internal error) is counted in
+`PERMISSION_DENIED`); a cleanup delete that fails otherwise (any other code: a
+transport error, a timeout, a node out of capacity, an invalid argument,
+a node's internal error) is counted in
 `arca_gateway_cache_cleanup_failed_total`, so that a network problem is
 not read as a fence or identity one. In 0.2.0 the refused counter
 counted both. The leader's own cleanups (evictions, partial copies of

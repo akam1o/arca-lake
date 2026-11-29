@@ -396,8 +396,9 @@ pub struct RpcStats {
     /// the copies stay until reconciliation removes them
     /// ([`NodeClients::note_cleanup_error`]).
     pub cleanup_refused: AtomicU64,
-    /// The same deletes failed otherwise (transport error, timeout, a
-    /// node's internal error): the copies stay until reconciliation too.
+    /// The same deletes failed otherwise (any other code: transport error,
+    /// timeout, a node out of capacity, an invalid argument, a node's
+    /// internal error): the copies stay until reconciliation too.
     pub cleanup_failed: AtomicU64,
 }
 

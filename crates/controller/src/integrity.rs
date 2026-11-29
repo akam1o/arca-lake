@@ -1830,33 +1830,45 @@ const FILE_EXTENSIONS: &[&str] = &[
 /// `msg` without words that look like an address or a path, cut to
 /// [`REASON_MAX`] bytes at a character boundary.
 ///
-/// The rule works on whitespace-separated words, with leading `( [ { < ' " ``
-/// and trailing `) ] } > ' " `` . , ; ! ?` set aside (and kept around the
-/// replacement). A word is redacted when it holds `/` or `\` (a path or a
+/// The rule works on whitespace-separated words. A word without `/` or `\`
+/// is split further at `=`, `,` and quotes (`'`, `"`, `“`, `”`, `‘`, `’`;
+/// so `addr=host`, `a,b`, `host's` and `“host”` are read part by part), and
+/// each part has leading `( [ { <` and quotes and trailing `) ] } > . , ; !
+/// ?` and quotes (and `:`, unless part of `fe80::`) set aside, kept around
+/// the replacement (a word with a path is taken whole, punctuation the same). A part is redacted when it holds `/` or `\` (a path or a
 /// URL), a colon and a digit (host:port, an IPv6 address, a time), three
 /// dots and a digit (an IPv4 address), only hex digits, colons and dots with
-/// `::` or two colons (IPv6, also without digits: `fe::ab`, `[::ffff]`), or
-/// a part (split at `:` and `@`) that is a dotted host name: two or more
-/// labels of letters, digits and inner `-`, the last of two or more letters
-/// and not a [`FILE_EXTENSIONS`] entry. So `e.g.`, `v0.2.0`, `1.5` and
-/// `seg-0001.arca` stay. The rule is a heuristic, not a host name parser:
-/// a single-label host without a port (`localhost`, `node1`) stays, and a
+/// `::` or two colons (IPv6, also without digits), `user@name` (any name,
+/// also a single label), or a piece (split at `:` and `@`) that is a dotted
+/// host name: two or more labels of letters, digits, `_` and inner `-`, the
+/// last of two or more letters and not a [`FILE_EXTENSIONS`] entry, or a
+/// punycode label (`xn--…`). So `e.g.`, `v0.2.0`, `1.5` and `seg-0001.arca`
+/// stay.
+///
+/// The rule is a heuristic, not a host name parser: a single-label host
+/// without a port or a `user@` (`localhost`, `node1`) stays, so do a host
+/// whose last label is a listed file extension and forms it does not know
+/// (an address split by other punctuation, a non-ASCII host name), and a
 /// dotted identifier such as `self.name` is redacted. Refusals whose source
 /// is known get a fixed reason in [`write_failure`] instead.
 fn sanitised(msg: &str) -> String {
+    let label = |l: &str| {
+        !l.is_empty()
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
     let host_name = |w: &str| {
         let labels: Vec<&str> = w.split('.').collect();
         labels.len() >= 2
-            && labels.iter().all(|l| {
-                !l.is_empty()
-                    && !l.starts_with('-')
-                    && !l.ends_with('-')
-                    && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-            })
+            && labels.iter().all(|l| label(l))
             && labels.last().is_some_and(|tld| {
-                tld.len() >= 2
+                let lower = tld.to_ascii_lowercase();
+                (tld.len() >= 2
                     && tld.chars().all(|c| c.is_ascii_alphabetic())
-                    && !FILE_EXTENSIONS.contains(&tld.to_ascii_lowercase().as_str())
+                    && !FILE_EXTENSIONS.contains(&lower.as_str()))
+                    || lower.strip_prefix("xn--").is_some_and(|p| !p.is_empty())
             })
     };
     let ipv6 = |w: &str| {
@@ -1871,24 +1883,26 @@ fn sanitised(msg: &str) -> String {
             || (w.contains(':') && w.chars().any(|c| c.is_ascii_digit()))
             || w.matches('.').count() >= 3 && w.chars().any(|c| c.is_ascii_digit())
             || ipv6(w)
+            || w.split_once('@')
+                .is_some_and(|(user, name)| !user.is_empty() && label(name))
             || w.split([':', '@']).any(host_name)
     };
-    let mut out = String::new();
-    for w in msg.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        let rest = w.trim_start_matches(['(', '[', '{', '<', '\'', '"', '`']);
-        let trailing = [')', ']', '}', '>', '\'', '"', '`', '.', ',', ';', '!', '?'];
+    let redact = |out: &mut String, w: &str| {
+        let quotes = ['\'', '"', '“', '”', '‘', '’', '`'];
+        let rest =
+            w.trim_start_matches(|c| matches!(c, '(' | '[' | '{' | '<') || quotes.contains(&c));
+        let trailing = |c: char| {
+            matches!(c, ')' | ']' | '}' | '>' | '.' | ',' | ';' | '!' | '?') || quotes.contains(&c)
+        };
         // A trailing colon is punctuation, unless it is part of `fe80::`.
         let Some(core) = [
-            rest.trim_end_matches(|c| c == ':' || trailing.contains(&c)),
+            rest.trim_end_matches(|c| c == ':' || trailing(c)),
             rest.trim_end_matches(trailing),
         ]
         .into_iter()
         .find(|c| looks_located(c)) else {
             out.push_str(w);
-            continue;
+            return;
         };
         let (mut before, mut after) = (&w[..w.len() - rest.len()], &rest[core.len()..]);
         // The brackets of `[address]` and `[address]:port` are the address's.
@@ -1899,6 +1913,24 @@ fn sanitised(msg: &str) -> String {
         out.push_str(before);
         out.push_str("<redacted>");
         out.push_str(after);
+    };
+    let split_at = |c: char| matches!(c, '=' | ',' | '\'' | '"' | '“' | '”' | '‘' | '’');
+    let mut out = String::new();
+    for w in msg.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if w.contains(['/', '\\']) {
+            redact(&mut out, w);
+            continue;
+        }
+        let mut part = 0;
+        for (i, c) in w.char_indices().filter(|&(_, c)| split_at(c)) {
+            redact(&mut out, &w[part..i]);
+            out.push(c);
+            part = i + c.len_utf8();
+        }
+        redact(&mut out, &w[part..]);
     }
     if out.len() > REASON_MAX {
         let mut end = REASON_MAX;
@@ -1984,6 +2016,20 @@ mod tests {
             ("at (storage-1.example), retry", "at (<redacted>), retry"),
             ("as admin@node1.internal", "as <redacted>"),
             ("in \"/var/lib/x\".", "in \"<redacted>\"."),
+            ("addr=storage-1.example refused", "addr=<redacted> refused"),
+            ("peer=\"node.example\" gone", "peer=\"<redacted>\" gone"),
+            (
+                "peers a.example,b.example gone",
+                "peers <redacted>,<redacted> gone",
+            ),
+            ("node.example's disk", "<redacted>'s disk"),
+            ("node.example’s disk", "<redacted>’s disk"),
+            ("at “node.example” now", "at “<redacted>” now"),
+            ("at ‘node.example’ now", "at ‘<redacted>’ now"),
+            ("svc_a.internal refused", "<redacted> refused"),
+            ("peer node.xn--p1ai gone", "peer <redacted> gone"),
+            ("peer=fe::ab gone", "peer=<redacted> gone"),
+            ("as admin@node1", "as <redacted>"),
         ]
         .into_iter()
         .map(|(msg, want)| (msg, want, sanitised(msg)))
@@ -2005,6 +2051,9 @@ mod tests {
             "std::io::Error kind NotFound",
             "deadline exceeded after 3 attempts",
             "member [1] of group 7",
+            "the cluster's schema_write 5, key=value, a,b and “quoted” words",
+            "don't retry; it's the node's own check",
+            "snake_case_name failed",
             "node schema",
             "incarnation rejected",
             "node rejected",
