@@ -284,6 +284,18 @@ class Sequencing(unittest.TestCase):
         self.assertEqual(self.slots(), {60: "wait", 120: "apply"})
         self.assertEqual(list(self.slots(drift=2).values()), ["wait", "apply"])
 
+    def test_the_first_evict_pass_deletes_nothing(self):
+        # b1-2 (2026-11-30): the read-backs had refilled the cache to 4
+        # copies; on a build with #90 the first pass is a fenced no-op.
+        self.assertTrue(hb.first_pass_ok(4, 4, 1.0, True)[0])
+        self.assertTrue(hb.first_pass_ok(2, 2, 0.0, True)[0])  # below the watermark, any build
+        self.assertTrue(hb.first_pass_ok(3, 4, 1.0, True)[0])  # a population still in flight
+        self.assertFalse(hb.first_pass_ok(4, 4, 0.0, True)[0])  # not fenced (a build without #90)
+        self.assertFalse(hb.first_pass_ok(4, 4, None, True)[0])  # no such counter
+        self.assertFalse(hb.first_pass_ok(4, 1, 1.0, True)[0])  # copies went
+        self.assertFalse(hb.first_pass_ok(4, 4, 1.0, False)[0])  # cleanup counters moved
+        self.assertFalse(hb.first_pass_ok(None, 4, 1.0, True)[0])
+
     def test_missed_and_edges(self):
         self.assertEqual(hb.fault_slot(140, 150, 60, 141, lead=20), "missed")  # too close, next health after it
         self.assertEqual(hb.fault_slot(120, 150, 60, 135, lead=20), "missed")  # observed too late
@@ -352,6 +364,73 @@ class Setup(unittest.TestCase):
         source = (HERE / "hardening-b.py").read_text()
         self.assertNotIn('"hb"', source)
         self.assertNotIn("--bucket hb ", source)
+        self.assertNotIn('"hb"', (HERE / "hardening-b-client.py").read_text())
+
+
+class BetweenCases(unittest.TestCase):
+    @staticmethod
+    def ctl(pid, evict, evicted=0.0, refused=0.0):
+        return {"pid": pid, "start": 7, "passes": {"evict": evict, "health": 3},
+                "metrics": {"arca_controller_cache_evicted_total": evicted,
+                            "arca_controller_cleanup_refused_total": refused,
+                            "arca_controller_cleanup_failed_total": 0.0}}
+
+    def test_c_controllers_run_no_evict_pass_between_cases(self):
+        end = {"ctl-1": self.ctl(10, 2), "ctl-2": self.ctl(11, None)}
+        self.assertTrue(hb.quiet_between(end, {"ctl-1": self.ctl(10, 2), "ctl-2": self.ctl(11, None)}, "c")[0])
+        ok, why = hb.quiet_between(end, {"ctl-1": self.ctl(10, 3), "ctl-2": self.ctl(11, None)}, "c")
+        self.assertFalse(ok)
+        self.assertIn("ctl-1 ran an evict pass", why)
+        ok, why = hb.quiet_between(end, {"ctl-1": self.ctl(12, 2), "ctl-2": self.ctl(11, None)}, "c")
+        self.assertFalse(ok)
+        self.assertIn("not the same process", why)
+
+    def test_setup_controllers_pass_but_evict_nothing(self):
+        end = {"ctl-1": self.ctl(10, 40), "ctl-2": self.ctl(11, None)}
+        self.assertTrue(hb.quiet_between(end, {"ctl-1": self.ctl(10, 47), "ctl-2": self.ctl(11, None)}, "setup")[0])
+        ok, why = hb.quiet_between(end, {"ctl-1": self.ctl(10, 47, evicted=1.0), "ctl-2": self.ctl(11, None)},
+                                   "setup")
+        self.assertFalse(ok)
+        self.assertIn("arca_controller_cache_evicted_total", why)
+        self.assertFalse(hb.quiet_between(end, {"ctl-1": self.ctl(10, 47, refused=1.0),
+                                                "ctl-2": self.ctl(11, None)}, "setup")[0])
+
+    def test_population_outcome(self):
+        self.assertEqual(hb.population_outcome({"populated": 4, "rejected": 9}, {"populated": 5, "rejected": 9}),
+                         "populated")
+        self.assertEqual(hb.population_outcome({"populated": 4, "rejected": 9}, {"populated": 4, "rejected": 10}),
+                         "rejected")
+        self.assertIsNone(hb.population_outcome({"populated": 4, "rejected": 9}, {"populated": 4, "rejected": 9}))
+        self.assertIsNone(hb.population_outcome({"populated": None, "rejected": None}, {}))
+
+    def test_a_new_leader_is_another_lease_holder(self):
+        at = "@"  # holder strings are <id>@<instance>; put together here (sanitizer)
+        old = f"ctl-1{at}aa"
+        live = lambda holder: {"holder": holder.split(at)[0], "holder_full": holder,  # noqa: E731
+                               "lease_until_ms": 2_000_000}
+        self.assertIsNone(hb.new_leader(old, live(f"ctl-1{at}aa"), 1000))  # the killed one's lease, still live
+        self.assertEqual(hb.new_leader(old, live(f"ctl-1{at}bb"), 1000), "ctl-1")  # the restarted ctl-1
+        self.assertEqual(hb.new_leader(old, live(f"ctl-2{at}cc"), 1000), "ctl-2")
+        self.assertIsNone(hb.new_leader(old, {**live(f"ctl-2{at}cc"), "lease_until_ms": 999_000}, 1000))  # expired
+        self.assertIsNone(hb.new_leader(old, None, 1000))
+        self.assertEqual(hb.new_leader(None, live(f"ctl-2{at}cc"), 1000), "ctl-2")
+
+    def test_stop_reports_a_sigkill(self):
+        # alive() at entry, after the TERM wait, after the KILL
+        state = {"alive": [True, True, False], "signals": []}
+        saved = (hb.alive, hb.signal, hb.time.sleep)
+        hb.alive = lambda h, n: state["alive"].pop(0)
+        hb.signal = lambda h, n, sig: state["signals"].append(sig)
+        hb.time.sleep = lambda d: None
+        try:
+            self.assertEqual(hb.stop("b", "ctl-1", secs=0), "KILL")
+            state["alive"] = [True, False, False, False]  # entry, the wait loop, two checks
+            self.assertEqual(hb.stop("b", "ctl-1", secs=5), "TERM")
+            state["alive"] = [False]
+            self.assertEqual(hb.stop("b", "ctl-1"), "not running")
+        finally:
+            hb.alive, hb.signal, hb.time.sleep = saved
+        self.assertEqual(state["signals"], ["TERM", "KILL", "TERM"])
 
 
 class Attribution(unittest.TestCase):

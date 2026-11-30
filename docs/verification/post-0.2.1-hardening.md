@@ -223,13 +223,24 @@ cache over the watermark removed its placements and then had every delete
 refused locally; since #90 (below) such a pass evicts nothing. Either way
 the judged pass must run with the leader's fence open. So each case:
 
-1. **Before:** at most 2 copies in the cache (below 0.5 × 4.5 MiB), or the
-   case FAILs; the record's fence generation is read.
+1. **Before:** the previous controllers evicted nothing since the
+   previous case's end (its sample taken after its read-back and
+   recovery): the same processes; for a C case's controllers their evict
+   pass count unchanged; for the setup's (watermark 1.0, evict every 5 s,
+   unable to evict) evicted copies and cleanup counters unchanged.
+   Otherwise the case FAILs as a sequencing error, named. The record's
+   fence generation is read; the controllers are stopped (how is recorded:
+   SIGTERM, or SIGKILL after 30 s); the cache's copies are read with no
+   controller running.
 2. **Restart** both controllers with `--cache-high-watermark 0.5
    --cache-low-watermark 0.25 --evict-interval-secs 150
    --health-interval-secs 60`; the nodes run `--fence-lease-secs 300`
    (B1 only), so a 60 s health interval never lets their rejoin lease
-   lapse. Every other leader task that may send a delete or a reclaim to
+   lapse. The new leader is a lease holder other than the stopped one
+   (`admin status` names `<id>@<instance>`), waited for up to 60 s, or
+   90 s when a stop needed SIGKILL (that leader's lease, 10 s, stays in
+   the record until it runs out); only then does the wait for the first
+   evict pass start. Every other leader task that may send a delete or a reclaim to
    `k0` (a node counts both as fence refusals,
    `crates/storage-node/src/service.rs:1062, 1168`) gets a 600 s
    interval, so it runs only at the leader's start: `gc`, `reconcile`,
@@ -238,13 +249,21 @@ the judged pass must run with the leader's fence open. So each case:
    delete; scrub is off) and `recovery`, which returns at once unless the
    cluster is Restoring or VerificationPending
    (`crates/controller/src/recovery.rs:85-90`).
-3. **The first evict pass** (at the leader's start) finds the cache below
-   the watermark: nothing evicted, the leader's counters 0. Its end is
+3. **The first evict pass** (at the leader's start) deletes nothing, the
+   leader's cleanup counters 0, in one of two ways: the cache was below
+   the watermark (at most 2 copies; any build), or the pass was fenced
+   (#90: `arca_controller_evict_fenced_passes_total` ≥ 1 and no copy
+   gone). Otherwise the case FAILs. Every case's read-back GETs all 8
+   objects, and each uncached GET populates the cache, so the cache is
+   back at capacity (4 copies) before each controller case and the
+   fenced form is the usual one (found in b1-2, below). Its end is
    observed from `arca_controller_passes_total{task="evict"}` and
    `arca_controller_pass_running_since_seconds{task="evict"}`
    (`crates/controller/src/metrics.rs:762-793`), polled every 0.5 s; the
    second pass is due 150 s later.
-4. **Refill** through the gateway to 4 copies.
+4. **Refill** through the gateway to 4 copies; a key whose population is
+   rejected over capacity is passed over at once (the outcome per key is
+   recorded).
 5. **Fault slot:** at each health pass end
    (`arca_controller_passes_total{task="health"}`), the fault is applied
    when the second evict pass is ≥ 20 s away and the next health pass
@@ -645,4 +664,12 @@ After a third review (2026-11-30):
 
 ## Results
 
-No run yet.
+Binary: a release build of main `2e95976d` (with #90), sha256
+`764e9c5dd1392ab9d33d189d6edd6f11eecb85620af5af3c3522795cfc8d6401`, rustc
+1.99.1, built on HOST_B; the same file on HOST_C. Attempts are counted in
+the operator's ledger.
+
+| Attempt | Driver | Verdicts | Classification |
+| --- | --- | --- | --- |
+| B1 `b1-1` | `2e95976d` | setup FAIL | driver: HOST_C's cluster file written empty (fixed in #92, with the bucket name `hb`, too short for S3) |
+| B1 `b1-2` | `3b426033` | setup, G1, G2, G3 PASS; C1 FAIL at its precondition; C2, C3 NOT RUN | driver: the precondition "at most 2 copies" could not hold, the read-backs refill the cache (step 3 changed) |
