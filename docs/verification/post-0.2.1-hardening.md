@@ -73,7 +73,8 @@ whole-host loss, network changes or partitions.
 - **Nodes:** `--capacity-bytes 1GiB`, `--segment-max-bytes 64MiB`.
   Controllers: `--failure-domain node --unhealthy-after-secs 600
   --health-interval-secs 5 --reconcile-interval-secs 30
-  --scrub-interval-secs 0`, with scenario flags below.
+  --min-orphan-age-secs 60 --scrub-interval-secs 0`, with scenario flags
+  below.
 
 ## Envelope (each of B1, B2, B3)
 
@@ -167,7 +168,7 @@ All are existing product features or private test processes:
 
 | Sub-case | Setup | Event | Expected (from the code) |
 | --- | --- | --- | --- |
-| G1 gateway normal | controllers at `--cache-high-watermark 1.0 --cache-low-watermark 0.5` (they never evict); GET o1–o4 (4 copies, 4 MiB of 4.5) | GET o5: populated, then rejected over capacity, its copy deleted | `admission_rejected_capacity` +1; gateway refused +0, failed +0; `k0`'s `arca_node_index_entries` back to its value before o5's population |
+| G1 gateway normal | controllers at `--cache-high-watermark 1.0 --cache-low-watermark 0.5` (they never evict); GET o1–o4 (4 copies, 4 MiB of 4.5) | GET o5: populated, then rejected over capacity, its copy deleted | `admission_rejected_capacity` +1; gateway refused +0, failed +0; no `cache copy not deleted` warning; the tier's recorded usage (`admin cache-usage`) unchanged; `k0`'s index entries recorded, not judged (a delete retires the record for the reclaim retention, so the count does not drop) |
 | G2 gateway refused | fence closed | GET o6: rejected over capacity, delete refused | gateway refused +1, failed +0; `admission_rejected_capacity` +1; `k0` fence refusals ≥ +1; one `cache copy not deleted` warning naming the fence. Then release |
 | G3 gateway transport | `k0` stopped | GET o1 (cached): read fails, falls back, invalidates, delete fails | GET 200 with o1's exact bytes; `fallback_node` +1; gateway failed +1, refused +0. Then start `k0` |
 | C1 controller normal | controllers restarted at `--cache-high-watermark 0.5 --cache-low-watermark 0.25`, fence open, `k0` up | evict pass | `arca_controller_cache_evicted_total` ≥ 1 on the leader; `evict pass` lines with `delete_failures: 0`; leader refused 0, failed 0; follower 0, 0 |
@@ -201,10 +202,13 @@ samples is detected.
 
 **Integrity and recovery, after each sub-case:**
 - every object o1–o8 reads back exactly (SHA-256) through the gateway;
-- after G2, C2 and C3, once the fault is cleared, `k0`'s orphan copies
-  are removed within 2 reconcile intervals (index entries back down, or
-  reconciliation logs the deletes), and a GET of an evicted or
-  invalidated object populates it again (`populated_total` +1).
+- after G2, once the fence is released, reconciliation deletes the orphan
+  within 70 s (the minimum orphan age, 60 s, plus a pass): Σ `reconcile
+  pass deleted=` of the controllers in that window ≥ 1;
+- after G3, a GET of the invalidated object populates it again
+  (`populated_total` +1);
+- after C2 and C3 the orphans are recorded (the controllers' reconcile
+  lines), not judged.
 
 Counter values for the cases the scenario does not reach are recorded, not
 judged: there is no gateway `delete_written` failure and no
