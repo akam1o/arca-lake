@@ -36,6 +36,9 @@ RUN_MARKER = "post-0.2.1 hardening run"
 ROOT_SPEC = {"b": "/mnt/arca-fdb/v022h-v3h", "c": "$HOME/r110-dev/v022h-v3h"}
 ROOT = {}  # host -> absolute run area (resolved at start)
 TD = "hb.arca-lake.invalid"
+# S3 bucket names are 3-63 characters (the gateway refuses shorter ones
+# with InvalidBucketName).
+BUCKET = "hardening-b"
 GIB = 1 << 30
 MIB = 1 << 20
 
@@ -695,7 +698,7 @@ def monitor():
 
 # --- S3 client ------------------------------------------------------------------
 
-def s3(ops, bucket="hb"):
+def s3(ops, bucket=BUCKET):
     """Run S3 operations on host C; counts attempts, writes and live keys."""
     ENV.check()
     rc, out, err = ssh("c", f"cd {R('c')} && python3 -I hardening-b-client.py {q(f'gw={ADDR[GW_HOST]}:{GW_PORT}')} "
@@ -746,6 +749,24 @@ FENCE_LEASE = 300
 # Retired shard records stay for the retention (B2 counts them as
 # retained); the default, written out so that the command line shows it.
 RECLAIM_RETENTION = 86_400
+
+
+def cluster_line():
+    """The private FoundationDB's cluster file line (TLS, on HOST_B)."""
+    return f"hb:{RUN_ID.replace('-', '')}@{ADDR['b']}:{FDB_PORT}:tls"
+
+
+def write_cluster_files():
+    """The same cluster file on both hosts: HOST_C's controller and gateway
+    reach the private FoundationDB on HOST_B through it."""
+    for h in "bc":
+        ssh(h, f"cat > {R(h)}/fdb.cluster", check=True, input=cluster_line() + "\n")
+
+
+def valid_bucket(name):
+    """S3 bucket naming: 3-63 lowercase letters, digits, '-' and '.',
+    starting and ending with a letter or digit."""
+    return bool(re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", name))
 
 
 def node_cmd(n):
@@ -831,10 +852,9 @@ def setup(scenario):
     for f in ("three-host-client.py", "hardening-b-client.py", "hardening-proxy.py"):
         subprocess.run(["scp", "-q", "-o", "BatchMode=yes", str(HERE / f), f"{HOSTS['c']}:{R('c')}/{f}"],
                        check=True, timeout=60)
-    ssh("b", f"echo 'hb:{RUN_ID.replace('-', '')}@{ADDR['b']}:{FDB_PORT}:tls' > {R('b')}/fdb.cluster && "
-             f"mkdir -p {R('b')}/pki {R('b')}/fdb/data {R('b')}/fdb/log && "
+    write_cluster_files()
+    ssh("b", f"mkdir -p {R('b')}/pki {R('b')}/fdb/data {R('b')}/fdb/log && "
              f"{bin_('b')} tls init-ca --dir {R('b')}/ca --name 'hb CA' --days 7 > /dev/null", check=True)
-    ssh("c", f"cp /dev/null {R('c')}/fdb.cluster", check=True)
     for role, name in (("fdb", "1"), ("admin", "admin"), ("gateway", GATEWAY)):
         tls_issue(role, name, name if role != "fdb" else "fdb")
     for cid in CONTROLLERS:
@@ -899,7 +919,7 @@ def setup(scenario):
     for cid, h in CONTROLLERS.items():
         start(h, cid, ctl_cmd(cid, scenario), f"{node_tls(h, cid)} {fdb_tls(h, cid)}")
     start(GW_HOST, GATEWAY, gw_cmd(scenario), f"{node_tls(GW_HOST, GATEWAY)} {fdb_tls(GW_HOST, GATEWAY)}")
-    buckets = ["hb"]
+    buckets = [BUCKET]
     ready = wait_for("gateway", lambda: s3([{"op": "mkbucket", "bucket": b} for b in buckets])[0]["status"] in
                      (200, 409), 180, every=5)
     st = status()
@@ -1047,7 +1067,7 @@ def b1_gateway(o, keys):
     warn = warning_lines(log_since(GW_HOST, GATEWAY, off))
     rej = counter_delta(before["gw"], after["gw"], GW_CACHE[1])
     v = gw_case("B1-G1-gateway-normal", before, after, 0, 0,
-                rej == 1 and not warn and copies(after) == copies(before) and not read_back(o, "hb"),
+                rej == 1 and not warn and copies(after) == copies(before) and not read_back(o, BUCKET),
                 {"path": "the delete reaches k0 and succeeds", "rejected_capacity_delta": rej,
                  "not_deleted_warnings": len(warn), "copies": [copies(before), copies(after)]},
                 "population over capacity: copy deleted on k0; gateway refused +0, failed +0; rejected_capacity "
@@ -1077,7 +1097,7 @@ def b1_gateway(o, keys):
     rec = sum(reconcile_deleted(log_since(h, cid, off_ctl[cid])) for cid, h in CONTROLLERS.items())
     return gw_case("B1-G2-gateway-refused-local", before, after, 1, 0,
                    len(lines) == 1 and LOCAL_REFUSAL in lines[0] and fence_ref == 0 and rc2 == 0 and bool(opened)
-                   and rec >= 1 and not read_back(o, "hb"),
+                   and rec >= 1 and not read_back(o, BUCKET),
                    {"path": "local refusal in the gateway (its fence closed): no delete sent",
                     "not_deleted_warnings": [redact(l)[-300:] for l in lines], "k0_fence_refusals_delta": fence_ref,
                     "fence_released": rc2 == 0 and bool(opened), "reconcile_deleted_after_release": rec},
@@ -1104,7 +1124,7 @@ def b1_gateway_transport(o, keys):
     s3([{"op": "get", "key": cached[0]}])
     repop = wait_metric("gw", GW_CACHE[0], (again["gw"]["metrics"][GW_CACHE[0]] or 0) + 1, 60)
     return gw_case("B1-G3-gateway-transport", before, after, 0, fb, exact and fb is not None and fb >= 1
-                   and bool(repop) and not read_back(o, "hb"),
+                   and bool(repop) and not read_back(o, BUCKET),
                    {"path": "the delete is sent to the stopped k0 (transport error)", "fallback_node_delta": fb,
                     "reads_exact": exact, "repopulated": bool(repop)},
                    "k0 stopped: every cached read falls back with the exact bytes and invalidates its copy; gateway "
@@ -1213,7 +1233,7 @@ def b1_controller_case(o, keys, case, fault):
     ok = (bool(done) and lead_after == lead and first_clean and copies(refilled) == 4 and evicted >= 1
           and (ref, fl) == want and all(f.get(CLEANUP["ctl"][0]) == 0 and f.get(CLEANUP["ctl"][1]) == 0
                                         for f in followers)
-          and not any(LOCAL_REFUSAL in w for w in warns) and not read_back(o, "hb")
+          and not any(LOCAL_REFUSAL in w for w in warns) and not read_back(o, BUCKET)
           and ev.get("fence_released", True))
     if fault is None:
         ok = ok and fails == 0 and not warns
@@ -1255,7 +1275,7 @@ def b1_controller_case(o, keys, case, fault):
 
 
 def b1(objs):
-    o = put_objects(objs, "hb")
+    o = put_objects(objs, BUCKET)
     keys = sorted(o)
     for step in (lambda: b1_gateway(o, keys), lambda: b1_gateway_transport(o, keys),
                  lambda: b1_controller_case(o, keys, "B1-C1-controller-normal", None),
@@ -1300,11 +1320,11 @@ def scrub_group(g):
 def b2():
     objs = [(f"b2/s{i:02d}", 100_000 + i * 45_000, {"b2": f"v{i}"}) for i in range(20)]
     objs += [(f"b2/m{i}", 3 * MIB, {"b2": f"m{i}"}) for i in range(4)]
-    o = put_objects(objs, "hb")
+    o = put_objects(objs, BUCKET)
     chunks = {k: -(-z // CHUNK) for k, z, _ in objs}
     before = {r["key"]: r for r in s3([{"op": "head", "key": k} for k in sorted(o)])}
-    gens = {k: object_generation(k, "hb") for k in o}
-    decoded = all(decode_ok(k, "hb") for k in o)
+    gens = {k: object_generation(k, BUCKET) for k in o}
+    decoded = all(decode_ok(k, BUCKET) for k in o)
     st = status()
     cold = sorted(g for g, x in st["groups"].items() if x["tier"] == "cold")
     hot = [g for g, x in st["groups"].items() if x["tier"] == "default"]
@@ -1312,9 +1332,9 @@ def b2():
     offsets = {cid: log_size(h, cid) for cid, h in CONTROLLERS.items()}
     t_written = time.time()
     moved = wait_for("all cold", lambda: (lambda t: t if len(t) == len(o) and all(v == {"cold"} for v in t.values())
-                                          else None)(tiers_of("hb")), 12 * 60, every=15)
+                                          else None)(tiers_of(BUCKET)), 12 * 60, every=15)
     if not moved:
-        return result("B2-tier-moves", "FAIL", {"tiers": {k: sorted(v) for k, v in tiers_of("hb").items()},
+        return result("B2-tier-moves", "FAIL", {"tiers": {k: sorted(v) for k, v in tiers_of(BUCKET).items()},
                                                 "waited_s": round(time.time() - t_written)})
     time.sleep(150)  # quiet: past the orphan age and a reconcile pass
     reports = {cid: tiering_reports(log_since(h, cid, offsets[cid])) for cid, h in CONTROLLERS.items()}
@@ -1332,8 +1352,8 @@ def b2():
         n = by_id[uniq[g]]
         stop(NODES[n][0], f"n-{n}")
         for k in o:
-            _, out, _ = admin(f"integrity verify-object --bucket hb --key {q(k)}")
-            nw = not_whole_groups(out, k, "hb") or {}
+            _, out, _ = admin(f"integrity verify-object --bucket {BUCKET} --key {q(k)}")
+            nw = not_whole_groups(out, k, BUCKET) or {}
             for c, grp in nw.items():
                 observed[k][c] = grp
         start(NODES[n][0], f"n-{n}", node_cmd(n), node_tls(NODES[n][0], f"n-{n}"))
@@ -1342,8 +1362,8 @@ def b2():
                    if sorted(observed[k]) != list(range(chunks[k])) or set(observed[k].values()) != {expected[k]}}
     after = {r["key"]: r for r in s3([{"op": "head", "key": k} for k in sorted(o)])}
     meta_bad = [k for k in o if headers_differ(before[k], after[k])]
-    content_bad = read_back(o, "hb")
-    decoded_after = all(decode_ok(k, "hb") for k in o)
+    content_bad = read_back(o, BUCKET)
+    decoded_after = all(decode_ok(k, BUCKET) for k in o)
     want_placed = {g: 3 * sum(chunks[k] for k in o if expected[k] == g) for g in cold}
     placed_ok = all(sc1[g] and sc1[g]["placed"] == want_placed[g] for g in cold)
     hot_ok = all(sc1[g] and sc1[g]["placed"] == 0 and sc1[g]["retained"] - (sc0[g] or {}).get("retained", 0)
@@ -1390,11 +1410,11 @@ def proxy_mode(mode, messages=None):
 
 def b3():
     objs = [(f"b3/o{i:02d}", MIB, {}) for i in range(12)]
-    o = put_objects(objs, "hb")
+    o = put_objects(objs, BUCKET)
     st = status()
     hot = next(g for g, x in st["groups"].items() if x["tier"] == "default")
     idx = st["groups"][hot]["members"].index(IDS["h2"])
-    gens = {k: object_generation(k, "hb") for k in o}
+    gens = {k: object_generation(k, BUCKET) for k in o}
     stop("c", "n-h2")
     flipped = []
     for k, gen in gens.items():
@@ -1463,8 +1483,8 @@ def b3():
     # Recovery: the proxy passes; every task repaired.
     rec = wait_for("queue empty", lambda: (lambda m: m and m.group(1) == "0" and m.group(2) == "0" and m.group(3) == "0")(
         re.search(r"repair queue depth (\d+) unrecoverable (\d+) failed (\d+)", admin("integrity status")[1])), 300, 10)
-    exact = not read_back(o, "hb")
-    decoded = all(decode_ok(k, "hb") for k in o)
+    exact = not read_back(o, BUCKET)
+    decoded = all(decode_ok(k, BUCKET) for k in o)
     head, label = b3_label(per_class)
     if head != "NOT RUN" and (leak_in_logs or not rec or not exact or not decoded):
         head = "FAIL"
