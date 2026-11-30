@@ -1,9 +1,10 @@
 # Changelog
 
-0.2.1 is a maintenance release of the experimental 0.2 line, a
-pre-release: fixes on 0.2.0 with no format, protocol or schema change.
-0.2.0, the second experimental release, was published on 2026-11-29;
-0.1.0, the first, on 2026-11-23.
+0.2.1, a maintenance release of the experimental 0.2 line, was
+published as a pre-release on 2026-11-30 (2026-11-29 23:15 UTC): fixes
+on 0.2.0 with no format, protocol or schema change. 0.2.0, the second
+experimental release, was published on 2026-11-29; 0.1.0, the first, on
+2026-11-23.
 This page summarizes what each release contains and the changes that affect users
 and operators. Detailed implementation history is preserved in the
 [development archive](docs/archive/README.md). The format follows

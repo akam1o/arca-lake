@@ -9,7 +9,8 @@ Status: **the repository was made public on 2026-11-19** as an
 experimental project ([publication record](#publication-record-2026-11-19)).
 0.1.0 is the first experimental release (tag `v0.1.0`, 2026-11-23;
 [0.1.0 release](https://github.com/akam1o/arca-lake/releases/tag/v0.1.0)); 0.2.0 the second (tag
-`v0.2.0`, 2026-11-29; [0.2.0 release](https://github.com/akam1o/arca-lake/releases/tag/v0.2.0)).
+`v0.2.0`, 2026-11-29; [0.2.0 release](https://github.com/akam1o/arca-lake/releases/tag/v0.2.0)); 0.2.1 a
+maintenance release of the 0.2 line (tag `v0.2.1`, 2026-11-30 (JST; 2026-11-29 23:15 UTC); [0.2.1 release](https://github.com/akam1o/arca-lake/releases/tag/v0.2.1)).
 
 ## Publication record (2026-11-19)
 
