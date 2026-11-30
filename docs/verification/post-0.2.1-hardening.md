@@ -102,7 +102,12 @@ Only one load scenario runs on the hosts at a time.
   60 s on both hosts: every process whose command line names the run
   directory must be one of the run's pid files (pid and start time,
   `/proc/<pid>/stat` field 22) or a command of this driver (an
-  environment marker with the run id, set on every remote command);
+  environment marker with the run id, set on every remote command). The
+  run's own processes (nodes, controllers, gateway, FoundationDB, proxy)
+  are started with `env -u` of that marker: only their pid file makes them
+  known, so one left over after a failed stop and a restart (its pid file
+  rewritten) is an unknown process. A stop that leaves the process running
+  after SIGKILL is an error of the step;
 - an assertion of the running sub-case fails: the scenario stops there,
   its later sub-cases are NOT RUN, and the evidence is kept.
 
@@ -222,7 +227,15 @@ watermark would have every delete refused locally. So each case:
    --cache-low-watermark 0.25 --evict-interval-secs 150
    --health-interval-secs 60`; the nodes run `--fence-lease-secs 300`
    (B1 only), so a 60 s health interval never lets their rejoin lease
-   lapse.
+   lapse. Every other leader task that may send a delete or a reclaim to
+   `k0` (a node counts both as fence refusals,
+   `crates/storage-node/src/service.rs:1062, 1168`) gets a 600 s
+   interval, so it runs only at the leader's start: `gc`, `reconcile`,
+   `reclaim`, `repair`, `rebalance`, `tiering`, `stripe-repair`
+   (`--<task>-interval-secs 600`). Not quieted: `health` and `scrub` (no
+   delete; scrub is off) and `recovery`, which returns at once unless the
+   cluster is Restoring or VerificationPending
+   (`crates/controller/src/recovery.rs:85-90`).
 3. **The first evict pass** (at the leader's start) finds the cache below
    the watermark: nothing evicted, the leader's counters 0. Its end is
    observed from `arca_controller_passes_total{task="evict"}` and
@@ -241,7 +254,29 @@ watermark would have every delete refused locally. So each case:
    120 s. If no slot is left before the evict pass, the case FAILs
    (driver sequencing), recorded as such.
 6. **The second evict pass** is judged (its `evict pass` line, the
-   leader's counters, the warnings in its log since the restart).
+   leader's counters, the warnings in its log since the restart). The
+   leader's pass counts of every task are read at the fault and at the
+   end of the pass; the tasks with a pass in that window are recorded.
+
+**C2's attribution of `k0`'s refusals.** Cache reconciliation keeps a copy
+whose delete `k0` refused without a log line or a counter
+(`crates/tiering/src/cache.rs:579-581`), so an extra refusal could not be
+attributed afterwards. C2 therefore passes only when no task of the list
+in step 2 had a pass in the window and `k0`'s fence refusals in the window
+equal Σ `delete_failures` exactly; any other difference is a FAIL,
+recorded with the tasks that ran.
+
+**The evict scheduler's fence check (separate PR).** A product change in
+review makes the evict scheduler skip its pass while this process holds no
+delete fence (as GC does), the pass still counted in
+`arca_controller_passes_total`. B1 stays valid with or without it: the
+first evict pass is arranged to find the cache below the watermark, the
+judged pass runs only once the leader's fence is observed open, and the
+pass counts the sequencing reads go up either way. The rationale above
+("every delete refused locally" for an evict pass before the fence opens)
+describes the code at the base commit; it is updated when that change
+lands, and the build record's commit shows which of the two the binary
+under test has.
 
 The evict path checks the cluster state only, not the fence record
 (`crates/metadata/src/guard.rs:201-215`), and removes each placement before
@@ -554,6 +589,19 @@ driver (2026-11-30). No host was used.
 6. **Envelope:** a persistent per-scenario attempt ledger refusing a
    fourth attempt; a stop on an unknown process in the run area; every
    stop and the teardown check pid, start time and command line.
+
+After a re-review (2026-11-30):
+
+7. **Unknown processes:** the run's own processes no longer inherit the
+   driver's marker (`env -u`), so a leftover product process is caught
+   by the periodic check; a stop that leaves its process running is an
+   error.
+8. **C2:** `k0`'s refusals are attributed: the other tasks that may send
+   to `k0` run only at the leader's start, and C2 requires a window
+   without them and an exact match; no unattributed difference passes.
+9. **Driver tests:** the one test that reads `crates/` sources skips with
+   its reason outside a full checkout.
+10. **Evict scheduler fix:** its effect on B1 is stated (§ Sequencing).
 
 ## Results
 
