@@ -78,7 +78,7 @@ def run_ops(tc, gw, ops, bucket, rate=RATE, sleep=time.sleep, clock=time.monoton
 
 def main():
     gw_spec, creds = sys.argv[1], sys.argv[2]
-    bucket = sys.argv[3] if len(sys.argv) > 3 else "hb"
+    bucket = sys.argv[3] if len(sys.argv) > 3 else "hardening-b"
     tc = load_client()
     tc.load_creds(creds)
     gw = tc.Gateways(gw_spec).items[0]

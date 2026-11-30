@@ -284,6 +284,18 @@ class Sequencing(unittest.TestCase):
         self.assertEqual(self.slots(), {60: "wait", 120: "apply"})
         self.assertEqual(list(self.slots(drift=2).values()), ["wait", "apply"])
 
+    def test_the_first_evict_pass_deletes_nothing(self):
+        # b1-2 (2026-11-30): the read-backs had refilled the cache to 4
+        # copies; on a build with #90 the first pass is a fenced no-op.
+        self.assertTrue(hb.first_pass_ok(4, 4, 1.0, True)[0])
+        self.assertTrue(hb.first_pass_ok(2, 2, 0.0, True)[0])  # below the watermark, any build
+        self.assertTrue(hb.first_pass_ok(3, 4, 1.0, True)[0])  # a population still in flight
+        self.assertFalse(hb.first_pass_ok(4, 4, 0.0, True)[0])  # not fenced (a build without #90)
+        self.assertFalse(hb.first_pass_ok(4, 4, None, True)[0])  # no such counter
+        self.assertFalse(hb.first_pass_ok(4, 1, 1.0, True)[0])  # copies went
+        self.assertFalse(hb.first_pass_ok(4, 4, 1.0, False)[0])  # cleanup counters moved
+        self.assertFalse(hb.first_pass_ok(None, 4, 1.0, True)[0])
+
     def test_missed_and_edges(self):
         self.assertEqual(hb.fault_slot(140, 150, 60, 141, lead=20), "missed")  # too close, next health after it
         self.assertEqual(hb.fault_slot(120, 150, 60, 135, lead=20), "missed")  # observed too late
@@ -352,6 +364,7 @@ class Setup(unittest.TestCase):
         source = (HERE / "hardening-b.py").read_text()
         self.assertNotIn('"hb"', source)
         self.assertNotIn("--bucket hb ", source)
+        self.assertNotIn('"hb"', (HERE / "hardening-b-client.py").read_text())
 
 
 class Attribution(unittest.TestCase):

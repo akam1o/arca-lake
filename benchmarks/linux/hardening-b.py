@@ -343,6 +343,27 @@ def attribute_k0_refusals(k0_ref, fails, window, senders=None):
     return True, f"k0 refused {k0_ref} = the pass's delete failures; no other sender in the window"
 
 
+def first_pass_ok(pre_copies, after_copies, fenced, counters_zero):
+    """B1 C cases: the new leader's first evict pass (at its start) deletes
+    nothing. Either the cache is below the 0.5 watermark (at most 2 of the
+    4.5 MiB; any build), or the pass is fenced: since #90 a pass while this
+    process holds no delete fence evicts nothing and counts
+    evict_fenced_passes_total. Every case's read-back GETs all objects and
+    refills the cache to capacity (each uncached GET populates), so the
+    fenced form is the usual one. Populations still in flight may add
+    copies meanwhile; an eviction would only remove them."""
+    if not counters_zero:
+        return False, "cleanup counters moved in the first pass"
+    if pre_copies is None or after_copies is None:
+        return False, "cache usage unreadable"
+    if pre_copies <= 2:
+        return True, f"below the watermark ({pre_copies} copies)"
+    if fenced is not None and fenced >= 1 and after_copies >= pre_copies:
+        return True, f"fenced no-op ({int(fenced)} fenced pass, {pre_copies} -> {after_copies} copies)"
+    return False, (f"{pre_copies} -> {after_copies} copies, evict_fenced_passes_total {fenced}: "
+                   "the first pass may have evicted without a fence")
+
+
 def fault_slot(t_health, t_evict, health_every, now, lead=8, margin=10):
     """B1 C cases: whether to apply the fault now, at a health pass that
     just ended at `t_health`, before the evict pass expected at `t_evict`:
@@ -960,7 +981,8 @@ GW_CACHE = ("arca_gateway_cache_populated_total", "arca_gateway_cache_admission_
 K0 = ("arca_node_index_entries", "arca_node_delete_fence_refusals_total", "arca_node_delete_fence_open",
       "arca_node_reclaim_pending_records", "arca_node_delete_fence_generation")
 CTL = CLEANUP["ctl"] + ("arca_controller_cache_evicted_total", "arca_controller_delete_fence_open",
-                        "arca_controller_delete_fence_generation", "arca_controller_leader_token")
+                        "arca_controller_delete_fence_generation", "arca_controller_leader_token",
+                        "arca_controller_evict_fenced_passes_total")
 # Local refusal (the process holds no open fence: nothing is sent) and the
 # node's refusal (the delete reached k0), as the code words them.
 LOCAL_REFUSAL = "delete fence closed in this process"
@@ -1162,9 +1184,6 @@ def b1_controller_case(o, keys, case, fault):
     k0; judge that pass."""
     pre = sample()
     gen_before = (fence_status() or {}).get("generation", 0)
-    if (copies(pre) or 0) > 2:
-        return result(case, "FAIL", {"cache_copies": copies(pre)},
-                      "precondition: at most 2 copies (below the 0.5 watermark) before the restart")
     lead, offsets, t0 = restart_controllers("b1", 0.5, 0.25, C_EVICT, C_HEALTH, quiet=True)
     first = lead and wait_for("first evict pass", lambda: (lambda p: p if p[1] >= 1 and not p[3] else None)(
         passes(lead)), 60, every=0.5)
@@ -1175,8 +1194,17 @@ def b1_controller_case(o, keys, case, fault):
     t_evict = first[0] + C_EVICT
     after_first = sample()
     first_clean = all((after_first[lead]["metrics"].get(n) or 0) == 0 for n in CLEANUP["ctl"])
+    fenced = after_first[lead]["metrics"].get("arca_controller_evict_fenced_passes_total")
+    first_ok, first_why = first_pass_ok(copies(pre), copies(after_first), fenced, first_clean)
+    if not first_ok:
+        return result(case, "FAIL", {"leader": lead, "copies": [copies(pre), copies(after_first)],
+                                     "evict_fenced_passes": fenced, "first_pass_counters_zero": first_clean,
+                                     "why": first_why},
+                      "the new leader's first evict pass deletes nothing: the cache below the 0.5 watermark, or the "
+                      "pass fenced (#90: evict_fenced_passes_total >= 1, no copy evicted), cleanup counters 0")
     refilled = refill(keys)
     ev = {"leader": lead, "fence_generation_before": gen_before, "first_pass_counters_zero": first_clean,
+          "first_pass": first_why, "evict_fenced_passes_first": fenced, "copies_before_restart": copies(pre),
           "copies_refilled": copies(refilled)}
     applied, h_seen = None, passes(lead)[2]
     while applied is None:
