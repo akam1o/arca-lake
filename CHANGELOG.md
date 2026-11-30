@@ -12,6 +12,20 @@ and operators. Detailed implementation history is preserved in the
 [Semantic Versioning](https://semver.org/) (0.x: any minor version may
 break compatibility).
 
+## [Unreleased]
+
+### Fixed
+
+- Cache eviction waits for the delete fence (ADR-0023): a new controller
+  leader's first eviction passes, before its first round of node reports
+  opened its fence, removed the placements of a cache tier above its
+  watermark and then could not delete their copies (every delete refused
+  locally and counted in `arca_controller_cleanup_refused_total`), which
+  were left to cache reconciliation. Eviction (the controller's passes
+  and the gateway's) now removes nothing while this process's delete
+  fence is not open and runs once it is. No data was at risk: the copies
+  were unreferenced cache copies.
+
 ## [0.2.1] - 2026-11-30
 
 Maintenance release of the experimental 0.2 line, for evaluation and
