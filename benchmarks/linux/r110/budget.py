@@ -186,7 +186,7 @@ class Budget:
     def snapshot(self):
         with self._lock:
             return {"attempts": self._attempts, "body_bytes": self._body, "live": self._live,
-                    "inflight": self._inflight, "stopped": self._stop_reason,
+                    "inflight": self._inflight, "reserved_slots": self._reserved, "stopped": self._stop_reason,
                     "seconds_left": max(0.0, self._deadline - self.clock.monotonic())}
 
     def stop(self, reason, source="generator"):
