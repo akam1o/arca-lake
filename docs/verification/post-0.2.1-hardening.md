@@ -218,8 +218,10 @@ in its term, then opens a new generation in its next health pass
 (`crates/metadata/src/ops/delete_fence.rs:380-395`,
 `process.rs:1534, 1893`); its evict scheduler starts with its other leader
 tasks (`process.rs:580-...`, `730-749`), and the scheduler runs a pass at
-once. An evict pass right after the restart with the cache over the
-watermark would have every delete refused locally. So each case:
+once. At the base commit, an evict pass right after the restart with the
+cache over the watermark removed its placements and then had every delete
+refused locally; since #90 (below) such a pass evicts nothing. Either way
+the judged pass must run with the leader's fence open. So each case:
 
 1. **Before:** at most 2 copies in the cache (below 0.5 × 4.5 MiB), or the
    case FAILs; the record's fence generation is read.
@@ -264,16 +266,24 @@ watermark would have every delete refused locally. So each case:
 
 **C2's attribution of `k0`'s refusals.** Cache reconciliation keeps a copy
 whose delete `k0` refused without a log line or a counter
-(`crates/tiering/src/cache.rs:579-581`), so an extra refusal could not be
+(`crates/tiering/src/cache.rs:589-591` at `2e95976d`), so an extra refusal could not be
 attributed afterwards. C2 therefore passes only when no task of the list
 in step 2 had a pass in the window and `k0`'s fence refusals in the window
 equal Σ `delete_failures` exactly; any other difference is a FAIL,
 recorded with the tasks that ran.
 
-**The evict scheduler's fence check (separate PR).** A product change in
-review makes the evict scheduler skip its pass while this process holds no
-delete fence (as GC does), the pass still counted in
-`arca_controller_passes_total`. For B1 to read it as intended, the fix
+**The evict scheduler's fence check (#90, merged at
+`2e95976dbc634765681ead33198ba9b775cde4b4`).** The evict pass now returns
+without work while this process holds no delete fence, deciding once at
+its start: `evict_pass` checks `clients.delete_fence()` before anything
+else (`crates/controller/src/process.rs:3550`), and so does `evict_tier`
+before touching a placement (`crates/tiering/src/cache.rs:480`). The pass
+is still counted in `arca_controller_passes_total`, adds to
+`arca_controller_evict_fenced_passes_total`, and keeps the usage gauges
+current; its `evict pass` log line gains a `fenced` field after
+`over_watermark` (the driver's parser does not depend on it). It gates on
+this process's own fence, as B1 requires. The requirement, as stated
+before the change landed: the fix
 must gate on this process's own fence (the one its node clients hold, set
 in its health pass), not on the fence record in the metadata: the record
 can be open before this process's fence is (a new leader's, until its
@@ -284,15 +294,24 @@ waiting for the fence: a pass that waits would run the judged deletes at
 an unobserved time and hold the pass running. B1 stays valid with or without it: the
 first evict pass is arranged to find the cache below the watermark, the
 judged pass runs only once the leader's fence is observed open, and the
-pass counts the sequencing reads go up either way. The rationale above
-("every delete refused locally" for an evict pass before the fence opens)
-describes the code at the base commit; it is updated when that change
-lands, and the build record's commit shows which of the two the binary
-under test has.
+pass counts the sequencing reads go up either way.
+
+**Base commit vs the build under test.** The plan was written against the
+base `34ebcc30`, where a leader's evict pass before its fence opened
+removed placements and counted every delete as refused locally (the
+reason for step 1's precondition and step 5's fence check). The runs use a
+build of `2e95976d` (main with #90): there such a pass is a counted no-op
+(`evict_fenced_passes_total` +1), and step 1's precondition makes the
+first pass a no-op on either code. The judged pass and C2's window are
+unchanged by #90: C2's operator close reaches the leader's own fence only
+at its next health pass, so its evict pass still finds its fence open and
+sends the deletes to `k0`. The driver (as merged) does not sample
+`arca_controller_evict_fenced_passes_total`; the controller logs are kept
+with the evidence.
 
 The evict path checks the cluster state only, not the fence record
 (`crates/metadata/src/guard.rs:201-215`), and removes each placement before
-deleting its copy (`crates/tiering/src/cache.rs:492-510`): the cache usage
+deleting its copy (`crates/tiering/src/cache.rs:497-515` at `2e95976d`): the cache usage
 drops whether or not the deletes succeed, so the next case starts below
 the watermark.
 
