@@ -1,0 +1,409 @@
+# Post-0.2.1 hardening, part B: functional checks on a private cluster
+
+Plan for additional functional checks beyond the 0.2.1 evidence. In the
+0.2.1 three-host validation:
+
+- F4 was checked for presence only;
+- F1 was not exercised;
+- F2 saw one message class (a transport error with no identifier).
+
+This plan, with its conditions, increments, stop rules and envelope, is
+fixed before any run, on base `34ebcc30` (origin/main, 2026-11-30). Any
+change after the first run is recorded in the Results with its reason, and
+every attempt is recorded, failed or aborted ones included. Nothing is
+retried to pass.
+
+Scenarios:
+
+| Scenario | What it checks | Fix it follows up |
+| --- | --- | --- |
+| **B1** | the cleanup counters through real gateway and controller cleanup paths | F4 |
+| **B2** | durable tier moves: count, target group, content, the move's phases | F1 |
+| **B3** | repair-error redaction for the identifier classes F2 added | F2 |
+
+Driver: `benchmarks/linux/hardening-b.py` (separate PR), with local tests.
+It reuses the three-host driver's plumbing: private FoundationDB, the
+`arca-lake tls` PKI, the SigV4 client and evidence sanitizing.
+
+## Binary under test
+
+A plain release build, `cargo build --release --locked -p arca-lake
+--features fdb`. It is the main commit current when the hosts are
+assigned: base `34ebcc30`, or the merge commit of this plan or the driver
+if main moved; no product change is expected in between. It is built on
+HOST_B by the driver's `build` command, which writes a build record (record
+kind `rehearsal-build`: source commit, binary SHA-256, rustc). The record
+is copied with the binary and kept in the evidence. It is **not** the
+published 0.2.1 archive; the report names the commit and the binary
+SHA-256. The target directory is removed after the build.
+
+## Hosts and layout
+
+The three hosts are VMs on one virtualisation host: three operating
+systems, not three physical failure domains. No scenario uses power loss,
+whole-host loss, network changes or partitions.
+
+- **HOST_A is not used.** Its data file system has about 11 GB free, below
+  the floor of max(10 GiB, 20 %) plus any test data; its root file system
+  is never written.
+- **HOST_B**, run area `/mnt/arca-fdb/v022h-v3h/`: private `fdbserver` (one
+  process, own port, TLS), controller `ctl-1`, storage nodes `h0`, `h1`,
+  `c0`, `c1`, `k0`.
+- **HOST_C**, run area `~/r110-dev/v022h-v3h/` on the root file system, as
+  the rules require for HOST_C: controller `ctl-2`, nodes `h2`, `c2`, `c3`,
+  gateway `gw`, the S3 client, and for B3 the private proxy.
+- **One trust domain, one test CA.** Mutual TLS for node RPCs and TLS to
+  FoundationDB, as in the 0.2.x validation. S3 requests are SigV4-signed
+  with one credentials file.
+- **Labels** `node=<name>` and `device_class=hot|cold|nvme`; every group
+  uses `--failure-domain node`. Two VMs cannot be two failure domains, so
+  none is claimed.
+- **Durable groups:**
+  - tier `default`: `create-groups --tier default --device-class hot
+    --count 1 --k 2 --m 1 --small-threshold 0`, one group on `h0`, `h1`,
+    `h2`;
+  - tier `cold`: `--tier cold --device-class cold --count 2 --small-threshold
+    0`, two groups over `c0`–`c3`;
+  - the gateway writes tier `default` with `--chunk-bytes 1048576
+    --small-threshold 0`, so every object is EC 2+1 in 1 MiB chunks.
+- **Cache (B1 only):** `create-cache-groups --tier fast --device-class nvme
+  --protection none --failure-domain node` gives one raw group on `k0`.
+  Gateway and controllers get `--cache-tier fast --cache-capacity-bytes
+  4718592` (4.5 MiB) `--cache-admit-after-misses 1`.
+- **Nodes:** `--capacity-bytes 1GiB`, `--segment-max-bytes 64MiB`.
+  Controllers: `--failure-domain node --unhealthy-after-secs 600
+  --health-interval-secs 5 --reconcile-interval-secs 30
+  --scrub-interval-secs 0`, with scenario flags below.
+
+## Envelope (each of B1, B2, B3)
+
+| Limit | Value |
+| --- | --- |
+| Wall time per scenario | ≤ 30 min (the driver aborts at 30 min and records the step reached) |
+| Load-starting attempts | ≤ 3 per scenario; failed ones count; all of B ≤ 3 h of load |
+| Live objects per attempt | ≤ 1,000 (B1: 8, B2: 24, B3: 12) |
+| HTTP attempts per attempt, retries included | ≤ 20,000 (counted by the client; a hard stop) |
+| Logical writes per attempt | ≤ 512 MiB (B1 8 MiB, B2 32 MiB, B3 12 MiB; the client's put budget is set to 512) |
+| Request rate | ≤ 20 req/s (client throttle) |
+| Concurrency | 4 |
+| Test data + private FoundationDB + logs | ≤ 10 GiB per host |
+| Free space | on every file system used, ≥ max(10 GiB, 20 % of the file system), checked before each attempt and every 60 s during it |
+
+Only one load scenario runs on the hosts at a time.
+
+**Stop conditions, any scenario:**
+- a free-space floor is crossed;
+- the envelope's time, attempt or write limit is reached;
+- a host's boot id changes;
+- a process this run did not start appears in the run area;
+- an assertion of the running sub-case fails: the scenario stops there,
+  its later sub-cases are NOT RUN, and the evidence is kept.
+
+**Teardown:** stop every process by pid file, check its command line names
+the run directory, confirm none is left, copy the logs and remove the run
+directory, as the three-host driver does. The build output is removed
+after the build.
+
+## B1: cleanup counters through real cleanup paths
+
+### Reach path
+
+- **Counters:**
+  - gateway `arca_gateway_cache_cleanup_refused_total` and
+    `_failed_total` (`crates/cli/src/main.rs:5683-5686`);
+  - controller `arca_controller_cleanup_refused_total` and
+    `_failed_total` (`crates/controller/src/metrics.rs:1057-1063`);
+  - both from the node pool's `RpcStats` through `note_cleanup_error`
+    (`crates/protocol/src/client.rs:918-937`).
+- **What counts:** a cleanup delete that fails. `FAILED_PRECONDITION` and
+  `PERMISSION_DENIED` count as refused, any other code as failed.
+  `NOT_FOUND` and `ABORTED` (the copy changed) count as neither.
+- **Where cleanup deletes happen:**
+  - `tiering::cache::delete_copy` (`crates/tiering/src/cache.rs:236-283`);
+  - the partial-copy cleanup of a failed write, `delete_written`
+    (`crates/tiering/src/durable.rs:441-462`).
+  - A successful delete increments nothing.
+- **Gateway, population over capacity:**
+  - a population writes the copy, then the metadata insert finds the tier
+    over `--cache-capacity-bytes` and deletes it again
+    (`cache.rs:190-208`);
+  - the gateway counts `arca_gateway_cache_admission_rejected_capacity_total`
+    (`crates/gateway/src/cluster/read.rs:1027-1032`);
+  - the gateway has no high-watermark check before populating
+    (`read.rs:934-1009`).
+- **Gateway, invalidation:** a cached read that fails (node error,
+  unreadable, corrupt) falls back to the durable tier and invalidates the
+  copy, deleting its shards (`read.rs:807-819`, `838-859`,
+  `cache.rs:406-430`). It counts
+  `arca_gateway_cache_fallback_node_total`.
+- **Controller, eviction:** the leader's evict pass runs every
+  `--evict-interval-secs` (`crates/controller/src/process.rs:730-749`,
+  `3541-3577`). It removes LRU placements above the high watermark down to
+  the low one and deletes their copies (`cache.rs:459-520`). It reports
+  `evicted` and `delete_failures` in the log line `evict pass` and counts
+  `arca_controller_cache_evicted_total`. Watermarks are process flags, so
+  a crossing is produced by restarting the controllers with a lower
+  `--cache-high-watermark`.
+- **The cache group** is chosen by a hash of the chunk id among the tier's
+  cache groups (`cache.rs:103-120`). There is one group on `k0`, so every
+  copy lives on `k0`.
+
+### Fault mechanisms
+
+All are existing product features or private test processes:
+
+- **Explicit node refusal:** `admin delete-fence close --reason … --yes`.
+  An existing operator command (ADR-0023), released afterwards with
+  `admin delete-fence release`. With the fence closed every node refuses
+  deletes with `FAILED_PRECONDITION "delete fence: …"`
+  (`crates/storage-node/src/service.rs:517-549`) and counts
+  `arca_node_delete_fence_refusals_total`. Fencing is not removed or
+  weakened; it is used as designed.
+- **Transport failure:** the test's own `k0` process is stopped (SIGTERM),
+  so deletes get `UNAVAILABLE` (connection refused) after the pool's
+  retries. It is started again afterwards.
+
+### Sub-cases
+
+| Sub-case | Setup | Event | Expected (from the code) |
+| --- | --- | --- | --- |
+| G1 gateway normal | controllers at `--cache-high-watermark 1.0 --cache-low-watermark 0.5` (they never evict); GET o1–o4 (4 copies, 4 MiB of 4.5) | GET o5: populated, then rejected over capacity, its copy deleted | `admission_rejected_capacity` +1; gateway refused +0, failed +0; `k0`'s `arca_node_index_entries` back to its value before o5's population |
+| G2 gateway refused | fence closed | GET o6: rejected over capacity, delete refused | gateway refused +1, failed +0; `admission_rejected_capacity` +1; `k0` fence refusals ≥ +1; one `cache copy not deleted` warning naming the fence. Then release |
+| G3 gateway transport | `k0` stopped | GET o1 (cached): read fails, falls back, invalidates, delete fails | GET 200 with o1's exact bytes; `fallback_node` +1; gateway failed +1, refused +0. Then start `k0` |
+| C1 controller normal | controllers restarted at `--cache-high-watermark 0.5 --cache-low-watermark 0.25`, fence open, `k0` up | evict pass | `arca_controller_cache_evicted_total` ≥ 1 on the leader; `evict pass` lines with `delete_failures: 0`; leader refused 0, failed 0; follower 0, 0 |
+| C2 controller refused | controllers back at 1.0, refilled to 4 copies, fence closed, controllers restarted at 0.5 | evict pass | leader refused = Σ `delete_failures` of its `evict pass` lines (≥ 1), failed 0; follower 0, 0. Then release, controllers at 1.0 |
+| C3 controller transport | refilled to 4 copies, `k0` stopped, controllers restarted at 0.5 | evict pass | leader failed = Σ `delete_failures` (≥ 1), refused 0; follower 0, 0. Then start `k0`, controllers at 1.0 |
+
+**What counts as one increment:** one cleanup delete RPC, for one
+(copy, member) pair, that ends in an error other than `NOT_FOUND` or
+`ABORTED`.
+- The node pool retries transport errors inside that call, up to
+  `--node-max-attempts` (3); the call still counts once.
+- `FAILED_PRECONDITION` is not retried.
+- A raw cache copy has one member, so one copy is one increment.
+
+**Samples:** before and after each event. Each sample records:
+- for each process (`gw`, `ctl-1`, `ctl-2`), all four counters, its pid
+  and its start time (`/proc/<pid>/stat`);
+- the leader (`admin status`);
+- `k0`'s `index_entries` and `delete_fence_refusals_total`;
+- the gateway's cache counters;
+- the RPC or event: the log lines of the event's window.
+
+**Restarts:** a pid or start-time change between the before and after
+samples is detected.
+- An unplanned one (gateway in G1–G3, any process mid-sub-case) is a FAIL:
+  a reset is never read as "no increment".
+- A planned controller restart (C1–C3) starts a new process. Its counters
+  start at 0, and the sub-case judges its absolute values since that start
+  (the event happens after it by construction). The pre-restart values are
+  recorded too.
+
+**Integrity and recovery, after each sub-case:**
+- every object o1–o8 reads back exactly (SHA-256) through the gateway;
+- after G2, C2 and C3, once the fault is cleared, `k0`'s orphan copies
+  are removed within 2 reconcile intervals (index entries back down, or
+  reconciliation logs the deletes), and a GET of an evicted or
+  invalidated object populates it again (`populated_total` +1).
+
+Counter values for the cases the scenario does not reach are recorded, not
+judged: there is no gateway `delete_written` failure and no
+`PERMISSION_DENIED`.
+
+## B2: durable tier moves
+
+### Reach path
+
+- **The pass:** the controller's tiering pass
+  (`crates/controller/src/tiering.rs`) demotes a committed generation not
+  read for `demote_after`. Policy: `--tiering-tier cold --tiering-tier
+  default --tiering-demote-after-secs 120 --tiering-interval-secs 15
+  --tiering-promote-reads 1000000` (no promotion in this window); the
+  flags seed the tiering record.
+- **Grace:** a generation counts as touched no earlier than the record's
+  grace start plus the margin
+  (`crates/metadata/src/ops/tiering.rs:24-37`: 10 s + 2 s + 30 s +
+  skew), ADR-0035 §10.4.
+- **Target group:** `target_group` (`tiering.rs:560-585`) takes the tier's
+  Active durable groups with the source's scheme and shape, in id order,
+  and picks `pool[tier_move_index(generation, len)]`
+  (`tiering.rs:598-603`), where `tier_move_index = id_salt(generation) %
+  len` (`crates/placement/src/lib.rs:201-209`, splitmix64 finalizer).
+  This is a pure function of the 16-byte generation id: **the target group
+  of every generation is predicted exactly**, with no statistical bound.
+- **The move:** `migrate_chunk` (`crates/tiering/src/migrate.rs:1-5,
+  69-...`) copies, verifies, then switches (the source stays referenced
+  until the switch commits) and retires the source shards, eagerly or by
+  reconciliation. A failure is logged `chunk migration failed`
+  (`tiering.rs:485`).
+
+### Setup and event
+
+- **Objects:** 24 written through the gateway, with a fixed user metadata
+  header `x-amz-meta-b2` and a content type:
+  - 20 of one chunk (sizes 100 kB to 1 MiB);
+  - 4 of 3 chunks (3 MiB).
+- **Before:**
+  - for every object: GET (SHA-256), HEAD (`ETag`, `Content-Length`,
+    `Content-Type`, `x-amz-meta-b2`), `integrity verify-object --decode`
+    (exit 0) and its generation id;
+  - `admin tiering objects --bucket b2` shows tier `default`;
+  - every group scrubbed: verified, retained and the other classes.
+- **Then no reads** of these objects: reads would reset their access
+  records.
+- **Wait** until `admin tiering objects` shows every object's chunks in
+  `cold`, or **12 min** (a stop condition: FAIL).
+
+### Success conditions
+
+1. **Count moved:** all 24 generations (36 chunks) in `cold`, none left in
+   `default`. Σ `demoted_chunks` of the leader's tiering reports = 36. No
+   `chunk migration failed` line, `skipped_chunks` 0.
+2. **Group mapping, per generation:** for each of the two cold groups in
+   turn, the driver stops a node that is a member of that group only
+   (SIGTERM; read-only check, no load), runs `integrity verify-object` on
+   every object (its not-whole chunks name their group) and starts the
+   node again.
+   - Every chunk of a generation must be in `pool[id_salt(gen) % 2]`, the
+     cold groups sorted by id. The driver's `id_salt` is a port of the
+     Rust function, tested against values computed from the Rust code.
+   - No chunk may be in the `default` group.
+   - The two stops are a read-only probe, not a fault on the move: the
+     move has finished.
+3. **Content and metadata:** GET SHA-256, `ETag`, `Content-Length`,
+   `Content-Type` and `x-amz-meta-b2` are identical before and after, and
+   `verify-object --decode` exits 0 for every object.
+4. **Copy, verify, switch, retire:**
+   - placed shards in the cold groups equal 3 × the chunks predicted for
+     each group. "Placed" is scrub `verified` minus `retained`,
+     `in_flight` and `UnexpectedShard`, after 150 s quiet: `verified`
+     counts every classified shard, placed, in flight and retained alike
+     (`crates/controller/src/integrity.rs:801-870`);
+   - the `default` group holds no placed shard of these generations, and
+     its `retained` count rose by 3 × 36;
+   - every scrub has 0 errors, 0 `unclassified` and 0 findings, and 0 `in_flight` after the quiet period.
+
+**One increment** is one chunk moved: its chunk record placed in a cold
+group, as counted in `demoted_chunks`.
+
+**No distribution test.** The rule is deterministic, and condition 2
+checks every generation against it. The split between the two groups is
+recorded, not judged.
+
+## B3: repair-error redaction classes
+
+### Reach path
+
+- **The write:** a scrub finding (for example `ChecksumMismatch`) queues an
+  integrity repair task. The repair worker (every
+  `--stripe-repair-interval-secs`) rebuilds the shard and writes it to the
+  member that held it.
+- **On failure:** the task records
+  `last_error = write_failure(status)`
+  (`crates/controller/src/integrity.rs:1481-1490, 1804-1821`):
+  - the fixed reasons `node schema`, `incarnation rejected`,
+    `node rejected` and `capacity` are kept as such;
+  - any other message is passed through `sanitised` (`integrity.rs:1854`),
+    and the result is at most 256 bytes (`REASON_MAX`, `integrity.rs:1795`).
+- **Where it is shown:** `fail` stores the value and logs it
+  (`integrity.rs:1675-1699`). It appears in `admin integrity list` (every
+  task) and `admin integrity status` (failed and unrecoverable tasks), and
+  in the controller's warning `stripe repair attempt failed … why=…`.
+- **How free text reaches it on a real cluster:** the error messages a
+  real node or the transport produce do not carry configurable
+  identifiers as standalone words.
+  - Transport errors read like `Connection refused (os error 111)` (seen
+    in 0.2.1 c3-j1).
+  - The node's authorization refusal names a SPIFFE URI, which contains
+    `/` and is redacted whole as a path.
+  - So the classes F2 added (dotted host without port, digit-free IPv6,
+    bracketed address, `<user>@<host>`) can only be **synthetic** here.
+
+### Fault mechanism: a private TLS proxy
+
+A private TLS proxy in front of node `h2`; `h2` is registered at the
+proxy's address on HOST_C. It is a test process of this run, with no
+product change and no new product API.
+
+- **`pass` mode:** forwards bytes unchanged (TLS end to end).
+- **`grpc-error` mode:**
+  - it closes every proxied connection and terminates new ones itself:
+    TLS with a node certificate for `h2`'s id from the run's test CA, and
+    ALPN `h2`;
+  - it answers every HTTP/2 stream with a trailers-only gRPC response
+    (`grpc-status` and `grpc-message` from a list in its control file,
+    rotating per stream), then resets the stream;
+  - the client's node verifier accepts it, since the certificate names
+    that node id under the trust domain.
+- **The proxy is synthetic.** Every message it sends is labelled
+  synthetic. Any other error seen meanwhile (for example a transport
+  error while the mode changes) is labelled natural and recorded, not
+  judged as a class.
+
+### Setup, event, conditions
+
+- **Setup:**
+  - 12 objects of 1 MiB in tier `default`, on the group of `h0`, `h1`,
+    `h2`;
+  - generations from `verify-object`;
+  - `h2` stopped; chunk 0 of each object flipped at `h2`'s index with
+    `storage-node corrupt-shard`; `h2` started;
+  - with the proxy in `pass`, `integrity scrub --group <it> --wait` (12
+    `ChecksumMismatch`, 12 tasks).
+- **Event:** proxy to `grpc-error` with the messages below. The worker's
+  next pass (`--stripe-repair-interval-secs 20`) attempts each task, and
+  each PutShard gets one message. The driver waits until every task has
+  `attempts ≥ 1` and a `last_error`, at most 5 min.
+- **Messages:** 10, each carrying a unique ordinary marker word
+  (`B3M1` … `B3M10`) by which the stored text is matched back to its
+  message. The literal identifiers are generated in the driver from
+  reserved names (`.example`, the IPv6 documentation prefix) so that they
+  never appear in public files.
+
+| Message | Class | Expected stored text |
+| --- | --- | --- |
+| M1 | dotted host name without port | marker kept; the host name replaced by `<redacted>`; the rest kept |
+| M2 | digit-free IPv6 address | address replaced |
+| M3 | bracketed IPv6 address with a port | replaced, brackets kept around `<redacted>` |
+| M4 | bracketed address without a port | replaced |
+| M5 | `<user>@<dotted host>` | replaced |
+| M6 | `<user>@<single label>` | replaced (`user@` always redacts) |
+| M7 | fixed reason: `FAILED_PRECONDITION` `incarnation rejected: …` with an identifier after it | stored exactly `write failed: <code>: incarnation rejected` |
+| M8 | ordinary text: version strings, a file name, `e.g.`, numbers | stored unchanged after the prefix |
+| M9 | more than 400 bytes with identifiers spread through it | at most 256 bytes after `write failed: <code>: `, no identifier in what is kept |
+| M10 | known limits: a single-label host without port or user, and a non-ASCII host name | recorded as limits: kept, as documented (`integrity.rs:1848-1853`); never a FAIL |
+
+### PASS requires
+
+For M1–M9, in each place where the value appears (`admin integrity list`,
+`admin integrity status`, the controller's warning lines):
+
+- the marker word is present;
+- none of the message's synthetic identifiers appears, in any case;
+- `<redacted>` is present where the table says;
+- the fixed and ordinary texts are as stated;
+- the 256-byte bound holds.
+
+**Recovery:** the proxy back to `pass`; every task repaired within 5 min
+(queue 0, 0 unrecoverable, 0 failed), `verify-object --decode` exit 0 and
+the exact read-back of the 12 objects.
+
+**NOT RUN** (never a pass) if no task received a proxied error. A class
+whose message never reached a task is NOT RUN for that class.
+
+**One increment** is one repair attempt that stored a `last_error` from
+one proxied message.
+
+## Not covered
+
+- HOST_A.
+- Power, host or network faults.
+- The gateway's partial-copy cleanup (`delete_written`) failing, and
+  `PERMISSION_DENIED` cleanup refusals.
+- Promotion between tiers, and tier moves of replicated groups.
+- Natural (non-synthetic) occurrences of the F2 identifier classes.
+- Performance and scale.
+
+## Results
+
+No run yet.
