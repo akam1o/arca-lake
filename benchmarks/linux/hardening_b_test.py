@@ -328,6 +328,17 @@ class Attribution(unittest.TestCase):
                 'arca_controller_pass_last_seconds{task="evict"} 0.1\n')
         self.assertEqual(hb.task_passes(text), {"evict": 2, "stripe-repair": 5})
 
+    def test_a_running_sender_is_named(self):
+        text = ('arca_controller_pass_running_since_seconds{task="evict"} 0\n'
+                'arca_controller_pass_running_since_seconds{task="reconcile"} 1796035245\n'
+                'arca_controller_pass_running_since_seconds{task="gc"} 0\n'
+                'arca_controller_pass_running_since_seconds{task="health"} 1796035245\n')
+        running = hb.task_running(text)
+        self.assertEqual(running["reconcile"], 1796035245)
+        self.assertEqual(hb.senders_running(running), ["reconcile"])  # health is not a sender
+        self.assertEqual(hb.senders_running({"evict": 5, "gc": 0}), [])
+        self.assertEqual(hb.senders_running({}), [])  # never ran: nothing running
+
     def test_only_an_exact_match_with_a_clean_window_passes(self):
         self.assertTrue(hb.attribute_k0_refusals(3, 3, {"evict": 1, "health": 0})[0])
         self.assertFalse(hb.attribute_k0_refusals(4, 3, {"evict": 1})[0])  # unattributed extra

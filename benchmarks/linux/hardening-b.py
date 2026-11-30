@@ -309,6 +309,20 @@ def task_passes(text):
             re.finditer(r'^arca_controller_passes_total\{task="([^"]+)"\} (\S+)$', text, re.M)}
 
 
+def task_running(text):
+    """`arca_controller_pass_running_since_seconds{task=...}` -> {task:
+    unix seconds the running pass started, 0 when none runs}."""
+    return {m.group(1): int(float(m.group(2))) for m in
+            re.finditer(r'^arca_controller_pass_running_since_seconds\{task="([^"]+)"\} (\S+)$', text, re.M)}
+
+
+def senders_running(running, senders=None):
+    """The quieted senders with a pass running (their first pass, at the
+    leader's start, not finished): it could send to k0 in the window."""
+    senders = K0_SENDERS if senders is None else senders
+    return sorted(t for t in senders if running.get(t, 0) != 0)
+
+
 def attribute_k0_refusals(k0_ref, fails, window, senders=None):
     """C2: k0's fence refusals in the window (fault to the end of the evict
     pass) against the pass's delete failures. Only an exact match with no
@@ -943,6 +957,7 @@ def sample():
         pid, st = proc_identity(h, cid)
         text = metrics_text(h, CTL_HTTP)
         s[cid] = {"pid": pid, "start": st, "metrics": parse_metrics(text, CTL), "tasks": task_passes(text),
+                  "running": task_running(text),
                   "passes": {t: labeled(text, "arca_controller_passes_total", "task", t) for t in ("evict", "health")},
                   "evict_running": labeled(text, "arca_controller_pass_running_since_seconds", "task", "evict")}
     h, port, _ = NODES["k0"]
@@ -1207,6 +1222,12 @@ def b1_controller_case(o, keys, case, fault):
     window = {t: n - at_fault[lead]["tasks"].get(t, 0) for t, n in after[lead]["tasks"].items()
               if n > at_fault[lead]["tasks"].get(t, 0)}
     ev["tasks_in_window"] = window
+    # No quieted sender may have a pass running at the fault or at the end
+    # of the judged pass (its pass count alone would not show it).
+    busy = {"at_fault": senders_running(at_fault[lead]["running"]),
+            "after_pass": senders_running(after[lead]["running"])}
+    ev["senders_running"] = busy
+    ok = ok and not busy["at_fault"] and not busy["after_pass"]
     if fault == "fence":
         # The deletes reached k0: no health pass carried the close into
         # the leader's own fence before the pass ended; every k0 refusal
@@ -1228,7 +1249,9 @@ def b1_controller_case(o, keys, case, fault):
                   "(delete_failures,0) with k0's fence closed, (0,delete_failures) with k0 stopped, delete_failures "
                   ">= 1 under a fault, one warning per failure and none a local refusal; with the fence closed no "
                   "health pass between the fault and the end of the pass, k0's fence refusals + delete_failures; "
-                  "the follower stays (0,0); every object reads back")
+                  "no quieted sender (gc, reconcile, reclaim, repair, rebalance, tiering, stripe-repair) with a "
+                  "pass running at the fault or at the end of the pass (else FAIL, the task named in "
+                  "senders_running); the follower stays (0,0); every object reads back")
 
 
 def b1(objs):
