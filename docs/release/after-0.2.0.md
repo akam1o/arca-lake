@@ -214,7 +214,8 @@ test that fails before it and passes after it.
 ### N2. R-110 next step
 
 See [R-110 next step](#r-110-next-step) below: a resource estimate and a
-test-plan outline only.
+test-plan outline only. The plan for approval is
+[r110-next-plan](../verification/r110-next-plan.md) (not run).
 
 ### N3. Open risks carried from the register
 
