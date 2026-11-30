@@ -1024,6 +1024,8 @@ jobs:
         run: python3 -I benchmarks/linux/hot_key_ab_test.py -v
       - name: three-host validation driver tests (local only, no host)
         run: python3 -I benchmarks/linux/three_host_test.py -v
+      - name: post-0.2.1 hardening driver tests (local only, no host)
+        run: python3 -I benchmarks/linux/hardening_b_test.py -v
       - name: release packaging tests (changelog check, refusals, archive bytes; no build)
         run: python3 -I deploy/release/release_test.py -v
       - name: check Signed-off-by trailers
