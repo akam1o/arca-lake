@@ -8,7 +8,7 @@ import subprocess, sys
 # (name, file, original, replacement[, test module]): the module defaults
 # to test_load.
 muts = [
- ("token bucket bypassed", "r110/budget.py", "if self._tokens >= 1.0 - 1e-9:", "if True:"),
+ ("token bucket bypassed", "r110/budget.py", "if self._tokens >= 1.0 - 1e-9 and (reserved or not self._reserved_token_waiting):", "if True:"),
  ("attempt limit removed", "r110/budget.py", 'if self._attempts + 1 > self.limits["max_attempts"]:', "if False:"),
  ("body budget removed", "r110/budget.py", 'elif self._body + body_bytes > self.limits["max_body_bytes"]:', "elif False:"),
  ("concurrency slot removed", "r110/budget.py", "                    free = self._inflight < c and self._inflight - self._reserved_inflight < c - self._reserved", "                    free = True"),
@@ -318,6 +318,8 @@ muts = [
  ("A2r3: the judge ignores the run's plan", "r110/judge.py", "    if (_exact(ch.get(\"planned_seconds\")), _exact(ch.get(\"rate\"))) != (_exact(plan[\"seconds\"]),", "    if False and (_exact(ch.get(\"planned_seconds\")), _exact(ch.get(\"rate\"))) != (_exact(plan[\"seconds\"]),", "test_driver"),
  ("A2r3: the driver ignores the configuration", "r110/driver.py", "        if (churn[\"seconds\"], churn[\"rate\"]) != (plan.get(\"seconds\"), plan.get(\"rate\")):", "        if False:", "test_driver"),
  ("A2r3: the run's plan not recorded", "r110/driver.py", "\"churn_planned\": {\"seconds\": cfg[\"settings\"][\"churn_seconds\"],", "\"churn_planned\": {\"seconds\": None,", "test_driver"),
+ # CI of #89: the probe's token taken by the churn on its fixed schedule.
+ ("A2r4: no token priority for the probe", "r110/budget.py", " and (reserved or not self._reserved_token_waiting):", ":", "test_load"),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

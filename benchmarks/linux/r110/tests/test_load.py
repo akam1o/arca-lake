@@ -1285,3 +1285,86 @@ class BaselineProbeStall(Base):
             ld._probe.join(10)
         self.assertEqual(seen, [("load-error", "running")])
         self.assertEqual(ld.probe_snapshot()["state"], "failed")
+
+
+class ManualClock(common.FakeClock):
+    """A virtual clock whose sleepers wake only when the test says so
+    (``wake``): ``advance`` moves the time without waking anyone."""
+
+    def __init__(self):
+        super().__init__()
+        self.sleepers = 0
+        self._gen = 0
+
+    def advance(self, seconds):
+        with self._cond:
+            self._t += seconds
+
+    def wake(self):
+        with self._cond:
+            self._gen += 1
+            self._cond.notify_all()
+
+    def sleep(self, seconds, cancel=None):
+        with self._cond:
+            gen = self._gen
+            self.sleepers += 1
+            self._cond.notify_all()
+            try:
+                while self._gen == gen and not (cancel is not None and cancel.is_set()):
+                    self._cond.wait(10)
+            finally:
+                self.sleepers -= 1
+        return bool(cancel and cancel.is_set())
+
+    def wait_sleepers(self, n):
+        with self._cond:
+            return self._cond.wait_for(lambda: self.sleepers >= n, 10)
+
+
+class ProbeToken(Base):
+    """Re-review of #89 (CI of b1cf26dc: the churn on its fixed schedule at
+    10 iterations a second filled the 20/s bucket, the probe lost the
+    tokens and the run stopped as load-error): a reserved permit waiting
+    for a rate token takes the next one before any other request."""
+
+    def test_the_probe_takes_the_next_token_before_a_worker(self):
+        clock = ManualClock()
+        b = budget.Budget(os.path.join(self.dir, "b"), "r", {"rate_per_s": 1, "burst": 1, "concurrency": 4}, clock)
+        self.addCleanup(b.close)
+        b.reserve_slot(True)
+        b.acquire("op", 0).release()  # the one token of the burst used
+        got = {}
+
+        def take(name, reserved):
+            got[name] = b.acquire("probe" if reserved else "op", 0, reserved=reserved)
+
+        probe = threading.Thread(target=take, args=("probe", True), daemon=True)
+        probe.start()
+        self.assertTrue(clock.wait_sleepers(1))  # the probe waits for its token
+        clock.advance(1.0)  # one token due; nobody woken yet
+        worker = threading.Thread(target=take, args=("worker", False), daemon=True)
+        worker.start()
+        # Either the worker takes the token at once, or it waits too.
+        with clock._cond:
+            clock._cond.wait_for(lambda: "worker" in got or clock.sleepers >= 2, 10)
+        self.assertNotIn("worker", got, "a worker took the token the probe waits for")
+        clock.wake()
+        probe.join(10)
+        self.assertIn("probe", got)
+        clock.advance(1.0)
+        clock.wake()
+        worker.join(10)
+        self.assertIn("worker", got)
+        for p in got.values():
+            p.release()
+
+    def test_without_a_waiting_probe_workers_take_tokens_as_before(self):
+        clock = ManualClock()
+        b = budget.Budget(os.path.join(self.dir, "b"), "r", {"rate_per_s": 1, "burst": 2, "concurrency": 4}, clock)
+        self.addCleanup(b.close)
+        b.reserve_slot(True)
+        permits = [b.acquire("op", 0) for _ in range(2)]  # the burst, no wait
+        self.assertEqual(clock.sleepers, 0)
+        for p in permits:
+            p.release()
