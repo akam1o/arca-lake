@@ -257,6 +257,10 @@ watermark would have every delete refused locally. So each case:
    leader's counters, the warnings in its log since the restart). The
    leader's pass counts of every task are read at the fault and at the
    end of the pass; the tasks with a pass in that window are recorded.
+   Every task of the list in step 2 must also show
+   `arca_controller_pass_running_since_seconds` 0 at both reads (no pass
+   running: a first pass still running would not show in the counts);
+   otherwise the case FAILs, the task named.
 
 **C2's attribution of `k0`'s refusals.** Cache reconciliation keeps a copy
 whose delete `k0` refused without a log line or a counter
@@ -269,7 +273,15 @@ recorded with the tasks that ran.
 **The evict scheduler's fence check (separate PR).** A product change in
 review makes the evict scheduler skip its pass while this process holds no
 delete fence (as GC does), the pass still counted in
-`arca_controller_passes_total`. B1 stays valid with or without it: the
+`arca_controller_passes_total`. For B1 to read it as intended, the fix
+must gate on this process's own fence (the one its node clients hold, set
+in its health pass), not on the fence record in the metadata: the record
+can be open before this process's fence is (a new leader's, until its
+round of reports), and closed while it still is (an operator close, until
+the next health pass), which is exactly the window C2 uses. And it must
+decide once, at the start of the pass, without blocking inside the pass
+waiting for the fence: a pass that waits would run the judged deletes at
+an unobserved time and hold the pass running. B1 stays valid with or without it: the
 first evict pass is arranged to find the cache below the watermark, the
 judged pass runs only once the leader's fence is observed open, and the
 pass counts the sequencing reads go up either way. The rationale above
@@ -602,6 +614,15 @@ After a re-review (2026-11-30):
 9. **Driver tests:** the one test that reads `crates/` sources skips with
    its reason outside a full checkout.
 10. **Evict scheduler fix:** its effect on B1 is stated (§ Sequencing).
+
+After a third review (2026-11-30):
+
+11. **C cases:** no quieted sender may have a pass running at the fault or
+    at the end of the judged pass (`pass_running_since_seconds` 0),
+    else FAIL with the task named.
+12. **Evict scheduler fix:** the note states it must gate on this
+    process's own fence, not the record, and must not block inside the
+    pass.
 
 ## Results
 
