@@ -335,6 +335,21 @@ product change and no new product API.
     rotating per stream), then resets the stream;
   - the client's node verifier accepts it, since the certificate names
     that node id under the trust domain.
+- **Which call carries the message.** Before a shard write the node pool
+  checks the node's schema from a `Health` answer at most 2 s old, and
+  asks again otherwise (`crates/protocol/src/client.rs:431-434,
+  1222-1238`). With the proxy answering every stream, the repair's
+  `Health` call fails first. The write fails with that status, so the
+  stored `last_error` is the proxied message of that `Health` stream, and
+  no `PutShard` reaches the proxy. Proxied messages use `INTERNAL`, which
+  the pool does not retry (`client.rs:1025-1034`), except the
+  fixed-reason control below (`FAILED_PRECONDITION`, not retried either).
+- **The rotation is per stream, across every caller of that node.** The
+  leader's own health passes take messages from it too. So which message a
+  given task stores is not controlled, and every message carries a marker
+  word that identifies it. Failed tasks are attempted again after the
+  worker's backoff (30 s × 2^attempts), so a message missed in one pass
+  can be stored in a later one within the 5-minute window.
 - **The proxy is synthetic.** Every message it sends is labelled
   synthetic. Any other error seen meanwhile (for example a transport
   error while the mode changes) is labelled natural and recorded, not
@@ -351,9 +366,10 @@ product change and no new product API.
   - with the proxy in `pass`, `integrity scrub --group <it> --wait` (12
     `ChecksumMismatch`, 12 tasks).
 - **Event:** proxy to `grpc-error` with the messages below. The worker's
-  next pass (`--stripe-repair-interval-secs 20`) attempts each task, and
-  each PutShard gets one message. The driver waits until every task has
-  `attempts ≥ 1` and a `last_error`, at most 5 min.
+  next pass (`--stripe-repair-interval-secs 20`) attempts each task; each
+  attempt stores the message of the stream that failed it (above). The
+  driver samples `admin integrity list` every 10 s for 5 min and keeps
+  every distinct `last_error` with the attempt count it was seen at.
 - **Messages:** 10, each carrying a unique ordinary marker word
   (`B3M1` … `B3M10`) by which the stored text is matched back to its
   message. The literal identifiers are generated in the driver from
@@ -389,10 +405,14 @@ For M1–M9, in each place where the value appears (`admin integrity list`,
 the exact read-back of the 12 objects.
 
 **NOT RUN** (never a pass) if no task received a proxied error. A class
-whose message never reached a task is NOT RUN for that class.
+whose message was never stored in the 5 minutes is NOT RUN for that class
+(the per-stream rotation does not guarantee every class), recorded with
+the messages that were stored.
 
 **One increment** is one repair attempt that stored a `last_error` from
-one proxied message.
+one proxied message. This is usually the message of the attempt's
+`Health` check (above), seen as a distinct (task, attempts, text) in the
+samples.
 
 ## Not covered
 
