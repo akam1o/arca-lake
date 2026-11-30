@@ -379,7 +379,7 @@ judged: there is no gateway `delete_written` failure and no
   - for every object: GET (SHA-256), HEAD (`ETag`, `Content-Length`,
     `Content-Type`, `x-amz-meta-b2`), `integrity verify-object --decode`
     (exit 0) and its generation id;
-  - `admin tiering objects --bucket b2` shows tier `default`;
+  - `admin tiering objects --bucket hardening-b` shows tier `default` (the B2 objects are the keys under `b2/`);
   - every group scrubbed: verified, retained and the other classes.
 - **Then no reads** of these objects: reads would reset their access
   records.

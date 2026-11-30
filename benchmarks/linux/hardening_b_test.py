@@ -321,6 +321,39 @@ class Sequencing(unittest.TestCase):
         self.assertIn('"' + hb.NODE_REFUSAL + " {}", node)
 
 
+class Setup(unittest.TestCase):
+    def test_both_hosts_get_the_same_cluster_file(self):
+        # b1-1 (2026-11-30): HOST_C's was written empty, and its controller
+        # and gateway exited with "empty cluster file".
+        calls = []
+        saved = (hb.ssh, dict(hb.ROOT), dict(hb.ADDR), hb.RUN_ID)
+        hb.ssh = lambda h, cmd, timeout=120, check=False, input=None: calls.append((h, cmd, input)) or (0, "", "")
+        hb.ROOT.update({"b": "/r/b", "c": "/r/c"})
+        hb.ADDR.update({"b": "192.0.2.1", "c": "192.0.2.2"})
+        hb.RUN_ID = "b1-2"
+        try:
+            hb.write_cluster_files()
+        finally:
+            hb.ssh, root, addr, hb.RUN_ID = saved
+            hb.ROOT.clear(), hb.ROOT.update(root), hb.ADDR.clear(), hb.ADDR.update(addr)
+        self.assertEqual([c[0] for c in calls], ["b", "c"])
+        self.assertTrue(all(c[1].endswith("/run-b1-2/fdb.cluster") for c in calls))
+        self.assertEqual(calls[0][2], calls[1][2])
+        at = "@"  # put together here: no literal cluster string in a public file
+        self.assertEqual(calls[0][2], "hb:b12" + at + "192.0.2.1:4710:tls\n")
+
+    def test_the_bucket_name_is_valid_for_s3(self):
+        # b1-1 analysis: "hb" (2 characters) is refused with InvalidBucketName.
+        self.assertTrue(hb.valid_bucket(hb.BUCKET))
+        self.assertFalse(hb.valid_bucket("hb"))
+        self.assertFalse(hb.valid_bucket("Hardening"))
+        self.assertFalse(hb.valid_bucket("-ab"))
+        self.assertFalse(hb.valid_bucket("a" * 64))
+        source = (HERE / "hardening-b.py").read_text()
+        self.assertNotIn('"hb"', source)
+        self.assertNotIn("--bucket hb ", source)
+
+
 class Attribution(unittest.TestCase):
     def test_task_passes(self):
         text = ('arca_controller_passes_total{task="evict"} 2\n'
