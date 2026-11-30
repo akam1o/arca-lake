@@ -102,12 +102,13 @@ class Permit:
         self.attempt = None
         self.concurrency_wait_s = 0.0
         self.rate_wait_s = 0.0
+        self.reserved = False
         self._released = False
 
     def release(self):
         if not self._released:
             self._released = True
-            self.budget._release_slot()
+            self.budget._release_slot(self.reserved)
 
 
 class LiveSlot:
@@ -146,6 +147,11 @@ class Budget:
         self._body = 0
         self._live = 0
         self._inflight = 0
+        # One of the ``concurrency`` slots kept for the baseline probe while
+        # it runs (``reserve_slot``): the plan's concurrency counts the
+        # probe's requests too, so the others share the rest.
+        self._reserved = 0
+        self._reserved_inflight = 0
         self._tokens = float(self.limits["burst"])
         self._last = self.clock.monotonic()
         self._start = self._last
@@ -238,8 +244,19 @@ class Budget:
 
     # -- permits -------------------------------------------------------------
 
-    def acquire(self, kind, body_bytes=0, new_live=False, stage_deadline=None):
+    def reserve_slot(self, on):
+        """Keep one concurrency slot for ``reserved`` permits (the baseline
+        probe's) while ``on``; the total never exceeds ``concurrency``.
+        With a concurrency of 1 nothing is kept (the others would never
+        run)."""
+        with self._lock:
+            self._reserved = 1 if on and self.limits["concurrency"] >= 2 else 0
+            self._lock.notify_all()
+
+    def acquire(self, kind, body_bytes=0, new_live=False, stage_deadline=None, reserved=False):
         """A permit for one HTTP attempt of ``kind``, or ``Stopped``.
+        ``reserved``: the baseline probe's attempt, which may use the slot
+        ``reserve_slot`` keeps.
         ``new_live``: the attempt may make a key live that was not (a PUT
         of an absent key); its slot stays taken whatever the outcome (an
         unknown PUT may have stored the key)."""
@@ -264,14 +281,15 @@ class Budget:
                     self._live += 1
                 permit = Permit(self, kind, body_bytes, new_live)
                 permit.attempt = self._attempts
+                permit.reserved = bool(reserved)
         if over:
             self.stop(over)
             raise Stopped(over)
         t0 = self.clock.monotonic()
         try:
-            self._take_slot()
+            self._take_slot(permit.reserved)
             t1 = self.clock.monotonic()
-            self._take_token(stage_deadline)
+            self._take_token(stage_deadline, permit.reserved)
             t2 = self.clock.monotonic()
         except Stopped:
             # Never sent: the attempt and its bytes stay counted (reserved),
@@ -295,21 +313,30 @@ class Budget:
         if stage_deadline is not None and now >= stage_deadline:
             raise Stopped("stage-deadline")
 
-    def _take_slot(self):
+    def _take_slot(self, reserved=False):
         with self._lock:
             while True:
                 self._check(None)
-                if self._inflight < self.limits["concurrency"]:
+                c = self.limits["concurrency"]
+                if reserved:
+                    free = self._inflight < c and self._reserved_inflight < max(1, self._reserved)
+                else:
+                    free = self._inflight < c and self._inflight - self._reserved_inflight < c - self._reserved
+                if free:
                     self._inflight += 1
+                    if reserved:
+                        self._reserved_inflight += 1
                     return
                 self._lock.wait(0.05)
 
-    def _release_slot(self):
+    def _release_slot(self, reserved=False):
         with self._lock:
             self._inflight -= 1
+            if reserved:
+                self._reserved_inflight -= 1
             self._lock.notify_all()
 
-    def _take_token(self, stage_deadline):
+    def _take_token(self, stage_deadline, reserved=False):
         try:
             while True:
                 with self._lock:
@@ -327,7 +354,7 @@ class Budget:
                     wait = max((1.0 - self._tokens) / rate, 1e-6)
                 self.clock.sleep(wait, self._cancel)
         except Stopped:
-            self._release_slot()
+            self._release_slot(reserved)
             raise
 
     def close(self):

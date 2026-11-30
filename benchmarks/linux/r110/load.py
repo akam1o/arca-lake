@@ -52,6 +52,9 @@ RETRIES, RETRY_BASE_S, RETRY_MAX_S, RETRY_WINDOW_S = 2, 0.2, 3.2, 10.0
 # start) is older than this many intervals while it should run: a tool
 # failure that stops the run (review of #88).
 PROBE_STALL_INTERVALS = 3
+# The baseline probe's stage name in the ledger; its attempts use the
+# concurrency slot the budget keeps for it.
+PROBE_STAGE = "probe"
 
 
 class Load:
@@ -174,7 +177,7 @@ class Load:
         size = self.object_size if obj_put else 0
         new_live = obj_put and key not in self.may_exist
         own_slot = new_live and live is None
-        permit = self.budget.acquire(kind, size, own_slot, deadline)
+        permit = self.budget.acquire(kind, size, own_slot, deadline, reserved=stage == PROBE_STAGE)
         result = None
         handed = False
         try:
@@ -592,14 +595,24 @@ class Load:
         self._probe_end.clear()
         with self._lock:
             self._probe_tick = self.clock.monotonic()
+            # ``max_gap_s``: the longest time between its ticks (its start, each
+            # GET answered, its end), on the monotonic clock.
             st = self.probe_state = {"key": key, "state": "running", "stage": self.current_stage,
                                      "interval": interval, "started_wall_ms": self.clock.wall_ms(), "gets": 0,
-                                     "last_result": None}
+                                     "last_result": None, "max_gap_s": 0.0}
+        self.budget.reserve_slot(True)
+
+        def tick():
+            # Under self._lock.
+            now = self.clock.monotonic()
+            st["max_gap_s"] = round(max(st["max_gap_s"], now - self._probe_tick), 6)
+            self._probe_tick = now
 
         def end(state, **detail):
             # The first end recorded stays (a probe found stuck keeps it).
             with self._lock:
                 if st["state"] == "running":
+                    tick()
                     st.update(state=state, ended_wall_ms=self.clock.wall_ms(), ended_stage=self.current_stage,
                               **detail)
 
@@ -611,13 +624,13 @@ class Load:
             bad, t0, i = 0, self.clock.monotonic(), 0
             while not self._probe_end.is_set() and not self.stopped():
                 try:
-                    res = self.operation("probe", "probe", "GET", key, retries=0)
+                    res = self.operation(PROBE_STAGE, "probe", "GET", key, retries=0)
                 except (budget_mod.Stopped, ledger_mod.LedgerFailure):
                     return "run-stopped"
                 with self._lock:
                     st["gets"] += 1
                     st["last_result"] = res
-                    self._probe_tick = self.clock.monotonic()
+                    tick()
                 r = self.last_response()
                 slow = r is not None and r.seconds > max_seconds
                 ok = res == "found" and not slow
@@ -648,6 +661,8 @@ class Load:
                     pass
                 finally:
                     end("failed", error=f"{type(e).__name__}: {e}"[:500])
+            finally:
+                self.budget.reserve_slot(False)
 
         self._probe = threading.Thread(target=run, daemon=True)
         self._probe.start()
