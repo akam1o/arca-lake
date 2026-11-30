@@ -50,6 +50,21 @@ class Placement(unittest.TestCase):
         self.assertEqual(hb.expected_target("01a228c81de671708bc76a2ba956433b", [9, 4]), 4)
         self.assertEqual(hb.tier_move_index(bytes(16), 0), 0)
 
+    def test_the_per_generation_table(self):
+        g1, g2 = "01a228c81de671708bc76a2ba956433b", "000102030405060708090a0b0c0d0e0f"
+        gens = {"b2/m0": g2, "b2/s00": g1}
+        chunks = {"b2/s00": 1, "b2/m0": 3}
+        expected = {k: hb.expected_target(g, [4, 9]) for k, g in gens.items()}
+        self.assertEqual(expected, {"b2/s00": 4, "b2/m0": 9})
+        rows = hb.generation_table(gens, chunks, expected, {"b2/s00": {0: 4}, "b2/m0": {0: 9, 1: 9, 2: 9}})
+        self.assertEqual([r["key"] for r in rows], ["b2/m0", "b2/s00"])
+        self.assertTrue(all(r["match"] for r in rows))
+        self.assertEqual(rows[0], {"key": "b2/m0", "generation": g2, "chunks": 3, "expected": 9,
+                                   "observed": {"0": 9, "1": 9, "2": 9}, "match": True})
+        json.dumps(rows)  # stored with the evidence as JSON
+        bad = hb.generation_table(gens, chunks, expected, {"b2/s00": {0: 9}, "b2/m0": {0: 9, 2: 9}})
+        self.assertEqual([r["match"] for r in bad], [False, False])  # a chunk not observed; another group
+
     def test_unique_members(self):
         self.assertEqual(hb.unique_members({5: [1, 2, 3], 6: [4, 1, 2]}), {5: 3, 6: 4})
         self.assertEqual(hb.unique_members({5: [1, 2], 6: [1, 2]}), {})
