@@ -11,6 +11,7 @@ repeated; they are in the readiness tracker.
 Status (2026-11-29): F1 to F5, P1 and P2 are addressed in 0.2.1 (each
 item says by which PR; kept here as the record of what was asked). N1 to
 N3 and the follow-ups from the review of #78 (under F5) stay open.
+E1 to E3 (follow-ups after 0.2.1, from the review of #90) are open.
 
 Grouping:
 
@@ -219,7 +220,8 @@ test that fails before it and passes after it.
 ### N2. R-110 next step
 
 See [R-110 next step](#r-110-next-step) below: a resource estimate and a
-test-plan outline only.
+test-plan outline only. The plan for approval is
+[r110-next-plan](../verification/r110-next-plan.md) (not run).
 
 ### N3. Open risks carried from the register
 
@@ -242,6 +244,68 @@ Unchanged by 0.2.0 and still open (each with its row in the
 - Residuals of R-117 and R-119 before the finalize, and 0.1.0 nodes'
   `unclassified` retained records (readiness known limitations): they
   end with the upgrade, not with a fix.
+
+## Follow-ups after 0.2.1
+
+From the review of #90 (eviction waits for the delete fence). Each
+leaves unreferenced cache copies to cache reconciliation; none loses
+data or weakens a fence (a refused delete fails closed).
+
+### E1. The leader opens its fence locally before the nodes have it
+
+- **Evidence:** the health pass sets the leader pool's fence
+  (`set_delete_fence(Some(G))` in `crates/controller/src/process.rs`)
+  before the same pass pushes generation `G` to the nodes. A delete
+  sent in between is refused by a node still at the former generation
+  ("node holds generation g (open), request carries G"); seen in a
+  diagnostic run of #90 with every `Health` failing (the round completes,
+  the fence opens, no node is told).
+- **Impact:** Low. An eviction in that window removes the placement and
+  leaves the copy for reconciliation; GC and reconciliation retry.
+  Normally milliseconds, longer with a slow or unreachable node.
+- **Scope:** open the local fence only after the push (or once the
+  nodes report `G`), without delaying the close path.
+- **Acceptance:** no delete of the leader carries `G` before the nodes
+  it goes to hold `G`; the close is not delayed.
+- **Tests:** a leader whose pushes are held: its evict and GC deletes
+  wait (none refused by a node); `evict_fence` phase 2 without its
+  `DeleteShard` hold.
+- **Dependencies:** ADR-0023 review (fence logic).
+
+### E2. A fence closing during an evict pass
+
+- **Evidence:** the evict pass checks this process's fence once, at its
+  start (#90). A close during the pass (a cluster phase change, a store
+  trip) makes the remaining deletes of the pass fail locally after their
+  placements were removed.
+- **Impact:** Low: at most one pass's evictions leave copies for
+  reconciliation.
+- **Scope:** check the fence per placement before removing it (the
+  delete can still fail after the check; that stays fail-closed).
+- **Acceptance:** after a close, no further placement is removed in the
+  pass.
+- **Tests:** a pass whose fence is closed after its first eviction
+  (fault hook): the rest of the tier stays placed.
+- **Dependencies:** none.
+
+### E3. Placements removed before their copies are deleted
+
+- **Evidence:** cache invalidation (`invalidate` in
+  `crates/tiering/src/cache.rs`) removes the placement and then deletes
+  the copies; a refused delete (fence not open, a node's check) leaves
+  them. Cache repair (`crates/controller/src/repair.rs`, around line
+  1089) removes the placement of an unreadable cached chunk without
+  deleting its remaining shards at all.
+- **Impact:** Low: orphans until cache reconciliation. Both removals are
+  wanted (a corrupt or unreadable copy must stop being served), so they
+  are not gated on the fence.
+- **Scope:** delete what can be deleted after the removal (repair), and
+  count what is left; or document the orphans as expected.
+- **Acceptance:** orphans from these paths counted or removed; no copy
+  served after its placement is removed.
+- **Tests:** cache repair of a chunk with fewer than `k` readable
+  shards: the leftover shards are deleted or counted.
+- **Dependencies:** none.
 
 ## Release procedure
 

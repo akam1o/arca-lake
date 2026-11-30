@@ -36,6 +36,7 @@ mod e2e;
 mod e2e_fdb;
 mod e2e_tls;
 mod epoch_intent;
+mod evict_fence;
 mod failure_domain;
 mod faults;
 #[cfg(feature = "fdb")]

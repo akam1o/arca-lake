@@ -2362,7 +2362,9 @@ async fn run_admin(args: AdminArgs) -> ExitCode {
                 Err(e) => fail(e),
             }
         }
-        AdminCommand::Integrity { command } => run_admin_integrity(meta, command, now).await,
+        AdminCommand::Integrity { command } => {
+            Box::pin(run_admin_integrity(meta, command, now)).await
+        }
         AdminCommand::Group { command } => group_command(meta.as_ref(), command, now).await,
         AdminCommand::Init => {
             match arca_lake_metadata::ops::compat::check_startup(
