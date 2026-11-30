@@ -14,14 +14,15 @@
 #![allow(clippy::too_many_lines, clippy::many_single_char_names)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use arca_lake_controller::node_ops;
-use arca_lake_controller::process::{ControllerConfig, ControllerHandle, spawn};
+use arca_lake_controller::process::{ControllerConfig, ControllerHandle, RpcFaultHook, spawn};
 use arca_lake_metadata::Txn;
 use arca_lake_metadata::ops::node_lifecycle::{self, State};
 use arca_lake_metadata::ops::{cluster, compat, membership};
-use arca_lake_protocol::client::{NodeClients, ShardRef};
+use arca_lake_protocol::client::{FaultAction, NodeClients, Rpc, ShardRef};
 use arca_lake_testkit::s3::{self, PutOptions};
 use arca_lake_testkit::{ClusterOptions, TestCluster, now_ms, random_bytes};
 use bytes::Bytes;
@@ -104,7 +105,11 @@ async fn identities_acknowledged(c: &TestCluster) {
 }
 
 async fn leader(c: &TestCluster) -> ControllerHandle {
-    let h = spawn(Arc::clone(&c.meta), ctl()).await.unwrap();
+    leader_with(c, ctl()).await
+}
+
+async fn leader_with(c: &TestCluster, cfg: ControllerConfig) -> ControllerHandle {
+    let h = spawn(Arc::clone(&c.meta), cfg).await.unwrap();
     wait_until("leadership", Duration::from_secs(20), async || {
         h.is_leader()
     })
@@ -241,12 +246,27 @@ async fn a_node_holding_another_identity_adopts_nothing_and_is_quarantined() {
 async fn an_unregistered_node_refuses_old_deletes_and_rejoins_only_after_its_checks() {
     let c = cluster().await;
     let objects = put_objects(&c, 6).await;
-    let ctl = leader(&c).await;
-    identities_acknowledged(&c).await;
     let g = c.groups().await.remove(0);
     let leaving = g.members[1].node_id;
     let li = c.node_index(&g.members[1]).unwrap();
     let laddr = c.nodes[li].addr.to_string();
+    // The leader's pushes reach the leaving node late (a slow link, or a
+    // busy CI runner): the generation it opens is in the metadata before
+    // that node holds it.
+    let late = Arc::new(AtomicBool::new(true));
+    let mut cfg = ctl();
+    cfg.rpc_fault_hook = Some(RpcFaultHook({
+        let (late, laddr) = (Arc::clone(&late), laddr.clone());
+        Arc::new(move |ctx| {
+            if ctx.rpc == Rpc::Health && ctx.addr == laddr && late.load(Ordering::Relaxed) {
+                FaultAction::DelayBefore(Duration::from_millis(700))
+            } else {
+                FaultAction::None
+            }
+        })
+    }));
+    let ctl = leader_with(&c, cfg).await;
+    identities_acknowledged(&c).await;
     // Two shards of the leaving member.
     let shard_a = ShardRef {
         group_id: g.id,
@@ -297,6 +317,18 @@ async fn an_unregistered_node_refuses_old_deletes_and_rejoins_only_after_its_che
         .await
         .unwrap();
     assert!(fence.open);
+    // The leader records the generation it opens before its push reaches
+    // the nodes (docs/release/after-0.2.0.md, E1): until the leaving node
+    // holds it, the node refuses the delete for that reason alone.
+    wait_until(
+        "the leaving node holds the open generation",
+        Duration::from_secs(20),
+        async || {
+            let h = c.clients.health(&laddr).await.unwrap();
+            h.delete_fence_open && h.delete_fence_generation == fence.generation
+        },
+    )
+    .await;
     old.set_delete_fence(Some(fence.generation));
     // Carrying the node's identity, as the leader's deletes do.
     let token = node_lifecycle::identity(c.meta.as_ref(), leaving)
@@ -309,6 +341,7 @@ async fn an_unregistered_node_refuses_old_deletes_and_rejoins_only_after_its_che
     old.delete_shard(&laddr, shard_a, epoch)
         .await
         .expect("a decommissioned node takes this cluster's deletes");
+    late.store(false, Ordering::Relaxed);
     let u = node_ops::unregister(
         c.meta.as_ref(),
         &c.clients,
