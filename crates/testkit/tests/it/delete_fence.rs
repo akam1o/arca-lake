@@ -1155,6 +1155,20 @@ async fn a_restore_under_a_running_leader_closes_its_fence() {
     let old = frozen_controller(&c).await;
     old.set_delete_fence(Some(opened.generation));
     let deletes = decided_deletes(&c, "kept").await;
+    // Each node they go to holds that generation open (the leader records
+    // it before its push, docs/release/after-0.2.0.md E1): a refusal below
+    // is the close, not an older generation.
+    let t = Instant::now();
+    for (addr, _, _) in &deletes {
+        loop {
+            let h = c.clients.health(addr).await.unwrap();
+            if h.delete_fence_open && h.delete_fence_generation == opened.generation {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "{addr}: {h:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
     restore(c.meta.as_ref(), &backup).await;
     let t = Instant::now();
     let held = loop {
@@ -1179,7 +1193,15 @@ async fn a_restore_under_a_running_leader_closes_its_fence() {
         assert!(t.elapsed() < Duration::from_secs(20));
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(deliver(&old, &deletes).await.applied, 0);
+    let (addr, shard, epoch) = &deletes[0];
+    let r = old.delete_shard(addr, *shard, *epoch).await;
+    assert!(
+        r.as_ref()
+            .is_err_and(|e| NodeClients::is_fenced(e) && e.message().contains("(closed)")),
+        "{r:?}"
+    );
+    let d = deliver(&old, &deletes).await;
+    assert_eq!((d.applied, d.fenced), (0, deletes.len()), "{d:?}");
     ctl.shutdown().await;
     assert_eq!(s3::get(&c.backend, BUCKET, "kept").await.unwrap().0, kept);
     c.shutdown().await;

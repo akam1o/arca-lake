@@ -104,6 +104,28 @@ async fn identities_acknowledged(c: &TestCluster) {
     .await;
 }
 
+/// The node at `addr` holds `generation` open. The leader records the
+/// generation it opens before its push reaches the nodes
+/// (docs/release/after-0.2.0.md, E1): until then the node refuses a delete
+/// carrying it for that reason alone.
+async fn node_holds_open(c: &TestCluster, addr: &str, generation: u64) {
+    wait_until(
+        "the node holds the open generation",
+        Duration::from_secs(20),
+        async || {
+            let h = c.clients.health(addr).await.unwrap();
+            h.delete_fence_open && h.delete_fence_generation == generation
+        },
+    )
+    .await;
+}
+
+/// Refused by a node whose fence is closed (not one still at an older
+/// open generation).
+fn fenced_closed(e: &tonic::Status) -> bool {
+    NodeClients::is_fenced(e) && e.message().contains("(closed)")
+}
+
 async fn leader(c: &TestCluster) -> ControllerHandle {
     leader_with(c, ctl()).await
 }
@@ -317,18 +339,7 @@ async fn an_unregistered_node_refuses_old_deletes_and_rejoins_only_after_its_che
         .await
         .unwrap();
     assert!(fence.open);
-    // The leader records the generation it opens before its push reaches
-    // the nodes (docs/release/after-0.2.0.md, E1): until the leaving node
-    // holds it, the node refuses the delete for that reason alone.
-    wait_until(
-        "the leaving node holds the open generation",
-        Duration::from_secs(20),
-        async || {
-            let h = c.clients.health(&laddr).await.unwrap();
-            h.delete_fence_open && h.delete_fence_generation == fence.generation
-        },
-    )
-    .await;
+    node_holds_open(&c, &laddr, fence.generation).await;
     old.set_delete_fence(Some(fence.generation));
     // Carrying the node's identity, as the leader's deletes do.
     let token = node_lifecycle::identity(c.meta.as_ref(), leaving)
@@ -353,10 +364,10 @@ async fn an_unregistered_node_refuses_old_deletes_and_rejoins_only_after_its_che
     )
     .await
     .unwrap();
-    // The old delete: refused by the node.
+    // The old delete: refused by the node, its fence closed.
     let r = old.delete_shard(&laddr, shard_b, epoch).await;
     assert!(
-        r.as_ref().is_err_and(NodeClients::is_fenced),
+        r.as_ref().is_err_and(fenced_closed),
         "an unregistered node took a delete: {r:?}"
     );
     assert!(u.fenced && !u.already, "{u:?}");
@@ -832,6 +843,7 @@ async fn keep_removed_closes_and_holds_the_fence_before_marking_removed() {
         .await
         .unwrap();
     assert!(fence.open);
+    node_holds_open(&c, &addr, fence.generation).await;
     let token = node_lifecycle::identity(c.meta.as_ref(), id)
         .await
         .unwrap()
@@ -860,7 +872,7 @@ async fn keep_removed_closes_and_holds_the_fence_before_marking_removed() {
     let before = c.shard_count(i, g.id);
     let r = late.delete_shard(&addr, shard, g.epoch).await;
     assert!(
-        r.as_ref().is_err_and(NodeClients::is_fenced),
+        r.as_ref().is_err_and(fenced_closed),
         "a node marked removed took a late delete: {r:?}"
     );
     assert_eq!(c.shard_count(i, g.id), before);
