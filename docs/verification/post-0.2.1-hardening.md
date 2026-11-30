@@ -722,6 +722,8 @@ its rejoin lease in memory only and refuses deletes until the leader's
 next fence push (`crates/storage-node/src/service.rs:517-549`, the lease
 check); with the C cases' 60 s health interval that window is up to
 60 s. Fail-closed as designed; the copies are left to reconciliation.
+Recorded as follow-up E4 in `docs/release/after-0.2.0.md` § Follow-ups
+after 0.2.1.
 
 ### B2 (`b2-1`)
 
