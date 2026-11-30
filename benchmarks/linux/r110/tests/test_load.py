@@ -1098,7 +1098,9 @@ class BaselineProbeStall(Base):
         c = fakes.Scripted(clock, lambda m, p, d: s3.Response(200, b"x", sent=True, seconds=0.01))
         ld = self.load(c, {"rate_per_s": 1000, "burst": 50, "concurrency": 4}, clock)
         ld.start_probe("base", interval=1.0)
+        self.assertEqual(ld.budget.snapshot()["reserved_slots"], 1)
         ld.stop_probe()
+        self.assertEqual(ld.budget.snapshot()["reserved_slots"], 0)
         permits = [ld.budget.acquire("op", 0) for _ in range(4)]  # all four again, none blocked
         for p in permits:
             p.release()
