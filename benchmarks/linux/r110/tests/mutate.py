@@ -272,13 +272,21 @@ muts = [
  ("F5 (0.2.1): the probes' count not recorded", "r110/driver.py", "        tl[\"probe_live_limit\"] = live_limit(res, \"probe\")", "        pass", "test_driver"),
  # A1 (after-0.2.0): a lost baseline probe stops the run and never passes.
  ("A1: a probe exception not a stop", "r110/load.py", "                    self.budget.stop(\"load-error\", \"baseline-probe\")", "                    pass", "test_load"),
- ("A1: a run stop taken as the probe's normal end", "r110/load.py", "            return \"ended\" if self._probe_end.is_set() else \"run-stopped\"", "            return \"ended\"", "test_load"),
+ ("A1: a run stop taken as the probe's normal end", "r110/load.py", "            return \"run-stopped\" if self.budget.stopped() else \"ended\"", "            return \"ended\"", "test_load"),
  ("A1: the probe's state not in the final status", "r110/load.py", "                                        \"baseline_probe\": load.probe_snapshot(),\n                                        \"stopped\"", "                                        \"stopped\"", "test_load"),
  ("A1: the judge ignores a lost probe", "r110/judge.py", " and not unwatched and not probe_lost:", " and not unwatched:", "test_driver"),
  ("A1: an unread probe state taken as kept", "r110/judge.py", "        return \"the baseline probe's state not read\"", "        return None", "test_driver"),
  ("A1: the driver does not read the probe's state", "r110/driver.py", "        st = self._call(\"load_status\")", "        st = {}", "test_integration"),
  ("A1: the timeline not marked", "r110/driver.py", ", \"baseline_probe_recorded\": True}", "}", "test_integration"),
  ("A1: the probe's start not recorded", "r110/driver.py", "        self.tl[\"3\"][\"baseline_probe_started\"] = True", "        pass", "test_integration"),
+ # Review of #88: a stuck probe, probe gaps, the end after a stop.
+ ("A1r: no probe watchdog", "r110/load.py", "        self._probe_watch()\n        return self.budget.stopped()", "        return self.budget.stopped()", "test_load"),
+ ("A1r: the stall threshold doubled", "r110/load.py", "            if age <= PROBE_STALL_INTERVALS * st[\"interval\"]:", "            if age <= 2 * PROBE_STALL_INTERVALS * st[\"interval\"]:", "test_load"),
+ ("A1r: a stuck probe's end overwritten", "r110/load.py", "                if st[\"state\"] == \"running\":\n                    st.update(state=state,", "                if True:\n                    st.update(state=state,", "test_load"),
+ ("A1r: the load's end after a stop taken as ended", "r110/load.py", "            return \"run-stopped\" if self.budget.stopped() else \"ended\"", "            return \"ended\" if self._probe_end.is_set() else \"run-stopped\"", "test_load"),
+ ("A1r: the end recorded before the stop", "r110/load.py", "                try:\n                    self.budget.stop(\"load-error\", \"baseline-probe\")\n                except Exception:  # noqa: BLE001 - the in-memory stop is set before the file\n                    pass\n                finally:\n                    end(", "                end(\"failed\")\n                try:\n                    self.budget.stop(\"load-error\", \"baseline-probe\")\n                except Exception:  # noqa: BLE001 - the in-memory stop is set before the file\n                    pass\n                finally:\n                    end(", "test_load"),
+ ("A1r: the judge ignores probe gaps", "r110/judge.py", "    if gap > PROBE_MAX_GAP_INTERVALS * iv * 1000:", "    if False:", "test_driver"),
+ ("A1r: an unrecorded interval taken as kept", "r110/judge.py", "        return \"the baseline probe's interval, start or end not recorded\"", "        return None", "test_driver"),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

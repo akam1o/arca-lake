@@ -936,3 +936,99 @@ class BaselineProbeLoss(Base):
         rc, st = self.run_load(inject=False)
         self.assertEqual((rc, st["exit"], st["stopped"]), (0, "finished", None))
         self.assertEqual(st["baseline_probe"]["state"], "ended")
+
+
+class BaselineProbeStall(Base):
+    """Review of #88: a probe that hangs (here in a request held by the
+    test) stops the run once its last tick is older than
+    ``PROBE_STALL_INTERVALS`` intervals, and its end stays ``stuck`` when
+    it recovers; a run stopped while the load also ends the probe is the
+    probe's ``run-stopped``, never ``ended``."""
+
+    def test_a_hung_probe_stops_the_run_and_stays_stuck(self):
+        from r110 import load as load_mod
+        clock = common.FakeClock()
+        entered, release = threading.Event(), threading.Event()
+
+        def answer(m, path, d):
+            entered.set()
+            self.assertTrue(release.wait(10))
+            return s3.Response(200, b"x", sent=True, seconds=0.01)
+
+        c = fakes.Scripted(clock, answer)
+        ld = self.load(c, {"rate_per_s": 1000, "burst": 50}, clock)
+        ld.current_stage = "4"
+        ld.start_probe("base", interval=1.0)
+        self.assertTrue(entered.wait(10))  # the probe's first GET, held
+        clock.advance(3.0)
+        self.assertIsNone(ld.stopped())  # three intervals: not yet
+        clock.advance(0.5)
+        self.assertEqual(ld.stopped(), "load-error")
+        rec = common.StopFile(os.path.join(self.dir, "stop.json")).reason()
+        self.assertEqual((rec["reason"], rec["source"]), ("load-error", "baseline-probe"))
+        st = ld.probe_snapshot()
+        self.assertEqual((st["state"], st["ended_stage"], st["stuck_s"]), ("stuck", "4", 3.5))
+        release.set()  # it recovers: its end stays stuck
+        ld._probe.join(10)
+        self.assertFalse(ld._probe.is_alive())
+        self.assertEqual(ld.probe_snapshot()["state"], "stuck")
+        self.assertEqual(load_mod.PROBE_STALL_INTERVALS, 3)
+
+    def test_a_probe_that_keeps_its_ticks_is_never_stuck(self):
+        """The positive control: GETs answered on schedule over many
+        intervals (the virtual clock moves only by the probe's waits)."""
+        clock = common.FakeClock()
+        n = {"gets": 0}
+
+        def answer(m, path, d):
+            n["gets"] += 1
+            if n["gets"] == 50:
+                ld._probe_end.set()
+            return s3.Response(200, b"x", sent=True, seconds=0.01)
+
+        c = fakes.Scripted(clock, answer)
+        ld = self.load(c, {"rate_per_s": 1000, "burst": 50}, clock)
+        ld.start_probe("base", interval=1.0)
+        ld._probe.join(10)
+        self.assertIsNone(ld.stopped())
+        self.assertEqual((ld.probe_snapshot()["state"], n["gets"]), ("ended", 50))
+
+    def test_a_run_stop_and_the_loads_end_together_are_run_stopped(self):
+        """The load's end sets the probe's end event after a stop (the
+        race in load.run's finally): the probe's end is the run's stop."""
+        holder = {}
+
+        def gate():
+            ld = holder.get("ld")
+            if ld is not None and not ld.stop_reason:
+                ld.stop("attempts-limit")
+                ld._probe_end.set()
+
+        clock = GatedClock(gate)
+        c = fakes.Scripted(clock, lambda m, p, d: s3.Response(200, b"x", sent=True, seconds=0.01))
+        ld = holder["ld"] = self.load(c, {"rate_per_s": 1000, "burst": 50}, clock)
+        ld.start_probe("base", interval=1.0)
+        ld._probe.join(10)
+        self.assertEqual((ld.probe_snapshot()["state"], ld.stop_reason), ("run-stopped", "attempts-limit"))
+
+    def test_a_probe_exception_is_stopped_before_its_end_is_recorded(self):
+        """Whoever reads the probe's end ``failed`` finds the run stopped."""
+        seen = []
+        clock = common.FakeClock()
+
+        def answer(m, path, d):
+            raise RuntimeError("injected")
+
+        c = fakes.Scripted(clock, answer)
+        ld = self.load(c, {"rate_per_s": 1000, "burst": 50}, clock)
+        real = ld.budget.stop
+
+        def stop(reason, source="generator"):
+            seen.append((reason, (ld.probe_snapshot() or {}).get("state")))
+            real(reason, source)
+
+        with mock.patch.object(ld.budget, "stop", stop):
+            ld.start_probe("base", interval=1.0)
+            ld._probe.join(10)
+        self.assertEqual(seen, [("load-error", "running")])
+        self.assertEqual(ld.probe_snapshot()["state"], "failed")

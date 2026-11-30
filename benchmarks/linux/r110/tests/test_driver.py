@@ -376,7 +376,8 @@ class FakeCluster:
 
     # The load's final status as the fakes' load ends: the baseline probe
     # ended with it (tests replace it).
-    probe = {"state": "ended", "stage": "3", "ended_stage": "7", "gets": 100, "last_result": "found"}
+    probe = {"state": "ended", "stage": "3", "ended_stage": "7", "gets": 100, "last_result": "found",
+             "interval": 5.0, "started_wall_ms": 0, "ended_wall_ms": 0}
 
     def load_status(self):
         return {"exit": "finished", "baseline_probe": self.probe}
@@ -877,7 +878,8 @@ class ReviewFindingsJudge(unittest.TestCase):
                     t["baseline_probe"] = {"observed": observed, "load_exit": "finished"}
                 return t
 
-            ended = {"state": "ended", "stage": "3", "ended_stage": "7"}
+            ended = {"state": "ended", "stage": "3", "ended_stage": "7", "interval": 5.0, "started_wall_ms": 0,
+                     "ended_wall_ms": 0}
             self.assertEqual(judge.judge([], [], tl(ended))["outcome"], judge.PASSED)
             for state in ("failed", "run-stopped", "probe-rule", "running"):
                 r = judge.judge([], [], tl(dict(ended, state=state, error="RuntimeError: x")))
@@ -887,6 +889,26 @@ class ReviewFindingsJudge(unittest.TestCase):
                 r = judge.judge([], [], t)
                 self.assertEqual(r["outcome"], judge.INCONCLUSIVE)
                 self.assertEqual(r["baseline_probe_lost"], "the baseline probe's state not read")
+            # Review of #88: a probe that hung and recovered ended normally, but
+            # its GETs in the ledger leave a gap above two intervals.
+            def gets(times):
+                return [{"type": "intent", "op_id": k, "attempt": 1, "key": "base-probe", "op": "GET",
+                         "stage": "probe", "kind": "probe", "wall_ms": t} for k, t in enumerate(times)]
+
+            run = dict(ended, ended_wall_ms=60_000)
+            self.assertEqual(judge.judge([], gets(range(0, 60_001, 5_000)), tl(run))["outcome"], judge.PASSED)
+            # 10 s apart: two intervals, still kept.
+            self.assertEqual(judge.judge([], gets(range(0, 60_001, 10_000)), tl(run))["outcome"], judge.PASSED)
+            hung = [t for t in range(0, 60_001, 5_000) if not 20_000 < t < 35_000]  # 15 s without a GET
+            r = judge.judge([], gets(hung), tl(run))
+            self.assertEqual(r["outcome"], judge.INCONCLUSIVE)
+            self.assertIn("gap of 15.0 s", r["baseline_probe_lost"])
+            # The gap to the probe's end counts too.
+            r = judge.judge([], gets(range(0, 40_001, 5_000)), tl(run))
+            self.assertEqual(r["outcome"], judge.INCONCLUSIVE)
+            no_iv = {k: v for k, v in run.items() if k != "interval"}
+            self.assertEqual(judge.judge([], gets(range(0, 60_001, 5_000)), tl(no_iv))["outcome"],
+                             judge.INCONCLUSIVE)
             # Never started (the run ended before stage 3's probe): not required.
             self.assertEqual(judge.judge([], [], tl(None, started=False))["outcome"], judge.PASSED)
             # The 0.2.0 driver's timeline (runs 1 to 3): judged as before.

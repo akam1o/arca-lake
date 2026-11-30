@@ -693,13 +693,20 @@ def _run_span(tl):
     return ts[0]["start_ms"], max(t.get("end_ms", t["start_ms"]) for t in ts)
 
 
-def baseline_probe_lost(tl):
+# The longest gap between the baseline probe's GETs (from its start to its
+# end) that still shows it kept, in intervals (review of #88).
+PROBE_MAX_GAP_INTERVALS = 2
+
+
+def baseline_probe_lost(tl, records=()):
     """Why the baseline probe (plan §6.2, required from its start in stage 3
     to the load's end) cannot be shown kept, or None. Kept: the load's
     final status says it ended at stop-probe or the load's end. A probe
     that failed, stopped the run, fired its rule or was not read is not.
-    A timeline without the mark (a driver before this record) is not
-    judged by it."""
+    Nor is one whose GETs in the ledger (``records``) leave a gap above
+    ``PROBE_MAX_GAP_INTERVALS`` intervals between its start and its end
+    (a probe that hung and recovered). A timeline without the mark (a
+    driver before this record) is not judged by it."""
     if not tl.get("baseline_probe_recorded") or not (tl.get("3") or {}).get("baseline_probe_started"):
         return None
     obs = (tl.get("baseline_probe") or {}).get("observed")
@@ -708,6 +715,15 @@ def baseline_probe_lost(tl):
     if obs.get("state") != "ended":
         return f"the baseline probe {obs.get('state')} in stage {obs.get('ended_stage')}" + (
             f": {obs['error']}" if obs.get("error") else "")
+    iv, t0, t1 = obs.get("interval"), obs.get("started_wall_ms"), obs.get("ended_wall_ms")
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (iv, t0, t1)):
+        return "the baseline probe's interval, start or end not recorded"
+    gets = sorted(r["wall_ms"] for r in records if r.get("type") == "intent" and r.get("stage") == "probe"
+                  and r.get("op") == "GET" and t0 <= r.get("wall_ms", -1) <= t1)
+    times = [t0] + gets + [t1]
+    gap = max(b - a for a, b in zip(times, times[1:]))
+    if gap > PROBE_MAX_GAP_INTERVALS * iv * 1000:
+        return f"the baseline probe's GETs had a gap of {gap / 1000:.1f} s (interval {iv} s)"
     return None
 
 
@@ -753,7 +769,7 @@ def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1",
             elif r["outcome"] != NOT_RUN:
                 r["outcome"] = INCONCLUSIVE
                 r["reasons"].append(f"stopped: {stop['reason']}")
-    probe_lost = baseline_probe_lost(tl)
+    probe_lost = baseline_probe_lost(tl, records)
     if cls == "integrity" or forbidden or any(r["outcome"] == FAILED and r["criterion"] == "C5" for r in res):
         overall = FAILED
     elif any(r["outcome"] == FAILED for r in res):
