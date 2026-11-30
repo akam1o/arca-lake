@@ -279,7 +279,14 @@ refused delete fails closed).
   sent in between is refused by a node still at the former generation
   ("node holds generation g (open), request carries G"); seen in a
   diagnostic run of #90 with every `Health` failing (the round completes,
-  the fence opens, no node is told).
+  the fence opens, no node is told). It also failed the main CI run
+  46470168838 (4ea00b24): a test read the leader's new generation from
+  the metadata, and the node had not yet received it ("node holds
+  generation 1 (open), request carries 2"; the "protocol 5" in that
+  message is the all-features version-bump build). The tests now wait
+  until their nodes hold the generation
+  ([#96](https://github.com/akam1o/arca-lake/pull/96)); the product
+  window stays open.
 - **Impact:** Low. An eviction in that window removes the placement and
   leaves the copy for reconciliation; GC and reconciliation retry.
   Normally milliseconds, longer with a slow or unreachable node.
