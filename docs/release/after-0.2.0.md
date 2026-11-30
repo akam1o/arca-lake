@@ -283,7 +283,8 @@ refused delete fails closed).
   46470168838 (4ea00b24): a test read the leader's new generation from
   the metadata, and the node had not yet received it ("node holds
   generation 1 (open), request carries 2"; the "protocol 5" in that
-  message is the all-features version-bump build). The tests now wait
+  message is the all-features version-bump build (workspace
+  --all-features; the testkit package alone builds protocol 4)). The tests now wait
   until their nodes hold the generation
   ([#96](https://github.com/akam1o/arca-lake/pull/96)); the product
   window stays open.

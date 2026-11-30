@@ -14,7 +14,7 @@
 #![allow(clippy::too_many_lines, clippy::many_single_char_names)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arca_lake_controller::node_ops;
@@ -276,11 +276,13 @@ async fn an_unregistered_node_refuses_old_deletes_and_rejoins_only_after_its_che
     // busy CI runner): the generation it opens is in the metadata before
     // that node holds it.
     let late = Arc::new(AtomicBool::new(true));
+    let delayed = Arc::new(AtomicU64::new(0));
     let mut cfg = ctl();
     cfg.rpc_fault_hook = Some(RpcFaultHook({
-        let (late, laddr) = (Arc::clone(&late), laddr.clone());
+        let (late, delayed, laddr) = (Arc::clone(&late), Arc::clone(&delayed), laddr.clone());
         Arc::new(move |ctx| {
             if ctx.rpc == Rpc::Health && ctx.addr == laddr && late.load(Ordering::Relaxed) {
+                delayed.fetch_add(1, Ordering::Relaxed);
                 FaultAction::DelayBefore(Duration::from_millis(700))
             } else {
                 FaultAction::None
@@ -353,6 +355,10 @@ async fn an_unregistered_node_refuses_old_deletes_and_rejoins_only_after_its_che
         .await
         .expect("a decommissioned node takes this cluster's deletes");
     late.store(false, Ordering::Relaxed);
+    assert!(
+        delayed.load(Ordering::Relaxed) > 0,
+        "the leader's pushes to the leaving node were never delayed"
+    );
     let u = node_ops::unregister(
         c.meta.as_ref(),
         &c.clients,
