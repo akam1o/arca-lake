@@ -997,11 +997,14 @@ class ReviewFindingsJudge(unittest.TestCase):
             R.append({"type": "intent", "op_id": k, "attempt": 1, "key": f"c{k}", "op": "PUT", "stage": "6",
                       "kind": "op", "wall_ms": 1000 + k})
             R.append({"type": "outcome", "op_id": k, "attempt": 1, "result": "ack"})
-        done = {"done": True, "end_reason": "schedule-done", "iterations": 5262, "min_iterations": 4860}
+        done = {"done": True, "end_reason": "schedule-done", "iterations": 5262, "min_iterations": 4860,
+                "planned_seconds": 5400, "rate": 1.0}
         for churn, mark, want in ((done, True, judge.PASSED),
                                   # Review of #89: a record that says done without the floor met.
                                   (dict(done, iterations=4000), True, judge.INCONCLUSIVE),
-                                  (dict(done, min_iterations=None), True, judge.INCONCLUSIVE),
+                                  # Re-review: the floor is recomputed, never taken from the record.
+                                  (dict(done, iterations=4000, min_iterations=1), True, judge.INCONCLUSIVE),
+                                  (dict(done, rate=None), True, judge.INCONCLUSIVE),
                                   ({"done": False, "end_reason": "live-limit"}, True, judge.INCONCLUSIVE),
                                   (None, True, judge.INCONCLUSIVE),
                                   (None, False, judge.PASSED)):
@@ -1015,6 +1018,14 @@ class ReviewFindingsJudge(unittest.TestCase):
             if want == judge.INCONCLUSIVE:
                 self.assertIn("churn", r["reasons"][0])
                 self.assertEqual(judge.c4(S, R, tl, judge.VALUES, ["node0"])["outcome"], judge.INCONCLUSIVE)
+
+    def test_the_churn_floor_is_exact(self):
+        """Re-review of #89: ceil(9 * s * r / 10) in exact arithmetic."""
+        for s_, r, want in ((5400, 1.0, 4860), (5400, 1, 4860), (50, 0.2, 9), (10, 0.3, 3), (1, 1.0, 1),
+                            (2, 5, 9), (3, 0.1, 1)):
+            self.assertEqual(judge.churn_floor(s_, r), want, (s_, r))
+        for bad in ((0, 1.0), (5400, 0), (None, 1.0), (5400, "1"), (True, 1.0)):
+            self.assertIsNone(judge.churn_floor(*bad), bad)
 
     def test_c3b_attempts_without_an_outcome(self):
         self.assertEqual(self.c3b(1000), judge.PASSED)
