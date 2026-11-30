@@ -1,7 +1,9 @@
 # R-110, next campaign: plan for approval (not run)
 
-Status: **plan, for approval; no run made, no host contacted for it**
-(2026-11-30). Written against main `34ebcc30`. It is the "new plan and
+Status: **plan reviewed, awaiting the maintainer's approval; no run
+made, no host contacted for it** (written 2026-11-30; status
+2026-12-01). The prerequisites A1 and A2 have merged (§15, 2026-12-01);
+the tool changes T1–T8 (§13) are not implemented yet. Written against main `34ebcc30`. It is the "new plan and
 new approval" that [after-0.2.0, R-110 next step](../release/after-0.2.0.md#r-110-next-step)
 requires; it implies no budget of runs, host time or load until the
 maintainer approves it (§14). After approval this file changes only by
@@ -710,3 +712,33 @@ Tightening or clarifying; no run had been made.
 3. The stage 7 gate is the sum of the settle, the verification at M4's
    GET rate and the manifests and scrub against 240 min, so a slow
    verification also stops S.
+
+### 2026-12-01, before approval: A1 and A2 merged (inputs, no run)
+
+No run made; no value of this plan moved.
+
+1. **A1** merged as [#88](https://github.com/akam1o/arca-lake/pull/88) (merge `6aaf39c7`) and **A2** as
+   [#89](https://github.com/akam1o/arca-lake/pull/89) (merge `194f6482`), both tooling only
+   (`benchmarks/linux/r110/`). They are prerequisites of §3's tools
+   row; the tools commit pinned for M and S comes after them and after
+   T1–T8.
+2. **Tool conditions they introduced** (inputs to this plan's estimates;
+   recorded in the [0.2.0 plan](0.2.0-r110-plan.md) §8, 2026-11-30):
+   - **A slot reserved for the baseline probe** from stage 3's
+     `start-probe` to the load's end: the other requests share 3 of the
+     4 concurrency slots. The main effect is on stage 4's fill (in run
+     3's terms up to 4/3 as long); stages 5 and 7 were rate-limited. M4
+     measures the rates and answer times with the probe running (§5.2,
+     §6.1).
+   - **Token priority for the probe:** a reserved permit waiting for a
+     rate token takes the next one before any other request; rate and
+     burst unchanged.
+   - **A whole-run churn floor:** stage 6 is completed only with at
+     least 90 % of the planned iterations (`judge.churn_floor`, exact
+     arithmetic) on the planned schedule, cross-checked against the
+     configuration's churn plan. The per-600 s-window floor and the
+     DELETE count of §4.2 remain T8.
+3. A lost or stuck baseline probe now stops a run as a tool failure
+   (`load-error`, Inconclusive), and a churn cut by the live-set limit
+   stops it as a limit (`live-limit`, Inconclusive); neither is ever
+   Passed. Runs 1–3 of 0.2.0 are not re-judged.

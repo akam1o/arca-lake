@@ -1,5 +1,135 @@
 # Post-0.2.1 hardening, part B: functional checks on a private cluster
 
+## Summary (post-0.2.1 hardening, parts A, B and C)
+
+Work on main after the published 0.2.1, from base B
+`34ebcc300c9cbc29c35e1d5d007f82979ef46d7c` to the final main F (this
+record's merge; main at the time of writing: `194f6482`). Nothing here
+changes the published 0.2.1, its tag or its archive, and no schema,
+protocol, record, segment or S3 behaviour changed. Part C is a plan
+only: no R-110 run, rehearsal or calibration load was made. 0.2.1 stays
+experimental and R-110 stays open.
+
+| Item | PR | Merge | What |
+| --- | --- | --- | --- |
+| C plan | [#85](https://github.com/akam1o/arca-lake/pull/85) | `6285441b` | [next R-110 campaign plan](r110-next-plan.md), for approval, not run |
+| B plan | [#86](https://github.com/akam1o/arca-lake/pull/86) | `d321fc92` | this document's plan for B1–B3 |
+| B driver | [#87](https://github.com/akam1o/arca-lake/pull/87) | `941752c0` | `hardening-b.py`, a private TLS proxy, the client, local tests |
+| Evict fence fix | [#90](https://github.com/akam1o/arca-lake/pull/90) | `2e95976d` | product: an evict pass does nothing until this process's delete fence is open |
+| B1 plan note | [#91](https://github.com/akam1o/arca-lake/pull/91) | `3b426033` | the plan's B1 note on #90 |
+| B driver fix | [#92](https://github.com/akam1o/arca-lake/pull/92) | `d13cdc66` | HOST_C's cluster file and the bucket name (after attempt `b1-1`) |
+| B driver fix | [#93](https://github.com/akam1o/arca-lake/pull/93) | `055ee4b8` | the controller cases start from a fenced first evict pass (after `b1-2`) |
+| B results | [#94](https://github.com/akam1o/arca-lake/pull/94) | `effd447f` | the Results below; B2 stores its per-generation table |
+| A1 | [#88](https://github.com/akam1o/arca-lake/pull/88) | `6aaf39c7` | R-110 tooling: a lost or stuck baseline probe stops the run, never Passed |
+| A2 | [#89](https://github.com/akam1o/arca-lake/pull/89) | `194f6482` | R-110 tooling: a churn cut short is never a completed stage 6 |
+
+**Reviews.** Every PR #85–#94 had an independent review by
+separate-context reviewer agents (not cross-model) before merge; none
+was reviewed only after merge. Every High and Medium finding was fixed
+in the PR. The review texts are in the coordinator's private records. A
+summary of the review fixes appears in the PR itself for #88 and #89
+(comments) and #90 (a comment and its description); #93's description
+names one review nit only; no review summary appears in #85, #86, #87,
+#91, #92 or #94.
+
+**CI** (push runs on main, workflow CI): `6285441b` success; `d321fc92`
+cancelled (superseded by the next push; its successor `941752c0`
+success); `941752c0` success; `2e95976d` success; `d13cdc66` cancelled
+(superseded; its successor `3b426033` success); `3b426033` success;
+`055ee4b8` success; `6aaf39c7` cancelled (superseded; its successor
+`effd447f` success, which contains it); `effd447f` success; `194f6482`
+success (run 46456638812). F's own run is recorded with this PR.
+
+### A1: a lost baseline probe (#88; tooling only)
+
+- **Cause:** the thread behind `Load.start_probe` caught only `Stopped`,
+  `LiveLimit` and `LedgerFailure`; any other exception ended it
+  silently, and the run went on without the baseline GET probe that the
+  R-110 plan (§6.2) requires, with nothing recorded.
+- **Change:** any other end of the probe (an exception, or no answered
+  tick for 3 intervals: `stuck`) stops the run as a tool failure
+  (`load-error`, source `baseline-probe`; Inconclusive). The probe's
+  state (`ended`, `run-stopped`, `probe-rule`, `failed`, `stuck`), its
+  GETs and its longest gap on the monotonic clock are recorded; the
+  judge never passes a marked timeline whose probe did not end normally
+  or whose gap is missing. After review: one of the 4 concurrency slots
+  is reserved for the probe while it runs, and (from #89's CI) a
+  reserved permit takes the next rate token first. Both change the test
+  conditions of future runs (0.2.0 plan §8, 2026-11-30).
+- **Tests, fail before (B with the new tests) and pass after:**
+  `test_load.BaselineProbeLoss` (failures 2, errors 2: `None !=
+  'load-error'`, the load went on); `test_integration.BaselineProbeLost`
+  with a real driver and `load.py` process (the load never exited);
+  `test_driver` judge (`'Passed' != 'Inconclusive'`). **Positive
+  controls:** a normal end records `ended` and the judge passes; a
+  worker still takes the burst when no probe waits. **Negative
+  controls:** mutation entries for each rule, all detected after the
+  review fixes. Full tooling suite on Linux OK; on macOS only the two
+  known `FinalStops` tests fail, as on main.
+
+### A2: a churn cut short (#89; tooling only)
+
+- **Cause:** stage 6's `churn` caught `LiveLimit` with `Stopped` and
+  broke out; `Run.s6` set `completed` from the deadline and the stop
+  only, so a churn cut by the live-set limit counted as completed and
+  C3b and C4 could be judged on it.
+- **Change:** the churn records its end (`schedule-done`, `stopped`,
+  `stage-deadline`, `live-limit`) and its plan; stage 6 is completed
+  only for `schedule-done` with at least 90 % of the planned iterations
+  (`judge.churn_floor`, exact arithmetic), no error and the plan
+  matching the configuration (a `stopped`, `stage-deadline` or
+  `live-limit` end, an unknown end or an error is never completed); a
+  `live-limit` end stops the run as a limit (Inconclusive). The churn runs on a fixed schedule. The judge
+  keeps C3b and C4 Inconclusive otherwise. The per-600 s-window floor
+  is T8 of the next plan, not implemented.
+- **Tests, fail before and pass after:** `test_load.ChurnEnd` (`KeyError:
+  'end_reason'`); `test_driver -k churn` (failures 7, errors 2: stage 6
+  completed for a live-limit end, an unknown end, an error, a short
+  schedule, 0 iterations, `stopped`); `test_integration.ChurnCutShort` with a real
+  load (completed before; a `live-limit` stop and C3b/C4 Inconclusive
+  after); the floor tests (4,000 and 4,859 iterations completed before).
+  **Positive controls:** a schedule-done churn, a real 2 s churn, and
+  4,860 and 5,262 iterations are completed. **Negative controls:** all
+  A2 mutation entries detected. Runs 1–3 of 0.2.0 are not re-judged.
+
+### The evict fence fix (#90; product)
+
+Found while preparing B1. A new controller leader's evict passes ran
+before its delete fence (ADR-0023) was open and removed cache
+placements whose copies they could not delete (unreferenced cache
+copies; no data at risk). An evict pass now does nothing until this
+process's own delete fence is open (it counts
+`arca_controller_evict_fenced_passes_total` and keeps the usage gauges
+current). `evict_fence::a_leader_evicts_only_once_its_delete_fence_is_open`
+fails before (`(evicted, refused) = (2, 2)`, expected `(0, 0)`) and
+passes after; its phase 2 is the positive control (a leader with an
+open fence evicts and deletes every copy). E1–E3 in
+[after 0.2.0](../release/after-0.2.0.md#follow-ups-after-021) record
+the windows it leaves.
+
+### B: functional checks on a private cluster (results below)
+
+- **Binary:** a release build of main `2e95976d` (#90 included), sha256
+  `764e9c5dd1392ab9d33d189d6edd6f11eecb85620af5af3c3522795cfc8d6401`,
+  **not the published 0.2.1** (it prints `arca-lake 0.2.1`, the
+  workspace version at that commit).
+- **Results:** B1 cleanup counters through real paths: `b1-3` PASS,
+  every case (G1–G3, C1–C3), after two attempts that failed on driver
+  causes (`b1-1`, `b1-2`; fixed by #92 and #93). B2 durable tier moves:
+  `b2-1` PASS (every chunk in its predicted group, content unchanged).
+  B3 repair-error redaction classes: `b3-1` PASS for M1–M9, M10
+  recorded (the documented limits).
+- **Live, synthetic, not exercised:** the processes, cleanup paths,
+  fence refusals, transport failures, tier moves and repairs were live;
+  B3's error messages were synthetic (a private TLS proxy); `admin
+  integrity status` for B3's values and B2's stored per-generation table
+  were not exercised (the driver stores the table from now on). See
+  "What was live, synthetic, not exercised".
+- **Evidence:** raw evidence is kept in the operator's private store, one
+  directory per attempt with a manifest and SHA-256 sums; this record
+  cites it without paths or host names.
+
+
 Plan for additional functional checks beyond the 0.2.1 evidence. In the
 0.2.1 three-host validation:
 
