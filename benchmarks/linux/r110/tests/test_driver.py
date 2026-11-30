@@ -374,6 +374,14 @@ class FakeCluster:
     def stage4_keys(self):
         return []
 
+    # The load's final status as the fakes' load ends: the baseline probe
+    # ended with it (tests replace it).
+    probe = {"state": "ended", "stage": "3", "ended_stage": "7", "gets": 100, "last_result": "found",
+             "interval": 5.0, "max_gap_s": 5.0}
+
+    def load_status(self):
+        return {"exit": "finished", "baseline_probe": self.probe}
+
     def integrity(self, kind):
         self.integrity_calls.append(kind)
         if kind == "scrub":
@@ -849,6 +857,53 @@ class ReviewFindingsJudge(unittest.TestCase):
             for reason in ("disk-free", "heartbeat-lost", "smoke-exercise", "operator", "stage-exit"):
                 r = judge.judge([], [], {}, {"reason": reason, "stage": "7"})
                 self.assertEqual(r["outcome"], judge.INCONCLUSIVE, reason)
+        finally:
+            for p in ps:
+                p.stop()
+
+    def test_a_lost_baseline_probe_is_never_a_pass(self):
+        """A1 (after-0.2.0): the baseline probe is required from stage 3's
+        start-probe to the load's end (plan §6.2). Only a probe the load's
+        final status shows ended there lets the run pass; a timeline
+        without the mark (the 0.2.0 driver's) is judged as before."""
+        ps = self.all_pass()
+        for p in ps:
+            p.start()
+        try:
+            def tl(observed=None, started=True, mark=True, read=True):
+                t = {"3": {"baseline_probe_started": started}}
+                if mark:
+                    t["baseline_probe_recorded"] = True
+                if read:
+                    t["baseline_probe"] = {"observed": observed, "load_exit": "finished"}
+                return t
+
+            ended = {"state": "ended", "stage": "3", "ended_stage": "7", "interval": 5.0, "max_gap_s": 5.2}
+            self.assertEqual(judge.judge([], [], tl(ended))["outcome"], judge.PASSED)
+            for state in ("failed", "run-stopped", "probe-rule", "running"):
+                r = judge.judge([], [], tl(dict(ended, state=state, error="RuntimeError: x")))
+                self.assertEqual(r["outcome"], judge.INCONCLUSIVE, state)
+                self.assertIn(state, r["baseline_probe_lost"])
+            for t in (tl(None), tl(read=False)):  # not read: unknown, not kept
+                r = judge.judge([], [], t)
+                self.assertEqual(r["outcome"], judge.INCONCLUSIVE)
+                self.assertEqual(r["baseline_probe_lost"], "the baseline probe's state not read")
+            # Review of #88: a probe that hung and recovered ended normally, but
+            # its ticks (the load's monotonic max_gap_s) were too far apart.
+            self.assertEqual(judge.judge([], [], tl(dict(ended, max_gap_s=10.0)))["outcome"], judge.PASSED)
+            r = judge.judge([], [], tl(dict(ended, max_gap_s=15.0)))
+            self.assertEqual(r["outcome"], judge.INCONCLUSIVE)
+            self.assertIn("gap of 15.0 s", r["baseline_probe_lost"])
+            for missing in ("interval", "max_gap_s"):
+                r = judge.judge([], [], tl({k: v for k, v in ended.items() if k != missing}))
+                self.assertEqual(r["outcome"], judge.INCONCLUSIVE, missing)
+            # Never started (the run ended before stage 3's probe): not required.
+            self.assertEqual(judge.judge([], [], tl(None, started=False))["outcome"], judge.PASSED)
+            # The 0.2.0 driver's timeline (runs 1 to 3): judged as before.
+            self.assertEqual(judge.judge([], [], tl(mark=False, read=False))["outcome"], judge.PASSED)
+            # A failed run stays failed.
+            with mock.patch.object(judge, "c2", lambda *a, **k: judge.verdict("C2", judge.FAILED)):
+                self.assertEqual(judge.judge([], [], tl(dict(ended, state="failed")))["outcome"], judge.FAILED)
         finally:
             for p in ps:
                 p.stop()

@@ -198,6 +198,22 @@ At the 20/s bucket, measured rates of small objects unknown (run 3:
 | Transitions, evidence | as 0.2.0 | — | 50 min |
 | **Run** | | about 9–12 h (E) | **15 h** (P), counted from the run's start |
 
+**Input from the tool (after-0.2.0 A1, #88).** From stage 3's
+`start-probe` to the load's end, one of the 4 concurrency slots is kept
+for the baseline GET probe, so every other request of the load has at
+most 3. Stage 3's L0 fill runs before `start-probe` and keeps 4 (run 3's
+10.2 PUT/s above). After it, a concurrency-limited step runs at about
+3/4 of its 4-slot rate:
+
+- In run 3, that applied only to stage 4's fill (0.63 s mean answer:
+  about 4.8 instead of 6.4 PUT/s).
+- Its deletes and verification were rate-limited at about 20/s, with
+  answers of 1–3 ms.
+
+M4 measures the rates and answer times with the probe running (3 slots
+for the load after stage 3), and the durations above are set from those
+measurements.
+
 The approval window must contain the run and its 30 min drain (the
 driver refuses otherwise), so at most 15.5 h of a 24 h window. After M a
 stage maximum or the run maximum may only go **down** (recorded in §15

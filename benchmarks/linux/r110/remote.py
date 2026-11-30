@@ -622,6 +622,13 @@ class SshCluster:
         except ValueError:
             return None
 
+    def load_status(self):
+        """The main load's status (its final one once it has ended)."""
+        st = self._status(self.load_dir)
+        if not isinstance(st, dict):
+            raise RemoteError("the load's status.json not readable")
+        return st
+
     def _wait_exit(self, d, seconds):
         end = time.monotonic() + seconds
         while time.monotonic() < end:

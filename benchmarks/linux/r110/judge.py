@@ -693,6 +693,37 @@ def _run_span(tl):
     return ts[0]["start_ms"], max(t.get("end_ms", t["start_ms"]) for t in ts)
 
 
+# The longest gap between the baseline probe's GETs (from its start to its
+# end) that still shows it kept, in intervals (review of #88).
+PROBE_MAX_GAP_INTERVALS = 2
+
+
+def baseline_probe_lost(tl):
+    """Why the baseline probe (plan §6.2, required from its start in stage 3
+    to the load's end) cannot be shown kept, or None. Kept: the load's
+    final status says it ended at stop-probe or the load's end. A probe
+    that failed, stopped the run, fired its rule or was not read is not.
+    Nor is one whose ticks (its start, each GET answered, its end; the
+    load's ``max_gap_s``, on its monotonic clock) were ever further apart
+    than ``PROBE_MAX_GAP_INTERVALS`` intervals (a probe that hung and
+    recovered). A timeline without the mark (a
+    driver before this record) is not judged by it."""
+    if not tl.get("baseline_probe_recorded") or not (tl.get("3") or {}).get("baseline_probe_started"):
+        return None
+    obs = (tl.get("baseline_probe") or {}).get("observed")
+    if not isinstance(obs, dict):
+        return "the baseline probe's state not read"
+    if obs.get("state") != "ended":
+        return f"the baseline probe {obs.get('state')} in stage {obs.get('ended_stage')}" + (
+            f": {obs['error']}" if obs.get("error") else "")
+    iv, gap = obs.get("interval"), obs.get("max_gap_s")
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (iv, gap)):
+        return "the baseline probe's interval or longest gap not recorded"
+    if gap > PROBE_MAX_GAP_INTERVALS * iv:
+        return f"the baseline probe's GETs had a gap of {gap:.1f} s (interval {iv} s)"
+    return None
+
+
 def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1", "node2", "node3"),
           gateways=("gateway0",)):
     """Every criterion and the run's outcome (see the module's order)."""
@@ -735,11 +766,12 @@ def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1",
             elif r["outcome"] != NOT_RUN:
                 r["outcome"] = INCONCLUSIVE
                 r["reasons"].append(f"stopped: {stop['reason']}")
+    probe_lost = baseline_probe_lost(tl)
     if cls == "integrity" or forbidden or any(r["outcome"] == FAILED and r["criterion"] == "C5" for r in res):
         overall = FAILED
     elif any(r["outcome"] == FAILED for r in res):
         overall = FAILED
-    elif all(r["outcome"] == PASSED for r in res) and not stop and not unwatched:
+    elif all(r["outcome"] == PASSED for r in res) and not stop and not unwatched and not probe_lost:
         # A stop that is not an integrity one (plan §8: a stop by the
         # watchdog, the guard or a limit, a lost monitor) makes the run
         # Inconclusive even when every criterion was met before it.
@@ -749,5 +781,5 @@ def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1",
     else:
         overall = INCONCLUSIVE
     return {"outcome": overall, "plan_version": PLAN_VERSION, "campaign": tl.get("campaign"), "criteria": res,
-            "stop": stop, "forbidden": forbidden,
+            "stop": stop, "forbidden": forbidden, "baseline_probe_lost": probe_lost,
             "protections_not_sampled": unwatched, "values": v}

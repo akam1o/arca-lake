@@ -19,12 +19,14 @@ class LocalLoad:
     """A real ``load.py run`` process in ``run_dir``."""
 
     def __init__(self, run_dir, endpoint, run_id="run-local", limits=None, object_size=1024, bucket="r110",
-                 heartbeat=None):
+                 heartbeat=None, prelude=""):
         self.dir = run_dir
         os.makedirs(os.path.join(run_dir, "control"), exist_ok=True)
         with open(os.path.join(run_dir, "run.json"), "w") as f:
             json.dump({"run_id": run_id}, f)
-        code = f"import sys; sys.path.insert(0, {HERE!r}); from r110.load import main; sys.exit(main())"
+        # ``prelude``: test code run in the process before the load (a fault
+        # injected into this private test process).
+        code = f"import sys; sys.path.insert(0, {HERE!r})\n{prelude}\nfrom r110.load import main; sys.exit(main())"
         argv = [sys.executable, "-I", "-c", code, "run", "--run-dir", run_dir, "--endpoint", endpoint,
                 "--object-size", str(object_size), "--bucket", bucket,
                 "--limits", json.dumps(limits or {})]
@@ -129,6 +131,12 @@ class LocalCluster:
 
     def ledger_records(self):
         return self.load.records()
+
+    def load_status(self):
+        st = self.load.status()
+        if not isinstance(st, dict):
+            raise OSError("the load's status.json not readable")
+        return st
 
     def stage4_keys(self):
         return sorted(set(ledger_mod.acknowledged(self.ledger_records(), "PUT", stage="4")))

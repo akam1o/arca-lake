@@ -518,7 +518,8 @@ class Run:
         self.poll_s = poll_s
         # This driver records the hold's and the probes' skipped ticks (a
         # timeline without the mark is the 0.2.0 driver's: judge.ticks_sent).
-        self.tl = {"clock_offsets": [], "skipped_ticks_recorded": True}
+        # It also records the baseline probe's end (judge.baseline_probe_lost).
+        self.tl = {"clock_offsets": [], "skipped_ticks_recorded": True, "baseline_probe_recorded": True}
         if campaign_run(cfg["run_id"]) is not None:
             # The judge applies the 0.2.0 plan's amendments to this timeline.
             self.tl["campaign"] = CAMPAIGN
@@ -739,6 +740,8 @@ class Run:
         if not self.run_step({"kind": "start-probe", "key": BASE_KEY, "interval": 5.0, "stage": "3"},
                                deadline):
             return False
+        # Required from here to the load's end (plan §6.2).
+        self.tl["3"]["baseline_probe_started"] = True
         return bool(self.wait("3", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)))
 
     def s4(self, st, deadline):
@@ -1073,6 +1076,14 @@ class Run:
         # collection that fails or is cut short never delays a stop.
         stopped = self.final_stops() and all(stop_confirmed(self.tl["final_stops"].get(n))
                                              for n in ("stop_sentinel", "stop_watchdog"))
+        # The baseline probe as the load last recorded it, once the load is
+        # stopped (its final status): how and in which stage it ended.
+        st = self._call("load_status")
+        self.tl["baseline_probe"] = {
+            "observed": st.get("baseline_probe") if isinstance(st, dict) and "error" not in st else None,
+            "load_exit": st.get("exit") if isinstance(st, dict) else None,
+            "read_error": st.get("error") if isinstance(st, dict) and "error" in st else
+            (None if isinstance(st, dict) else f"no status: {st!r}"[:300])}
         if hasattr(self.c, "boot_check"):
             boot = self.tl["host_boot"] = self._call("boot_check")
             rebooted = boot.get("rebooted") if isinstance(boot, dict) else None
