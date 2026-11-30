@@ -3544,6 +3544,11 @@ async fn evict_pass<S: KvStore>(
     cfg: &ControllerConfig,
     metrics: &Metrics,
 ) -> Result<(), ControlError> {
+    if clients.delete_fence().is_none() {
+        // This process deletes nothing now (a new leader before its first
+        // round of node reports, ADR-0023): no placement is removed.
+        return Ok(());
+    }
     if cfg.cache_tiers.is_empty() {
         return Ok(());
     }

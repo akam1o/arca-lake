@@ -58,8 +58,9 @@ fn evict_passes(ctl: &ControllerHandle) -> u64 {
 /// A new leader whose delete fence is not open yet (here: its first
 /// `Health` is held, so its first round of node reports never completes;
 /// at a real leader start this lasts a round plus a pass) runs eviction
-/// passes over a cache tier above its watermark: no placement is removed
-/// and no delete is attempted (none refused). Before the fix, the passes
+/// passes over a cache tier above its watermark: each pass returns at
+/// once and is still counted (`arca_controller_passes_total{task="evict"}`),
+/// no placement is removed and no delete is attempted (none refused). Before the fix, the passes
 /// removed every placement and every delete was refused locally, the
 /// copies left to reconciliation. A leader whose fence opens evicts the
 /// same tier and deletes the copies.
