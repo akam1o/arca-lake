@@ -916,3 +916,65 @@ class BaselineProbeLoss(Base):
         rc, st = self.run_load(inject=False)
         self.assertEqual((rc, st["exit"], st["stopped"]), (0, "finished", None))
         self.assertEqual(st["baseline_probe"]["state"], "ended")
+
+
+class ChurnEnd(Base):
+    """A2 (after-0.2.0): the churn step says why it ended, so that a churn
+    cut short is never taken for the planned one (virtual clock: the
+    schedule's time moves only by the churn's own waits)."""
+
+    def churn(self, answer, limits=None, act=None, **step):
+        clock = common.FakeClock()
+        c = fakes.Scripted(clock, answer)
+        ld = self.load(c, dict({"max_live": 100}, **(limits or {})), clock)
+        if act:
+            act(ld, c)
+        return ld, ld.step(dict({"kind": "churn", "stage": "6", "prefix": "c", "seconds": 20, "rate": 1.0,
+                                 "min_live": 2}, **step))
+
+    def fresh(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+
+    def test_the_planned_schedule_ends_schedule_done(self):
+        ld, out = self.churn(fakes.ok)
+        self.assertEqual(out["end_reason"], "schedule-done")
+        self.assertEqual((out["iterations"], out["planned_seconds"]), (20, 20))
+        self.assertGreaterEqual(out["seconds"], 20)
+        self.assertFalse(out["deadline_reached"])
+
+    def test_a_full_live_set_ends_it_live_limit(self):
+        """Lost replies keep their keys live (and out of the churn's delete
+        order): the live set fills and a PUT finds it full, long before the
+        schedule's end; the step's deadline is not reached."""
+        lost = s3.Response(0, b"", error="timeout", sent=True)
+        ld, out = self.churn(lambda m, *a: lost if m == "PUT" else fakes.ok(m), {"max_live": 3})
+        self.assertEqual(out["end_reason"], "live-limit")
+        self.assertEqual(out["iterations"], 3)
+        self.assertLess(out["seconds"], 20)
+        self.assertFalse(out["deadline_reached"])
+        self.assertEqual(out["counts"].get("churn-live-limit"), 1)
+        self.assertIsNone(ld.stop_reason)  # the step ends; the driver decides the stop
+
+    def test_a_stop_and_a_stage_deadline_are_their_own_ends(self):
+        n = {"puts": 0}
+
+        def stop_after_three(m, *a):
+            if m == "PUT":
+                n["puts"] += 1
+                if n["puts"] == 3:
+                    holder["ld"].stop("operator")
+            return fakes.ok(m)
+
+        holder = {}
+        ld, out = self.churn(stop_after_three, act=lambda ld, c: holder.update(ld=ld))
+        self.assertEqual((out["end_reason"], ld.stop_reason), ("stopped", "operator"))
+        self.fresh()
+        ld, out = self.churn(fakes.ok, max_seconds=5)
+        self.assertEqual(out["end_reason"], "stage-deadline")
+        self.assertTrue(out["deadline_reached"])
+
+    def test_an_error_leaves_no_end_reason(self):
+        with self.assertRaises(RuntimeError):
+            self.churn(mock.Mock(side_effect=RuntimeError("client bug")))

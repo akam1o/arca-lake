@@ -351,6 +351,13 @@ class FakeCluster:
             return {"complete": True, "violations": [], "keys": 10}
         if step["kind"] == "put":
             return {"ok": True, "counts": {"op-PUT-ack": len(step["keys"])}}
+        if step["kind"] == "churn":
+            if self.churn_result is None:  # the load ended, or its status unreadable
+                return None
+            # The load's result of a churn that ran its schedule (tests replace it).
+            return dict({"iterations": int(step["seconds"] * step["rate"]), "end_reason": "schedule-done",
+                         "seconds": float(step["seconds"]), "planned_seconds": step["seconds"]},
+                        **self.churn_result)
         return {"ok": True}
 
     def send_step(self, step):
@@ -373,6 +380,8 @@ class FakeCluster:
 
     def stage4_keys(self):
         return []
+
+    churn_result = {}
 
     # The load's final status as the fakes' load ends: the baseline probe
     # ended with it (tests replace it).
@@ -965,6 +974,34 @@ class ReviewFindingsJudge(unittest.TestCase):
         tl = {"6": {"start_ms": 0, "end_ms": 600_000, "completed": True}}
         return judge.c3b(S, R, tl, judge.VALUES)["outcome"]
 
+    def test_c3b_and_c4_need_the_churn_done_on_a_marked_timeline(self):
+        """A2 (after-0.2.0): ``completed`` alone does not do on a timeline of
+        a driver that records the churn's end; an unmarked one (runs 1 to 3)
+        is judged as before."""
+        S = []
+        for t in range(0, 600_001, 15_000):
+            S.append(smp("gateway0", t, arca_gateway_admission_state=0))
+            S.append(smp("controller", t, arca_controller_backpressure_state=0))
+        R = []
+        for k in range(1000):
+            R.append({"type": "intent", "op_id": k, "attempt": 1, "key": f"c{k}", "op": "PUT", "stage": "6",
+                      "kind": "op", "wall_ms": 1000 + k})
+            R.append({"type": "outcome", "op_id": k, "attempt": 1, "result": "ack"})
+        for churn, mark, want in (({"done": True, "end_reason": "schedule-done"}, True, judge.PASSED),
+                                  ({"done": False, "end_reason": "live-limit"}, True, judge.INCONCLUSIVE),
+                                  (None, True, judge.INCONCLUSIVE),
+                                  (None, False, judge.PASSED)):
+            tl = {"6": {"start_ms": 0, "end_ms": 600_000, "completed": True}}
+            if churn is not None:
+                tl["6"]["churn"] = churn
+            if mark:
+                tl["churn_end_recorded"] = True
+            r = judge.c3b(S, R, tl, judge.VALUES)
+            self.assertEqual(r["outcome"], want, (churn, mark, r))
+            if want == judge.INCONCLUSIVE:
+                self.assertIn("churn", r["reasons"][0])
+                self.assertEqual(judge.c4(S, R, tl, judge.VALUES, ["node0"])["outcome"], judge.INCONCLUSIVE)
+
     def test_c3b_attempts_without_an_outcome(self):
         self.assertEqual(self.c3b(1000), judge.PASSED)
         self.assertEqual(self.c3b(980, no_outcome=20), judge.INCONCLUSIVE)
@@ -1221,6 +1258,70 @@ class ReviewFindingsEngine(EngineBase):
         tl["skipped_ticks_recorded"] = True
         tl["4"]["hold_live_limit"] = engine.tl["4"]["hold_live_limit"]
         self.assertEqual(judge.c1a(S, R, tl, judge.VALUES, ["node0", "node1"])["outcome"], judge.INCONCLUSIVE)
+
+    def churn(self, result, c=None):
+        """Stage 6 alone on the real driver, then its end and judgement."""
+        c = c or FakeCluster(self.cfg, self.clock)
+        c.churn_result = result
+        engine = driver.Run(self.cfg, c, driver.Evidence(tempfile.mkdtemp(dir=self.dir), self.cfg["run_id"]),
+                            self.clock, poll_s=15)
+        engine.stage(driver.stages(self.cfg)[5], engine.s6)
+        engine.finish()
+        return engine.result, engine.tl
+
+    def test_a_churn_cut_by_the_live_limit_is_not_completed(self):
+        """A2 (after-0.2.0): the churn ended early on LiveLimit; its step
+        did not reach its deadline, yet stage 6 is not completed: the run
+        stops (``live-limit``, a limit) and C3b and C4 are Inconclusive."""
+        res, tl = self.churn({"end_reason": "live-limit", "iterations": 12, "seconds": 12.0})
+        self.assertFalse(tl["6"]["completed"])
+        self.assertEqual(tl["6"]["churn"]["end_reason"], "live-limit")
+        self.assertEqual((res["stop"]["reason"], res["stop"]["stage"]), ("live-limit", "6"))
+        self.assertEqual(common.reason_class("live-limit"), "limit")
+        o = self.outcomes(res)
+        self.assertEqual((o["C3b"], o["C4"]), (judge.INCONCLUSIVE, judge.INCONCLUSIVE))
+        self.assertEqual(res["outcome"], judge.INCONCLUSIVE)
+
+    def test_a_churn_whose_end_is_not_known_is_not_completed(self):
+        for result in (None, {"end_reason": None, "iterations": 5400, "seconds": 5400.0},
+                       {"error": "RuntimeError: x"}, {"end_reason": "schedule-done", "iterations": 100, "seconds": 100.0},
+                       {"end_reason": "schedule-done", "iterations": 0, "seconds": 5400.0},
+                       {"end_reason": "stopped", "iterations": 5400, "seconds": 5400.0}):
+            with self.subTest(result=result):
+                c = FakeCluster(self.cfg, self.clock)
+                if result is not None:
+                    # Every field as given: none filled in by the fake.
+                    c.run_step = self.raw_churn(c, result)
+                res, tl = self.churn(result, c)
+                self.assertFalse(tl["6"]["completed"])
+                self.assertFalse(tl["6"]["churn"]["done"])
+                self.assertEqual(res["stop"]["stage"], "6")
+                o = self.outcomes(res)
+                self.assertEqual((o["C3b"], o["C4"]), (judge.INCONCLUSIVE, judge.INCONCLUSIVE))
+
+    @staticmethod
+    def raw_churn(c, result):
+        real = c.run_step
+
+        def run_step(step, deadline, check=None):
+            if step["kind"] == "churn":
+                c.steps.append(step)
+                c.clock.advance(5)
+                return dict(result)
+            return real(step, deadline, check)
+        return run_step
+
+    def test_a_churn_that_ran_its_schedule_is_completed(self):
+        """The positive control: the planned schedule ran to its end."""
+        res, tl = self.churn({})
+        self.assertTrue(tl["6"]["completed"])
+        self.assertTrue(tl["6"]["churn"]["done"])
+        self.assertTrue(tl["churn_end_recorded"])
+        self.assertIsNone(res["stop"])
+        for crit in res["criteria"]:
+            if crit["criterion"] in ("C3b", "C4"):
+                self.assertNotIn("churn", " ".join(crit["reasons"]))
+                self.assertNotIn("full time", " ".join(crit["reasons"]))
 
     def test_a_protection_counter_stops_the_run_at_once(self):
         c = FakeCluster(self.cfg, self.clock)

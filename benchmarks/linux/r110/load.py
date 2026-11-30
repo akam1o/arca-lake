@@ -440,8 +440,21 @@ class Load:
             end = t0 + s["seconds"]
             prefix, rate = s["prefix"], s.get("rate", 1.0)
             i = 0
-            while self.clock.monotonic() < end and not self.stopped():
+            # Why the churn ended: ``schedule-done`` (its planned seconds
+            # ran), ``stopped`` (the run stopped), ``stage-deadline``, or
+            # ``live-limit`` (a PUT found the live set full). Only the first
+            # is the planned churn; an exception leaves none (the step's
+            # result then carries ``error``).
+            why = None
+            while True:
+                if self.clock.monotonic() >= end:
+                    why = "schedule-done"
+                    break
+                if self.stopped():
+                    why = "stopped"
+                    break
                 if deadline is not None and self.clock.monotonic() >= deadline:
+                    why = "stage-deadline"
                     break
                 try:
                     k = f"{prefix}{i:06d}"
@@ -454,12 +467,20 @@ class Load:
                             idx is not None and len(self.live_order) > s.get("min_live", 0)) else None
                     if old is not None:
                         self.operation(stage, "op", "DELETE", old, deadline)
-                except (budget_mod.Stopped, budget_mod.LiveLimit):
+                except budget_mod.Stopped as e:
+                    why = "stage-deadline" if e.reason == "stage-deadline" else "stopped"
+                    break
+                except budget_mod.LiveLimit:
+                    self._count("churn-live-limit")
+                    why = "live-limit"
                     break
                 i += 1
                 if self.clock.sleep(1.0 / rate, self.budget._cancel):
+                    why = "stopped"
                     break
             out["iterations"] = i
+            out["end_reason"] = why
+            out["planned_seconds"] = s["seconds"]
         elif kind == "list":
             pages = 0
             token = None

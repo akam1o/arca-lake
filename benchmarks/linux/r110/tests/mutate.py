@@ -277,8 +277,18 @@ muts = [
  ("A1: the judge ignores a lost probe", "r110/judge.py", " and not unwatched and not probe_lost:", " and not unwatched:", "test_driver"),
  ("A1: an unread probe state taken as kept", "r110/judge.py", "        return \"the baseline probe's state not read\"", "        return None", "test_driver"),
  ("A1: the driver does not read the probe's state", "r110/driver.py", "        st = self._call(\"load_status\")", "        st = {}", "test_integration"),
- ("A1: the timeline not marked", "r110/driver.py", ", \"baseline_probe_recorded\": True}", "}", "test_integration"),
+ ("A1: the timeline not marked", "r110/driver.py", " \"baseline_probe_recorded\": True,", "", "test_integration"),
  ("A1: the probe's start not recorded", "r110/driver.py", "        self.tl[\"3\"][\"baseline_probe_started\"] = True", "        pass", "test_integration"),
+ # A2 (after-0.2.0): a churn cut short is never completed.
+ ("A2: a LiveLimit taken as the schedule's end", "r110/load.py", "                    why = \"live-limit\"", "                    why = \"schedule-done\"", "test_load"),
+ ("A2: completed by the deadline not reached", "r110/driver.py", "        self.tl[\"6\"][\"completed\"] = ch[\"done\"] and not stopped", "        self.tl[\"6\"][\"completed\"] = bool(r) and not r.get(\"deadline_reached\") and not stopped", "test_driver"),
+ ("A2: an unknown end taken as done", "r110/driver.py", "    out[\"done\"] = bool(out[\"end_reason\"] == \"schedule-done\" and not out[\"error\"]", "    out[\"done\"] = bool(out[\"end_reason\"] in (\"schedule-done\", None) and not out[\"error\"]", "test_driver"),
+ ("A2: a short schedule taken as done", "r110/driver.py", "                       and num(out[\"seconds\"]) and out[\"seconds\"] >= planned_seconds", "                       and num(out[\"seconds\"])", "test_driver"),
+ ("A2: no iteration taken as done", "r110/driver.py", "                       and num(out[\"iterations\"]) and out[\"iterations\"] > 0)", "                       and num(out[\"iterations\"]))", "test_driver"),
+ ("A2: the live limit not a stop", "r110/driver.py", "            self._stop(\"6\", \"live-limit\", iterations=ch[\"iterations\"], seconds=ch[\"seconds\"])\n            stopped = True", "            pass", "test_driver"),
+ ("A2: the judge ignores the churn's end", "r110/judge.py", "    if not tl.get(\"churn_end_recorded\"):\n        return None", "    if True:\n        return None", "test_driver"),
+ ("A2: a missing churn record taken as done", "r110/judge.py", "        return \"the churn's end not recorded\"", "        return None", "test_driver"),
+ ("A2: the timeline not marked", "r110/driver.py", ",\n                   \"churn_end_recorded\": True}", "}", "test_driver"),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

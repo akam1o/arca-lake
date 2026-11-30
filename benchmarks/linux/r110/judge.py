@@ -532,12 +532,31 @@ def _attempts(records, stage, kind, op, t0=None, t1=None):
     return out
 
 
+def churn_not_done(tl):
+    """Why stage 6's churn cannot be shown to have run its planned
+    schedule, or None. On a timeline the driver marked
+    ``churn_end_recorded``, only a churn whose end the load reported as
+    ``schedule-done`` (``driver.churn_end``: done) counts; a missing or
+    unknown end never does. An unmarked timeline (the 0.2.0 driver's) is
+    judged by ``completed`` alone, as before."""
+    if not tl.get("churn_end_recorded"):
+        return None
+    ch = (tl.get("6") or {}).get("churn")
+    if not isinstance(ch, dict):
+        return "the churn's end not recorded"
+    if not ch.get("done"):
+        return f"the churn ended {ch.get('end_reason') or 'unknown'}, not its planned schedule"
+    return None
+
+
 def c3b(samples, records, tl, v, gateways=("gateway0",)):
     s6 = tl.get("6")
     if not s6:
         return verdict("C3b", NOT_RUN)
     if not s6.get("completed"):
         return verdict("C3b", INCONCLUSIVE, ["stage 6 did not run its full time"])
+    if churn_not_done(tl):
+        return verdict("C3b", INCONCLUSIVE, [churn_not_done(tl)])
     w = _admission_window(samples, s6["start_ms"], s6["end_ms"], v, gateways)
     if w is None:
         return verdict("C3b", INCONCLUSIVE, ["stage 6 not sampled"])
@@ -569,6 +588,8 @@ def c4(samples, records, tl, v, nodes, gateways=("gateway0",)):
         return verdict("C4", NOT_RUN)
     if not s6.get("completed"):
         return verdict("C4", INCONCLUSIVE, ["stage 6 did not run its full time"])
+    if churn_not_done(tl):
+        return verdict("C4", INCONCLUSIVE, [churn_not_done(tl)])
     t1 = s6["end_ms"]
     t0 = t1 - v["c4_window_s"] * 1000
     iv = v["interval_s"] * 1000

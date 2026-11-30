@@ -213,6 +213,9 @@ REASONS = {
     "run-deadline": "limit",
     "stage-deadline": "limit",
     "stage-exit": "limit",
+    # The run's live-set limit (plan §6.1) cut the churn short: the test
+    # not established, not a product finding (A2, after 0.2.0).
+    "live-limit": "limit",
     "unexpected-response": "anomaly",
     "operator": "operator",
     "smoke-exercise": "exercise",
