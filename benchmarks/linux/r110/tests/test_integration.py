@@ -153,6 +153,85 @@ class LiveSet(Base):
         self.assertLessEqual(ld.status()["budget"]["live"], 30)
 
 
+class BaselineProbeLost(Base):
+    """A1 (after-0.2.0): the real driver, a real load process and the
+    judge. The load's baseline probe hits an unexpected exception (injected
+    into the test's own load process) after stage 3: the load stops itself
+    (``load-error``, a tool failure), ends its steps and exits; the driver
+    records the stop, its stage and the probe's state; the judge never
+    passes the run."""
+
+    INJECT = """
+import os, r110.s3 as _s3
+_real = _s3.Client.request
+def _request(self, method, path, data=None):
+    if method == "GET" and path.endswith("/base-probe") and os.path.exists({mark!r}):
+        raise RuntimeError("injected")
+    return _real(self, method, path, data)
+_s3.Client.request = _request
+"""
+
+    def engine(self, ld):
+        with open(EXAMPLE) as f:
+            cfg = driver.validate(json.load(f))
+        cfg = copy.deepcopy(cfg)
+        cfg["settings"].update(l0=40, d1=10, l1=20)
+        def strict():
+            # A cluster at rest, strict (0.2.0 plan §4.2: stage 3's precondition).
+            q = quiet()
+            q["controller"]["arca_controller_nodes_write_ownership_lenient"] = 0
+            for n in ("node0", "node1"):
+                q[n]["arca_node_write_ownership_strict"] = 1
+            return q
+
+        c = local.LocalCluster(ld, strict)
+        c.start_load = lambda **kw: None  # the load runs already
+        ev = driver.Evidence(os.path.join(self.dir, "evidence"), cfg["run_id"])
+        return driver.Run(cfg, c, ev, poll_s=0.1), c
+
+    def run_to_stage_4(self, mark):
+        ld = local.LocalLoad(os.path.join(self.dir, "load"), self.s3.url, limits=FAST,
+                             prelude=self.INJECT.format(mark=mark))
+        self.addCleanup(ld.close)
+        engine, c = self.engine(ld)
+        self.assertTrue(engine.stage(driver.stages(engine.cfg)[2], engine.s3), engine.tl.get("3"))
+        # Stage 4's load in flight (a hold), then the fault.
+        ld.send({"kind": "hold", "prefix": "h", "interval": 0.1, "stage": "4", "max_seconds": 60})
+        return ld, engine
+
+    def test_a_lost_baseline_probe_stops_the_run_and_is_never_passed(self):
+        mark = os.path.join(self.dir, "inject")
+        ld, engine = self.run_to_stage_4(mark)
+        open(mark, "w").close()
+        engine.current = "4"
+        engine.tl["4"] = {"start_ms": engine.host_ms(), "name": "pressure"}
+        self.assertFalse(engine.wait("4", engine.clock.monotonic() + 30, lambda s: False))
+        self.assertEqual(ld.proc.wait(30), 3)  # the load ended by itself, reaped
+        engine.finish()
+        stop = engine.result["stop"]
+        self.assertEqual((stop["reason"], stop["source"], stop["stage"]), ("load-error", "baseline-probe", "4"))
+        obs = engine.tl["baseline_probe"]["observed"]
+        self.assertEqual((obs["state"], obs["stage"], obs["ended_stage"]), ("failed", "3", "4"))
+        self.assertIn("injected", obs["error"])
+        self.assertEqual(engine.tl["baseline_probe"]["load_exit"], "stopped")
+        self.assertNotEqual(engine.result["outcome"], judge.PASSED)
+        self.assertIn("failed", engine.result["baseline_probe_lost"])
+        st = ld.status()
+        self.assertEqual((st["exit"], st["stopped"], st["background_left"]), ("stopped", "load-error", []))
+
+    def test_without_the_fault_the_probe_runs_to_the_loads_end(self):
+        """The positive control: the same chain, no fault, a normal end."""
+        mark = os.path.join(self.dir, "inject")
+        ld, engine = self.run_to_stage_4(mark)
+        ld.done(ld.n)
+        ld.send({"kind": "finish", "stage": "7"})
+        self.assertEqual(ld.proc.wait(30), 0)
+        self.assertFalse(engine._stopped("4"))
+        engine.finish()
+        self.assertEqual(engine.tl["baseline_probe"]["observed"]["state"], "ended")
+        self.assertIsNone(engine.result["baseline_probe_lost"])
+
+
 class BaselineKey(Base):
     """F2: the baseline probe's object is never deleted by the test."""
 

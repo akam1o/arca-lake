@@ -80,8 +80,8 @@ muts = [
  ("watchdog: guard loss ignored", "r110/watchdog.py", "            if g == \"gone\":\n                out.append((\"guard-lost\", {}))", "            pass", "test_guard"),
  ("watchdog: NaN accepted", "r110/watchdog.py", "            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)\n                                  or v <= 0):", "            if False:", "test_guard"),
  ("proc: a null identity matches", "r110/proc.py", "    if not valid(rec):\n        return \"invalid\"\n    try:\n        tok", "    try:\n        tok", "test_guard"),
- ("judge: a stop with every criterion met passes", "r110/judge.py", "all(r[\"outcome\"] == PASSED for r in res) and not stop and not unwatched:", "all(r[\"outcome\"] == PASSED for r in res) and not unwatched:", "test_driver"),
- ("judge: unsampled protections pass", "r110/judge.py", "all(r[\"outcome\"] == PASSED for r in res) and not stop and not unwatched:", "all(r[\"outcome\"] == PASSED for r in res) and not stop:", "test_driver"),
+ ("judge: a stop with every criterion met passes", "r110/judge.py", "all(r[\"outcome\"] == PASSED for r in res) and not stop and not unwatched and not probe_lost:", "all(r[\"outcome\"] == PASSED for r in res) and not unwatched and not probe_lost:", "test_driver"),
+ ("judge: unsampled protections pass", "r110/judge.py", "all(r[\"outcome\"] == PASSED for r in res) and not stop and not unwatched and not probe_lost:", "all(r[\"outcome\"] == PASSED for r in res) and not stop and not probe_lost:", "test_driver"),
  ("judge: C3a one probe enough", "r110/judge.py", "    need = int(v[\"c3a_hold_s\"] // v[\"c3a_probe_interval_s\"])", "    need = 1", "test_driver"),
  ("judge: no-outcome probe dropped", "r110/judge.py", "        out.append(outcomes.get((i[\"op_id\"], i[\"attempt\"]), \"no-outcome\"))", "        if (i[\"op_id\"], i[\"attempt\"]) in outcomes:\n            out.append(outcomes[(i[\"op_id\"], i[\"attempt\"])])", "test_driver"),
  ("judge: partial samples dropped", "r110/judge.py", "        if s.get(\"target\") != target or s.get(\"status\") not in (\"ok\", \"partial\"):", "        if s.get(\"target\") != target or s.get(\"status\") != \"ok\":", "test_driver"),
@@ -264,12 +264,21 @@ muts = [
  ("F5 (0.2.1): skipped ticks ignored by the judge", "r110/judge.py", "    if res[\"outcome\"] != PASSED:\n        return res\n    if field in st:", "    if True:\n        return res\n    if field in st:", "test_driver"),
  ("F5 (0.2.1): an unread count taken as none skipped", "r110/judge.py", "    if n == 0:\n        return res", "    if not n:\n        return res", "test_driver"),
  ("F5 (0.2.1): a marked timeline without the count judged as 0.2.0's", "r110/judge.py", "    elif tl.get(\"skipped_ticks_recorded\"):", "    elif False:", "test_driver"),
- ("F5 (0.2.1): the timeline not marked", "r110/driver.py", "self.tl = {\"clock_offsets\": [], \"skipped_ticks_recorded\": True}", "self.tl = {\"clock_offsets\": []}", "test_driver"),
+ ("F5 (0.2.1): the timeline not marked", "r110/driver.py", "\"skipped_ticks_recorded\": True, ", "", "test_driver"),
  ("F5 (0.2.1): the hold's count unwritten after an error", "r110/driver.py", "        tl[\"hold_live_limit\"] = None  # unknown until the hold's result is read\n", "", "test_driver"),
  ("F5 (0.2.1): C1a without the hold's count", "r110/judge.py", "    return ticks_sent(_c1a(samples, records, tl, v, nodes), tl)", "    return _c1a(samples, records, tl, v, nodes)", "test_driver"),
  ("F5 (0.2.1): C3a without the probes' count", "r110/judge.py", "    return ticks_sent(_c3a(samples, records, tl, v, gateways), tl)", "    return _c3a(samples, records, tl, v, gateways)", "test_driver"),
  ("F5 (0.2.1): the hold's count not recorded", "r110/driver.py", "        tl[\"hold_live_limit\"] = live_limit(self.c.wait_step(n, deadline), \"hold\")", "        pass", "test_driver"),
  ("F5 (0.2.1): the probes' count not recorded", "r110/driver.py", "        tl[\"probe_live_limit\"] = live_limit(res, \"probe\")", "        pass", "test_driver"),
+ # A1 (after-0.2.0): a lost baseline probe stops the run and never passes.
+ ("A1: a probe exception not a stop", "r110/load.py", "                    self.budget.stop(\"load-error\", \"baseline-probe\")", "                    pass", "test_load"),
+ ("A1: a run stop taken as the probe's normal end", "r110/load.py", "            return \"ended\" if self._probe_end.is_set() else \"run-stopped\"", "            return \"ended\"", "test_load"),
+ ("A1: the probe's state not in the final status", "r110/load.py", "                                        \"baseline_probe\": load.probe_snapshot(),\n                                        \"stopped\"", "                                        \"stopped\"", "test_load"),
+ ("A1: the judge ignores a lost probe", "r110/judge.py", " and not unwatched and not probe_lost:", " and not unwatched:", "test_driver"),
+ ("A1: an unread probe state taken as kept", "r110/judge.py", "        return \"the baseline probe's state not read\"", "        return None", "test_driver"),
+ ("A1: the driver does not read the probe's state", "r110/driver.py", "        st = self._call(\"load_status\")", "        st = {}", "test_integration"),
+ ("A1: the timeline not marked", "r110/driver.py", ", \"baseline_probe_recorded\": True}", "}", "test_integration"),
+ ("A1: the probe's start not recorded", "r110/driver.py", "        self.tl[\"3\"][\"baseline_probe_started\"] = True", "        pass", "test_integration"),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

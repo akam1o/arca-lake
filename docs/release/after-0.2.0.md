@@ -166,6 +166,11 @@ test that fails before it and passes after it.
     exception other than `Stopped`, `LiveLimit` or `LedgerFailure`
     without stopping the run. The run then goes on without its baseline
     GET probe (plan §6.2), and nothing records that the probe has gone.
+    **Addressed** (post-0.2.1 hardening A1): the probe's loss now stops
+    the run as a tool failure (`load-error`, source `baseline-probe`).
+    Its state and the stop's stage are recorded, and a marked timeline
+    with a lost probe is never Passed. See the 0.2.0 plan, §8,
+    2026-11-30.
   - `churn` ends its loop early on `LiveLimit`. The driver still marks
     stage 6 `completed`, because the step's deadline was not reached, so
     C3b and C4 could be judged on a churn shorter than planned. Runs 1

@@ -4,6 +4,7 @@ Local only: a virtual clock, scripted clients and a local fake S3. Small
 limits stand for the plan's; nothing here is a capacity-test result.
 """
 
+import argparse
 import json
 import os
 import tempfile
@@ -802,3 +803,116 @@ class Process(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BaselineProbeLoss(Base):
+    """A1 (after-0.2.0): the baseline probe (plan §6.2) is required from
+    start-probe to the load's end. A thread that ends any other way (an
+    exception) stops the run as a tool failure (``load-error``), and its
+    state says how and where it ended; the probe's own stop rule, a run
+    stop and a normal end stay distinct."""
+
+    def probe(self, answer, act=None):
+        clock = common.FakeClock()
+        c = fakes.Scripted(clock, answer)
+        ld = self.load(c, {"rate_per_s": 1000, "burst": 50}, clock)
+        ld.current_stage = "5"
+        ld.start_probe("base", interval=1.0)
+        t = ld._probe
+        if act:
+            act(ld)
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        return ld
+
+    def test_an_exception_in_the_probe_stops_the_run_as_a_tool_failure(self):
+        def answer(m, path, d):
+            raise RuntimeError("injected")
+
+        ld = self.probe(answer)
+        self.assertEqual(ld.stop_reason, "load-error")
+        rec = common.StopFile(os.path.join(self.dir, "stop.json")).reason()
+        self.assertEqual((rec["reason"], rec["source"]), ("load-error", "baseline-probe"))
+        self.assertEqual(common.reason_class(rec["reason"]), "monitor")
+        st = ld.probe_snapshot()
+        self.assertEqual((st["state"], st["stage"], st["ended_stage"]), ("failed", "5", "5"))
+        self.assertIn("RuntimeError: injected", st["error"])
+        # No permit after it: new load is refused.
+        with self.assertRaises(budget.Stopped):
+            ld.budget.acquire("op", 0)
+
+    def test_the_other_ends_of_the_probe_stay_apart(self):
+        # Ended by stop-probe: no stop.
+        ticks = {"n": 0}
+
+        def found(m, path, d):
+            ticks["n"] += 1
+            return s3.Response(200, b"x", sent=True, seconds=0.01)
+
+        ld = self.probe(found, lambda ld: ld._probe_end.set())
+        self.assertEqual((ld.probe_snapshot()["state"], ld.stop_reason), ("ended", None))
+        # Its own rule (plan §6.2): an anomaly, not a tool failure.
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+        ld = self.probe(lambda m, p, d: s3.Response(200, b"x", sent=True, seconds=6.0))
+        self.assertEqual((ld.probe_snapshot()["state"], ld.stop_reason), ("probe-rule", "probe"))
+        # The run stopped by something else first (a budget stop).
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+        ld = self.probe(found, lambda ld: ld.stop("attempts-limit"))
+        self.assertEqual((ld.probe_snapshot()["state"], ld.stop_reason), ("run-stopped", "attempts-limit"))
+
+    def run_load(self, inject):
+        """``load.run`` in a thread, a hold in flight; ``inject`` set: the
+        probe's GET raises once the hold has sent its first PUT."""
+        from r110 import load as load_mod
+        held = threading.Event()
+
+        def answer(m, path, d):
+            if m == "PUT" and "/h" in path:
+                held.set()
+            if m == "GET" and path.endswith("/base") and inject:
+                self.assertTrue(held.wait(10))
+                raise RuntimeError("injected")
+            return fakes.ok(m) if m != "GET" else s3.Response(200, b"x", sent=True, seconds=0.01)
+
+        c = fakes.Scripted(common.Clock(), answer)
+        with open(os.path.join(self.dir, "run.json"), "w") as f:
+            json.dump({"run_id": "run-p"}, f)
+        ctl = os.path.join(self.dir, "control")
+        os.makedirs(ctl)
+        steps = [{"kind": "put", "keys": ["base"], "stage": "3"},
+                 {"kind": "start-probe", "key": "base", "interval": 0.05, "stage": "3"},
+                 {"kind": "hold", "prefix": "h", "interval": 0.05, "stage": "4"}]
+        for n, s in enumerate(steps, 1):
+            common.atomic_write_json(os.path.join(ctl, f"{n:06d}.json"), s)
+        args = argparse.Namespace(run_dir=self.dir, endpoint=["http://x:1"], limits=json.dumps({"rate_per_s": 20}),
+                                  bucket="r110", object_size=512, heartbeat=None, heartbeat_id=None)
+        out = {}
+        t = threading.Thread(target=lambda: out.setdefault("rc", load_mod.run(args, client=c.factory)), daemon=True)
+        t.start()
+        if not inject:
+            self.assertTrue(held.wait(10))
+            open(os.path.join(ctl, "000003.done"), "w").close()
+            common.atomic_write_json(os.path.join(ctl, "000004.json"), {"kind": "finish", "stage": "7"})
+        t.join(30)
+        if t.is_alive():  # never stopped: end it, then fail
+            common.StopFile(os.path.join(self.dir, "stop.json")).stop("operator", "test", 0)
+            t.join(30)
+            self.fail("the load went on after its baseline probe was lost")
+        return out["rc"], common.read_json(os.path.join(self.dir, "status.json"))
+
+    def test_the_load_ends_its_steps_and_exits_stopped_when_the_probe_is_lost(self):
+        rc, st = self.run_load(inject=True)
+        self.assertEqual((rc, st["exit"], st["stopped"]), (3, "stopped", "load-error"))
+        self.assertEqual([s["kind"] for s in st["steps"]], ["put", "start-probe", "hold"])
+        self.assertEqual(st["background_left"], [])
+        bp = st["baseline_probe"]
+        self.assertEqual((bp["state"], bp["stage"], bp["ended_stage"]), ("failed", "3", "4"))
+
+    def test_a_normal_end_records_the_probe_ended(self):
+        rc, st = self.run_load(inject=False)
+        self.assertEqual((rc, st["exit"], st["stopped"]), (0, "finished", None))
+        self.assertEqual(st["baseline_probe"]["state"], "ended")
