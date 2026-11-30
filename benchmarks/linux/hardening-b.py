@@ -260,6 +260,105 @@ def parse_task_lines(out):
     return rows
 
 
+def parse_fence(out):
+    """`admin delete-fence status` -> {generation, open, hold, nodes_at,
+    nodes_other} (None when the record line is missing)."""
+    m = re.search(r"^record generation (\d+) (open|closed)( operator_hold)? ", out, re.M)
+    if not m:
+        return None
+    n = re.search(r"^nodes (\d+) at the record's generation and state (\d+) other (\d+)", out, re.M)
+    return {"generation": int(m.group(1)), "open": m.group(2) == "open", "hold": bool(m.group(3)),
+            "nodes_at": int(n.group(2)) if n else None, "nodes_other": int(n.group(3)) if n else None}
+
+
+def checksum_tasks(out):
+    """`admin integrity list`: {chunk: attempts} of the ChecksumMismatch tasks."""
+    return {m.group(1): int(m.group(2)) for m in
+            re.finditer(r"^task group \d+ chunk (\S+) reason ChecksumMismatch .* attempts (\d+) ", out, re.M)}
+
+
+def remaining_messages(msgs, stored_texts):
+    """B3: the messages whose class no stored text shows yet (the proxy
+    serves only these; a class is dropped as soon as it is stored)."""
+    done = {id(match_message(msgs, t)) for t in stored_texts if match_message(msgs, t)}
+    return [m for m in msgs if id(m) not in done]
+
+
+def b3_label(per_class):
+    """`PASS for M1,M2; NOT RUN for M3` (M10 recorded, not judged); FAIL
+    when any judged class failed, NOT RUN when none was stored."""
+    by = {}
+    for i, v in per_class.items():
+        if i != "M10":
+            by.setdefault(v["verdict"], []).append(i)
+    key = lambda i: int(i[1:])  # noqa: E731
+    parts = [f"{v} for {','.join(sorted(by[v], key=key))}" for v in ("FAIL", "PASS", "NOT RUN") if v in by]
+    head = "FAIL" if "FAIL" in by else "PASS" if "PASS" in by else "NOT RUN"
+    return head, "; ".join(parts)
+
+
+def labeled(text, name, label, value):
+    """The sample of `name{label="value"}`, or None."""
+    m = re.search(rf'^{re.escape(name)}\{{[^}}]*\b{re.escape(label)}="{re.escape(value)}"[^}}]*\}} (\S+)$', text, re.M)
+    return float(m.group(1)) if m else None
+
+
+def fault_slot(t_health, t_evict, health_every, now, lead=8, margin=10):
+    """B1 C cases: whether to apply the fault now, at a health pass that
+    just ended at `t_health`, before the evict pass expected at `t_evict`:
+    "apply" when the pass is at least `lead` s away and the next health
+    pass (which would carry an operator close into the controllers' own
+    fence) comes at least `margin` s after it; "wait" for the next health
+    pass when that one still leaves `lead` s; else "missed"."""
+    if t_evict - now >= lead and t_health + health_every >= t_evict + margin:
+        return "apply"
+    if t_health + health_every + lead <= t_evict:
+        return "wait"
+    return "missed"
+
+
+def unknown_processes(procs, known, marker_ok=True):
+    """Processes in the run area (cmdline names it) that are neither one of
+    ours by pid file (pid and start time) nor a command of this driver
+    (its environment marker): [(pid, start, has_marker, cmdline)]."""
+    return [p for p in procs if (p[0], p[1]) not in known and not (marker_ok and p[2])]
+
+
+def parse_pidfiles(out):
+    """`pid start` lines -> {(pid, start)}."""
+    known = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and all(x.isdigit() for x in parts):
+            known.add((int(parts[0]), int(parts[1])))
+    return known
+
+
+LEDGER = Path(os.environ.get("HB_LEDGER", str(Path.home() / "r110-runs" / "hardening-b-attempts.json")))
+MAX_ATTEMPTS = 3
+
+
+class Refused(Exception):
+    """A fourth load-starting attempt of a scenario (rules: at most 3)."""
+
+
+def ledger_claim(path, scenario, run_id, when):
+    """Record a load-starting attempt of `scenario` before its load starts;
+    refuse a fourth. The ledger lives on the operator's machine and is
+    only appended to."""
+    data = json.loads(path.read_text()) if path.exists() else {}
+    runs = data.setdefault(scenario, [])
+    if len(runs) >= MAX_ATTEMPTS:
+        raise Refused(f"{scenario}: {len(runs)} attempts recorded ({', '.join(r['run_id'] for r in runs)}); "
+                      "a fourth is refused")
+    runs.append({"run_id": run_id, "claimed": when})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
+    os.replace(tmp, path)
+    return len(runs)
+
+
 # --- plumbing ---------------------------------------------------------------
 
 def redact(text):
@@ -293,7 +392,10 @@ def save(name, text):
 
 def ssh(h, cmd, timeout=120, check=False, input=None):
     try:
-        p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", HOSTS[h], cmd],
+        # Every remote command carries this run's marker in its environment
+        # (the unknown-process check tells the driver's commands by it).
+        p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", HOSTS[h],
+                            f"export {DRIVER_ENV}={RUN_ID}; {cmd}"],
                            capture_output=True, text=True, timeout=timeout, input=input)
     except subprocess.TimeoutExpired:
         if check:
@@ -331,19 +433,35 @@ def fdb_tls(h, cert):
             f"ARCA_FDB_TLS_VERIFY_PEERS={q(f'Check.Valid=1,S.subjectAltName>=URI:spiffe://{TD}/fdb/')}")
 
 
+DRIVER_ENV = "HB_DRIVER_RUN"
+
+
+def start_time_sh(pid, proc="/proc"):
+    """Shell: the start time (field 22 of /proc/<pid>/stat, clock ticks)."""
+    return f"sed 's/.*) //' {proc}/{pid}/stat 2>/dev/null | cut -d' ' -f20"
+
+
+def own_sh(r, proc="/proc"):
+    """Shell function `own <pidfile>`: true when the file's pid runs with
+    the recorded start time and a command line naming the run directory
+    `r`; sets $q to the pid. Nothing else is ever signalled."""
+    return (f'own() {{ read q s < "$1" 2>/dev/null && [ -n "$s" ] && '
+            f'[ "$({start_time_sh("$q", proc)})" = "$s" ] && grep -qa {r}/ {proc}/$q/cmdline 2>/dev/null; }}; ')
+
+
 def start(h, name, cmd, env=""):
     r = R(h)
     ssh(h, f"cd {r} && {{ echo \"=== start $(date -u +%FT%TZ)\" >> {r}/logs/{name}.log; "
-           f"nohup env {env} {cmd} >> {r}/logs/{name}.log 2>&1 < /dev/null & echo $! > {r}/{name}.pid; }}",
-        check=True)
+           f"nohup env {env} {cmd} >> {r}/logs/{name}.log 2>&1 < /dev/null & p=$!; "
+           f"echo $p $({start_time_sh('$p')}) > {r}/{name}.pid; }}", check=True)
 
 
 def alive(h, name):
-    return ssh(h, f"p=$(cat {R(h)}/{name}.pid 2>/dev/null) && grep -qa {R(h)}/ /proc/$p/cmdline")[0] == 0
+    return ssh(h, f"{own_sh(R(h))}own {R(h)}/{name}.pid")[0] == 0
 
 
 def signal(h, name, sig):
-    rc, _, err = ssh(h, f"p=$(cat {R(h)}/{name}.pid) && grep -qa {R(h)}/ /proc/$p/cmdline && kill -{sig} $p")
+    rc, _, err = ssh(h, f"{own_sh(R(h))}own {R(h)}/{name}.pid && kill -{sig} $q")
     if rc != 0:
         raise RuntimeError(f"cannot signal {name} on host {h}: {redact(err)}")
 
@@ -361,8 +479,7 @@ def stop(h, name, secs=30):
 
 def proc_identity(h, name):
     """(pid, start time in clock ticks since boot) of a process of ours."""
-    rc, out, _ = ssh(h, f"p=$(cat {R(h)}/{name}.pid) && grep -qa {R(h)}/ /proc/$p/cmdline && "
-                        f"echo $p $(cut -d' ' -f22 /proc/$p/stat)")
+    rc, out, _ = ssh(h, f"{own_sh(R(h))}own {R(h)}/{name}.pid && echo $q $s")
     if rc != 0:
         return None, None
     pid, st = out.split()
@@ -401,6 +518,10 @@ def status():
         if m:
             leader = {"holder": m.group(1).split("@")[0], "lease_until_ms": int(m.group(3))}
     return {"groups": groups, "leader": leader, "raw": out}
+
+
+def fence_status():
+    return parse_fence(admin("delete-fence status")[1])
 
 
 def wait_for(what, fn, secs, every=2.0):
@@ -459,11 +580,60 @@ class Envelope:
             if sizes[h] > MAX_RUN_BYTES:
                 why.append(f"host {h}: run area {sizes[h] >> 20} MiB above 10 GiB")
         why += floor_problems(disks)
+        if STATE.get("processes_started"):
+            for h in "bc":
+                for p in area_unknown(h):
+                    why.append(f"host {h}: unknown process {p[0]} in the run area: {p[3][:120]}")
         self.samples.append({"t": round(time.time() - self.t0, 1), "disks": {k: list(v) for k, v in disks.items()},
                              "run_bytes": sizes})
         if why and not self.stop_reason:
             self.stop_reason = "; ".join(why)
         return why
+
+
+# Run on a host (stdin): every process whose command line names the run
+# directory, with its start time and whether it carries the driver's marker.
+AREA_PROCS = r"""
+import json, os, sys
+r, marker = sys.argv[1].encode(), sys.argv[2].encode()
+out = []
+for p in os.listdir("/proc"):
+    if not p.isdigit() or int(p) in (os.getpid(), os.getppid()):
+        continue
+    try:
+        with open(f"/proc/{p}/cmdline", "rb") as f:
+            c = f.read()
+        if r not in c:
+            continue
+        with open(f"/proc/{p}/stat") as f:
+            st = int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        continue
+    try:
+        with open(f"/proc/{p}/environ", "rb") as f:
+            mine = marker in f.read().split(b"\0")
+    except OSError:
+        mine = False
+    out.append([int(p), st, mine, c.replace(b"\0", b" ").decode(errors="replace")[:300]])
+print(json.dumps(out))
+"""
+
+
+def area_processes(h):
+    """Every process naming host h's run directory (but the listing's own)."""
+    rc, out, _ = ssh(h, f"python3 -I - {R(h)}/ {DRIVER_ENV}={RUN_ID}", input=AREA_PROCS)
+    if rc != 0:
+        return None
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def area_unknown(h):
+    """Unknown processes in host h's run directory (plan § Envelope)."""
+    procs = area_processes(h)
+    _, pids, _ = ssh(h, f"cat {R(h)}/*.pid 2>/dev/null; true")
+    if procs is None:
+        return [("?", "?", False, "process listing failed")]
+    return unknown_processes(procs, parse_pidfiles(pids))
 
 
 ENV = Envelope()
@@ -525,11 +695,21 @@ def addresses():
         ROOT[h] = ssh(h, f"echo {ROOT_SPEC[h]}", check=True)[1].strip()
 
 
+# B1's controller cases run the health pass every 60 s (C_HEALTH), longer
+# than the nodes' default rejoin lease (30 s): the nodes get 300 s there.
+FENCE_LEASE = 300
+# Retired shard records stay for the retention (B2 counts them as
+# retained); the default, written out so that the command line shows it.
+RECLAIM_RETENTION = 86_400
+
+
 def node_cmd(n):
     h, port, _ = NODES[n]
     listen = f"{ADDR[h]}:{port}"
+    lease = f" --fence-lease-secs {FENCE_LEASE}" if STATE["scenario"] == "b1" else ""
     return (f"{bin_(h)} storage-node --listen {listen} --dir {R(h)}/n-{n} --metrics-listen 127.0.0.1:{port + 100} "
-            f"--capacity-bytes {GIB} --segment-max-bytes {64 * MIB}")
+            f"--capacity-bytes {GIB} --segment-max-bytes {64 * MIB} --reclaim-retention-secs {RECLAIM_RETENTION}"
+            f"{lease}")
 
 
 def cache_flags(high, low):
@@ -537,17 +717,24 @@ def cache_flags(high, low):
             f"--cache-low-watermark {low} --cache-admit-after-misses 1")
 
 
-def ctl_cmd(cid, scenario, high=1.0, low=0.5):
+# B1 C cases: evict every 150 s, health every 60 s (plan § B1, sequencing).
+C_EVICT, C_HEALTH = 150, 60
+FAULT_LEAD = 20  # s left before the evict pass when the fault starts
+# B3: no repair pass while the tasks are created (600 s), then every 20 s.
+B3_REPAIR_IDLE, B3_REPAIR = 600, 20
+
+
+def ctl_cmd(cid, scenario, high=1.0, low=0.5, evict=5, health=5, repair=B3_REPAIR_IDLE):
     h = CONTROLLERS[cid]
     base = (f"{bin_(h)} controller --cluster-file {R(h)}/fdb.cluster --id {cid} --http {CTL_HTTP} "
-            "--failure-domain node --unhealthy-after-secs 600 --health-interval-secs 5 "
+            f"--failure-domain node --unhealthy-after-secs 600 --health-interval-secs {health} "
             "--reconcile-interval-secs 30 --scrub-interval-secs 0 --min-orphan-age-secs 60")
     if scenario == "b1":
-        return f"{base} {cache_flags(high, low)} --evict-interval-secs 5"
+        return f"{base} {cache_flags(high, low)} --evict-interval-secs {evict}"
     if scenario == "b2":
         return (f"{base} --tiering-tier cold --tiering-tier default --tiering-demote-after-secs 120 "
                 "--tiering-interval-secs 15 --tiering-promote-reads 1000000")
-    return f"{base} --stripe-repair-interval-secs 20"
+    return f"{base} --stripe-repair-interval-secs {repair}"
 
 
 def gw_cmd(scenario):
@@ -578,9 +765,13 @@ def setup(scenario):
         if rc == 0:
             raise RuntimeError(f"host {h}: run directory exists: pick another RUN_ID")
         ssh(h, f"mkdir -p {R(h)}/logs && echo '{RUN_MARKER}' > {R(h)}/.owner", check=True)
+    STATE["processes_started"] = True
     ENV.resources()
     if ENV.stop_reason:
         raise Abort(ENV.stop_reason)
+    # Counted before any process or load starts; a fourth is refused.
+    STATE["attempt"] = ledger_claim(LEDGER, scenario, RUN_ID, time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+    log(f"{scenario}: attempt {STATE['attempt']} of {MAX_ATTEMPTS} (ledger {LEDGER.name})")
     for f in ("three-host-client.py", "hardening-b-client.py", "hardening-proxy.py"):
         subprocess.run(["scp", "-q", "-o", "BatchMode=yes", str(HERE / f), f"{HOSTS['c']}:{R('c')}/{f}"],
                        check=True, timeout=60)
@@ -634,6 +825,15 @@ def setup(scenario):
         save(f"setup/{args.split()[2]}.txt", out + err)
         if rc != 0:
             raise RuntimeError(f"create-groups: {redact(err)[-300:]}")
+    if scenario == "b2":
+        st = status()
+        cold = {g: x["members"] for g, x in st["groups"].items() if x["tier"] == "cold"}
+        uniq = unique_members(cold)
+        STATE["b2_probe"] = uniq
+        if len(cold) != 2 or len(uniq) != len(cold):
+            save("setup/status.txt", st["raw"])
+            return result("setup", "FAIL", {"cold_groups": cold, "unique_members": uniq},
+                          "B2: each of the 2 cold groups has a member in no other cold group (the mapping probe)")
     if scenario == "b1":
         rc, out, err = admin("create-cache-groups --tier fast --device-class nvme --protection none "
                              "--failure-domain node")
@@ -648,11 +848,15 @@ def setup(scenario):
                      (200, 409), 180, every=5)
     st = status()
     save("setup/status.txt", st["raw"])
+    fence = wait_for("fence open", lambda: (lambda f: f if f and f["open"] and f["nodes_at"] == len(NODES) else None)(
+        fence_status()), 180, every=5)
     procs = {f"{h}:{p}": alive(h, p) for h, p in [("b", "fdb")] + [(NODES[n][0], f"n-{n}") for n in NODES]
              + [(h, c) for c, h in CONTROLLERS.items()] + [(GW_HOST, GATEWAY)]}
-    ok = bool(ready) and all(procs.values()) and st["leader"] is not None
+    ok = bool(ready) and all(procs.values()) and st["leader"] is not None and bool(fence)
     return result("setup", "PASS" if ok else "FAIL", {"processes": procs, "node_ids": IDS, "groups": st["groups"],
-                                                       "leader": st["leader"]})
+                                                       "leader": st["leader"], "delete_fence": fence},
+                  "every process runs, a leader holds the lease, the gateway answers, and the delete fence is "
+                  "open on every node")
 
 
 def write_credentials():
@@ -678,7 +882,13 @@ CLEANUP = {"gw": ("arca_gateway_cache_cleanup_refused_total", "arca_gateway_cach
 GW_CACHE = ("arca_gateway_cache_populated_total", "arca_gateway_cache_admission_rejected_capacity_total",
             "arca_gateway_cache_fallback_node_total", "arca_gateway_cache_invalidations_total")
 K0 = ("arca_node_index_entries", "arca_node_delete_fence_refusals_total", "arca_node_delete_fence_open",
-      "arca_node_reclaim_pending_records")
+      "arca_node_reclaim_pending_records", "arca_node_delete_fence_generation")
+CTL = CLEANUP["ctl"] + ("arca_controller_cache_evicted_total", "arca_controller_delete_fence_open",
+                        "arca_controller_delete_fence_generation", "arca_controller_leader_token")
+# Local refusal (the process holds no open fence: nothing is sent) and the
+# node's refusal (the delete reached k0), as the code words them.
+LOCAL_REFUSAL = "delete fence closed in this process"
+NODE_REFUSAL = "delete fence: node holds generation"
 
 
 def sample():
@@ -689,9 +899,10 @@ def sample():
                "metrics": parse_metrics(metrics_text(GW_HOST, GW_METRICS), CLEANUP["gw"] + GW_CACHE)}
     for cid, h in CONTROLLERS.items():
         pid, st = proc_identity(h, cid)
-        s[cid] = {"pid": pid, "start": st,
-                  "metrics": parse_metrics(metrics_text(h, CTL_HTTP), CLEANUP["ctl"] +
-                                           ("arca_controller_cache_evicted_total",))}
+        text = metrics_text(h, CTL_HTTP)
+        s[cid] = {"pid": pid, "start": st, "metrics": parse_metrics(text, CTL),
+                  "passes": {t: labeled(text, "arca_controller_passes_total", "task", t) for t in ("evict", "health")},
+                  "evict_running": labeled(text, "arca_controller_pass_running_since_seconds", "task", "evict")}
     h, port, _ = NODES["k0"]
     pid, st = proc_identity(h, "n-k0")
     s["k0"] = {"pid": pid, "start": st,
@@ -699,6 +910,7 @@ def sample():
     rc, out, _ = admin("cache-usage --tier fast")
     m = re.search(r'"usage_bytes":(\d+)', out)
     s["cache_usage"] = int(m.group(1)) if m else None
+    s["t"] = time.time()
     return s
 
 
@@ -723,17 +935,26 @@ def gw_case(name, before, after, want_refused, want_failed, extra_ok, evidence, 
                    "after": after, **evidence}, expected)
 
 
-def restart_controllers(scenario, high, low):
+def k0_delta(before, after, name):
+    b, a = before["k0"]["metrics"].get(name), after["k0"]["metrics"].get(name)
+    same = (before["k0"]["pid"], before["k0"]["start"]) == (after["k0"]["pid"], after["k0"]["start"])
+    return a - b if same and a is not None and b is not None else None
+
+
+def restart_controllers(scenario, high, low, evict=5, health=5, repair=B3_REPAIR):
     for cid, h in CONTROLLERS.items():
         stop(h, cid)
     STATE["ctl_watermarks"] = (high, low)
     offsets = {}
     for cid, h in CONTROLLERS.items():
-        start(h, cid, ctl_cmd(cid, scenario, high, low), f"{node_tls(h, cid)} {fdb_tls(h, cid)}")
         offsets[cid] = log_size(h, cid)
-    lead = wait_for("leader", lambda: (status()["leader"] or {}).get("holder") if status()["leader"] and
-                    status()["leader"]["lease_until_ms"] / 1000 > time.time() - 5 else None, 60)
-    return lead, offsets
+        start(h, cid, ctl_cmd(cid, scenario, high, low, evict, health, repair), f"{node_tls(h, cid)} {fdb_tls(h, cid)}")
+    t0 = time.time()
+
+    def lead():
+        st = status()
+        return (st["leader"] or {}).get("holder") if st["leader"] and st["leader"]["lease_until_ms"] / 1000 > time.time() else None
+    return wait_for("leader", lead, 60), offsets, t0
 
 
 def refill(objects, target_copies=4):
@@ -748,10 +969,13 @@ def refill(objects, target_copies=4):
     return sample()
 
 
-def b1(objs):
-    o = put_objects(objs, "hb")
-    keys = sorted(o)
-    # G1: four copies, then a fifth population rejected over capacity.
+def warning_lines(text):
+    return [l for l in text.splitlines() if "cache copy not deleted" in l]
+
+
+def b1_gateway(o, keys):
+    # G1: four copies, then a fifth population rejected over capacity; its
+    # copy's delete reaches k0 and succeeds.
     for k in keys[:4]:
         before = sample()
         s3([{"op": "get", "key": k}])
@@ -759,52 +983,59 @@ def b1(objs):
     before = sample()
     off = log_size(GW_HOST, GATEWAY)
     s3([{"op": "get", "key": keys[4]}])
-    after = wait_metric("gw", GW_CACHE[1], (before["gw"]["metrics"][GW_CACHE[1]] or 0) + 1, 60) or sample()
+    wait_metric("gw", GW_CACHE[1], (before["gw"]["metrics"][GW_CACHE[1]] or 0) + 1, 60)
     time.sleep(3)
     after = sample()
-    warn = log_since(GW_HOST, GATEWAY, off).count("cache copy not deleted")
+    warn = warning_lines(log_since(GW_HOST, GATEWAY, off))
     rej = counter_delta(before["gw"], after["gw"], GW_CACHE[1])
     v = gw_case("B1-G1-gateway-normal", before, after, 0, 0,
-                rej == 1 and warn == 0 and copies(after) == copies(before) and not read_back(o, "hb"),
-                {"rejected_capacity_delta": rej, "not_deleted_warnings": warn, "copies": [copies(before), copies(after)]},
-                "population over capacity: copy deleted; gateway refused +0, failed +0; rejected_capacity +1; "
-                "cache usage unchanged; every object reads back")
+                rej == 1 and not warn and copies(after) == copies(before) and not read_back(o, "hb"),
+                {"path": "the delete reaches k0 and succeeds", "rejected_capacity_delta": rej,
+                 "not_deleted_warnings": len(warn), "copies": [copies(before), copies(after)]},
+                "population over capacity: copy deleted on k0; gateway refused +0, failed +0; rejected_capacity "
+                "+1; cache usage unchanged; every object reads back")
     if v != "PASS":
-        return
-    # G2: the same with the delete fence closed.
+        return v
+    # G2: the fence closed. Within its 2 s refresh the gateway drops its own
+    # fence and refuses the delete locally: nothing reaches k0.
     rc, out, err = admin("delete-fence close --reason 'hardening B1 G2' --yes")
-    if rc != 0 or not wait_for("fence closed", lambda: sample()["k0"]["metrics"].get(K0[2]) == 0, 60):
-        return result("B1-G2-gateway-refused", "FAIL", {"fence_close": redact(out + err)[-400:]})
+    closed = rc == 0 and bool(wait_for("k0 closed", lambda: sample()["k0"]["metrics"].get(K0[2]) == 0, 60))
+    if not closed:
+        return result("B1-G2-gateway-refused-local", "FAIL", {"fence_close": redact(out + err)[-400:]})
+    time.sleep(10)  # five gateway refreshes (2 s): its fence is closed
     before = sample()
     off = log_size(GW_HOST, GATEWAY)
     s3([{"op": "get", "key": keys[5]}])
     wait_metric("gw", GW_CACHE[1], (before["gw"]["metrics"][GW_CACHE[1]] or 0) + 1, 60)
     time.sleep(3)
     after = sample()
-    lines = [l for l in log_since(GW_HOST, GATEWAY, off).splitlines() if "cache copy not deleted" in l]
-    fence_ref = (after["k0"]["metrics"].get(K0[1]) or 0) - (before["k0"]["metrics"].get(K0[1]) or 0)
+    lines = warning_lines(log_since(GW_HOST, GATEWAY, off))
+    fence_ref = k0_delta(before, after, K0[1])
     rc2, out2, err2 = admin("delete-fence release --reason 'hardening B1 G2'")
-    opened = wait_for("fence open", lambda: sample()["k0"]["metrics"].get(K0[2]) == 1, 90)
+    opened = wait_for("fence open", lambda: (lambda f: f if f and f["open"] and f["nodes_at"] == len(NODES)
+                                             else None)(fence_status()), 90)
     off_ctl = {cid: log_size(h, cid) for cid, h in CONTROLLERS.items()}
     time.sleep(70)  # past the minimum orphan age (60 s) and a reconcile pass
     rec = sum(reconcile_deleted(log_since(h, cid, off_ctl[cid])) for cid, h in CONTROLLERS.items())
-    v = gw_case("B1-G2-gateway-refused", before, after, 1, 0,
-                len(lines) == 1 and "delete fence" in lines[0] and fence_ref >= 1 and rc2 == 0 and bool(opened)
-                and rec >= 1 and not read_back(o, "hb"),
-                {"not_deleted_warnings": [redact(l)[-300:] for l in lines], "k0_fence_refusals_delta": fence_ref,
-                 "fence_released": rc2 == 0 and bool(opened), "reconcile_deleted_after_release": rec},
-                "fence closed: the over-capacity copy's delete refused; gateway refused +1, failed +0; one "
-                "warning naming the delete fence; k0 counts a fence refusal; after release reconciliation deletes "
-                "the orphan; every object reads back")
-    if v != "PASS":
-        return
-    # G3: k0 stopped; a cached object's read fails, falls back, invalidates.
+    return gw_case("B1-G2-gateway-refused-local", before, after, 1, 0,
+                   len(lines) == 1 and LOCAL_REFUSAL in lines[0] and fence_ref == 0 and rc2 == 0 and bool(opened)
+                   and rec >= 1 and not read_back(o, "hb"),
+                   {"path": "local refusal in the gateway (its fence closed): no delete sent",
+                    "not_deleted_warnings": [redact(l)[-300:] for l in lines], "k0_fence_refusals_delta": fence_ref,
+                    "fence_released": rc2 == 0 and bool(opened), "reconcile_deleted_after_release": rec},
+                   "fence closed: the gateway refuses the over-capacity copy's delete locally; gateway refused +1, "
+                   f"failed +0; one warning with '{LOCAL_REFUSAL}'; k0's fence refusals +0 (nothing reached it); "
+                   "after release reconciliation deletes the orphan; every object reads back")
+
+
+def b1_gateway_transport(o, keys):
+    # G3: k0 stopped; a cached object's read fails, falls back, invalidates;
+    # the invalidation's delete fails in transport.
     cached = keys[:4]
     stop("b", "n-k0")
     before = sample()
-    off = log_size(GW_HOST, GATEWAY)
     res = s3([{"op": "get", "key": k} for k in cached])
-    after = wait_metric("gw", CLEANUP["gw"][1], (before["gw"]["metrics"][CLEANUP["gw"][1]] or 0) + 1, 60) or sample()
+    wait_metric("gw", CLEANUP["gw"][1], (before["gw"]["metrics"][CLEANUP["gw"][1]] or 0) + 1, 60)
     time.sleep(5)
     after = sample()
     fb = counter_delta(before["gw"], after["gw"], GW_CACHE[2])
@@ -814,61 +1045,152 @@ def b1(objs):
     again = sample()
     s3([{"op": "get", "key": cached[0]}])
     repop = wait_metric("gw", GW_CACHE[0], (again["gw"]["metrics"][GW_CACHE[0]] or 0) + 1, 60)
-    failed = counter_delta(before["gw"], after["gw"], CLEANUP["gw"][1])
-    v = gw_case("B1-G3-gateway-transport", before, after, 0, fb, exact and fb is not None and fb >= 1
-                and bool(repop) and not read_back(o, "hb"),
-                {"fallback_node_delta": fb, "reads_exact": exact, "repopulated": bool(repop),
-                 "gateway_failed_delta_check": failed},
-                "k0 stopped: every cached read falls back with the exact bytes and invalidates its copy; gateway "
-                "failed + (fallback_node delta, >= 1), refused +0; after k0's start a GET populates again")
-    if v != "PASS":
-        return
-    # C1-C3: controller evictions through watermark restarts.
-    for case, fault in (("B1-C1-controller-normal", None), ("B1-C2-controller-refused", "fence"),
-                        ("B1-C3-controller-transport", "k0")):
-        if case != "B1-C1-controller-normal":
-            restart_controllers("b1", 1.0, 0.5)
-        refill(keys)
-        pre = sample()
-        if fault == "fence":
-            rc, out, err = admin("delete-fence close --reason 'hardening B1 C2' --yes")
-            if rc != 0 or not wait_for("fence closed", lambda: sample()["k0"]["metrics"].get(K0[2]) == 0, 60):
-                return result(case, "FAIL", {"fence_close": redact(out + err)[-400:]})
-        if fault == "k0":
-            stop("b", "n-k0")
-        lead, offsets = restart_controllers("b1", 0.5, 0.25)
-        time.sleep(30)  # several evict passes (every 5 s)
-        after = sample()
-        reports = {cid: evict_reports(log_since(h, cid, offsets[cid])) for cid, h in CONTROLLERS.items()}
-        ev = {"leader": lead, "pre_restart": pre, "after": after, "evict_reports": reports}
-        if fault == "fence":
-            rc2, _, _ = admin("delete-fence release --reason 'hardening B1 C2'")
-            ev["fence_released"] = rc2 == 0 and bool(wait_for("open", lambda: sample()["k0"]["metrics"].get(K0[2]) == 1, 90))
-        if fault == "k0":
-            start("b", "n-k0", node_cmd("k0"), node_tls("b", "n-k0"))
-            time.sleep(10)
-        restarted = all(after[c]["pid"] != pre[c]["pid"] for c in CONTROLLERS)
-        evicted = sum(e for r in reports.values() for e, _ in r)
-        fails = sum(f for r in reports.values() for _, f in r)
-        lv = after[lead]["metrics"] if lead in after else {}
-        followers = [after[c]["metrics"] for c in CONTROLLERS if c != lead]
-        ref, fl = lv.get(CLEANUP["ctl"][0]), lv.get(CLEANUP["ctl"][1])
-        want = {None: (0, 0), "fence": (fails, 0), "k0": (0, fails)}[fault]
-        ok = (restarted and evicted >= 1 and (ref, fl) == want and (fault is None or fails >= 1)
-              and all(f.get(CLEANUP["ctl"][0]) == 0 and f.get(CLEANUP["ctl"][1]) == 0 for f in followers)
-              and not read_back(o, "hb") and ev.get("fence_released", True))
-        if fault is None:
-            ok = ok and fails == 0
-        ev.update({"evicted": evicted, "delete_failures": fails, "leader_refused": ref, "leader_failed": fl,
-                   "controllers_restarted": restarted})
-        v = result(case, "PASS" if ok else "FAIL", ev,
-                   "after the controllers' restart at watermark 0.5 the leader evicts (>= 1); its refused/failed "
-                   "counters (from 0 at its start) equal (0,0) normal, (delete_failures,0) with the fence closed, "
-                   "(0,delete_failures) with k0 stopped, delete_failures >= 1 under a fault; the follower stays "
-                   "(0,0); every object reads back")
-        if v != "PASS":
+    return gw_case("B1-G3-gateway-transport", before, after, 0, fb, exact and fb is not None and fb >= 1
+                   and bool(repop) and not read_back(o, "hb"),
+                   {"path": "the delete is sent to the stopped k0 (transport error)", "fallback_node_delta": fb,
+                    "reads_exact": exact, "repopulated": bool(repop)},
+                   "k0 stopped: every cached read falls back with the exact bytes and invalidates its copy; gateway "
+                   "failed + (fallback_node delta, >= 1), refused +0; after k0's start a GET populates again")
+
+
+def passes(cid):
+    """One metrics read of a controller: (time, evict passes, health
+    passes, whether an evict pass is running). The leader's scheduled tasks
+    start together when it takes the lease."""
+    text = metrics_text(CONTROLLERS[cid], CTL_HTTP)
+    t = time.time()
+    return (t, labeled(text, "arca_controller_passes_total", "task", "evict") or 0,
+            labeled(text, "arca_controller_passes_total", "task", "health") or 0,
+            bool(labeled(text, "arca_controller_pass_running_since_seconds", "task", "evict")))
+
+
+def k0_fence_open_at(lead, generation_above):
+    """The leader and k0 hold the same open generation, above the given
+    one (the leader's own fence is set in the pass that opens it)."""
+    lm = parse_metrics(metrics_text(CONTROLLERS[lead], CTL_HTTP), CTL)
+    km = parse_metrics(metrics_text(NODES["k0"][0], f"127.0.0.1:{NODES['k0'][1] + 100}"), K0)
+    g = lm.get("arca_controller_delete_fence_generation")
+    if (lm.get("arca_controller_delete_fence_open") == 1 and g is not None and g > generation_above
+            and km.get(K0[4]) == g and km.get(K0[2]) == 1):
+        return {"generation": g}
+    return None
+
+
+def b1_controller_case(o, keys, case, fault):
+    """One controller case (plan § B1, sequencing): restart at watermark 0.5
+    with a long evict interval; the first evict pass finds the cache below
+    the watermark; refill; apply the fault right after the last health pass
+    before the second evict pass, once the new leader's fence is open on
+    k0; judge that pass."""
+    pre = sample()
+    gen_before = (fence_status() or {}).get("generation", 0)
+    if (copies(pre) or 0) > 2:
+        return result(case, "FAIL", {"cache_copies": copies(pre)},
+                      "precondition: at most 2 copies (below the 0.5 watermark) before the restart")
+    lead, offsets, t0 = restart_controllers("b1", 0.5, 0.25, C_EVICT, C_HEALTH)
+    first = lead and wait_for("first evict pass", lambda: (lambda p: p if p[1] >= 1 and not p[3] else None)(
+        passes(lead)), 60, every=0.5)
+    if not first:
+        return result(case, "FAIL", {"leader": lead, "first_pass": bool(first)}, "a leader and its first evict pass")
+    # The next evict pass starts C_EVICT after this one ended (observed
+    # within 0.5 s and one metrics read).
+    t_evict = first[0] + C_EVICT
+    after_first = sample()
+    first_clean = all((after_first[lead]["metrics"].get(n) or 0) == 0 for n in CLEANUP["ctl"])
+    refilled = refill(keys)
+    ev = {"leader": lead, "fence_generation_before": gen_before, "first_pass_counters_zero": first_clean,
+          "copies_refilled": copies(refilled)}
+    applied, h_seen = None, passes(lead)[2]
+    while applied is None:
+        ENV.check()
+        t_now, _, h_now, _ = passes(lead)
+        if h_now > h_seen:
+            h_seen = h_now
+            slot = fault_slot(t_now, t_evict, C_HEALTH, time.time(), lead=FAULT_LEAD)
+            open_now = k0_fence_open_at(lead, gen_before)
+            if slot == "apply" and open_now:
+                applied = open_now
+                break
+            if slot == "missed" or (slot == "apply" and not open_now and t_now + C_HEALTH > t_evict):
+                ev.update({"sequencing": slot, "fence_open": bool(open_now)})
+                return result(case, "FAIL", ev, "the fault applied after the new leader's fence opened on k0 and "
+                                                "before the second evict pass (driver sequencing)")
+        if time.time() > t_evict + 30:
+            return result(case, "FAIL", {**ev, "sequencing": "no slot"}, "driver sequencing")
+        time.sleep(0.5)
+    health_at_fault = h_seen
+    ev["fence_open_generation"] = applied["generation"]
+    at_fault = sample()  # k0's refusal count before any delete of the pass
+    if fault == "fence":
+        rc, out, err = admin("delete-fence close --reason 'hardening B1 C2' --yes")
+        if rc != 0:
+            return result(case, "FAIL", {**ev, "fence_close": redact(out + err)[-400:]})
+    if fault == "k0":
+        stop("b", "n-k0")
+    ev["fault_applied_s_before_pass"] = round(t_evict - time.time(), 1)
+    done = wait_for("second evict pass", lambda: (lambda p: p if p[1] >= 2 and not p[3] else None)(passes(lead)),
+                    max(30, t_evict - time.time() + 60), every=0.5)
+    health_after = done[2] if done else passes(lead)[2]
+    after = sample()
+    lead_after = after["leader"]
+    if fault == "fence":
+        rc2, _, _ = admin("delete-fence release --reason 'hardening B1 C2'")
+        ev["fence_released"] = rc2 == 0 and bool(wait_for(
+            "open", lambda: (lambda f: f if f and f["open"] and f["nodes_at"] == len(NODES) else None)(fence_status()),
+            C_HEALTH + 60, every=5))
+    if fault == "k0":
+        start("b", "n-k0", node_cmd("k0"), node_tls("b", "n-k0"))
+        time.sleep(10)
+    h = CONTROLLERS[lead]
+    text = log_since(h, lead, offsets[lead])
+    reports = evict_reports(text)
+    warns = warning_lines(text)
+    evicted = sum(e for e, _ in reports)
+    fails = sum(f for _, f in reports)
+    lv = after[lead]["metrics"]
+    ref, fl = lv.get(CLEANUP["ctl"][0]), lv.get(CLEANUP["ctl"][1])
+    followers = [after[c]["metrics"] for c in CONTROLLERS if c != lead]
+    k0_ref = k0_delta(at_fault, after, K0[1]) if fault == "fence" else None
+    want = {None: (0, 0), "fence": (fails, 0), "k0": (0, fails)}[fault]
+    ok = (bool(done) and lead_after == lead and first_clean and copies(refilled) == 4 and evicted >= 1
+          and (ref, fl) == want and all(f.get(CLEANUP["ctl"][0]) == 0 and f.get(CLEANUP["ctl"][1]) == 0
+                                        for f in followers)
+          and not any(LOCAL_REFUSAL in w for w in warns) and not read_back(o, "hb")
+          and ev.get("fence_released", True))
+    if fault is None:
+        ok = ok and fails == 0 and not warns
+    else:
+        ok = ok and fails >= 1 and len(warns) == fails
+    if fault == "fence":
+        # The deletes reached k0: no health pass carried the close into
+        # the leader's own fence before the pass ended.
+        ok = ok and health_after == health_at_fault and k0_ref == fails and all(NODE_REFUSAL in w for w in warns)
+    ev.update({"path": {None: "deletes reach k0 and succeed", "fence": "deletes reach k0, which refuses them "
+                        "(its fence closed; the leader's still open)", "k0": "deletes sent to the stopped k0 "
+                        "(transport error)"}[fault],
+               "second_pass_done": bool(done), "leader_after": lead_after, "evict_reports": reports,
+               "evicted": evicted, "delete_failures": fails, "leader_refused": ref, "leader_failed": fl,
+               "warnings": [redact(w)[-300:] for w in warns], "k0_fence_refusals_delta": k0_ref,
+               "health_passes": [health_at_fault, health_after], "pre_restart": pre, "at_fault": at_fault,
+               "after": after})
+    return result(case, "PASS" if ok else "FAIL", ev,
+                  "the new leader's first evict pass finds the cache below 0.5 (counters 0); after the refill and "
+                  "the fault its second pass evicts (>= 1); its refused/failed equal (0,0) normal, "
+                  "(delete_failures,0) with k0's fence closed, (0,delete_failures) with k0 stopped, delete_failures "
+                  ">= 1 under a fault, one warning per failure and none a local refusal; with the fence closed no "
+                  "health pass between the fault and the end of the pass, k0's fence refusals + delete_failures; "
+                  "the follower stays (0,0); every object reads back")
+
+
+def b1(objs):
+    o = put_objects(objs, "hb")
+    keys = sorted(o)
+    for step in (lambda: b1_gateway(o, keys), lambda: b1_gateway_transport(o, keys),
+                 lambda: b1_controller_case(o, keys, "B1-C1-controller-normal", None),
+                 lambda: b1_controller_case(o, keys, "B1-C2-controller-refused-node", "fence"),
+                 lambda: b1_controller_case(o, keys, "B1-C3-controller-transport", "k0")):
+        if step() != "PASS":
             return
-    restart_controllers("b1", 1.0, 0.5)
 
 
 # --- B2 ---------------------------------------------------------------------------
@@ -1010,11 +1332,20 @@ def b3():
             flipped.append(k)
     start("c", "n-h2", node_cmd("h2"), node_tls("c", "n-h2"))
     time.sleep(10)
+    # The controllers run the repair worker every 600 s (its first pass at
+    # their start found no task): the tasks wait for the proxy's errors.
     sc = scrub_group(hot)
+    tasks = checksum_tasks(admin("integrity list")[1])
+    pre = {"flipped": len(flipped), "checksum_tasks": len(tasks), "attempts": sorted(set(tasks.values())), "scrub": sc}
+    if len(flipped) != len(o) or len(tasks) != len(o) or any(tasks.values()):
+        return result("B3-redaction-classes", "FAIL", pre,
+                      "precondition: 12 shards flipped and 12 ChecksumMismatch tasks, none attempted yet")
     msgs = b3_messages()
     proxy_mode("grpc-error", msgs)
+    restart_controllers("b3", 1.0, 0.5)  # the repair worker every 20 s from here
     seen = {}  # (group, chunk, attempts, text) -> first sample
     displays = {"list": set(), "status": set()}
+    served = [m["id"] for m in msgs]
     t0 = time.time()
     while time.time() - t0 < 300:
         ENV.check()
@@ -1031,10 +1362,14 @@ def b3():
                     displays["status"].add(json.loads(m.group(1)))
                 except ValueError:
                     displays["status"].add(m.group(1))
-        stored = {match_message(msgs, e)["id"] for (_, _, _, e) in seen if match_message(msgs, e)}
-        if len(stored) == len(msgs):
-            break
-        time.sleep(10)
+        left = remaining_messages(msgs, [e for (_, _, _, e) in seen])
+        if [m["id"] for m in left] != served:
+            served = [m["id"] for m in left]
+            log(f"B3: classes still served: {served}")
+            if not left:
+                break
+            proxy_mode("grpc-error", left)  # a class stored is no longer served
+        time.sleep(5)
     proxy_mode("pass")
     logs = "".join(log_since(h, cid, 0) for cid, h in CONTROLLERS.items())
     log_whys = re.findall(r"stripe repair attempt failed.*?why=(\"(?:[^\"\\]|\\.)*\"|\S+)", logs)
@@ -1047,7 +1382,7 @@ def b3():
         verdicts = [judge_b3_text(msg, t) for t in texts]
         shown = [judge_b3_text(msg, t) for t in displays["status"] if match_message(msgs, t) is msg]
         oks = [v for v, _ in verdicts + shown if v is not None]
-        verdict = ("RECORDED" if msg["id"] == "M10" else "PASS" if oks and all(oks) else "FAIL")
+        verdict = "RECORDED" if msg["id"] == "M10" else "PASS" if oks and all(oks) else "FAIL"
         per_class[msg["id"]] = {"class": msg["class"], "verdict": verdict, "stored": texts,
                                 "judged": [w for _, w in verdicts], "in_status": len(shown)}
     leak_in_logs = [w for w in log_whys for m in msgs if m["id"] not in ("M7", "M10", "M8")
@@ -1058,21 +1393,19 @@ def b3():
         re.search(r"repair queue depth (\d+) unrecoverable (\d+) failed (\d+)", admin("integrity status")[1])), 300, 10)
     exact = not read_back(o, "hb")
     decoded = all(decode_ok(k, "hb") for k in o)
-    judged = [v["verdict"] for k, v in per_class.items() if k != "M10"]
-    if not seen or all(v == "NOT RUN" for v in judged):
-        verdict = "NOT RUN"
-    elif "FAIL" in judged or leak_in_logs or not rec or not exact or not decoded:
-        verdict = "FAIL"
-    else:
-        verdict = "PASS" if "NOT RUN" not in judged else "PASS (some classes NOT RUN)"
+    head, label = b3_label(per_class)
+    if head != "NOT RUN" and (leak_in_logs or not rec or not exact or not decoded):
+        head = "FAIL"
+    verdict = head if head != "PASS" else f"PASS ({label})" if "NOT RUN" in label else "PASS"
     return result("B3-redaction-classes", verdict,
-                  {"flipped": len(flipped), "scrub": sc, "per_class": per_class, "natural_errors": natural,
+                  {"precondition": pre, "label": label, "per_class": per_class, "natural_errors": natural,
                    "attempts_seen": len(seen), "log_leaks": leak_in_logs, "recovered": bool(rec),
                    "read_back_exact": exact, "decode_ok": decoded},
                   "every stored proxied message of M1-M9 (by marker) in integrity list and status holds none of its "
                   "identifiers, <redacted> where expected, the fixed reason exactly, ordinary text unchanged, at "
                   "most 256 bytes; M10 recorded as known limits; no identifier in the controllers' warnings; queue "
-                  "drains after the proxy passes again; NOT RUN if no proxied error was stored")
+                  "drains after the proxy passes again; the proxy serves only classes not yet stored; labelled "
+                  "PASS for M..., NOT RUN for M...; NOT RUN if no proxied error was stored")
 
 
 # --- run, build, teardown ------------------------------------------------------------
@@ -1083,16 +1416,17 @@ def teardown():
         rc, out, _ = ssh(h, f"cat {r}/.owner 2>/dev/null")
         if out.strip() != RUN_MARKER:
             continue
-        ssh(h, f"for p in {r}/*.pid; do [ -f \"$p\" ] || continue; q=$(cat \"$p\"); grep -qa {r}/ /proc/$q/cmdline "
-               f"2>/dev/null && kill -CONT $q 2>/dev/null; grep -qa {r}/ /proc/$q/cmdline 2>/dev/null && kill $q; "
-               f"done; sleep 3; for p in {r}/*.pid; do [ -f \"$p\" ] || continue; q=$(cat \"$p\"); "
-               f"grep -qa {r}/ /proc/$q/cmdline 2>/dev/null && kill -9 $q; done; sleep 1; true", timeout=60)
+        # Only a pid file's process with its recorded start time and a
+        # command line naming the run directory is signalled.
+        ssh(h, f"{own_sh(r)}for p in {r}/*.pid; do [ -f \"$p\" ] || continue; own \"$p\" && kill -CONT $q; "
+               f"own \"$p\" && kill $q; done; sleep 3; for p in {r}/*.pid; do [ -f \"$p\" ] || continue; "
+               f"own \"$p\" && kill -9 $q; done; sleep 1; true", timeout=60)
         dest = OUT / "logs" / f"host-{h}"
         dest.mkdir(parents=True, exist_ok=True)
         subprocess.run(f"ssh -o BatchMode=yes {HOSTS[h]} 'cd {r} && tar -cf - logs fdb/log 2>/dev/null' | "
                        f"tar -xf - -C {dest}", shell=True, timeout=300)
-        _, left, _ = ssh(h, f"ps -eo pid=,args= | grep -F {r}/ | grep -v grep || true")
-        if left.strip():
+        left = area_processes(h)
+        if left is None or left:
             log(f"host {h}: processes still running, run directory kept")
             continue
         ssh(h, f"rm -rf {r}", timeout=300)
@@ -1108,6 +1442,7 @@ def teardown():
 def run(scenario):
     OUT.mkdir(parents=True, exist_ok=True)
     addresses()
+    STATE["scenario"] = scenario
     meta = {"run_id": RUN_ID, "scenario": scenario, "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "source_sha": os.environ.get("SOURCE_SHA", "")}
     _, rec, _ = ssh("b", f"cat {ROOT['b']}/bin/build-record.json 2>/dev/null")
@@ -1119,12 +1454,14 @@ def run(scenario):
             v = setup(scenario)
             if v == "PASS":
                 {"b1": lambda: b1([(f"b1/o{i}", MIB, {}) for i in range(1, 9)]), "b2": b2, "b3": b3}[scenario]()
+        except Refused as e:
+            result(f"{scenario}-refused", "NOT RUN", {"ledger": str(LEDGER.name), "refused": str(e)})
         except Abort as e:
             result(f"{scenario}-stopped", "FAIL", {"stop_condition": str(e)})
         except Exception as e:  # noqa: BLE001
             result(f"{scenario}-error", "FAIL", {"exception": redact(repr(e))[-1500:]})
     finally:
-        meta.update({"attempts": ENV.attempts, "write_bytes": ENV.writes, "live_objects": len(ENV.live),
+        meta.update({"attempt": STATE.get("attempt"), "attempts": ENV.attempts, "write_bytes": ENV.writes, "live_objects": len(ENV.live),
                      "resource_samples": ENV.samples, "stop_reason": ENV.stop_reason,
                      "elapsed_s": round(time.time() - ENV.t0, 1)})
         try:

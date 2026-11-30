@@ -198,6 +198,135 @@ class B3Messages(unittest.TestCase):
         self.assertTrue(all(m["code"] == 13 for m in self.msgs if m["id"] != "M7"))  # INTERNAL, not retried
 
 
+class Ledger(unittest.TestCase):
+    def test_three_attempts_then_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "sub" / "ledger.json"
+            self.assertEqual([hb.ledger_claim(p, "b1", f"r{i}", "t") for i in range(3)], [1, 2, 3])
+            self.assertEqual(hb.ledger_claim(p, "b2", "x", "t"), 1)  # per scenario
+            with self.assertRaises(hb.Refused):
+                hb.ledger_claim(p, "b1", "r3", "t")
+            data = json.loads(p.read_text())
+            self.assertEqual([r["run_id"] for r in data["b1"]], ["r0", "r1", "r2"])  # the refusal is not recorded
+
+
+class Processes(unittest.TestCase):
+    def test_unknown_processes(self):
+        known = hb.parse_pidfiles("10 500\n11 501\nnot a pid\n12\n")
+        self.assertEqual(known, {(10, 500), (11, 501)})
+        procs = [[10, 500, False, "ours"], [11, 999, False, "pid reused"], [20, 7, True, "driver command"],
+                 [21, 8, False, "someone else"]]
+        self.assertEqual([p[3] for p in hb.unknown_processes(procs, known)], ["pid reused", "someone else"])
+        self.assertEqual(len(hb.unknown_processes(procs, known, marker_ok=False)), 3)
+
+    def test_own_checks_pid_start_time_and_command_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            proc, run = Path(d) / "proc", Path(d) / "run-x"
+            run.mkdir()
+            rest = ["S"] + [str(n) for n in range(4, 53)]
+            rest[22 - 3] = "777"  # field 22: start time
+
+            def fake(pid, cmd):
+                (proc / str(pid)).mkdir(parents=True)
+                (proc / str(pid) / "stat").write_text(f"{pid} (arca lake) " + " ".join(rest) + "\n")
+                (proc / str(pid) / "cmdline").write_bytes(cmd.encode().replace(b" ", b"\0"))
+            fake(41, f"arca-lake storage-node --dir {run}/n-k0")
+            fake(42, "something else")
+            cases = {"ok": "41 777", "start": "41 778", "cmdline": "42 777", "gone": "43 777", "empty": ""}
+            for name, line in cases.items():
+                (run / f"{name}.pid").write_text(line + "\n")
+            got = {}
+            for name in cases:
+                p = subprocess.run(["sh", "-c", f"{hb.own_sh(str(run), str(proc))}own {run}/{name}.pid && echo $q"],
+                                   capture_output=True, text=True)
+                got[name] = (p.returncode, p.stdout.strip())
+            self.assertEqual(got["ok"], (0, "41"))
+            for name in ("start", "cmdline", "gone", "empty"):
+                self.assertNotEqual(got[name][0], 0, name)
+
+
+class Sequencing(unittest.TestCase):
+    """B1 C cases: evict passes at 0 and 150 s, health passes every 60 s,
+    all from the leader's start."""
+
+    def slots(self, evict_at=150.0, drift=0.0):
+        out = {}
+        for k in range(1, 3):
+            t = k * (60 + drift)
+            out[t] = hb.fault_slot(t, evict_at, 60, t + 1, lead=hb.FAULT_LEAD)
+        return out
+
+    def test_the_fault_goes_after_the_last_health_pass_before_the_evict_pass(self):
+        self.assertEqual(self.slots(), {60: "wait", 120: "apply"})
+        self.assertEqual(list(self.slots(drift=2).values()), ["wait", "apply"])
+
+    def test_missed_and_edges(self):
+        self.assertEqual(hb.fault_slot(140, 150, 60, 141, lead=20), "missed")  # too close, next health after it
+        self.assertEqual(hb.fault_slot(120, 150, 60, 135, lead=20), "missed")  # observed too late
+        self.assertEqual(hb.fault_slot(95, 150, 60, 96, lead=20), "missed")  # 155 < 150 + 10, no later slot
+        self.assertEqual(hb.fault_slot(100, 150, 60, 101, lead=20), "apply")  # 160 = 150 + 10: admitted
+        self.assertEqual(hb.fault_slot(10, 150, 60, 11, lead=20), "wait")
+
+    def test_labeled_metrics(self):
+        text = ('# TYPE arca_controller_passes_total counter\n'
+                'arca_controller_passes_total{task="evict"} 2\n'
+                'arca_controller_passes_total{task="health"} 7\n'
+                'arca_controller_pass_running_since_seconds{task="evict"} 0\n')
+        self.assertEqual(hb.labeled(text, "arca_controller_passes_total", "task", "health"), 7.0)
+        self.assertEqual(hb.labeled(text, "arca_controller_passes_total", "task", "evict"), 2.0)
+        self.assertEqual(hb.labeled(text, "arca_controller_pass_running_since_seconds", "task", "evict"), 0.0)
+        self.assertIsNone(hb.labeled(text, "arca_controller_passes_total", "task", "gc"))
+
+    def test_fence_status(self):
+        out = ("record generation 6 open leader_token 3 changed_ms 9 reason opened by the leader of term 3\n"
+               "node 1 generation 6 open\n"
+               "nodes 8 at the record's generation and state 8 other 0\n")
+        self.assertEqual(hb.parse_fence(out), {"generation": 6, "open": True, "hold": False, "nodes_at": 8,
+                                               "nodes_other": 0})
+        closed = hb.parse_fence("record generation 7 closed operator_hold leader_token 0 changed_ms 9 reason x\n")
+        self.assertEqual((closed["open"], closed["hold"], closed["nodes_at"]), (False, True, None))
+        self.assertIsNone(hb.parse_fence("error: unreachable\n"))
+
+    def test_refusal_texts_are_the_codes(self):
+        # The two refusal paths B1 tells apart, as the code words them.
+        root = HERE.parent.parent
+        client = (root / "crates/protocol/src/client.rs").read_text()
+        node = (root / "crates/storage-node/src/service.rs").read_text()
+        self.assertIn(hb.LOCAL_REFUSAL, client)
+        self.assertIn('"' + hb.NODE_REFUSAL + " {}", node)
+
+
+class B3Sequencing(unittest.TestCase):
+    def setUp(self):
+        self.msgs = hb.b3_messages()
+        self.by = {m["id"]: m for m in self.msgs}
+
+    def test_a_stored_class_is_no_longer_served(self):
+        stored = ["write failed: Internal error: B3M1 upstream <redacted> closed the stream",
+                  "write failed: Some requested entity was not found: incarnation rejected",
+                  "write failed: Internal error: tcp connect error"]
+        left = [m["id"] for m in hb.remaining_messages(self.msgs, stored)]
+        self.assertEqual(left, ["M2", "M3", "M4", "M5", "M6", "M8", "M9", "M10"])
+        self.assertEqual(hb.remaining_messages(self.msgs, []), self.msgs)
+
+    def test_labels(self):
+        pc = {"M1": {"verdict": "PASS"}, "M2": {"verdict": "NOT RUN"}, "M10": {"verdict": "RECORDED"},
+              "M9": {"verdict": "PASS"}}
+        self.assertEqual(hb.b3_label(pc), ("PASS", "PASS for M1,M9; NOT RUN for M2"))
+        pc["M3"] = {"verdict": "FAIL"}
+        self.assertEqual(hb.b3_label(pc), ("FAIL", "FAIL for M3; PASS for M1,M9; NOT RUN for M2"))
+        self.assertEqual(hb.b3_label({"M1": {"verdict": "NOT RUN"}}), ("NOT RUN", "NOT RUN for M1"))
+
+    def test_checksum_tasks(self):
+        out = ("task group 2 chunk 01a2 reason ChecksumMismatch state Detected attempts 0 next_attempt_ms 5 "
+               "created_ms 4 last_error None\n"
+               "task group 2 chunk 01a3 reason Unreachable state Detected attempts 0 next_attempt_ms 5 "
+               "created_ms 4 last_error None\n"
+               "task group 2 chunk 01a4 reason ChecksumMismatch state Detected attempts 2 next_attempt_ms 5 "
+               "created_ms 4 last_error None\n")
+        self.assertEqual(hb.checksum_tasks(out), {"01a2": 0, "01a4": 2})
+
+
 class Client(unittest.TestCase):
     def test_ops_are_paced_and_counted(self):
         class Fake:
@@ -365,7 +494,8 @@ class ProxyLive(unittest.TestCase):
         self.assertEqual(answers[3][":status"], "200")
         with open(self.log) as f:
             recs = [json.loads(l) for l in f]
-        self.assertEqual([r["message"] for r in recs if "stream" in r], [0, 1])
+        self.assertEqual([(r["message"], r["head"]) for r in recs if "stream" in r],
+                         [(0, "B3M1 one"), (1, "incarnation rejected: tw")])
 
 
 if __name__ == "__main__":

@@ -112,7 +112,10 @@ def responder_reply(ftype, flags, stream, payload, state):
         m = msgs[i]
         out.append(frame(HEADERS, END_STREAM | END_HEADERS, stream, trailers_only(m["code"], m["text"])))
         out.append(frame(RST_STREAM, 0, stream, struct.pack(">I", 0)))  # NO_ERROR
-        state["log"].append({"t": round(time.time(), 3), "stream": stream, "message": i})
+        # The list shrinks as classes are stored: the head of the text says
+        # which message the index was.
+        state["log"].append({"t": round(time.time(), 3), "stream": stream, "message": i,
+                             "head": m["text"][:24]})
     return out
 
 
