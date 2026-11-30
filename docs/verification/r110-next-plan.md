@@ -290,17 +290,30 @@ caps):
 - the processes' memory at `R_b` above HOST_B's memory less the guard's
   floor (1 GiB) and a 1 GiB margin;
 - the run's work not fitting 15 h at the measured rates;
-- the manifests' check and the scrub of every group at `R_b` objects
-  (M6, extrapolated) above **85 min**, what stage 7's 240 min leaves
-  after the settle (25 min) and the verification (130 min);
+- **stage 7 not fitting its 240 min**: the settle (25 min), plus the
+  verification of all of stage 7's keys at the `R_b`-derived counts (the
+  live keys and every acknowledged delete) at M4's measured GET rate,
+  plus the manifests' check and the scrub of every group at `R_b`
+  objects (M6, extrapolated), above 240 min. At the 20/s bucket the
+  verification alone is about 130 min, which leaves about 85 min for the
+  manifests and the scrub; a GET rate below 20/s leaves less, so a slow
+  verification stops S as a slow scrub does;
 - **C1b's 3,000 s at D1** (M5): D1 (at most 17,000 deletes, so at most
-  51,000 records; 48,000 at the estimate) must be reclaimable within its
-  deadline. D1's records cannot be reclaimed before the GC grace and the
-  retention (about 1,200 s after D1's last delete, plus a GC and a reclaim
-  interval), which leaves about 1,500 s. S is not run if M5's reclaim rate
-  would take more than **1,200 s** (80 % of those 1,500 s) for D1's
-  records. C1b's value is never
-  changed; a smaller D1 would be a plan change for the maintainer;
+  51,000 records; 48,000 at the estimate) must be reclaimed by C1b's
+  deadline. The 3,000 s are counted from **D1's last acknowledged
+  delete** (`d1_done_ms`; `judge.c1b`: `deadline = t_d + c1b_deadline_s`),
+  not from D1's first. D1's own deletes take about 850 s at 20/s (17,000
+  deletes) before that point and are not part of the 3,000 s. A record
+  becomes reclaimable about 1,290 s after its delete (GC grace 600 s and
+  a GC interval of 30 s, then the retention 600 s and a reclaim interval
+  of 60 s). So D1's first records are reclaimable about 1,290 − 850 =
+  440 s after D1's last delete, and its last ones about 1,290 s after it.
+  This leaves about 2,560 s for the first records and **about 1,710 s**
+  for the last ones before the deadline. The gate takes the
+  conservative figure and ignores the earlier start: S is not run if M5's
+  reclaim rate would take more than **1,200 s** (about 70 % of 1,710 s)
+  to reclaim all of D1's records. C1b's value is never changed; a smaller
+  D1 would be a plan change for the maintainer;
 - the stage 6 churn of 5+5/s (§4.2) not sustained in M4's rate
   measurement;
 - the private FoundationDB's size at `R_b` (M7) above its cap (§9), as
@@ -508,6 +521,20 @@ the k + m shards is stored as one record of that payload:
   C2 passed with.
 - S and M: b = 1,024, k = 2, m = 1, a = 64: 3 × 512 = **1,536 bytes**.
 
+The group layout this depends on is pinned with the value. The rule
+holds only for objects that are erasure coded in one chunk, which the
+R-110 tooling arranges in both places it sets the profile
+(`benchmarks/linux/r110/remote.py`, `cluster_services`): `admin
+create-groups … --k 2 --m 1 --chunk-bytes <chunk_bytes> --small-threshold
+0` and the gateway's `--k 2 --m 1 --chunk-bytes <chunk_bytes>
+--small-threshold 0`, with `chunk_bytes` 1 MiB (§4.2). The CLI's default
+`--small-threshold` is 64 KiB (`ProfileArgs` in `crates/cli/src/main.rs`):
+below it an object is replicated 3 times instead of coded, so a 1 KiB
+object would add 3 × 1,024 = **3,072 bytes** to the live gauges, twice
+the pinned value. The configuration and the approval therefore pin
+`--small-threshold 0`, k = 2, m = 1 and `--chunk-bytes` 1 MiB with the
+1,536 (T2); M1's check (below) would catch a layout that differs.
+
 When it is fixed. This value (1,536) is recorded in §15 before M, from
 the code above, and pinned in the approval and the configuration (T2).
 M1 checks it: over M's fill, the increase of the live gauges summed over
@@ -534,7 +561,7 @@ be a plan change before M.
 | A1 | the baseline probe's exception propagates and stops the run; a lost probe is never Passed (in progress; PR number in §15) |
 | A2 | a churn cut short by the live limit is not "completed" (in progress; PR number in §15) |
 | T1 | the campaign identifier and run IDs of §7 (M counted with S in one ledger; M judged as Complete/Incomplete) |
-| T2 | per-stage settings and limits from the approved configuration (today `driver.SETTINGS`, `STAGE_MAX_S`, `budget.DEFAULTS` and `judge.VALUES["shard_bytes_per_object"]` hold the 0.2.0 values and refuse anything else): the S values of §4–§5 and the 1 KiB object's shard bytes, never looser than this plan's |
+| T2 | the group layout pinned (k = 2, m = 1, `--chunk-bytes` 1 MiB, `--small-threshold 0`, §12.1); per-stage settings and limits from the approved configuration (today `driver.SETTINGS`, `STAGE_MAX_S`, `budget.DEFAULTS` and `judge.VALUES["shard_bytes_per_object"]` hold the 0.2.0 values and refuse anything else): the S values of §4–§5 and the 1 KiB object's shard bytes, never looser than this plan's |
 | T3 | sampler targets for per-process RSS/CPU and the private FoundationDB's directories |
 | T4 | the free-space floor max(10 GiB, 20 %) on every written file system (watchdog, guard, sentinel, preflight) |
 | T5 | a percentage floor for `/` on the hosts with a system FoundationDB (7 % stop, 10 % preflight) |
@@ -604,9 +631,11 @@ One approval of this plan, then the per-run approvals as before:
 6. **Capacity:** the caps and floors of §9, and the ceilings and the
    re-approval band of `R_b` of §5.3.
 7. **C2's `shard_bytes_per_object` = 1,536 bytes** for the 1 KiB object
-   (§12.1), with its rule and M1's check.
+   (§12.1), with its rule, M1's check, and the group layout it needs
+   (k = 2, m = 1, `--chunk-bytes` 1 MiB, `--small-threshold 0`).
 8. **The gate after M** (§6.4): S is not run if the FoundationDB size,
-   memory, time, scrub (85 min), C1b (1,200 s for D1's records) or churn
+   memory, time, stage 7 (settle, verification at M4's rate, manifests
+   and scrub within 240 min), C1b (1,200 s for D1's records) or churn
    condition fails, or `R_b` is outside its band; each comes back for
    approval.
 9. **Host-side testing of the tool changes** (§13.1): smoke scale only,
@@ -651,3 +680,17 @@ Tightening or clarifying; no run had been made.
    (§9).
 8. The approval lists the shard bytes, the M gate and the tool-testing
    rule (§14).
+
+### 2026-11-30, before approval: re-review of PR #85 (wording, all before any run)
+
+1. §12.1 and T2 pin the group layout that makes 1,536 bytes hold
+   (`--small-threshold 0`, k = 2, m = 1, `--chunk-bytes` 1 MiB, as the
+   R-110 tooling creates the groups and starts the gateway); the CLI
+   default of 64 KiB would replicate a 1 KiB object 3 times (3,072
+   bytes), which M1's check would catch.
+2. The C1b gate states that the 3,000 s are counted from D1's last
+   delete and recomputes the time left with D1's own delete time (about
+   850 s): about 1,710 s for D1's last records; the 1,200 s gate stays.
+3. The stage 7 gate is the sum of the settle, the verification at M4's
+   GET rate and the manifests and scrub against 240 min, so a slow
+   verification also stops S.
