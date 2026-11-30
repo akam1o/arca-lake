@@ -10,9 +10,17 @@ repeated; they are in the readiness tracker.
 
 Status (2026-11-29): F1 to F5, P1 and P2 are addressed in 0.2.1 (each
 item says by which PR; kept here as the record of what was asked). N1 to
-N3 and the follow-ups from the review of #78 (under F5) stay open.
-E1 to E3 (follow-ups after 0.2.1, from the review of #90) and E4 (from
-the post-0.2.1 hardening runs) are open.
+N3 stay open.
+
+Status (2026-12-01): the two follow-ups from the review of #78 (under
+F5) are addressed on main after 0.2.1 by [#88](https://github.com/akam1o/arca-lake/pull/88) (merge `6aaf39c`)
+and [#89](https://github.com/akam1o/arca-lake/pull/89) (merge `194f648`); they are tooling changes, not in
+the published 0.2.1. E1 to E3 (follow-ups after 0.2.1, from the review
+of #90) and E4 (from the post-0.2.1 hardening runs) are open. T8 (a
+per-600 s-window churn floor on top of #89's whole-run floor) is a
+prerequisite of the [next R-110 plan](../verification/r110-next-plan.md)
+and not implemented yet. Summary of the hardening:
+[post-0.2.1 hardening](../verification/post-0.2.1-hardening.md).
 
 Grouping:
 
@@ -168,7 +176,8 @@ test that fails before it and passes after it.
     exception other than `Stopped`, `LiveLimit` or `LedgerFailure`
     without stopping the run. The run then goes on without its baseline
     GET probe (plan §6.2), and nothing records that the probe has gone.
-    **Addressed** (post-0.2.1 hardening A1): the probe's loss now stops
+    **Addressed** (post-0.2.1 hardening A1, [#88](https://github.com/akam1o/arca-lake/pull/88), merge
+    `6aaf39c`): the probe's loss now stops
     the run as a tool failure (`load-error`, source `baseline-probe`).
     Its state and the stop's stage are recorded, and a marked timeline
     with a lost probe is never Passed. See the 0.2.0 plan, §8,
@@ -182,11 +191,14 @@ test that fails before it and passes after it.
       (`heartbeat-lost`), not by `LiveLimit`;
     - run 3's churn ran its full 5,400 s (5,262 iterations);
     - stage 6 had at most 2,002 live in every run.
-    **Addressed** (post-0.2.1 hardening A2): the churn reports why it
+    **Addressed** (post-0.2.1 hardening A2, [#89](https://github.com/akam1o/arca-lake/pull/89), merge
+    `194f648`): the churn reports why it
     ended; stage 6 is completed only when it ran its planned schedule; a
     churn cut by the live-set limit stops the run (`live-limit`, a limit:
     Inconclusive), and C3b and C4 are never judged on a churn whose end
-    is not known to be its schedule's. See the 0.2.0 plan, §8,
+    is not known to be its schedule's; a whole-run floor of 90 % of the
+    planned iterations applies. The per-window floor (T8 of the next
+    R-110 plan) is not implemented yet. See the 0.2.0 plan, §8,
     2026-11-30.
 
 ## Next feature release
