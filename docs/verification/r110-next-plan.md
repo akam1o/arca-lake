@@ -125,10 +125,28 @@ with these fractions, which are run 3's own ratios):
 Churn (stage 6): run 3's 1 PUT and 1 DELETE per second keeps about
 1,400 records in the delete pipeline (GC grace, retention, reclaim,
 compaction: about 1,400 s), about 1 % of `R_b`: it would not exercise
-the record-bound pipeline. **P: 5 PUT and 5 DELETE per second for
-5,400 s** (10 requests/s of the 20/s budget; about 7,000 records,
-about 57 MiB at 8 KiB, in the pipeline). The 1 KiB churn writes 27 MB in
-all.
+the record-bound pipeline. **P: a planned 5 PUT and 5 DELETE per second
+for 5,400 s** (10 requests/s of the 20/s budget; about 7,000 records in
+the pipeline, about 57 MB (54.7 MiB) at 8 KiB each). The 1 KiB churn
+writes about 27.6 MB (26.4 MiB) in all.
+
+The rate the load achieves at 1 KiB with concurrency 4 under the bucket
+is an **E → M4** (run 3 achieved the planned 1+1/s at 256 KiB; nothing
+measured 10/s of small requests next to the background passes). Stage 6
+is **completed** only when all of these hold (the completion evidence of
+A2, extended by T8):
+
+- it ran its full 5,400 s and was not cut short by the live-set limit
+  or a stop (A2);
+- at least **90 %** of the planned operations were sent: ≥ 24,300 PUT
+  intents and ≥ 24,300 DELETE intents in the ledger over the stage
+  (5 × 5,400 × 0.9 each), and in every 600 s window of the stage at
+  least 90 % of that window's planned 3,000 PUTs and 3,000 DELETEs;
+- the live set stayed within ±5 % of L1 (as run 3).
+
+Otherwise stage 6 is not completed, and C3b and C4 are Inconclusive
+(never Passed). If M4 shows that 5+5/s cannot be sustained, S is not run
+at a lower churn without re-approval (§6.4).
 
 The run's other settings stay run 3's (segment maximum 64 MiB,
 retention 600 s, skew 60 s, chunk 1 MiB, the admission and backpressure
@@ -149,7 +167,7 @@ before ([retest plan](phase-4.1-r110-retest-plan.md) §6.1).
 | Retries after a 503 | at most 2, within 10 s | unchanged | — |
 | HTTP attempts per run | 70,000 (run 3 used 35,895) | **500,000** | P, from the E below |
 | Logical bytes written per run | 5 GiB (run 3: 3.21 GB) | **1 GiB** (planned about 0.3 GiB at 1 KiB) | P |
-| Live set | 8,000 | **2 × L0** (128,000 at the E) | P |
+| Live set | 8,000 | **2 × L0** (128,000 at the E; at most 138,000, §5.3) | P |
 | Requests per stage | — | each stage's own cap (§5.2), inside the run's | P |
 
 Planned attempts at the E (before retries; computed as in
@@ -176,15 +194,36 @@ At the 20/s bucket, measured rates of small objects unknown (run 3:
 | 4 Pressure | D1 at ≤ 20/s (13 min), fill at ≤ 10/s to the refusal (at most 107 min), hold, D1's chain (25 min after D1, C1b deadline 50 min after D1) | 90–170 min | 200 min |
 | 5 Drain and recovery | up to 80,000 deletes at ≤ 20/s (67 min), the C2 chain (about 24 min) and holds (10 min) | 100–120 min | 150 min |
 | 6 Steady churn | 5,400 s | 90 min | 100 min |
-| 7 Integrity | settle (25 min), verification of ≤ 155,000 keys at ≤ 20/s (≥ 130 min), manifests, scrub of about 10⁵ objects (**unknown**: M6) | ≥ 155 min + scrub | 240 min, or M6's scrub time × 1.5 + 155 min if larger, at most 300 min |
+| 7 Integrity | settle (25 min), verification of ≤ 155,000 keys at ≤ 20/s (≥ 130 min), manifests and the scrub of about 10⁵ objects (**unknown**: M6; budget what is left: 240 − 25 − 130 = 85 min) | ≥ 155 min + manifests and scrub | 240 min |
 | Transitions, evidence | as 0.2.0 | — | 50 min |
 | **Run** | | about 9–12 h (E) | **15 h** (P), counted from the run's start |
 
 The approval window must contain the run and its 30 min drain (the
-driver refuses otherwise), so at most 15.5 h of a 24 h window. The values
-above are replaced at approval by the M-derived ones (§6.3); a maximum
-may only go **down** after M, or up by at most the stated factor when M
-shows the work cannot fit, which is then recorded in §15 before S1.
+driver refuses otherwise), so at most 15.5 h of a 24 h window. After M a
+stage maximum or the run maximum may only go **down** (recorded in §15
+before S1); none goes up. Work that M shows cannot fit a maximum stops
+the campaign at the gate of §6.4 for a new approval.
+
+### 5.3 Ceilings of the values derived from `R_b`
+
+The values of §4.2 are computed from M1's `R_b` with the stated
+fractions, and never exceed these absolute ceilings (P), which are those
+fractions at `R_b` = 1.15 × 10⁵:
+
+| Value | Ceiling |
+| --- | --- |
+| L0 | 69,000 |
+| D1 | 17,000 |
+| Stage 4 new objects | 69,000 |
+| L1 | 34,000 |
+| Live set | 138,000 |
+
+The upper end is set by the attempts cap: at `R_b` = 1.15 × 10⁵ the
+planned attempts are about 4.75 × 10⁵, leaving 5 % of the 500,000 for
+retries. **Re-approval** (S not run) when M1's `R_b` is outside
+**[0.74 × 10⁵, 1.15 × 10⁵]**: below the estimate by more than 30 %, or
+above it by more than 8.5 % (the ceilings; +30 % would exceed the
+attempts cap).
 
 ## 6. Pre-measurement M (counted, bounded, not judged)
 
@@ -201,9 +240,9 @@ it before any S run.
 | --- | --- | --- |
 | M1 | node capacity used per live small record on each node (`arca_node_capacity_bytes{kind}` and `arca_node_live_bytes` against the ledger's live count; at 0, 10⁴, 2 × 10⁴ records) | `c_r`, `R_b` |
 | M2 | records per node (the 2 : 1 ratio of node0/node1 against node2/node3) | the objects at the refusal |
-| M3 | per-process RSS and CPU (FoundationDB, four nodes, controller, gateway, load, sampler) every 15 s; the host's available memory | `fdb_memory`; the memory feasibility at 10⁵ (§9) |
+| M3 | per-process RSS and CPU (FoundationDB, four nodes, controller, gateway, load, sampler) every 15 s; the host's available memory; the load's memory during its verification step, which reads the whole ledger (E: about 240 MB of ledger at 5 × 10⁵ attempts, at about 475 B per attempt from run 3; its in-memory size is not known) | `fdb_memory`; the memory feasibility at 10⁵ (§9) |
 | M4 | fill rate and per-request latency of 1 KiB PUT, DELETE and GET at concurrency 4 under the 20/s bucket | stage 3–5 durations |
-| M5 | GC, reclaim and reconcile pass durations (`arca_controller_pass_last_seconds`) and backlogs after 10⁴ deletes | stage 4 and 5 durations; the reclaim rate against C1b's deadline |
+| M5 | GC, reclaim and reconcile pass durations (`arca_controller_pass_last_seconds`), backlogs, and the rate at which records are reclaimed (records per second, from `arca_controller_reclaimed_total` once the retention is over) after 10⁴ deletes (3 × 10⁴ records) | stage 4 and 5 durations; the C1b gate (§6.4) |
 | M6 | the scrub's time over every group at 2 × 10⁴ objects, and `integrity verify-manifests`' time | stage 7 maximum |
 | M7 | the private FoundationDB's data and log size (`du` of its directories every 15 s) per object | the test-directory cap (§9) |
 | M8 | node data directories (`du`, as run 3) | the test-directory cap |
@@ -251,7 +290,21 @@ caps):
 - the processes' memory at `R_b` above HOST_B's memory less the guard's
   floor (1 GiB) and a 1 GiB margin;
 - the run's work not fitting 15 h at the measured rates;
-- the scrub of every group at `R_b` above 120 min.
+- the manifests' check and the scrub of every group at `R_b` objects
+  (M6, extrapolated) above **85 min**, what stage 7's 240 min leaves
+  after the settle (25 min) and the verification (130 min);
+- **C1b's 3,000 s at D1** (M5): D1 (at most 17,000 deletes, so at most
+  51,000 records; 48,000 at the estimate) must be reclaimable within its
+  deadline. D1's records cannot be reclaimed before the GC grace and the
+  retention (about 1,200 s after D1's last delete, plus a GC and a reclaim
+  interval), which leaves about 1,500 s. S is not run if M5's reclaim rate
+  would take more than **1,200 s** (80 % of those 1,500 s) for D1's
+  records. C1b's value is never
+  changed; a smaller D1 would be a plan change for the maintainer;
+- the stage 6 churn of 5+5/s (§4.2) not sustained in M4's rate
+  measurement;
+- the private FoundationDB's size at `R_b` (M7) above its cap (§9), as
+  in the first item.
 
 ## 7. Runs: how many, and how they count
 
@@ -297,11 +350,19 @@ system FoundationDB `status minimal` only), plus:
 | Item | Cap or floor | Kind | Basis |
 | --- | --- | --- | --- |
 | Node data (4 nodes) | the allotments: 4 × 1 GiB | P | the product's limit (run 3 peak 2.45 GB) |
-| Private FoundationDB data, logs and traces | **M7 at `R_b` × 1.5**, and at most 6 GiB | E → M7 | unmeasured at 10⁵; the 0.2.0 plan budgeted 2 GiB for 2 × 10⁴ objects of metadata |
+| Private FoundationDB data, logs and traces | **M7 at `R_b` × 1.5**, and at most 6 GiB | E → M7 | unmeasured at 10⁵. The only figure is a budget, not a measurement: the 0.1.0 plan's 2 GiB for at most 2 × 10⁴ objects ([retest plan](phase-4.1-r110-retest-plan.md) §4.2). Extrapolated linearly it gives about 10 GiB at 10⁵ objects, above the 6 GiB cap: **the M7 gate is a real risk**, and S does not run if M7 at `R_b` × 1.5 exceeds 6 GiB |
 | Process logs, samples, ledger on HOST_B | 2 GiB | P | ledger about 475 B per attempt (run 3) → about 240 MB at 5 × 10⁵; samples about 20 KB per round → about 70 MB for 15 h; logs unmeasured (M9) |
 | Test directories in total (watchdog `test-dirs`) | the sum of the three rows above | P | the stop rule of plan v3 §6.2 |
 | Free space, every file system the run writes | stop below **max(10 GiB, 20 %)**; the preflight requires the test-directory cap above that | P | tightened from 3 GiB per the hardening rules (two real `ENOSPC` incidents) |
 | `/` of HOST_A and HOST_B (system FoundationDB on `/`) | stop below **7 %** free; the preflight requires 10 % | P (T5) | run 1 of 0.2.0: the system FoundationDB stopped answering at 5 % free on `/` |
+
+Free space at the time of writing (2026-11-30; re-read at each
+preflight, never taken from here): HOST_A's `/` about 92 % free (109 GB
+of 119 GB) against the 10 % preflight floor; HOST_B's data mount 29 GB
+free of 32 GB. On HOST_B's data mount the floor is max(10 GiB, 20 % of
+32 GB) = 10 GiB, which leaves about 17 GiB above it for the test
+directories' at most 12 GiB (4 GiB of nodes, at most 6 GiB of
+FoundationDB, 2 GiB of logs and evidence).
 | Available memory, any host | stop below 1 GiB (unchanged); HOST_B's preflight requires M3's total plus 2 GiB | — / P | plan v3 |
 | Load per CPU, swap, iowait, OOM, hung task | unchanged | — | plan v3 §6.2 |
 | Evidence on the operator's machine | 2 GiB per run; the evidence root on a file system with ≥ 20 GiB free | P | run 3: 77 MB; at most about 0.5 GB expected |
@@ -334,9 +395,11 @@ rely on it never Passed when absent:
   3 to stage 7, is never Passed. Run 3's ledger shows 2,358 probe GETs
   over 11,786 s with no gap above 5.7 s, but that was read from the
   ledger after the run; the 0.2.0 judge did not check it.
-- **The churn completed** (A2): stage 6 is "completed" only if it ran
-  its full time and was not cut short by the live-set limit; a churn
-  ended by the live limit leaves C3b and C4 Inconclusive.
+- **The churn completed** (A2, T8): stage 6 is "completed" only under
+  the three conditions of §4.2 (its full time, not cut short by the
+  live-set limit; at least 90 % of the planned PUTs and DELETEs overall
+  and in every 600 s window; the live set within ±5 % of L1); otherwise
+  C3b and C4 are Inconclusive.
 - The hold's and the probes' skipped ticks (0.2.0 plan §8, 2026-11-29),
   unchanged.
 
@@ -385,11 +448,11 @@ an S run Passed, and M's and S's measurements reviewed.
   reboots, skipped ticks), and the judgement values of run 3
   (`judge.VALUES`: C1a 600 s and 10 %, C1b 3,000 s, `d1_chain_s` 1,500 s,
   C2's fractions and hold, C3a 600 s and 60 probes, C3b 99 %, C4 1 %/h
-  and 10 % of the allotment, segment 64 MiB, allotment 1 GiB). Only the
-  shard bytes per object change with the object size (3 × the 1 KiB
-  object's shard, from the binary's chunking, recorded); **no threshold
-  is loosened.** If C1b's 3,000 s or C2's chain cannot hold at 10⁵
+  and 10 % of the allotment, segment 64 MiB, allotment 1 GiB). Only
+  C2's `shard_bytes_per_object` changes with the object size (§12.1);
+  **no threshold is loosened.** If C1b's 3,000 s or C2's chain cannot hold at 10⁵
   records that is a result (Failed), not a reason to change the value.
+- **C2 at 1 KiB** see §12.1.
 - **Established** (a stage starts) only when the previous stage ended by
   its exit condition and no stop fired (plan v3 §7); stage 3 also needs
   every node strict before its first write.
@@ -412,6 +475,58 @@ an S run Passed, and M's and S's measurements reviewed.
   a later run does not turn an earlier Failed or Inconclusive into a
   pass.
 
+### 12.1 C2's `shard_bytes_per_object` at 1 KiB
+
+What C2 compares it with. C2's "deleted shard bytes" rule (plan v3
+§8.1) needs the sum over the nodes of the decrease of
+`arca_node_capacity_bytes{kind="live"}` to reach 90 % of stage 5's
+acknowledged deletes × `shard_bytes_per_object`. That gauge is the
+store's **payload bytes of its live shards**: `StoreStats.live_bytes`,
+"Payload bytes of live shards" (`crates/storage/src/store.rs`), summed
+from each record's `payload_len` (`crates/storage/src/index.rs`, where a
+put adds and a removal subtracts `loc.payload_len`), without record
+headers, 4 KiB alignment or padding. The value must therefore be in the
+same unit: **the payload bytes one object adds to the live gauges of
+all nodes together**, not its allocated or aligned bytes. An aligned
+value (a record rounded to 4 KiB, about 3 × 4 KiB) would ask the live
+gauge for a decrease it never shows, so C2 would fail on a unit
+mismatch, not on the product. (The review asked for the allocated,
+aligned bytes; for the reason above the plan keeps the live payload for
+this rule and judges the allocated side by the rules below.)
+
+Rule, fixed now. For one object of `b` bytes in one chunk of a k + m
+group, the shard length is `ceil(ceil(b / k) / a) × a`, with `a` the
+erasure coder's alignment (`crates/ec/src/layout.rs`,
+`StripeLayout::new`; `a` = 64 for both coders, `ALIGNMENT` in
+`crates/ec/src/backend/classic.rs` and `leopard.rs`), and every one of
+the k + m shards is stored as one record of that payload:
+
+`shard_bytes_per_object = (k + m) × ceil(ceil(b / k) / a) × a`
+
+- Run 3 (check of the rule): b = 262,144, k = 2, m = 1:
+  3 × 131,072 = **393,216**, the value `judge.VALUES` carried and run 3's
+  C2 passed with.
+- S and M: b = 1,024, k = 2, m = 1, a = 64: 3 × 512 = **1,536 bytes**.
+
+When it is fixed. This value (1,536) is recorded in §15 before M, from
+the code above, and pinned in the approval and the configuration (T2).
+M1 checks it: over M's fill, the increase of the live gauges summed over
+the nodes, divided by the acknowledged 1 KiB objects (the probe's and
+any other object's payload subtracted from the ledger), must equal 1,536
+within 1 % (P). If it does not, S is not run: the value is not re-derived from
+M's data, the difference goes back to the maintainer.
+
+The allocated side, not loosened. The physical return is judged by C2's
+other rules, unchanged: per node `available` up by at least half the
+node's freed bound, reclaimable ≤ max(2 segments, 10 % of allocated) and
+`du` within 5 % of segments plus side files. At 1 KiB a record's
+allocation (about 8 KiB with its delete reserve, E → M1) is several times
+its payload, so the "half the freed bound" rule is easy to meet in
+payload terms. The result therefore also **records** each node's
+`available` gain against the deleted records × M1's allocation per
+record (not judged, reported with C2); turning it into a criterion would
+be a plan change before M.
+
 ## 13. Tool changes needed before M (each its own reviewed PR, tested)
 
 | # | Change |
@@ -425,11 +540,51 @@ an S run Passed, and M's and S's measurements reviewed.
 | T5 | a percentage floor for `/` on the hosts with a system FoundationDB (7 % stop, 10 % preflight) |
 | T6 | the approval names `tools_sha256`; the driver compares it with the tools it copies |
 | T7 | the load's 1 KiB objects and the churn rate of §4.2 |
+| T8 | stage 6's completion floor of §4.2 (90 % of the planned PUTs and DELETEs, overall and per 600 s window), on top of A2 |
 
 Every change keeps the 0.2.0 tests and adds its own; none loosens a
 check; the mutation list grows with each.
 
+### 13.1 Testing the tool changes on the hosts (bounded)
+
+The tool PRs are tested locally without hosts first (as the 0.2.0
+tooling). Where a change needs a host (the sampler's `/proc` reads, the
+floors, the archive check), it is tested under these bounds, which are
+not a campaign run and never a source of plan values:
+
+- **Smoke scale only:** per test attempt at most 2,000 HTTP attempts,
+  500 live objects, 128 MiB written, 30 min, the 20/s bucket with burst
+  5 and concurrency 4; at most 3 load-starting attempts per tool PR
+  (failed ones count), one load on the hosts at a time.
+- **Never the campaign load:** at most 500 objects of 1 KiB in any
+  test; no fill toward the admission boundary; no D1, drain, churn or
+  scrub at campaign scale.
+- **Own areas only:** a private cluster in the tester's own area, never
+  the campaign's run IDs, configuration, approval or evidence root.
+- **No plan values from it:** nothing measured in a tool test sets or
+  changes any value of this plan; only M does (§6.3).
+- **Counted rules unchanged:** anything beyond these bounds, or any
+  test that uses a campaign run ID or evidence root, is a counted run of
+  this campaign (§7) and is recorded as a breach in §15.
+
 ## 14. What the maintainer approves
+
+**Increases over the 0.2.0 campaign.** These are **load and time limits
+under a new approval**, so that the record-bound step fits; they are not
+criteria, and no judgement value changes (§12):
+
+| Limit | 0.2.0 campaign | This campaign (S) |
+| --- | --- | --- |
+| HTTP attempts per run | 70,000 | 500,000 |
+| Live set | 8,000 objects | 2 × L0, at most 138,000 |
+| Run time | 7.5 h | 15 h |
+| Stage maxima | 30, 30, 60, 60, 60, 100, 60 min | 30, 30, 150, 200, 150, 100, 240 min |
+| Churn | 1 PUT + 1 DELETE per s | 5 PUT + 5 DELETE per s (planned) |
+
+Lower or tighter than 0.2.0: bytes written (5 GiB → 1 GiB), object size
+(256 KiB → 1 KiB), the free-space floors (3 GiB → max(10 GiB, 20 %), and
+7 % on `/` with a system FoundationDB). Unchanged: rate 20/s, burst 5,
+concurrency 4, retries, the memory, load and other stop rules.
 
 One approval of this plan, then the per-run approvals as before:
 
@@ -442,15 +597,25 @@ One approval of this plan, then the per-run approvals as before:
    HOST_C read only; the system FoundationDB `status minimal` only.
 5. **Load:** M: ≤ 2 × 10⁴ objects, ≤ 70,000 attempts, ≤ 256 MiB, ≤ 4 h.
    S: rate 20/s burst 5, concurrency 4, ≤ 500,000 attempts, ≤ 1 GiB
-   written, live set ≤ 2 × L0, run ≤ 15 h, stage maxima of §5.2; the S
+   written, live set ≤ 2 × L0 and ≤ 138,000, run ≤ 15 h, stage maxima of §5.2; the S
    values computed from M by the formulas of §4.2, §5.2 and §9, and
    recorded in §15 before S1 (only within those formulas; anything else
    comes back for approval).
-6. **Capacity:** the caps and floors of §9.
-7. **Stop conditions:** those of §10 (unchanged from 0.2.0) with the
+6. **Capacity:** the caps and floors of §9, and the ceilings and the
+   re-approval band of `R_b` of §5.3.
+7. **C2's `shard_bytes_per_object` = 1,536 bytes** for the 1 KiB object
+   (§12.1), with its rule and M1's check.
+8. **The gate after M** (§6.4): S is not run if the FoundationDB size,
+   memory, time, scrub (85 min), C1b (1,200 s for D1's records) or churn
+   condition fails, or `R_b` is outside its band; each comes back for
+   approval.
+9. **Host-side testing of the tool changes** (§13.1): smoke scale only,
+   never the campaign load, never a source of plan values.
+10. **Stop conditions:** those of §10 (unchanged from 0.2.0) with the
    tightened floors of §9.
-8. **Judgement:** §12, values as run 3.
-9. **Windows:** each run's window (≤ 24 h, containing the run and its
+11. **Judgement:** §12, values as run 3 except C2's shard bytes (item 7);
+    stage 6's completion floor (§4.2).
+12. **Windows:** each run's window (≤ 24 h, containing the run and its
    drain), approved per run with its configuration sha256, as before.
 
 Each per-run approval also carries the campaign, the run number, the
@@ -459,4 +624,30 @@ on the rerun record.
 
 ## 15. Records and deviations
 
-None yet.
+### 2026-11-30, before approval: review of PR #85 (all before any run)
+
+Tightening or clarifying; no run had been made.
+
+1. C2's `shard_bytes_per_object` defined (live payload bytes, the unit
+   of the live gauge), its rule fixed and its value for 1 KiB, **1,536
+   bytes**, recorded here before M, checked by M1 and pinned in the
+   approval (§12.1). The allocated side stays judged by C2's
+   `available`, reclaimable and `du` rules, and the gain against the
+   allocation per record is recorded.
+2. The achieved churn rate is an estimate (M4); stage 6 is completed
+   only with ≥ 90 % of the planned operations, overall and per 600 s
+   window, and A2's evidence (T8) (§4.2).
+3. §14 lists the limits that increase over 0.2.0 as load limits under
+   a new approval, not criteria.
+4. Host-side testing of the tool changes bounded (§13.1).
+5. The "stated factor" clause removed: maxima only go down after M;
+   absolute ceilings for the `R_b`-derived values; re-approval when
+   `R_b` is outside [0.74 × 10⁵, 1.15 × 10⁵] (§5.3).
+6. Wording of the churn's pipeline bytes; the scrub gate aligned with
+   stage 7's 240 min (85 min, stage 7 not raised); a C1b gate from M5; the
+   verification step's ledger memory in M3 (§6.1, §6.4).
+7. The FoundationDB budget's linear extrapolation (about 10 GiB) stated
+   against the 6 GiB cap; the hosts' free space at the time of writing
+   (§9).
+8. The approval lists the shard bytes, the M gate and the tool-testing
+   rule (§14).
