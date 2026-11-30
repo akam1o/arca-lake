@@ -8,7 +8,6 @@ import importlib.util
 import json
 import os
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
@@ -17,6 +16,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+SOURCES = HERE.parent.parent / "crates"
 
 
 def load(name, file):
@@ -219,6 +219,30 @@ class Processes(unittest.TestCase):
         self.assertEqual([p[3] for p in hb.unknown_processes(procs, known)], ["pid reused", "someone else"])
         self.assertEqual(len(hb.unknown_processes(procs, known, marker_ok=False)), 3)
 
+    def test_a_leftover_product_process_is_unknown(self):
+        # n-k0 restarted after a failed stop: the pid file names the new
+        # process; the old one carries no marker (started with env -u).
+        known = hb.parse_pidfiles("30 900\n")
+        procs = [[30, 900, False, "arca-lake storage-node (new)"], [17, 400, False, "arca-lake storage-node (old)"],
+                 [31, 950, True, "python3 -I - (the driver's listing)"]]
+        self.assertEqual([p[0] for p in hb.unknown_processes(procs, known)], [17])
+
+    def test_started_processes_do_not_inherit_the_marker(self):
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d) / "run-x"
+            (run / "logs").mkdir(parents=True)
+            cmd = hb.start_sh(str(run), "n-k0", "sh -c 'echo marker=${%s:-unset} other=$OTHER'" % hb.DRIVER_ENV,
+                              env="OTHER=kept", proc=str(Path(d) / "proc"))
+            self.assertIn(f"env -u {hb.DRIVER_ENV} ", cmd)
+            subprocess.run(["sh", "-c", f"export {hb.DRIVER_ENV}=run-x; {cmd}"], check=True)
+            log = run / "logs" / "n-k0.log"
+            for _ in range(50):
+                if "marker=" in log.read_text():
+                    break
+                time.sleep(0.1)
+            self.assertIn("marker=unset other=kept", log.read_text())
+            self.assertRegex((run / "n-k0.pid").read_text(), r"^\d+")
+
     def test_own_checks_pid_start_time_and_command_line(self):
         with tempfile.TemporaryDirectory() as d:
             proc, run = Path(d) / "proc", Path(d) / "run-x"
@@ -287,13 +311,49 @@ class Sequencing(unittest.TestCase):
         self.assertEqual((closed["open"], closed["hold"], closed["nodes_at"]), (False, True, None))
         self.assertIsNone(hb.parse_fence("error: unreachable\n"))
 
+    @unittest.skipUnless((SOURCES / "protocol/src/client.rs").is_file(),
+                         "needs the repository's crates/ sources (run from a full checkout)")
     def test_refusal_texts_are_the_codes(self):
         # The two refusal paths B1 tells apart, as the code words them.
-        root = HERE.parent.parent
-        client = (root / "crates/protocol/src/client.rs").read_text()
-        node = (root / "crates/storage-node/src/service.rs").read_text()
+        client = (SOURCES / "protocol/src/client.rs").read_text()
+        node = (SOURCES / "storage-node/src/service.rs").read_text()
         self.assertIn(hb.LOCAL_REFUSAL, client)
         self.assertIn('"' + hb.NODE_REFUSAL + " {}", node)
+
+
+class Attribution(unittest.TestCase):
+    def test_task_passes(self):
+        text = ('arca_controller_passes_total{task="evict"} 2\n'
+                'arca_controller_passes_total{task="stripe-repair"} 5\n'
+                'arca_controller_pass_last_seconds{task="evict"} 0.1\n')
+        self.assertEqual(hb.task_passes(text), {"evict": 2, "stripe-repair": 5})
+
+    def test_only_an_exact_match_with_a_clean_window_passes(self):
+        self.assertTrue(hb.attribute_k0_refusals(3, 3, {"evict": 1, "health": 0})[0])
+        self.assertFalse(hb.attribute_k0_refusals(4, 3, {"evict": 1})[0])  # unattributed extra
+        self.assertFalse(hb.attribute_k0_refusals(2, 3, {"evict": 1})[0])
+        ok, why = hb.attribute_k0_refusals(4, 3, {"evict": 1, "reconcile": 1})
+        self.assertFalse(ok)
+        self.assertIn("reconcile", why)
+        self.assertFalse(hb.attribute_k0_refusals(3, 3, {"evict": 1, "reclaim": 1})[0])  # even when equal
+        self.assertFalse(hb.attribute_k0_refusals(None, 3, {"evict": 1})[0])
+
+    def test_quiet_controllers_run_every_sender_at_the_long_interval(self):
+        saved = dict(hb.ROOT)
+        hb.ROOT.update({"b": "/r/b", "c": "/r/c"})
+        try:
+            quiet = hb.ctl_cmd("ctl-1", "b1", 0.5, 0.25, hb.C_EVICT, hb.C_HEALTH, quiet=True)
+            normal = hb.ctl_cmd("ctl-1", "b1")
+        finally:
+            hb.ROOT.clear()
+            hb.ROOT.update(saved)
+        for t in hb.K0_SENDERS:
+            self.assertEqual(quiet.count(f"--{t}-interval-secs "), 1, t)
+            self.assertIn(f"--{t}-interval-secs {hb.QUIET}", quiet)
+        self.assertIn("--evict-interval-secs 150", quiet)
+        self.assertIn("--health-interval-secs 60", quiet)
+        self.assertEqual(normal.count("--reconcile-interval-secs 30"), 1)
+        self.assertNotIn(f"--gc-interval-secs {hb.QUIET}", normal)
 
 
 class B3Sequencing(unittest.TestCase):

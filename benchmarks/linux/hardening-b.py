@@ -303,6 +303,29 @@ def labeled(text, name, label, value):
     return float(m.group(1)) if m else None
 
 
+def task_passes(text):
+    """`arca_controller_passes_total{task=...}` -> {task: passes}."""
+    return {m.group(1): int(float(m.group(2))) for m in
+            re.finditer(r'^arca_controller_passes_total\{task="([^"]+)"\} (\S+)$', text, re.M)}
+
+
+def attribute_k0_refusals(k0_ref, fails, window, senders=None):
+    """C2: k0's fence refusals in the window (fault to the end of the evict
+    pass) against the pass's delete failures. Only an exact match with no
+    other task that may send to k0 having run in the window passes:
+    cache reconciliation keeps a fenced copy without a log line or a
+    counter, so an extra refusal could not be attributed."""
+    senders = K0_SENDERS if senders is None else senders
+    others = {t: n for t, n in window.items() if t in senders}
+    if k0_ref is None:
+        return False, "k0's refusal count unavailable (k0 restarted?)"
+    if others:
+        return False, f"other tasks that may send to k0 ran in the window: {others}"
+    if k0_ref != fails:
+        return False, f"k0 refused {k0_ref}, the pass failed {fails}: difference unattributed"
+    return True, f"k0 refused {k0_ref} = the pass's delete failures; no other sender in the window"
+
+
 def fault_slot(t_health, t_evict, health_every, now, lead=8, margin=10):
     """B1 C cases: whether to apply the fault now, at a health pass that
     just ended at `t_health`, before the evict pass expected at `t_evict`:
@@ -449,11 +472,17 @@ def own_sh(r, proc="/proc"):
             f'[ "$({start_time_sh("$q", proc)})" = "$s" ] && grep -qa {r}/ {proc}/$q/cmdline 2>/dev/null; }}; ')
 
 
+def start_sh(r, name, cmd, env="", proc="/proc"):
+    """Shell starting a process of the run: without the driver's marker
+    (only its pid file makes it known, so one left over after a failed stop
+    and a restart is an unknown process), its pid and start time recorded."""
+    return (f"cd {r} && {{ echo \"=== start $(date -u +%FT%TZ)\" >> {r}/logs/{name}.log; "
+            f"nohup env -u {DRIVER_ENV} {env} {cmd} >> {r}/logs/{name}.log 2>&1 < /dev/null & p=$!; "
+            f"echo $p $({start_time_sh('$p', proc)}) > {r}/{name}.pid; }}")
+
+
 def start(h, name, cmd, env=""):
-    r = R(h)
-    ssh(h, f"cd {r} && {{ echo \"=== start $(date -u +%FT%TZ)\" >> {r}/logs/{name}.log; "
-           f"nohup env {env} {cmd} >> {r}/logs/{name}.log 2>&1 < /dev/null & p=$!; "
-           f"echo $p $({start_time_sh('$p')}) > {r}/{name}.pid; }}", check=True)
+    ssh(h, start_sh(R(h), name, cmd, env), check=True)
 
 
 def alive(h, name):
@@ -475,6 +504,8 @@ def stop(h, name, secs=30):
         if alive(h, name):
             signal(h, name, "KILL")
             time.sleep(1)
+        if alive(h, name):
+            raise RuntimeError(f"{name} on host {h} still runs after SIGKILL")
 
 
 def proc_identity(h, name):
@@ -720,15 +751,26 @@ def cache_flags(high, low):
 # B1 C cases: evict every 150 s, health every 60 s (plan § B1, sequencing).
 C_EVICT, C_HEALTH = 150, 60
 FAULT_LEAD = 20  # s left before the evict pass when the fault starts
+QUIET = 600  # C cases: gc, reconcile, reclaim interval (only their first pass)
+# Leader tasks that may send a delete or a reclaim to k0 (a node counts
+# both as fence refusals); evict is the one judged. Each has an interval
+# flag `--<task>-interval-secs`. Not listed: health and scrub (no delete),
+# recovery (returns at once unless the cluster is Restoring or
+# VerificationPending, crates/controller/src/recovery.rs:85-90).
+K0_SENDERS = ("gc", "reconcile", "reclaim", "repair", "rebalance", "tiering", "stripe-repair")
 # B3: no repair pass while the tasks are created (600 s), then every 20 s.
 B3_REPAIR_IDLE, B3_REPAIR = 600, 20
 
 
-def ctl_cmd(cid, scenario, high=1.0, low=0.5, evict=5, health=5, repair=B3_REPAIR_IDLE):
+def ctl_cmd(cid, scenario, high=1.0, low=0.5, evict=5, health=5, repair=B3_REPAIR_IDLE, quiet=False):
+    """`quiet` (B1 C cases): every other pass that may send a delete or a
+    reclaim to k0 runs only at the leader's start."""
     h = CONTROLLERS[cid]
+    other = (" ".join(f"--{t}-interval-secs {QUIET}" for t in K0_SENDERS) if quiet
+             else "--reconcile-interval-secs 30")
     base = (f"{bin_(h)} controller --cluster-file {R(h)}/fdb.cluster --id {cid} --http {CTL_HTTP} "
             f"--failure-domain node --unhealthy-after-secs 600 --health-interval-secs {health} "
-            "--reconcile-interval-secs 30 --scrub-interval-secs 0 --min-orphan-age-secs 60")
+            f"{other} --scrub-interval-secs 0 --min-orphan-age-secs 60")
     if scenario == "b1":
         return f"{base} {cache_flags(high, low)} --evict-interval-secs {evict}"
     if scenario == "b2":
@@ -900,7 +942,7 @@ def sample():
     for cid, h in CONTROLLERS.items():
         pid, st = proc_identity(h, cid)
         text = metrics_text(h, CTL_HTTP)
-        s[cid] = {"pid": pid, "start": st, "metrics": parse_metrics(text, CTL),
+        s[cid] = {"pid": pid, "start": st, "metrics": parse_metrics(text, CTL), "tasks": task_passes(text),
                   "passes": {t: labeled(text, "arca_controller_passes_total", "task", t) for t in ("evict", "health")},
                   "evict_running": labeled(text, "arca_controller_pass_running_since_seconds", "task", "evict")}
     h, port, _ = NODES["k0"]
@@ -941,14 +983,15 @@ def k0_delta(before, after, name):
     return a - b if same and a is not None and b is not None else None
 
 
-def restart_controllers(scenario, high, low, evict=5, health=5, repair=B3_REPAIR):
+def restart_controllers(scenario, high, low, evict=5, health=5, repair=B3_REPAIR, quiet=False):
     for cid, h in CONTROLLERS.items():
         stop(h, cid)
     STATE["ctl_watermarks"] = (high, low)
     offsets = {}
     for cid, h in CONTROLLERS.items():
         offsets[cid] = log_size(h, cid)
-        start(h, cid, ctl_cmd(cid, scenario, high, low, evict, health, repair), f"{node_tls(h, cid)} {fdb_tls(h, cid)}")
+        start(h, cid, ctl_cmd(cid, scenario, high, low, evict, health, repair, quiet),
+              f"{node_tls(h, cid)} {fdb_tls(h, cid)}")
     t0 = time.time()
 
     def lead():
@@ -1087,7 +1130,7 @@ def b1_controller_case(o, keys, case, fault):
     if (copies(pre) or 0) > 2:
         return result(case, "FAIL", {"cache_copies": copies(pre)},
                       "precondition: at most 2 copies (below the 0.5 watermark) before the restart")
-    lead, offsets, t0 = restart_controllers("b1", 0.5, 0.25, C_EVICT, C_HEALTH)
+    lead, offsets, t0 = restart_controllers("b1", 0.5, 0.25, C_EVICT, C_HEALTH, quiet=True)
     first = lead and wait_for("first evict pass", lambda: (lambda p: p if p[1] >= 1 and not p[3] else None)(
         passes(lead)), 60, every=0.5)
     if not first:
@@ -1161,10 +1204,16 @@ def b1_controller_case(o, keys, case, fault):
         ok = ok and fails == 0 and not warns
     else:
         ok = ok and fails >= 1 and len(warns) == fails
+    window = {t: n - at_fault[lead]["tasks"].get(t, 0) for t, n in after[lead]["tasks"].items()
+              if n > at_fault[lead]["tasks"].get(t, 0)}
+    ev["tasks_in_window"] = window
     if fault == "fence":
         # The deletes reached k0: no health pass carried the close into
-        # the leader's own fence before the pass ended.
-        ok = ok and health_after == health_at_fault and k0_ref == fails and all(NODE_REFUSAL in w for w in warns)
+        # the leader's own fence before the pass ended; every k0 refusal
+        # in the window is one of the pass's.
+        attributed, why = attribute_k0_refusals(k0_ref, fails, window)
+        ev["k0_refusals_attribution"] = why
+        ok = ok and health_after == health_at_fault and attributed and all(NODE_REFUSAL in w for w in warns)
     ev.update({"path": {None: "deletes reach k0 and succeed", "fence": "deletes reach k0, which refuses them "
                         "(its fence closed; the leader's still open)", "k0": "deletes sent to the stopped k0 "
                         "(transport error)"}[fault],
