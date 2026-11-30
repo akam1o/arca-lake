@@ -999,6 +999,47 @@ class ChurnEnd(Base):
         with self.assertRaises(RuntimeError):
             self.churn(mock.Mock(side_effect=RuntimeError("client bug")))
 
+    def slow(self, put_s, limits=None, first_s=None):
+        """A churn whose every PUT takes ``put_s`` of the virtual clock
+        (``first_s`` for the first one)."""
+        holder, n = {}, {"puts": 0}
+
+        def answer(m, *a):
+            if m == "PUT":
+                n["puts"] += 1
+                holder["clock"].advance(first_s if first_s is not None and n["puts"] == 1 else put_s)
+            return fakes.ok(m)
+
+        ld, out = self.churn(answer, limits, act=lambda ld, c: holder.update(clock=c.clock, c=c))
+        return ld, out, holder["c"]
+
+    def test_requests_that_take_time_do_not_stretch_the_schedule(self):
+        """Review of #89: the churn runs on a fixed schedule (start + i /
+        rate). PUTs taking 0.6 s used to add 0.6 s to every 1 s period
+        (12 or 13 iterations of 20); they now fit in it."""
+        from r110 import driver
+        ld, out, _ = self.slow(0.6)
+        self.assertEqual((out["end_reason"], out["iterations"]), ("schedule-done", 20))
+        self.assertTrue(driver.churn_end(out, 20, 1.0)["done"])
+
+    def test_a_churn_that_cannot_keep_its_schedule_is_not_done(self):
+        """PUTs of 1.5 s against a 1 s period: 14 iterations of 20, below
+        the 90 % floor, although the schedule's time ran out."""
+        from r110 import driver
+        ld, out, _ = self.slow(1.5)
+        self.assertEqual((out["end_reason"], out["iterations"]), ("schedule-done", 14))
+        end = driver.churn_end(out, 20, 1.0)
+        self.assertEqual((end["min_iterations"], end["done"]), (18, False))
+
+    def test_catching_up_stays_within_the_rate_and_burst(self):
+        """A first PUT of 10 s puts the churn 10 iterations behind; it
+        catches up as fast as the budget lets it, never faster."""
+        ld, out, c = self.slow(0.0, {"rate_per_s": 4, "burst": 2}, first_s=10.0)
+        self.assertEqual((out["end_reason"], out["iterations"]), ("schedule-done", 20))
+        times = [t for t, *_ in c.sent]
+        self.assertLessEqual(windows(times, 1.0), 4 + 2)
+        self.assertGreater(windows(times, 1.0), 2)  # it did catch up (two requests an iteration)
+
 
 class BaselineProbeStall(Base):
     """Review of #88: a probe that hangs (here in a request held by the

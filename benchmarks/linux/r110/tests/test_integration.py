@@ -240,8 +240,9 @@ class ChurnCutShort(Base):
     (``live-limit``, a limit) and C3b and C4 are Inconclusive. The positive
     control runs the same chain with room and a short schedule."""
 
-    def stage6(self, max_live, seconds):
+    def stage6(self, max_live, seconds, delete_delay=0.0):
         ld = self.load(limits=dict(FAST, max_live=max_live))
+        self.s3.delete_delay = delete_delay
         ld.send({"kind": "create-bucket"})
         self.assertIsNotNone(ld.result(ld.send({"kind": "put", "keys": [f"b{i:05d}" for i in range(20)]})))
         with open(EXAMPLE) as f:
@@ -265,6 +266,19 @@ class ChurnCutShort(Base):
         crit = {r["criterion"]: r for r in engine.result["criteria"]}
         self.assertEqual((crit["C3b"]["outcome"], crit["C4"]["outcome"]), (judge.INCONCLUSIVE, judge.INCONCLUSIVE))
         self.assertNotEqual(engine.result["outcome"], judge.PASSED)
+
+    def test_a_churn_too_slow_for_its_schedule_is_not_completed(self):
+        """Review of #89: every DELETE takes 0.5 s against a 0.2 s period:
+        at most 5 of the 10 planned iterations fit in its 2 s (fewer on a
+        slower machine, never more), below the 90 % floor."""
+        ld, engine, ok = self.stage6(max_live=1000, seconds=2, delete_delay=0.5)
+        self.assertFalse(ok)
+        ch = engine.tl["6"]["churn"]
+        self.assertEqual((ch["end_reason"], ch["min_iterations"], ch["done"]), ("schedule-done", 9, False))
+        self.assertLessEqual(ch["iterations"], 5)
+        self.assertFalse(engine.tl["6"]["completed"])
+        crit = {r["criterion"]: r for r in engine.result["criteria"]}
+        self.assertEqual((crit["C3b"]["outcome"], crit["C4"]["outcome"]), (judge.INCONCLUSIVE, judge.INCONCLUSIVE))
 
     def test_a_churn_that_runs_its_schedule_is_completed(self):
         ld, engine, ok = self.stage6(max_live=1000, seconds=2)

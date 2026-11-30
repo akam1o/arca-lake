@@ -501,12 +501,20 @@ class Load:
                     why = "live-limit"
                     break
                 i += 1
-                if self.clock.sleep(1.0 / rate, self.budget._cancel):
+                # A fixed schedule (start + i / rate), as the hold's: the
+                # time an iteration's requests take is not added to its
+                # period; one behind its time starts at once, the budget's
+                # rate and burst still bounding every attempt.
+                wait = t0 + i / rate - self.clock.monotonic()
+                if wait > 0 and self.clock.sleep(wait, self.budget._cancel):
                     why = "stopped"
                     break
+            # ``iterations``: the iterations whose PUT and (when one was due)
+            # DELETE operations were made, whatever their outcome.
             out["iterations"] = i
             out["end_reason"] = why
             out["planned_seconds"] = s["seconds"]
+            out["rate"] = rate
         elif kind == "list":
             pages = 0
             token = None

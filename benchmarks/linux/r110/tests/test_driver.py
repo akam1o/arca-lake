@@ -1009,7 +1009,11 @@ class ReviewFindingsJudge(unittest.TestCase):
             R.append({"type": "intent", "op_id": k, "attempt": 1, "key": f"c{k}", "op": "PUT", "stage": "6",
                       "kind": "op", "wall_ms": 1000 + k})
             R.append({"type": "outcome", "op_id": k, "attempt": 1, "result": "ack"})
-        for churn, mark, want in (({"done": True, "end_reason": "schedule-done"}, True, judge.PASSED),
+        done = {"done": True, "end_reason": "schedule-done", "iterations": 5262, "min_iterations": 4860}
+        for churn, mark, want in ((done, True, judge.PASSED),
+                                  # Review of #89: a record that says done without the floor met.
+                                  (dict(done, iterations=4000), True, judge.INCONCLUSIVE),
+                                  (dict(done, min_iterations=None), True, judge.INCONCLUSIVE),
                                   ({"done": False, "end_reason": "live-limit"}, True, judge.INCONCLUSIVE),
                                   (None, True, judge.INCONCLUSIVE),
                                   (None, False, judge.PASSED)):
@@ -1332,6 +1336,24 @@ class ReviewFindingsEngine(EngineBase):
                 return dict(result)
             return real(step, deadline, check)
         return run_step
+
+    def test_a_churn_below_its_planned_iterations_is_not_completed(self):
+        """Review of #89: the planned seconds ran, but too few iterations
+        (each counted when its PUT and its due DELETE were made): below 90 %
+        of seconds x rate, stage 6 is not completed. Run 3 of 0.2.0 made
+        5,262 of 5,400 (97 %)."""
+        for iterations, done in ((4000, False), (4859, False), (4860, True), (5262, True)):
+            with self.subTest(iterations=iterations):
+                c = FakeCluster(self.cfg, self.clock)
+                c.run_step = self.raw_churn(c, {"end_reason": "schedule-done", "iterations": iterations,
+                                                "seconds": 5400.5})
+                res, tl = self.churn(None, c)
+                self.assertEqual(tl["6"]["completed"], done)
+                self.assertEqual(tl["6"]["churn"]["min_iterations"], 4860)
+                o = self.outcomes(res)
+                if not done:
+                    self.assertEqual((o["C3b"], o["C4"]), (judge.INCONCLUSIVE, judge.INCONCLUSIVE))
+                    self.assertEqual(res["stop"]["reason"], "stage-exit")
 
     def test_a_churn_that_ran_its_schedule_is_completed(self):
         """The positive control: the planned schedule ran to its end."""

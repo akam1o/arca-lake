@@ -292,11 +292,15 @@ muts = [
  ("A2: completed by the deadline not reached", "r110/driver.py", "        self.tl[\"6\"][\"completed\"] = ch[\"done\"] and not stopped", "        self.tl[\"6\"][\"completed\"] = bool(r) and not r.get(\"deadline_reached\") and not stopped", "test_driver"),
  ("A2: an unknown end taken as done", "r110/driver.py", "    out[\"done\"] = bool(out[\"end_reason\"] == \"schedule-done\" and not out[\"error\"]", "    out[\"done\"] = bool(out[\"end_reason\"] in (\"schedule-done\", None) and not out[\"error\"]", "test_driver"),
  ("A2: a short schedule taken as done", "r110/driver.py", "                       and num(out[\"seconds\"]) and out[\"seconds\"] >= planned_seconds", "                       and num(out[\"seconds\"])", "test_driver"),
- ("A2: no iteration taken as done", "r110/driver.py", "                       and num(out[\"iterations\"]) and out[\"iterations\"] > 0)", "                       and num(out[\"iterations\"]))", "test_driver"),
+ ("A2r: no iteration floor", "r110/driver.py", "and out[\"iterations\"] >= max(1, out[\"min_iterations\"]))", "and out[\"iterations\"] > 0)", "test_driver"),
  ("A2: the live limit not a stop", "r110/driver.py", "            self._stop(\"6\", \"live-limit\", iterations=ch[\"iterations\"], seconds=ch[\"seconds\"])\n            stopped = True", "            pass", "test_driver"),
  ("A2: the judge ignores the churn's end", "r110/judge.py", "    if not tl.get(\"churn_end_recorded\"):\n        return None", "    if True:\n        return None", "test_driver"),
  ("A2: a missing churn record taken as done", "r110/judge.py", "        return \"the churn's end not recorded\"", "        return None", "test_driver"),
  ("A2: the timeline not marked", "r110/driver.py", ",\n                   \"churn_end_recorded\": True}", "}", "test_driver"),
+ # Review of #89: the churn's schedule and its iteration floor.
+ ("A2r: the floor lowered", "r110/driver.py", "CHURN_MIN_FRACTION = 0.9", "CHURN_MIN_FRACTION = 0.5", "test_driver"),
+ ("A2r: the churn paced after each iteration", "r110/load.py", "                wait = t0 + i / rate - self.clock.monotonic()", "                wait = 1.0 / rate", "test_load"),
+ ("A2r: the judge trusts done without the floor", "r110/judge.py", "    if not isinstance(it, int) or not isinstance(need, int) or it < max(1, need):", "    if False:", "test_driver"),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

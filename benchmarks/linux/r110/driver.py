@@ -54,6 +54,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -377,18 +378,28 @@ def live_limit(result, kind):
     return result.get("counts", {}).get(f"{kind}-live-limit", 0)
 
 
-def churn_end(result, planned_seconds):
+# The share of the planned iterations (planned seconds x rate) a churn
+# must make to count as its planned schedule (review of #89).
+CHURN_MIN_FRACTION = 0.9
+
+
+def churn_end(result, planned_seconds, rate):
     """The churn step's end as the load reported it: its reason, iterations
     and seconds, and ``done`` only when it ran its planned schedule
-    (``schedule-done``, the planned seconds elapsed, at least one
-    iteration, no error). A result not read gives ``end_reason`` None."""
+    (``schedule-done``, the planned seconds elapsed, at least
+    ``CHURN_MIN_FRACTION`` of the planned iterations made, no error). An
+    iteration counts when its PUT and its DELETE (when one was due) were
+    made, whatever their outcome. A result not read gives ``end_reason``
+    None."""
     r = result if isinstance(result, dict) else {}
     out = {"end_reason": r.get("end_reason"), "iterations": r.get("iterations"), "seconds": r.get("seconds"),
-           "planned_seconds": planned_seconds, "error": r.get("error"), "result_read": isinstance(result, dict)}
+           "planned_seconds": planned_seconds, "rate": rate,
+           "min_iterations": math.ceil(CHURN_MIN_FRACTION * planned_seconds * rate),
+           "error": r.get("error"), "result_read": isinstance(result, dict)}
     num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)  # noqa: E731
     out["done"] = bool(out["end_reason"] == "schedule-done" and not out["error"]
                        and num(out["seconds"]) and out["seconds"] >= planned_seconds
-                       and num(out["iterations"]) and out["iterations"] > 0)
+                       and num(out["iterations"]) and out["iterations"] >= max(1, out["min_iterations"]))
     return out
 
 
@@ -912,7 +923,7 @@ class Run:
         self.tl["6"]["live_within_5pct_of_l1"] = None if live is None else abs(live - 1 - l1) <= 0.05 * l1
         self.tl["6"]["churn"] = {"end_reason": None, "planned_seconds": churn["seconds"]}  # unknown until read
         r = self.run_step(dict(churn, stage="6"), deadline)
-        ch = self.tl["6"]["churn"] = churn_end(r, churn["seconds"])
+        ch = self.tl["6"]["churn"] = churn_end(r, churn["seconds"], churn["rate"])
         stopped = self._stopped("6")
         if not stopped and ch["end_reason"] == "live-limit":
             # The run's live-set limit (plan §6.1) cut the churn: a limit,

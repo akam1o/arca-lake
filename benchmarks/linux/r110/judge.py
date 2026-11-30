@@ -545,7 +545,12 @@ def churn_not_done(tl):
     if not isinstance(ch, dict):
         return "the churn's end not recorded"
     if not ch.get("done"):
-        return f"the churn ended {ch.get('end_reason') or 'unknown'}, not its planned schedule"
+        return f"the churn ended {ch.get('end_reason') or 'unknown'}, not its planned schedule" + (
+            f" ({ch.get('iterations')} iterations, {ch.get('min_iterations')} needed)"
+            if ch.get("end_reason") == "schedule-done" else "")
+    it, need = ch.get("iterations"), ch.get("min_iterations")
+    if not isinstance(it, int) or not isinstance(need, int) or it < max(1, need):
+        return f"the churn made {it} iterations, {need} needed"
     return None
 
 
