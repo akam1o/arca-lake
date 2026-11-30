@@ -18,6 +18,7 @@ is ``Failed``; then a stop of class ``resource``, ``monitor``, ``limit``,
 """
 
 import fractions
+import math
 
 from . import common, ledger as ledger_mod
 
@@ -542,7 +543,7 @@ CHURN_MIN_FRACTION = fractions.Fraction(9, 10)
 def _exact(x):
     """``x`` as an exact fraction: an int as is, a float by its shortest
     decimal form (0.2 is 1/5, not its binary neighbour); None otherwise."""
-    if isinstance(x, bool) or not isinstance(x, (int, float)):
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
         return None
     return fractions.Fraction(x) if isinstance(x, int) else fractions.Fraction(repr(x))
 
@@ -579,6 +580,14 @@ def churn_not_done(tl):
     it, need = ch.get("iterations"), churn_floor(ch.get("planned_seconds"), ch.get("rate"))
     if need is None:
         return "the churn's planned seconds or rate not recorded"
+    # The churn's own record against the run's configuration.
+    plan = tl.get("churn_planned") or {}
+    if churn_floor(plan.get("seconds"), plan.get("rate")) is None:
+        return "the run's planned churn not recorded"
+    if (_exact(ch.get("planned_seconds")), _exact(ch.get("rate"))) != (_exact(plan["seconds"]),
+                                                                        _exact(plan["rate"])):
+        return (f"the churn's plan ({ch.get('planned_seconds')} s at {ch.get('rate')}/s) is not the run's "
+                f"({plan['seconds']} s at {plan['rate']}/s)")
     if not isinstance(it, int) or isinstance(it, bool) or it < need:
         return f"the churn made {it} iterations, {need} needed"
     return None

@@ -303,7 +303,7 @@ muts = [
  ("A2: the live limit not a stop", "r110/driver.py", "            self._stop(\"6\", \"live-limit\", iterations=ch[\"iterations\"], seconds=ch[\"seconds\"])\n            stopped = True", "            pass", "test_driver"),
  ("A2: the judge ignores the churn's end", "r110/judge.py", "    if not tl.get(\"churn_end_recorded\"):\n        return None", "    if True:\n        return None", "test_driver"),
  ("A2: a missing churn record taken as done", "r110/judge.py", "        return \"the churn's end not recorded\"", "        return None", "test_driver"),
- ("A2: the timeline not marked", "r110/driver.py", ",\n                   \"churn_end_recorded\": True}", "}", "test_driver"),
+ ("A2: the timeline not marked", "r110/driver.py", "                   \"churn_end_recorded\": True,\n", "", "test_driver"),
  # Review of #89: the churn's schedule and its iteration floor.
  ("A2r: the floor lowered", "r110/judge.py", "CHURN_MIN_FRACTION = fractions.Fraction(9, 10)", "CHURN_MIN_FRACTION = fractions.Fraction(1, 2)", "test_driver"),
  ("A2r: the churn paced after each iteration", "r110/load.py", "                wait = t0 + i / rate - self.clock.monotonic()", "                wait = 1.0 / rate", "test_load"),
@@ -311,6 +311,13 @@ muts = [
  ("A2r2: the judge takes the recorded floor", "r110/judge.py", "    it, need = ch.get(\"iterations\"), churn_floor(ch.get(\"planned_seconds\"), ch.get(\"rate\"))", "    it, need = ch.get(\"iterations\"), ch.get(\"min_iterations\")", "test_driver"),
  ("A2r2: the floor in binary floats", "r110/judge.py", "    return fractions.Fraction(x) if isinstance(x, int) else fractions.Fraction(repr(x))", "    return fractions.Fraction(x)", "test_driver"),
  ("A2r2: the floor rounded down", "r110/judge.py", "    return max(1, -(-n.numerator // n.denominator))", "    return max(1, n.numerator // n.denominator)", "test_driver"),
+ # Re-review of #89: finite values only; the churn's plan against the run's.
+ ("A2r3: no finite guard in the floor", "r110/judge.py", "    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):", "    if isinstance(x, bool) or not isinstance(x, (int, float)):", "test_driver"),
+ ("A2r3: no finite guard in the driver", "r110/driver.py", "and not isinstance(v, bool) and math.isfinite(v)  # noqa: E731", "and not isinstance(v, bool)  # noqa: E731", "test_driver"),
+ ("A2r3: a missing run plan taken as matching", "r110/judge.py", "        return \"the run's planned churn not recorded\"", "        return None", "test_driver"),
+ ("A2r3: the judge ignores the run's plan", "r110/judge.py", "    if (_exact(ch.get(\"planned_seconds\")), _exact(ch.get(\"rate\"))) != (_exact(plan[\"seconds\"]),", "    if False and (_exact(ch.get(\"planned_seconds\")), _exact(ch.get(\"rate\"))) != (_exact(plan[\"seconds\"]),", "test_driver"),
+ ("A2r3: the driver ignores the configuration", "r110/driver.py", "        if (churn[\"seconds\"], churn[\"rate\"]) != (plan.get(\"seconds\"), plan.get(\"rate\")):", "        if False:", "test_driver"),
+ ("A2r3: the run's plan not recorded", "r110/driver.py", "\"churn_planned\": {\"seconds\": cfg[\"settings\"][\"churn_seconds\"],", "\"churn_planned\": {\"seconds\": None,", "test_driver"),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

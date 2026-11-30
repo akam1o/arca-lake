@@ -1013,11 +1013,39 @@ class ReviewFindingsJudge(unittest.TestCase):
                 tl["6"]["churn"] = churn
             if mark:
                 tl["churn_end_recorded"] = True
+                tl["churn_planned"] = {"seconds": 5400, "rate": 1.0}
             r = judge.c3b(S, R, tl, judge.VALUES)
             self.assertEqual(r["outcome"], want, (churn, mark, r))
             if want == judge.INCONCLUSIVE:
                 self.assertIn("churn", r["reasons"][0])
                 self.assertEqual(judge.c4(S, R, tl, judge.VALUES, ["node0"])["outcome"], judge.INCONCLUSIVE)
+
+    def test_the_churn_record_is_checked_against_the_runs_plan(self):
+        """Re-review of #89: the churn's planned seconds and rate must be the
+        run configuration's (recorded by the driver); a missing plan, or
+        values that are not finite numbers, are never done and never
+        raise."""
+        S, R = [], []
+        ch = {"done": True, "end_reason": "schedule-done", "iterations": 5262, "min_iterations": 4860,
+              "planned_seconds": 5400, "rate": 1.0}
+        base = {"6": {"start_ms": 0, "end_ms": 600_000, "completed": True, "churn": ch},
+                "churn_end_recorded": True, "churn_planned": {"seconds": 5400, "rate": 1}}
+        self.assertIsNone(judge.churn_not_done(base))
+        for name, change in (("seconds", {"churn_planned": {"seconds": 5000, "rate": 1}}),
+                             ("rate", {"churn_planned": {"seconds": 5400, "rate": 0.5}}),
+                             ("missing", {"churn_planned": None}),
+                             ("nan plan", {"churn_planned": {"seconds": float("nan"), "rate": 1}}),
+                             ("inf record", {"6": dict(base["6"], churn=dict(ch, planned_seconds=float("inf")))}),
+                             ("nan rate", {"6": dict(base["6"], churn=dict(ch, rate=float("nan")))})):
+            with self.subTest(name):
+                tl = dict(base, **change)
+                self.assertIsNotNone(judge.churn_not_done(tl))
+                self.assertEqual(judge.c3b(S, R, tl, judge.VALUES)["outcome"], judge.INCONCLUSIVE)
+        for bad in (float("inf"), float("nan")):
+            self.assertIsNone(judge.churn_floor(bad, 1.0))
+            self.assertIsNone(judge.churn_floor(5400, bad))
+            self.assertFalse(driver.churn_end({"end_reason": "schedule-done", "iterations": 5400, "seconds": bad},
+                                              5400, 1.0)["done"])
 
     def test_the_churn_floor_is_exact(self):
         """Re-review of #89: ceil(9 * s * r / 10) in exact arithmetic."""
@@ -1353,6 +1381,17 @@ class ReviewFindingsEngine(EngineBase):
                 if not done:
                     self.assertEqual((o["C3b"], o["C4"]), (judge.INCONCLUSIVE, judge.INCONCLUSIVE))
                     self.assertEqual(res["stop"]["reason"], "stage-exit")
+
+    def test_a_churn_step_that_is_not_the_configurations_is_not_completed(self):
+        """The driver checks the churn step against the run's configuration."""
+        c = FakeCluster(self.cfg, self.clock)
+        engine = driver.Run(self.cfg, c, driver.Evidence(tempfile.mkdtemp(dir=self.dir), self.cfg["run_id"]),
+                            self.clock, poll_s=15)
+        st = driver.stages(self.cfg)[5]
+        st["steps"] = [dict(st["steps"][0], seconds=60)]
+        self.assertFalse(engine.stage(st, engine.s6))
+        self.assertFalse(engine.tl["6"]["completed"])
+        self.assertEqual(engine.tl["6"]["churn"]["plan_mismatch"]["planned"], [5400, 1.0])
 
     def test_a_churn_that_ran_its_schedule_is_completed(self):
         """The positive control: the planned schedule ran to its end."""

@@ -247,10 +247,13 @@ class ChurnCutShort(Base):
         self.assertIsNotNone(ld.result(ld.send({"kind": "put", "keys": [f"b{i:05d}" for i in range(20)]})))
         with open(EXAMPLE) as f:
             cfg = driver.validate(json.load(f))
+        # The run's configuration plans the short churn (the driver checks
+        # the churn step against it).
+        cfg["settings"].update(churn_seconds=seconds, churn_rate=5)
         c = local.LocalCluster(ld, quiet)
         engine = driver.Run(cfg, c, driver.Evidence(os.path.join(self.dir, "evidence"), cfg["run_id"]), poll_s=0.1)
         st = dict(driver.stages(cfg)[5], max_s=120)
-        st["steps"] = [dict(st["steps"][0], seconds=seconds, rate=5, min_live=10)]
+        st["steps"] = [dict(st["steps"][0], min_live=10)]
         ok = engine.stage(st, engine.s6)
         engine.finish()
         return ld, engine, ok

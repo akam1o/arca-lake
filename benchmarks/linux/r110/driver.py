@@ -54,6 +54,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -390,7 +391,7 @@ def churn_end(result, planned_seconds, rate):
            "planned_seconds": planned_seconds, "rate": rate,
            "min_iterations": judge.churn_floor(planned_seconds, rate),
            "error": r.get("error"), "result_read": isinstance(result, dict)}
-    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)  # noqa: E731
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)  # noqa: E731
     out["done"] = bool(out["end_reason"] == "schedule-done" and not out["error"]
                        and num(out["seconds"]) and out["seconds"] >= planned_seconds
                        and out["min_iterations"] is not None
@@ -542,7 +543,11 @@ class Run:
         # It also records the baseline probe's end (judge.baseline_probe_lost)
         # and how the churn ended (judge.churn_not_done).
         self.tl = {"clock_offsets": [], "skipped_ticks_recorded": True, "baseline_probe_recorded": True,
-                   "churn_end_recorded": True}
+                   "churn_end_recorded": True,
+                   # The churn the run's configuration plans (judge.churn_not_done
+                   # checks the churn's own record against it).
+                   "churn_planned": {"seconds": cfg["settings"]["churn_seconds"],
+                                     "rate": cfg["settings"]["churn_rate"]}}
         if campaign_run(cfg["run_id"]) is not None:
             # The judge applies the 0.2.0 plan's amendments to this timeline.
             self.tl["campaign"] = CAMPAIGN
@@ -919,6 +924,12 @@ class Run:
         self.tl["6"]["churn"] = {"end_reason": None, "planned_seconds": churn["seconds"]}  # unknown until read
         r = self.run_step(dict(churn, stage="6"), deadline)
         ch = self.tl["6"]["churn"] = churn_end(r, churn["seconds"], churn["rate"])
+        plan = self.tl.get("churn_planned") or {}
+        if (churn["seconds"], churn["rate"]) != (plan.get("seconds"), plan.get("rate")):
+            # A churn step that is not the configuration's: never its planned one.
+            ch["done"] = False
+            ch["plan_mismatch"] = {"step": [churn["seconds"], churn["rate"]],
+                                   "planned": [plan.get("seconds"), plan.get("rate")]}
         stopped = self._stopped("6")
         if not stopped and ch["end_reason"] == "live-limit":
             # The run's live-set limit (plan §6.1) cut the churn: a limit,
