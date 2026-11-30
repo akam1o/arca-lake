@@ -864,6 +864,26 @@ class BaselineProbeLoss(Base):
         ld = self.probe(found, lambda ld: ld.stop("attempts-limit"))
         self.assertEqual((ld.probe_snapshot()["state"], ld.stop_reason), ("run-stopped", "attempts-limit"))
 
+    def test_a_run_stopped_while_the_probe_waits_is_not_its_normal_end(self):
+        """The run stops while the probe waits for its next tick (a gated
+        clock: the stop is made in the probe's own wait); the probe sees
+        the stop at its loop's check, not in a request."""
+        holder = {}
+
+        def gate():
+            if "ld" in holder and not holder["ld"].stop_reason:
+                holder["ld"].stop("attempts-limit")
+
+        clock = GatedClock(gate)
+        c = fakes.Scripted(clock, lambda m, p, d: s3.Response(200, b"x", sent=True, seconds=0.01))
+        ld = holder["ld"] = self.load(c, {"rate_per_s": 1000, "burst": 50}, clock)
+        ld.start_probe("base", interval=1.0)
+        t = ld._probe
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(len(c.sent), 1)  # one GET, then the stop in its wait
+        self.assertEqual((ld.probe_snapshot()["state"], ld.stop_reason), ("run-stopped", "attempts-limit"))
+
     def run_load(self, inject):
         """``load.run`` in a thread, a hold in flight; ``inject`` set: the
         probe's GET raises once the hold has sent its first PUT."""
