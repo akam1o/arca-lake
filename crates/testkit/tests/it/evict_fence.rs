@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arca_lake_controller::process::{ControllerConfig, ControllerHandle, RpcFaultHook, spawn};
+use arca_lake_metadata::ops::delete_fence;
 use arca_lake_protocol::client::{FaultAction, Rpc};
 use arca_lake_testkit::s3::{self, PutOptions};
 use arca_lake_testkit::{CACHE_TIER, ClusterOptions, TestCluster};
@@ -24,12 +25,12 @@ fn payload(n: usize, seed: u8) -> Bytes {
 }
 
 /// A leader configured to evict the test cache tier down to empty, every
-/// `every`, with every other deleting task idle.
-fn evicting(id: &str, usage: u64, every: Duration) -> ControllerConfig {
+/// 50 ms, with every other deleting task idle.
+fn evicting(id: &str, usage: u64) -> ControllerConfig {
     let mut cfg = ControllerConfig::new(id);
     cfg.lease = Duration::from_millis(600);
     cfg.health_interval = Duration::from_millis(100);
-    cfg.evict_interval = every;
+    cfg.evict_interval = Duration::from_millis(50);
     cfg.gc_interval = Duration::from_secs(3600);
     cfg.reclaim_interval = Duration::from_secs(3600);
     cfg.reconcile_interval = Duration::from_secs(3600);
@@ -62,9 +63,11 @@ fn evict_passes(ctl: &ControllerHandle) -> u64 {
 /// once and is still counted (`arca_controller_passes_total{task="evict"}`),
 /// no placement is removed and no delete is attempted (none refused). Before the fix, the passes
 /// removed every placement and every delete was refused locally, the
-/// copies left to reconciliation. A leader whose fence opens evicts the
-/// same tier and deletes the copies.
+/// copies left to reconciliation. A leader whose fence opens (and has
+/// reached every node) evicts the same tier and deletes the copies, none
+/// refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
 async fn a_leader_evicts_only_once_its_delete_fence_is_open() {
     let c = TestCluster::start(ClusterOptions {
         groups: 1,
@@ -104,7 +107,7 @@ async fn a_leader_evicts_only_once_its_delete_fence_is_open() {
     assert!(usage_before > 0 && copies_before > 0);
 
     // Fence never open: passes run, nothing is evicted or refused.
-    let mut cfg = evicting("ctl-closed", usage_before, Duration::from_millis(50));
+    let mut cfg = evicting("ctl-closed", usage_before);
     let held = Arc::new(tokio::sync::Semaphore::new(0));
     cfg.rpc_fault_hook = Some(RpcFaultHook(Arc::new(move |ctx| {
         if ctx.rpc == Rpc::Health {
@@ -128,8 +131,27 @@ async fn a_leader_evicts_only_once_its_delete_fence_is_open() {
         .metrics
         .cache_evicted_total
         .load(std::sync::atomic::Ordering::Relaxed);
+    let text = ctl.metrics.render();
+    let fenced: u64 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("arca_controller_evict_fenced_passes_total "))
+        .unwrap()
+        .parse()
+        .unwrap();
     // Its health pass never returns: abandoned (the lease lapses).
     ctl.abort();
+    assert!(fenced >= 3, "fenced passes not counted: {fenced}");
+    // The gauges show the tier as it is, not a new leader's 0.
+    assert!(
+        text.contains(&format!(
+            "\narca_controller_cache_usage_bytes {usage_before}\n"
+        )) && text.contains("\narca_controller_cache_over_watermark 1\n"),
+        "{}",
+        text.lines()
+            .filter(|l| l.contains("arca_controller_cache_"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
     assert_eq!(
         (evicted, refused),
         (0, 0),
@@ -139,15 +161,47 @@ async fn a_leader_evicts_only_once_its_delete_fence_is_open() {
     assert_eq!(c.cache_placements(BUCKET, "a").await.len(), 1);
     assert_eq!(copies(), copies_before);
 
-    // Fence open: the same tier is evicted, copies deleted. The first pass
-    // runs at once (fence not open: skipped), the next one well after the
-    // fence opened and reached the nodes (a 100 ms health interval).
-    let ctl = spawn(
-        Arc::clone(&c.meta),
-        evicting("ctl-open", usage_before, Duration::from_secs(2)),
-    )
-    .await
-    .unwrap();
+    // Fence open: the same tier is evicted, copies deleted. The leader
+    // opens its fence locally before its health pass has pushed the new
+    // generation to every node (a separate, known window): its deletes
+    // are held here until every node holds that generation open, so none
+    // can be refused by a node still at the former one.
+    let mut cfg = evicting("ctl-open", usage_before);
+    let deletes = Arc::new(tokio::sync::Semaphore::new(0));
+    cfg.rpc_fault_hook = Some(RpcFaultHook({
+        let deletes = Arc::clone(&deletes);
+        Arc::new(move |ctx| {
+            if ctx.rpc == Rpc::DeleteShard {
+                FaultAction::Hold(Arc::clone(&deletes))
+            } else {
+                FaultAction::None
+            }
+        })
+    }));
+    let ctl = spawn(Arc::clone(&c.meta), cfg).await.unwrap();
+    let t = Instant::now();
+    let generation = loop {
+        let rec = delete_fence::current(c.meta.as_ref()).await.unwrap();
+        if rec.open && ctl.token() != 0 && rec.leader_token == ctl.token() {
+            break rec.generation;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "never opened: {rec:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    for n in &c.nodes {
+        loop {
+            let h = c.clients.health(&n.addr.to_string()).await.unwrap();
+            if h.delete_fence_generation == generation && h.delete_fence_open {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(30), "{h:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    deletes.add_permits(1 << 20);
     let t = Instant::now();
     while copies() > 0 {
         assert!(
@@ -159,12 +213,15 @@ async fn a_leader_evicts_only_once_its_delete_fence_is_open() {
     }
     assert_eq!(usage().await.unwrap(), 0);
     assert_eq!(c.cache_placements(BUCKET, "a").await.len(), 0);
+    let rpc = &ctl.metrics.node_rpc;
     assert_eq!(
-        ctl.metrics
-            .node_rpc
-            .cleanup_refused
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0
+        (
+            rpc.cleanup_refused
+                .load(std::sync::atomic::Ordering::Relaxed),
+            rpc.cleanup_failed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        ),
+        (0, 0)
     );
     ctl.shutdown().await;
     for (i, key) in ["a", "b"].into_iter().enumerate() {

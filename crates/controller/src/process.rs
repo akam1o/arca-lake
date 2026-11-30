@@ -3544,12 +3544,25 @@ async fn evict_pass<S: KvStore>(
     cfg: &ControllerConfig,
     metrics: &Metrics,
 ) -> Result<(), ControlError> {
-    if clients.delete_fence().is_none() {
-        // This process deletes nothing now (a new leader before its first
-        // round of node reports, ADR-0023): no placement is removed.
+    if cfg.cache_tiers.is_empty() {
         return Ok(());
     }
-    if cfg.cache_tiers.is_empty() {
+    if clients.delete_fence().is_none() {
+        // This process deletes nothing now (a new leader before its first
+        // round of node reports, ADR-0023): no placement is removed, no
+        // node is asked; only the usage gauges are read, so that a new
+        // leader does not show 0 meanwhile.
+        metrics
+            .evict_fenced_passes_total
+            .fetch_add(1, Ordering::Relaxed);
+        for tier in &cfg.cache_tiers {
+            let usage = arca_lake_metadata::ops::cache::usage(meta, &tier.tier).await?;
+            metrics.cache_usage_bytes.store(usage, Ordering::Relaxed);
+            metrics.cache_over_watermark.store(
+                tier.capacity_bytes > 0 && usage > tier.high_bytes(),
+                Ordering::Relaxed,
+            );
+        }
         return Ok(());
     }
     let nodes: HashMap<u64, NodeRecord> = cluster::list_nodes(meta)
