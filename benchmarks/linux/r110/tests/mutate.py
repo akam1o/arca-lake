@@ -8,7 +8,7 @@ import subprocess, sys
 # (name, file, original, replacement[, test module]): the module defaults
 # to test_load.
 muts = [
- ("token bucket bypassed", "r110/budget.py", "if self._tokens >= 1.0 - 1e-9:", "if True:"),
+ ("token bucket bypassed", "r110/budget.py", "if self._tokens >= 1.0 - 1e-9 and (reserved or not self._reserved_token_waiting):", "if True:"),
  ("attempt limit removed", "r110/budget.py", 'if self._attempts + 1 > self.limits["max_attempts"]:', "if False:"),
  ("body budget removed", "r110/budget.py", 'elif self._body + body_bytes > self.limits["max_body_bytes"]:', "elif False:"),
  ("concurrency slot removed", "r110/budget.py", "                    free = self._inflight < c and self._inflight - self._reserved_inflight < c - self._reserved", "                    free = True"),
@@ -277,7 +277,7 @@ muts = [
  ("A1: the judge ignores a lost probe", "r110/judge.py", " and not unwatched and not probe_lost:", " and not unwatched:", "test_driver"),
  ("A1: an unread probe state taken as kept", "r110/judge.py", "        return \"the baseline probe's state not read\"", "        return None", "test_driver"),
  ("A1: the driver does not read the probe's state", "r110/driver.py", "        st = self._call(\"load_status\")", "        st = {}", "test_integration"),
- ("A1: the timeline not marked", "r110/driver.py", ", \"baseline_probe_recorded\": True}", "}", "test_integration"),
+ ("A1: the timeline not marked", "r110/driver.py", " \"baseline_probe_recorded\": True,", "", "test_integration"),
  ("A1: the probe's start not recorded", "r110/driver.py", "        self.tl[\"3\"][\"baseline_probe_started\"] = True", "        pass", "test_integration"),
  # Review of #88: a stuck probe, probe gaps, the end after a stop.
  ("A1r: no probe watchdog", "r110/load.py", "        self._probe_watch()\n        return self.budget.stopped()", "        return self.budget.stopped()", "test_load"),
@@ -294,6 +294,32 @@ muts = [
  ("A1r2: the judge ignores the probe's gaps", "r110/judge.py", "    if gap > PROBE_MAX_GAP_INTERVALS * iv:", "    if False:", "test_driver"),
  ("A1r2: an unrecorded gap taken as kept", "r110/judge.py", "        return \"the baseline probe's interval or longest gap not recorded\"", "        return None", "test_driver"),
  ("A1r3: gaps measured from answers", "r110/load.py", "                with self._lock:\n                    start_tick()\n                try:", "                try:", "test_load"),
+ # A2 (after-0.2.0): a churn cut short is never completed.
+ ("A2: a LiveLimit taken as the schedule's end", "r110/load.py", "                    why = \"live-limit\"", "                    why = \"schedule-done\"", "test_load"),
+ ("A2: completed by the deadline not reached", "r110/driver.py", "        self.tl[\"6\"][\"completed\"] = ch[\"done\"] and not stopped", "        self.tl[\"6\"][\"completed\"] = bool(r) and not r.get(\"deadline_reached\") and not stopped", "test_driver"),
+ ("A2: an unknown end taken as done", "r110/driver.py", "    out[\"done\"] = bool(out[\"end_reason\"] == \"schedule-done\" and not out[\"error\"]", "    out[\"done\"] = bool(out[\"end_reason\"] in (\"schedule-done\", None) and not out[\"error\"]", "test_driver"),
+ ("A2: a short schedule taken as done", "r110/driver.py", "                       and num(out[\"seconds\"]) and out[\"seconds\"] >= planned_seconds", "                       and num(out[\"seconds\"])", "test_driver"),
+ ("A2r: no iteration floor", "r110/driver.py", "and out[\"iterations\"] >= out[\"min_iterations\"])", "and out[\"iterations\"] > 0)", "test_driver"),
+ ("A2: the live limit not a stop", "r110/driver.py", "            self._stop(\"6\", \"live-limit\", iterations=ch[\"iterations\"], seconds=ch[\"seconds\"])\n            stopped = True", "            pass", "test_driver"),
+ ("A2: the judge ignores the churn's end", "r110/judge.py", "    if not tl.get(\"churn_end_recorded\"):\n        return None", "    if True:\n        return None", "test_driver"),
+ ("A2: a missing churn record taken as done", "r110/judge.py", "        return \"the churn's end not recorded\"", "        return None", "test_driver"),
+ ("A2: the timeline not marked", "r110/driver.py", "                   \"churn_end_recorded\": True,\n", "", "test_driver"),
+ # Review of #89: the churn's schedule and its iteration floor.
+ ("A2r: the floor lowered", "r110/judge.py", "CHURN_MIN_FRACTION = fractions.Fraction(9, 10)", "CHURN_MIN_FRACTION = fractions.Fraction(1, 2)", "test_driver"),
+ ("A2r: the churn paced after each iteration", "r110/load.py", "                wait = t0 + i / rate - self.clock.monotonic()", "                wait = 1.0 / rate", "test_load"),
+ ("A2r: the judge trusts done without the floor", "r110/judge.py", "    if not isinstance(it, int) or isinstance(it, bool) or it < need:", "    if False:", "test_driver"),
+ ("A2r2: the judge takes the recorded floor", "r110/judge.py", "    it, need = ch.get(\"iterations\"), churn_floor(ch.get(\"planned_seconds\"), ch.get(\"rate\"))", "    it, need = ch.get(\"iterations\"), ch.get(\"min_iterations\")", "test_driver"),
+ ("A2r2: the floor in binary floats", "r110/judge.py", "    return fractions.Fraction(x) if isinstance(x, int) else fractions.Fraction(repr(x))", "    return fractions.Fraction(x)", "test_driver"),
+ ("A2r2: the floor rounded down", "r110/judge.py", "    return max(1, -(-n.numerator // n.denominator))", "    return max(1, n.numerator // n.denominator)", "test_driver"),
+ # Re-review of #89: finite values only; the churn's plan against the run's.
+ ("A2r3: no finite guard in the floor", "r110/judge.py", "    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):", "    if isinstance(x, bool) or not isinstance(x, (int, float)):", "test_driver"),
+ ("A2r3: no finite guard in the driver", "r110/driver.py", "and not isinstance(v, bool) and math.isfinite(v)  # noqa: E731", "and not isinstance(v, bool)  # noqa: E731", "test_driver"),
+ ("A2r3: a missing run plan taken as matching", "r110/judge.py", "        return \"the run's planned churn not recorded\"", "        return None", "test_driver"),
+ ("A2r3: the judge ignores the run's plan", "r110/judge.py", "    if (_exact(ch.get(\"planned_seconds\")), _exact(ch.get(\"rate\"))) != (_exact(plan[\"seconds\"]),", "    if False and (_exact(ch.get(\"planned_seconds\")), _exact(ch.get(\"rate\"))) != (_exact(plan[\"seconds\"]),", "test_driver"),
+ ("A2r3: the driver ignores the configuration", "r110/driver.py", "        if (churn[\"seconds\"], churn[\"rate\"]) != (plan.get(\"seconds\"), plan.get(\"rate\")):", "        if False:", "test_driver"),
+ ("A2r3: the run's plan not recorded", "r110/driver.py", "\"churn_planned\": {\"seconds\": cfg[\"settings\"][\"churn_seconds\"],", "\"churn_planned\": {\"seconds\": None,", "test_driver"),
+ # CI of #89: the probe's token taken by the churn on its fixed schedule.
+ ("A2r4: no token priority for the probe", "r110/budget.py", " and (reserved or not self._reserved_token_waiting):", ":", "test_load"),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

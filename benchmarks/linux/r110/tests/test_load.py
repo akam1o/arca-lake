@@ -938,6 +938,109 @@ class BaselineProbeLoss(Base):
         self.assertEqual(st["baseline_probe"]["state"], "ended")
 
 
+class ChurnEnd(Base):
+    """A2 (after-0.2.0): the churn step says why it ended, so that a churn
+    cut short is never taken for the planned one (virtual clock: the
+    schedule's time moves only by the churn's own waits)."""
+
+    def churn(self, answer, limits=None, act=None, **step):
+        clock = common.FakeClock()
+        c = fakes.Scripted(clock, answer)
+        ld = self.load(c, dict({"max_live": 100}, **(limits or {})), clock)
+        if act:
+            act(ld, c)
+        return ld, ld.step(dict({"kind": "churn", "stage": "6", "prefix": "c", "seconds": 20, "rate": 1.0,
+                                 "min_live": 2}, **step))
+
+    def fresh(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+
+    def test_the_planned_schedule_ends_schedule_done(self):
+        ld, out = self.churn(fakes.ok)
+        self.assertEqual(out["end_reason"], "schedule-done")
+        self.assertEqual((out["iterations"], out["planned_seconds"]), (20, 20))
+        self.assertGreaterEqual(out["seconds"], 20)
+        self.assertFalse(out["deadline_reached"])
+
+    def test_a_full_live_set_ends_it_live_limit(self):
+        """Lost replies keep their keys live (and out of the churn's delete
+        order): the live set fills and a PUT finds it full, long before the
+        schedule's end; the step's deadline is not reached."""
+        lost = s3.Response(0, b"", error="timeout", sent=True)
+        ld, out = self.churn(lambda m, *a: lost if m == "PUT" else fakes.ok(m), {"max_live": 3})
+        self.assertEqual(out["end_reason"], "live-limit")
+        self.assertEqual(out["iterations"], 3)
+        self.assertLess(out["seconds"], 20)
+        self.assertFalse(out["deadline_reached"])
+        self.assertEqual(out["counts"].get("churn-live-limit"), 1)
+        self.assertIsNone(ld.stop_reason)  # the step ends; the driver decides the stop
+
+    def test_a_stop_and_a_stage_deadline_are_their_own_ends(self):
+        n = {"puts": 0}
+
+        def stop_after_three(m, *a):
+            if m == "PUT":
+                n["puts"] += 1
+                if n["puts"] == 3:
+                    holder["ld"].stop("operator")
+            return fakes.ok(m)
+
+        holder = {}
+        ld, out = self.churn(stop_after_three, act=lambda ld, c: holder.update(ld=ld))
+        self.assertEqual((out["end_reason"], ld.stop_reason), ("stopped", "operator"))
+        self.fresh()
+        ld, out = self.churn(fakes.ok, max_seconds=5)
+        self.assertEqual(out["end_reason"], "stage-deadline")
+        self.assertTrue(out["deadline_reached"])
+
+    def test_an_error_leaves_no_end_reason(self):
+        with self.assertRaises(RuntimeError):
+            self.churn(mock.Mock(side_effect=RuntimeError("client bug")))
+
+    def slow(self, put_s, limits=None, first_s=None):
+        """A churn whose every PUT takes ``put_s`` of the virtual clock
+        (``first_s`` for the first one)."""
+        holder, n = {}, {"puts": 0}
+
+        def answer(m, *a):
+            if m == "PUT":
+                n["puts"] += 1
+                holder["clock"].advance(first_s if first_s is not None and n["puts"] == 1 else put_s)
+            return fakes.ok(m)
+
+        ld, out = self.churn(answer, limits, act=lambda ld, c: holder.update(clock=c.clock, c=c))
+        return ld, out, holder["c"]
+
+    def test_requests_that_take_time_do_not_stretch_the_schedule(self):
+        """Review of #89: the churn runs on a fixed schedule (start + i /
+        rate). PUTs taking 0.6 s used to add 0.6 s to every 1 s period
+        (12 or 13 iterations of 20); they now fit in it."""
+        from r110 import driver
+        ld, out, _ = self.slow(0.6)
+        self.assertEqual((out["end_reason"], out["iterations"]), ("schedule-done", 20))
+        self.assertTrue(driver.churn_end(out, 20, 1.0)["done"])
+
+    def test_a_churn_that_cannot_keep_its_schedule_is_not_done(self):
+        """PUTs of 1.5 s against a 1 s period: 14 iterations of 20, below
+        the 90 % floor, although the schedule's time ran out."""
+        from r110 import driver
+        ld, out, _ = self.slow(1.5)
+        self.assertEqual((out["end_reason"], out["iterations"]), ("schedule-done", 14))
+        end = driver.churn_end(out, 20, 1.0)
+        self.assertEqual((end["min_iterations"], end["done"]), (18, False))
+
+    def test_catching_up_stays_within_the_rate_and_burst(self):
+        """A first PUT of 10 s puts the churn 10 iterations behind; it
+        catches up as fast as the budget lets it, never faster."""
+        ld, out, c = self.slow(0.0, {"rate_per_s": 4, "burst": 2}, first_s=10.0)
+        self.assertEqual((out["end_reason"], out["iterations"]), ("schedule-done", 20))
+        times = [t for t, *_ in c.sent]
+        self.assertLessEqual(windows(times, 1.0), 4 + 2)
+        self.assertGreater(windows(times, 1.0), 2)  # it did catch up (two requests an iteration)
+
+
 class BaselineProbeStall(Base):
     """Review of #88: a probe that hangs (here in a request held by the
     test) stops the run once its last tick is older than
@@ -1182,3 +1285,86 @@ class BaselineProbeStall(Base):
             ld._probe.join(10)
         self.assertEqual(seen, [("load-error", "running")])
         self.assertEqual(ld.probe_snapshot()["state"], "failed")
+
+
+class ManualClock(common.FakeClock):
+    """A virtual clock whose sleepers wake only when the test says so
+    (``wake``): ``advance`` moves the time without waking anyone."""
+
+    def __init__(self):
+        super().__init__()
+        self.sleepers = 0
+        self._gen = 0
+
+    def advance(self, seconds):
+        with self._cond:
+            self._t += seconds
+
+    def wake(self):
+        with self._cond:
+            self._gen += 1
+            self._cond.notify_all()
+
+    def sleep(self, seconds, cancel=None):
+        with self._cond:
+            gen = self._gen
+            self.sleepers += 1
+            self._cond.notify_all()
+            try:
+                while self._gen == gen and not (cancel is not None and cancel.is_set()):
+                    self._cond.wait(10)
+            finally:
+                self.sleepers -= 1
+        return bool(cancel and cancel.is_set())
+
+    def wait_sleepers(self, n):
+        with self._cond:
+            return self._cond.wait_for(lambda: self.sleepers >= n, 10)
+
+
+class ProbeToken(Base):
+    """Re-review of #89 (CI of b1cf26dc: the churn on its fixed schedule at
+    10 iterations a second filled the 20/s bucket, the probe lost the
+    tokens and the run stopped as load-error): a reserved permit waiting
+    for a rate token takes the next one before any other request."""
+
+    def test_the_probe_takes_the_next_token_before_a_worker(self):
+        clock = ManualClock()
+        b = budget.Budget(os.path.join(self.dir, "b"), "r", {"rate_per_s": 1, "burst": 1, "concurrency": 4}, clock)
+        self.addCleanup(b.close)
+        b.reserve_slot(True)
+        b.acquire("op", 0).release()  # the one token of the burst used
+        got = {}
+
+        def take(name, reserved):
+            got[name] = b.acquire("probe" if reserved else "op", 0, reserved=reserved)
+
+        probe = threading.Thread(target=take, args=("probe", True), daemon=True)
+        probe.start()
+        self.assertTrue(clock.wait_sleepers(1))  # the probe waits for its token
+        clock.advance(1.0)  # one token due; nobody woken yet
+        worker = threading.Thread(target=take, args=("worker", False), daemon=True)
+        worker.start()
+        # Either the worker takes the token at once, or it waits too.
+        with clock._cond:
+            clock._cond.wait_for(lambda: "worker" in got or clock.sleepers >= 2, 10)
+        self.assertNotIn("worker", got, "a worker took the token the probe waits for")
+        clock.wake()
+        probe.join(10)
+        self.assertIn("probe", got)
+        clock.advance(1.0)
+        clock.wake()
+        worker.join(10)
+        self.assertIn("worker", got)
+        for p in got.values():
+            p.release()
+
+    def test_without_a_waiting_probe_workers_take_tokens_as_before(self):
+        clock = ManualClock()
+        b = budget.Budget(os.path.join(self.dir, "b"), "r", {"rate_per_s": 1, "burst": 2, "concurrency": 4}, clock)
+        self.addCleanup(b.close)
+        b.reserve_slot(True)
+        permits = [b.acquire("op", 0) for _ in range(2)]  # the burst, no wait
+        self.assertEqual(clock.sleepers, 0)
+        for p in permits:
+            p.release()

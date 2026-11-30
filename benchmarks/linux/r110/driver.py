@@ -54,6 +54,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -377,6 +378,27 @@ def live_limit(result, kind):
     return result.get("counts", {}).get(f"{kind}-live-limit", 0)
 
 
+def churn_end(result, planned_seconds, rate):
+    """The churn step's end as the load reported it: its reason, iterations
+    and seconds, and ``done`` only when it ran its planned schedule
+    (``schedule-done``, the planned seconds elapsed, at least
+    ``judge.churn_floor`` iterations made, no error). An
+    iteration counts when its PUT and its DELETE (when one was due) were
+    made, whatever their outcome. A result not read gives ``end_reason``
+    None."""
+    r = result if isinstance(result, dict) else {}
+    out = {"end_reason": r.get("end_reason"), "iterations": r.get("iterations"), "seconds": r.get("seconds"),
+           "planned_seconds": planned_seconds, "rate": rate,
+           "min_iterations": judge.churn_floor(planned_seconds, rate),
+           "error": r.get("error"), "result_read": isinstance(result, dict)}
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)  # noqa: E731
+    out["done"] = bool(out["end_reason"] == "schedule-done" and not out["error"]
+                       and num(out["seconds"]) and out["seconds"] >= planned_seconds
+                       and out["min_iterations"] is not None
+                       and num(out["iterations"]) and out["iterations"] >= out["min_iterations"])
+    return out
+
+
 def stages(cfg):
     """The stages and the load steps each sends (a pure description)."""
     s, mx = cfg["settings"], cfg["stage_max_s"]
@@ -518,8 +540,14 @@ class Run:
         self.poll_s = poll_s
         # This driver records the hold's and the probes' skipped ticks (a
         # timeline without the mark is the 0.2.0 driver's: judge.ticks_sent).
-        # It also records the baseline probe's end (judge.baseline_probe_lost).
-        self.tl = {"clock_offsets": [], "skipped_ticks_recorded": True, "baseline_probe_recorded": True}
+        # It also records the baseline probe's end (judge.baseline_probe_lost)
+        # and how the churn ended (judge.churn_not_done).
+        self.tl = {"clock_offsets": [], "skipped_ticks_recorded": True, "baseline_probe_recorded": True,
+                   "churn_end_recorded": True,
+                   # The churn the run's configuration plans (judge.churn_not_done
+                   # checks the churn's own record against it).
+                   "churn_planned": {"seconds": cfg["settings"]["churn_seconds"],
+                                     "rate": cfg["settings"]["churn_rate"]}}
         if campaign_run(cfg["run_id"]) is not None:
             # The judge applies the 0.2.0 plan's amendments to this timeline.
             self.tl["campaign"] = CAMPAIGN
@@ -893,8 +921,24 @@ class Run:
         # Plan §7: the churn holds the live set within 5 % of L1 (the
         # baseline object counted on top).
         self.tl["6"]["live_within_5pct_of_l1"] = None if live is None else abs(live - 1 - l1) <= 0.05 * l1
+        self.tl["6"]["churn"] = {"end_reason": None, "planned_seconds": churn["seconds"]}  # unknown until read
         r = self.run_step(dict(churn, stage="6"), deadline)
-        self.tl["6"]["completed"] = bool(r) and not r.get("deadline_reached") and not self._stopped("6")
+        ch = self.tl["6"]["churn"] = churn_end(r, churn["seconds"], churn["rate"])
+        plan = self.tl.get("churn_planned") or {}
+        if (churn["seconds"], churn["rate"]) != (plan.get("seconds"), plan.get("rate")):
+            # A churn step that is not the configuration's: never its planned one.
+            ch["done"] = False
+            ch["plan_mismatch"] = {"step": [churn["seconds"], churn["rate"]],
+                                   "planned": [plan.get("seconds"), plan.get("rate")]}
+        stopped = self._stopped("6")
+        if not stopped and ch["end_reason"] == "live-limit":
+            # The run's live-set limit (plan §6.1) cut the churn: a limit,
+            # the test not established (Inconclusive), not a product finding.
+            self._stop("6", "live-limit", iterations=ch["iterations"], seconds=ch["seconds"])
+            stopped = True
+        # Completed only when the load says the planned schedule ran to its
+        # end; a missing result, an unknown end or an error never is.
+        self.tl["6"]["completed"] = ch["done"] and not stopped
         return self.tl["6"]["completed"]
 
     def s7(self, st, deadline):

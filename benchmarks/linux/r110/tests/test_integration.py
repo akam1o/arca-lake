@@ -232,6 +232,71 @@ _s3.Client.request = _request
         self.assertIsNone(engine.result["baseline_probe_lost"])
 
 
+class ChurnCutShort(Base):
+    """A2 (after-0.2.0): the real driver's stage 6 over a real load process
+    and the judge. The live set is full when the churn starts (``max_live``
+    at the keys already live), so its first PUT ends it (LiveLimit) long
+    before its schedule: stage 6 is not completed, the run stops
+    (``live-limit``, a limit) and C3b and C4 are Inconclusive. The positive
+    control runs the same chain with room and a short schedule."""
+
+    def stage6(self, max_live, seconds, delete_delay=0.0):
+        ld = self.load(limits=dict(FAST, max_live=max_live))
+        self.s3.delete_delay = delete_delay
+        ld.send({"kind": "create-bucket"})
+        self.assertIsNotNone(ld.result(ld.send({"kind": "put", "keys": [f"b{i:05d}" for i in range(20)]})))
+        with open(EXAMPLE) as f:
+            cfg = driver.validate(json.load(f))
+        # The run's configuration plans the short churn (the driver checks
+        # the churn step against it).
+        cfg["settings"].update(churn_seconds=seconds, churn_rate=5)
+        c = local.LocalCluster(ld, quiet)
+        engine = driver.Run(cfg, c, driver.Evidence(os.path.join(self.dir, "evidence"), cfg["run_id"]), poll_s=0.1)
+        st = dict(driver.stages(cfg)[5], max_s=120)
+        st["steps"] = [dict(st["steps"][0], min_live=10)]
+        ok = engine.stage(st, engine.s6)
+        engine.finish()
+        return ld, engine, ok
+
+    def test_a_churn_cut_by_the_live_limit_is_not_completed(self):
+        ld, engine, ok = self.stage6(max_live=20, seconds=600)
+        self.assertFalse(ok)
+        ch = engine.tl["6"]["churn"]
+        self.assertEqual((ch["end_reason"], ch["iterations"], ch["done"]), ("live-limit", 0, False))
+        self.assertFalse(engine.tl["6"]["completed"])
+        self.assertEqual((engine.stop["reason"], engine.stop["stage"]), ("live-limit", "6"))
+        self.assertEqual(ld.proc.wait(30), 3)  # the load stopped and exited
+        crit = {r["criterion"]: r for r in engine.result["criteria"]}
+        self.assertEqual((crit["C3b"]["outcome"], crit["C4"]["outcome"]), (judge.INCONCLUSIVE, judge.INCONCLUSIVE))
+        self.assertNotEqual(engine.result["outcome"], judge.PASSED)
+
+    def test_a_churn_too_slow_for_its_schedule_is_not_completed(self):
+        """Review of #89: every DELETE takes 0.5 s against a 0.2 s period:
+        at most 5 of the 10 planned iterations fit in its 2 s (fewer on a
+        slower machine, never more), below the 90 % floor."""
+        ld, engine, ok = self.stage6(max_live=1000, seconds=2, delete_delay=0.5)
+        self.assertFalse(ok)
+        ch = engine.tl["6"]["churn"]
+        self.assertEqual((ch["end_reason"], ch["min_iterations"], ch["done"]), ("schedule-done", 9, False))
+        self.assertLessEqual(ch["iterations"], 5)
+        self.assertFalse(engine.tl["6"]["completed"])
+        crit = {r["criterion"]: r for r in engine.result["criteria"]}
+        self.assertEqual((crit["C3b"]["outcome"], crit["C4"]["outcome"]), (judge.INCONCLUSIVE, judge.INCONCLUSIVE))
+
+    def test_a_churn_that_runs_its_schedule_is_completed(self):
+        ld, engine, ok = self.stage6(max_live=1000, seconds=2)
+        self.assertTrue(ok)
+        ch = engine.tl["6"]["churn"]
+        self.assertEqual((ch["end_reason"], ch["done"]), ("schedule-done", True))
+        self.assertGreater(ch["iterations"], 0)
+        self.assertTrue(engine.tl["6"]["completed"])
+        self.assertIsNone(engine.stop)
+        for r in engine.result["criteria"]:
+            if r["criterion"] in ("C3b", "C4"):
+                self.assertNotIn("churn", " ".join(r["reasons"]))
+                self.assertNotIn("full time", " ".join(r["reasons"]))
+
+
 class BaselineKey(Base):
     """F2: the baseline probe's object is never deleted by the test."""
 

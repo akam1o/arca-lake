@@ -182,6 +182,12 @@ test that fails before it and passes after it.
       (`heartbeat-lost`), not by `LiveLimit`;
     - run 3's churn ran its full 5,400 s (5,262 iterations);
     - stage 6 had at most 2,002 live in every run.
+    **Addressed** (post-0.2.1 hardening A2): the churn reports why it
+    ended; stage 6 is completed only when it ran its planned schedule; a
+    churn cut by the live-set limit stops the run (`live-limit`, a limit:
+    Inconclusive), and C3b and C4 are never judged on a churn whose end
+    is not known to be its schedule's. See the 0.2.0 plan, §8,
+    2026-11-30.
 
 ## Next feature release
 

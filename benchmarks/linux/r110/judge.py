@@ -17,6 +17,9 @@ is ``Failed``; then a stop of class ``resource``, ``monitor``, ``limit``,
 ``Inconclusive``; a criterion whose stage never started is ``Not run``.
 """
 
+import fractions
+import math
+
 from . import common, ledger as ledger_mod
 
 PASSED, FAILED, INCONCLUSIVE, NOT_RUN = "Passed", "Failed", "Inconclusive", "Not run"
@@ -532,12 +535,72 @@ def _attempts(records, stage, kind, op, t0=None, t1=None):
     return out
 
 
+# The share of the planned iterations (planned seconds x rate) a churn
+# must make to count as its planned schedule (review of #89).
+CHURN_MIN_FRACTION = fractions.Fraction(9, 10)
+
+
+def _exact(x):
+    """``x`` as an exact fraction: an int as is, a float by its shortest
+    decimal form (0.2 is 1/5, not its binary neighbour); None otherwise."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
+        return None
+    return fractions.Fraction(x) if isinstance(x, int) else fractions.Fraction(repr(x))
+
+
+def churn_floor(planned_seconds, rate):
+    """The fewest iterations a churn of ``planned_seconds`` at ``rate`` must
+    make: ceil(9 * s * r / 10), in exact arithmetic (at least 1); None
+    when either is not a positive number."""
+    s, r = _exact(planned_seconds), _exact(rate)
+    if s is None or r is None or s <= 0 or r <= 0:
+        return None
+    n = CHURN_MIN_FRACTION * s * r
+    return max(1, -(-n.numerator // n.denominator))
+
+
+def churn_not_done(tl):
+    """Why stage 6's churn cannot be shown to have run its planned
+    schedule, or None. On a timeline the driver marked
+    ``churn_end_recorded``, only a churn whose end the load reported as
+    ``schedule-done`` (``driver.churn_end``: done) counts; a missing or
+    unknown end never does. An unmarked timeline (the 0.2.0 driver's) is
+    judged by ``completed`` alone, as before."""
+    if not tl.get("churn_end_recorded"):
+        return None
+    ch = (tl.get("6") or {}).get("churn")
+    if not isinstance(ch, dict):
+        return "the churn's end not recorded"
+    if not ch.get("done"):
+        return f"the churn ended {ch.get('end_reason') or 'unknown'}, not its planned schedule" + (
+            f" ({ch.get('iterations')} iterations, {ch.get('min_iterations')} needed)"
+            if ch.get("end_reason") == "schedule-done" else "")
+    # The floor recomputed from the plan's seconds and rate, not taken from
+    # the record.
+    it, need = ch.get("iterations"), churn_floor(ch.get("planned_seconds"), ch.get("rate"))
+    if need is None:
+        return "the churn's planned seconds or rate not recorded"
+    # The churn's own record against the run's configuration.
+    plan = tl.get("churn_planned") or {}
+    if churn_floor(plan.get("seconds"), plan.get("rate")) is None:
+        return "the run's planned churn not recorded"
+    if (_exact(ch.get("planned_seconds")), _exact(ch.get("rate"))) != (_exact(plan["seconds"]),
+                                                                        _exact(plan["rate"])):
+        return (f"the churn's plan ({ch.get('planned_seconds')} s at {ch.get('rate')}/s) is not the run's "
+                f"({plan['seconds']} s at {plan['rate']}/s)")
+    if not isinstance(it, int) or isinstance(it, bool) or it < need:
+        return f"the churn made {it} iterations, {need} needed"
+    return None
+
+
 def c3b(samples, records, tl, v, gateways=("gateway0",)):
     s6 = tl.get("6")
     if not s6:
         return verdict("C3b", NOT_RUN)
     if not s6.get("completed"):
         return verdict("C3b", INCONCLUSIVE, ["stage 6 did not run its full time"])
+    if churn_not_done(tl):
+        return verdict("C3b", INCONCLUSIVE, [churn_not_done(tl)])
     w = _admission_window(samples, s6["start_ms"], s6["end_ms"], v, gateways)
     if w is None:
         return verdict("C3b", INCONCLUSIVE, ["stage 6 not sampled"])
@@ -569,6 +632,8 @@ def c4(samples, records, tl, v, nodes, gateways=("gateway0",)):
         return verdict("C4", NOT_RUN)
     if not s6.get("completed"):
         return verdict("C4", INCONCLUSIVE, ["stage 6 did not run its full time"])
+    if churn_not_done(tl):
+        return verdict("C4", INCONCLUSIVE, [churn_not_done(tl)])
     t1 = s6["end_ms"]
     t0 = t1 - v["c4_window_s"] * 1000
     iv = v["interval_s"] * 1000

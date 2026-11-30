@@ -152,6 +152,9 @@ class Budget:
         # probe's requests too, so the others share the rest.
         self._reserved = 0
         self._reserved_inflight = 0
+        # Reserved permits waiting for a rate token: they take the next one
+        # first, so a saturated bucket never starves the baseline probe.
+        self._reserved_token_waiting = 0
         self._tokens = float(self.limits["burst"])
         self._last = self.clock.monotonic()
         self._start = self._last
@@ -337,6 +340,7 @@ class Budget:
             self._lock.notify_all()
 
     def _take_token(self, stage_deadline, reserved=False):
+        waiting = False
         try:
             while True:
                 with self._lock:
@@ -347,15 +351,23 @@ class Budget:
                     self._last = now
                     # (A tolerance of 1e-9 token: float refills can stop just
                     # short of a whole token, and a wait below the clock's
-                    # resolution would not move it.)
-                    if self._tokens >= 1.0 - 1e-9:
+                    # resolution would not move it.) Others leave a token
+                    # to a reserved permit that waits for one.
+                    if self._tokens >= 1.0 - 1e-9 and (reserved or not self._reserved_token_waiting):
                         self._tokens = max(0.0, self._tokens - 1.0)
                         return
-                    wait = max((1.0 - self._tokens) / rate, 1e-6)
+                    if reserved and not waiting:
+                        waiting = True
+                        self._reserved_token_waiting += 1
+                    wait = max((1.0 - self._tokens) / rate, 1e-6) if self._tokens < 1.0 - 1e-9 else 1.0 / rate
                 self.clock.sleep(wait, self._cancel)
         except Stopped:
             self._release_slot(reserved)
             raise
+        finally:
+            if waiting:
+                with self._lock:
+                    self._reserved_token_waiting -= 1
 
     def close(self):
         """Release the run's lock (idempotent). The state file stays: the
