@@ -444,13 +444,18 @@ pub struct EvictReport {
     /// Usage is still above the low watermark (pinned entries or node
     /// errors prevented reaching it).
     pub over_watermark: bool,
+    /// Nothing was evicted because this process may not delete (its delete
+    /// fence is not open, ADR-0023).
+    pub fenced: bool,
 }
 
 /// LRU eviction of `tier` down to its low watermark when usage exceeds the
 /// high watermark (RFC-006 §5.4). Pinned entries are never evicted. Each
 /// eviction removes the record first, then deletes the shards on every
 /// member with the placement's epoch (a failed delete leaves an orphan for
-/// reconciliation).
+/// reconciliation). While this process's delete fence is not open (a new
+/// leader before its first round of node reports, ADR-0023) every delete
+/// would fail locally: nothing is evicted, and the pass reports `fenced`.
 ///
 /// # Errors
 ///
@@ -472,6 +477,11 @@ pub async fn evict_tier<S: KvStore>(
         return Ok(report);
     }
     let target = cfg.low_bytes();
+    if clients.delete_fence().is_none() {
+        report.fenced = true;
+        report.over_watermark = report.usage_after > target;
+        return Ok(report);
+    }
     let mut after_ms = 0u64;
     loop {
         if report.usage_after <= target {

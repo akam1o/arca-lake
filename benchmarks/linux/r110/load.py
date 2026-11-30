@@ -624,24 +624,33 @@ class Load:
         self._probe_end.clear()
         with self._lock:
             self._probe_tick = self.clock.monotonic()
-            # ``max_gap_s``: the longest time between its ticks (its start, each
-            # GET answered, its end), on the monotonic clock.
+            # ``max_gap_s``: the longest time between the starts of its GETs
+            # (and from its start to the first, and from the last to its
+            # end), on the monotonic clock. Starts, not answers: answers
+            # anywhere within the 5 s bound move them by at most that bound,
+            # and a healthy probe's starts keep its schedule (re-review of
+            # #88). The stall check keeps the answered ticks above.
+            last_start = [self._probe_tick]
             st = self.probe_state = {"key": key, "state": "running", "stage": self.current_stage,
                                      "interval": interval, "started_wall_ms": self.clock.wall_ms(), "gets": 0,
                                      "last_result": None, "max_gap_s": 0.0}
         self.budget.reserve_slot(True)
 
         def tick():
-            # Under self._lock.
+            # Under self._lock: a GET answered.
+            self._probe_tick = self.clock.monotonic()
+
+        def start_tick():
+            # Under self._lock: a GET starting, or the probe's end.
             now = self.clock.monotonic()
-            st["max_gap_s"] = round(max(st["max_gap_s"], now - self._probe_tick), 6)
-            self._probe_tick = now
+            st["max_gap_s"] = round(max(st["max_gap_s"], now - last_start[0]), 6)
+            last_start[0] = now
 
         def end(state, **detail):
             # The first end recorded stays (a probe found stuck keeps it).
             with self._lock:
                 if st["state"] == "running":
-                    tick()
+                    start_tick()
                     st.update(state=state, ended_wall_ms=self.clock.wall_ms(), ended_stage=self.current_stage,
                               **detail)
 
@@ -652,6 +661,8 @@ class Load:
             self._local.c = c
             bad, t0, i = 0, self.clock.monotonic(), 0
             while not self._probe_end.is_set() and not self.stopped():
+                with self._lock:
+                    start_tick()
                 try:
                     res = self.operation(PROBE_STAGE, "probe", "GET", key, retries=0)
                 except (budget_mod.Stopped, ledger_mod.LedgerFailure):

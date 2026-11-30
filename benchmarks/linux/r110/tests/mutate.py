@@ -282,7 +282,7 @@ muts = [
  # Review of #88: a stuck probe, probe gaps, the end after a stop.
  ("A1r: no probe watchdog", "r110/load.py", "        self._probe_watch()\n        return self.budget.stopped()", "        return self.budget.stopped()", "test_load"),
  ("A1r: the stall threshold doubled", "r110/load.py", "            if age <= PROBE_STALL_INTERVALS * st[\"interval\"]:", "            if age <= 2 * PROBE_STALL_INTERVALS * st[\"interval\"]:", "test_load"),
- ("A1r: a stuck probe's end overwritten", "r110/load.py", "                if st[\"state\"] == \"running\":\n                    tick()", "                if True:\n                    tick()", "test_load"),
+ ("A1r: a stuck probe's end overwritten", "r110/load.py", "                if st[\"state\"] == \"running\":\n                    start_tick()", "                if True:\n                    start_tick()", "test_load"),
  ("A1r: the load's end after a stop taken as ended", "r110/load.py", "            return \"run-stopped\" if self.budget.stopped() else \"ended\"", "            return \"ended\" if self._probe_end.is_set() else \"run-stopped\"", "test_load"),
  ("A1r: the end recorded before the stop", "r110/load.py", "                try:\n                    self.budget.stop(\"load-error\", \"baseline-probe\")\n                except Exception:  # noqa: BLE001 - the in-memory stop is set before the file\n                    pass\n                finally:\n                    end(", "                end(\"failed\")\n                try:\n                    self.budget.stop(\"load-error\", \"baseline-probe\")\n                except Exception:  # noqa: BLE001 - the in-memory stop is set before the file\n                    pass\n                finally:\n                    end(", "test_load"),
  # Re-review of #88: a slot kept for the probe; gaps on the monotonic clock.
@@ -290,9 +290,10 @@ muts = [
  ("A1r2: the probe not given the kept slot", "r110/load.py", "reserved=stage == PROBE_STAGE)", "reserved=False)", "test_load"),
  ("A1r2: others take the kept slot", "r110/budget.py", "self._inflight - self._reserved_inflight < c - self._reserved", "self._inflight < c", "test_load"),
  ("A1r2: the kept slot never given back", "r110/load.py", "            finally:\n                self.budget.reserve_slot(False)", "            finally:\n                pass", "test_load"),
- ("A1r2: the end not a tick", "r110/load.py", "                    tick()\n                    st.update(state=state,", "                    st.update(state=state,", "test_load"),
+ ("A1r2: the end not a tick", "r110/load.py", "                    start_tick()\n                    st.update(state=state,", "                    st.update(state=state,", "test_load"),
  ("A1r2: the judge ignores the probe's gaps", "r110/judge.py", "    if gap > PROBE_MAX_GAP_INTERVALS * iv:", "    if False:", "test_driver"),
  ("A1r2: an unrecorded gap taken as kept", "r110/judge.py", "        return \"the baseline probe's interval or longest gap not recorded\"", "        return None", "test_driver"),
+ ("A1r3: gaps measured from answers", "r110/load.py", "                with self._lock:\n                    start_tick()\n                try:", "                try:", "test_load"),
  # A2 (after-0.2.0): a churn cut short is never completed.
  ("A2: a LiveLimit taken as the schedule's end", "r110/load.py", "                    why = \"live-limit\"", "                    why = \"schedule-done\"", "test_load"),
  ("A2: completed by the deadline not reached", "r110/driver.py", "        self.tl[\"6\"][\"completed\"] = ch[\"done\"] and not stopped", "        self.tl[\"6\"][\"completed\"] = bool(r) and not r.get(\"deadline_reached\") and not stopped", "test_driver"),

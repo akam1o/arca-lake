@@ -37,6 +37,7 @@ arca_controller_delete_fence_nodes_current	gauge	controller	nodes	-	nodes whose 
 arca_controller_delete_fence_nodes_stale	gauge	controller	nodes	-	nodes whose last report shows another delete fence generation or state (not yet adopted, or unreachable since)
 arca_controller_delete_fence_open	gauge	controller	bool	-	1 while the leader holds the delete fence open (deletes allowed), 0 while closed
 arca_controller_delete_fence_refusals_total	counter	controller	deletes	-	deletes of this process refused for the delete fence (deferred to a later pass)
+arca_controller_evict_fenced_passes_total	counter	controller	passes	-	evict passes that removed nothing because this process's delete fence was not open (a new leader before its first round of node reports): eviction waits for the fence
 arca_controller_failure_domain_refusals_total	counter	controller	events	-	member moves refused by the failure-domain rule: the group has no recorded failure domain, or the incoming node lacks its label or shares its value with another member (ADR-0038)
 arca_controller_gc_backlog	gauge	controller	generations	-	retired generations waiting for GC after the last pass (leader; counted up to 200000)
 arca_controller_gc_backlog_bytes	gauge	controller	bytes	-	logical bytes of the retired generations waiting for GC (entries written before Phase 3.6 carry no size; leader)

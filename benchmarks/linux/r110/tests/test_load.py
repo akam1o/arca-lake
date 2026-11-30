@@ -1196,6 +1196,43 @@ class BaselineProbeStall(Base):
         self.assertEqual((st["state"], st["gets"]), ("ended", 3))
         self.assertGreaterEqual(st["max_gap_s"], 5.0)
 
+    def test_answers_at_the_bound_do_not_make_a_gap(self):
+        """Re-review of #88: a fast answer, then one at the 5 s bound (not
+        over it) after a 0.5 s wait for its token. Measured from answers
+        the gap was 10.5 s (over two intervals: never Passed); measured
+        from the GETs' starts it is 5.5 s."""
+        from r110 import judge
+        holder = {"sleeps": 0, "gets": 0}
+
+        def gate():
+            ld = holder.get("ld")
+            if ld is None or threading.get_ident() != getattr(ld._probe, "ident", None):
+                return
+            holder["sleeps"] += 1
+            if holder["sleeps"] == 1:
+                clock.advance(0.5)  # the wait before the second GET
+
+        def answer(m, path, d):
+            holder["gets"] += 1
+            if holder["gets"] == 2:
+                clock.advance(5.0)
+                holder["ld"]._probe_end.set()
+                return s3.Response(200, b"x", sent=True, seconds=5.0)
+            return s3.Response(200, b"x", sent=True, seconds=0.01)
+
+        clock = GatedClock(gate)
+        c = fakes.Scripted(clock, answer)
+        ld = holder["ld"] = self.load(c, {"rate_per_s": 1000, "burst": 50}, clock)
+        ld.start_probe("base", interval=5.0)
+        ld._probe.join(10)
+        st = ld.probe_snapshot()
+        self.assertEqual((st["state"], st["gets"], st["last_result"]), ("ended", 2, "found"))
+        self.assertIsNone(ld.stop_reason)  # 5.0 s is not over the bound
+        self.assertAlmostEqual(st["max_gap_s"], 5.5, places=3)
+        tl = {"baseline_probe_recorded": True, "3": {"baseline_probe_started": True},
+              "baseline_probe": {"observed": st}}
+        self.assertIsNone(judge.baseline_probe_lost(tl))
+
     def test_the_kept_slot_is_given_back_when_the_probe_ends(self):
         clock = common.FakeClock()
         c = fakes.Scripted(clock, lambda m, p, d: s3.Response(200, b"x", sent=True, seconds=0.01))
