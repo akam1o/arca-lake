@@ -48,6 +48,10 @@ from . import common, ledger as ledger_mod, s3
 # RETRY_BASE_S doubling up to RETRY_MAX_S, full jitter, and no retry starts
 # later than RETRY_WINDOW_S after the first refusal.
 RETRIES, RETRY_BASE_S, RETRY_MAX_S, RETRY_WINDOW_S = 2, 0.2, 3.2, 10.0
+# The baseline probe is stuck when its last tick (a GET answered, or its
+# start) is older than this many intervals while it should run: a tool
+# failure that stops the run (review of #88).
+PROBE_STALL_INTERVALS = 3
 
 
 class Load:
@@ -79,6 +83,7 @@ class Load:
         self._hb_lock = threading.Lock()
         self._probe = None
         self._probe_end = threading.Event()
+        self._probe_tick = None  # monotonic time of the probe's last progress
         # The baseline probe's observed state (in status.json): None until
         # start-probe; then ``state`` running, ended (stop-probe or the
         # load's end), run-stopped (the run stopped first), probe-rule (its
@@ -126,7 +131,28 @@ class Load:
                 stale = self._hb.check()
             if stale:
                 self.budget.stop("heartbeat-lost", "load")
+        self._probe_watch()
         return self.budget.stopped()
+
+    def _probe_watch(self):
+        """Stop the run when the baseline probe stopped making progress
+        (its thread hung in a request or a wait) while it should run.
+        Checked at every ``stopped()`` (every attempt, step loop and the
+        control loop's poll)."""
+        with self._lock:
+            st = self.probe_state
+            if st is None or st["state"] != "running" or self._probe_end.is_set():
+                return
+            age = self.clock.monotonic() - self._probe_tick
+            if age <= PROBE_STALL_INTERVALS * st["interval"]:
+                return
+        if self.budget.stopped():
+            return
+        self.budget.stop("load-error", "baseline-probe")
+        with self._lock:
+            if st["state"] == "running":
+                st.update(state="stuck", stuck_s=round(age, 3), ended_wall_ms=self.clock.wall_ms(),
+                          ended_stage=self.current_stage)
 
     # -- one operation ------------------------------------------------------------
 
@@ -585,13 +611,18 @@ class Load:
         with self._lock:
             self.protected.add(key)
         self._probe_end.clear()
-        st = self.probe_state = {"key": key, "state": "running", "stage": self.current_stage,
-                                 "started_wall_ms": self.clock.wall_ms(), "gets": 0, "last_result": None}
+        with self._lock:
+            self._probe_tick = self.clock.monotonic()
+            st = self.probe_state = {"key": key, "state": "running", "stage": self.current_stage,
+                                     "interval": interval, "started_wall_ms": self.clock.wall_ms(), "gets": 0,
+                                     "last_result": None}
 
         def end(state, **detail):
+            # The first end recorded stays (a probe found stuck keeps it).
             with self._lock:
-                st.update(state=state, ended_wall_ms=self.clock.wall_ms(), ended_stage=self.current_stage,
-                          **detail)
+                if st["state"] == "running":
+                    st.update(state=state, ended_wall_ms=self.clock.wall_ms(), ended_stage=self.current_stage,
+                              **detail)
 
         def loop():
             c = self._client_factory(self.endpoints[0])
@@ -607,6 +638,7 @@ class Load:
                 with self._lock:
                     st["gets"] += 1
                     st["last_result"] = res
+                    self._probe_tick = self.clock.monotonic()
                 r = self.last_response()
                 slow = r is not None and r.seconds > max_seconds
                 ok = res == "found" and not slow
@@ -620,7 +652,9 @@ class Load:
                 wait = t0 + i * interval - self.clock.monotonic()
                 if wait > 0 and self.clock.sleep(wait, self._probe_end):
                     break
-            return "ended" if self._probe_end.is_set() else "run-stopped"
+            # A run that stopped is the probe's end whatever ended its wait
+            # (the load's end sets ``_probe_end`` after a stop too).
+            return "run-stopped" if self.budget.stopped() else "ended"
 
         def run():
             # Any other end of the thread (an exception, a LiveLimit on a
@@ -628,12 +662,13 @@ class Load:
             # goes on: a tool failure that stops the run, recorded.
             try:
                 end(loop())
-            except BaseException as e:  # noqa: BLE001 - recorded, then the run is stopped
-                end("failed", error=f"{type(e).__name__}: {e}"[:500])
+            except BaseException as e:  # noqa: BLE001 - the run is stopped, then the end recorded
                 try:
                     self.budget.stop("load-error", "baseline-probe")
                 except Exception:  # noqa: BLE001 - the in-memory stop is set before the file
                     pass
+                finally:
+                    end("failed", error=f"{type(e).__name__}: {e}"[:500])
 
         self._probe = threading.Thread(target=run, daemon=True)
         self._probe.start()
