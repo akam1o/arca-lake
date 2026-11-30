@@ -11,7 +11,8 @@ repeated; they are in the readiness tracker.
 Status (2026-11-29): F1 to F5, P1 and P2 are addressed in 0.2.1 (each
 item says by which PR; kept here as the record of what was asked). N1 to
 N3 and the follow-ups from the review of #78 (under F5) stay open.
-E1 to E3 (follow-ups after 0.2.1, from the review of #90) are open.
+E1 to E3 (follow-ups after 0.2.1, from the review of #90) and E4 (from
+the post-0.2.1 hardening runs) are open.
 
 Grouping:
 
@@ -247,9 +248,10 @@ Unchanged by 0.2.0 and still open (each with its row in the
 
 ## Follow-ups after 0.2.1
 
-From the review of #90 (eviction waits for the delete fence). Each
-leaves unreferenced cache copies to cache reconciliation; none loses
-data or weakens a fence (a refused delete fails closed).
+E1 to E3 from the review of #90 (eviction waits for the delete fence),
+E4 from the post-0.2.1 hardening runs. Each leaves unreferenced cache
+copies to cache reconciliation; none loses data or weakens a fence (a
+refused delete fails closed).
 
 ### E1. The leader opens its fence locally before the nodes have it
 
@@ -306,6 +308,45 @@ data or weakens a fence (a refused delete fails closed).
 - **Tests:** cache repair of a chunk with fewer than `k` readable
   shards: the leftover shards are deleted or counted.
 - **Dependencies:** none.
+
+### E4. A restarted node refuses deletes until the leader's next fence push
+
+From the post-0.2.1 hardening runs (B1 attempt `b1-3`, an observation
+outside the judged cases; `docs/verification/post-0.2.1-hardening.md`
+§ Results, B1). Low, docs and operations.
+
+- **Evidence:** a storage node keeps its rejoin lease in memory only
+  (`open_until` in `crates/storage-node/src/cluster.rs`, around line 89;
+  `lease_live`). After a restart it holds its open generation from disk
+  but no lease, so `check_delete_fence`
+  (`crates/storage-node/src/service.rs`) refuses every delete, also one
+  that carries that same generation, until the leader's next push of it
+  (at most one `--health-interval-secs`). In `b1-3`, 10 s after the cache
+  node's restart, with a 60 s health interval, it refused four of the
+  gateway's cache deletes with `delete fence: node holds generation 13
+  (open), request carries 13`.
+- **Impact:** Low. It fails closed as designed (ADR-0024 § Rejoin fence:
+  "A start begins without a lease"). But `*_cleanup_refused_total` rises
+  and copies are left for reconciliation. With "node holds generation G
+  (open), request carries G" in the warning, this can read like a fence
+  fault.
+- **Scope:** document it where operators look:
+  - the help of the cleanup-refused metrics
+    (`crates/common/src/metrics-registry.tsv`) and the operations guide,
+    with a pointer to ADR-0024;
+  - the refusal message itself could say "no lease since the node's
+    start".
+  - Optionally, evaluate pushing the fence as soon as a restarted node
+    reports (its `Health` answer shows no lease), instead of waiting for
+    the next health pass.
+- **Acceptance:** the window is documented with its bound and its
+  metric signature. If the push is evaluated, the decision is recorded.
+- **Tests:** a testkit test that restarts a node and measures the refusal
+  window: deletes carrying the open generation are refused from the
+  start until the first push, and admitted after it. The bound is one
+  health interval (or the shorter one, if the push on report is done).
+- **Dependencies:** none (ADR-0024 is the reference; ADR-0037 is shard
+  write ownership, not this).
 
 ## Release procedure
 

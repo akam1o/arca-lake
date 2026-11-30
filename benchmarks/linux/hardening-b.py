@@ -158,6 +158,21 @@ def headers_differ(before, after):
             or any(before["headers"].get(h) is None for h in JUDGED_HEADERS))
 
 
+def generation_table(gens, chunks, expected, observed):
+    """B2 condition 2, one row per object: its generation, its chunk count,
+    the predicted cold group and the group each chunk was observed in by
+    the probe; `match` when every chunk was observed, each in the
+    predicted group. Stored with the evidence (b2-1 kept only the
+    mismatches and the split)."""
+    rows = []
+    for k in sorted(gens):
+        obs = {int(c): g for c, g in (observed.get(k) or {}).items()}
+        match = sorted(obs) == list(range(chunks[k])) and set(obs.values()) == {expected[k]}
+        rows.append({"key": k, "generation": gens[k], "chunks": chunks[k], "expected": expected[k],
+                     "observed": {str(c): obs[c] for c in sorted(obs)}, "match": match})
+    return rows
+
+
 def unique_members(groups):
     """{group: [members]} -> {group: a member of that group only}."""
     out = {}
@@ -1486,8 +1501,8 @@ def b2():
                 observed[k][c] = grp
         start(NODES[n][0], f"n-{n}", node_cmd(n), node_tls(NODES[n][0], f"n-{n}"))
         time.sleep(10)
-    mapping_bad = {k: {"expected": expected[k], "observed": observed[k]} for k in o
-                   if sorted(observed[k]) != list(range(chunks[k])) or set(observed[k].values()) != {expected[k]}}
+    table = generation_table(gens, chunks, expected, observed)
+    mapping_bad = {r["key"]: {"expected": r["expected"], "observed": r["observed"]} for r in table if not r["match"]}
     after = {r["key"]: r for r in s3([{"op": "head", "key": k} for k in sorted(o)])}
     meta_bad = [k for k in o if headers_differ(before[k], after[k])]
     content_bad = read_back(o, BUCKET)
@@ -1509,11 +1524,12 @@ def b2():
                    "probe_nodes": {g: by_id[uniq[g]] for g in uniq}, "mapping_mismatches": mapping_bad,
                    "metadata_mismatches": meta_bad, "content_mismatches": content_bad, "decode_before": decoded,
                    "decode_after": decoded_after, "placed_expected": want_placed, "scrub_before": sc0,
-                   "scrub_after": sc1},
-                  "all 24 generations (36 chunks) in cold; demoted_chunks 36, skipped 0, no migration failure; every "
-                  "chunk in pool[id_salt(gen) % 2]; content, ETag, length, type and x-amz-meta-b2 unchanged; decode "
-                  "exit 0; cold placed shards = 3 x predicted chunks; default group 0 placed, retained +108; scrubs "
-                  "clean")
+                   "scrub_after": sc1, "per_generation": table},
+                  f"all {len(o)} generations ({sum(chunks.values())} chunks) in cold; demoted_chunks "
+                  f"{sum(chunks.values())}, skipped 0, no migration failure; every chunk in pool[id_salt(gen) % 2] "
+                  "(per_generation); content, ETag, length, type and x-amz-meta-b2 unchanged; decode exit 0; cold "
+                  f"placed shards = 3 x predicted chunks; default group 0 placed, retained +{3 * sum(chunks.values())}; "
+                  "scrubs clean")
 
 
 # --- B3 ---------------------------------------------------------------------------

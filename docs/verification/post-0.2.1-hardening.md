@@ -426,9 +426,10 @@ judged: there is no gateway `delete_written` failure and no
 
 ### Success conditions
 
-1. **Count moved:** all 24 generations (36 chunks) in `cold`, none left in
-   `default`. Σ `demoted_chunks` of the leader's tiering reports = 36. No
-   `chunk migration failed` line, `skipped_chunks` 0.
+1. **Count moved:** all 24 generations (32 chunks; *corrected after
+   b2-1: this plan said 36*, see § Corrections after the runs) in `cold`,
+   none left in `default`. Σ `demoted_chunks` of the leader's tiering
+   reports = 32. No `chunk migration failed` line, `skipped_chunks` 0.
 2. **Group mapping, per generation:** for each of the two cold groups in
    turn, the driver stops a node that is a member of that group only
    (SIGTERM; read-only check, no load), runs `integrity verify-object` on
@@ -450,7 +451,8 @@ judged: there is no gateway `delete_written` failure and no
      counts every classified shard, placed, in flight and retained alike
      (`crates/controller/src/integrity.rs:801-870`);
    - the `default` group holds no placed shard of these generations, and
-     its `retained` count rose by 3 × 36. A retired shard record stays
+     its `retained` count rose by 3 × 32 = 96 (*corrected after b2-1:
+     this plan said 3 × 36*). A retired shard record stays
      until a reclaim observes it at least the node's
      `--reclaim-retention-secs` after its retirement
      (`crates/cli/src/main.rs:644-651`). The nodes run the default,
@@ -566,8 +568,8 @@ product change and no new product API.
 | --- | --- | --- |
 | M1 | dotted host name without port | marker kept; the host name replaced by `<redacted>`; the rest kept |
 | M2 | digit-free IPv6 address | address replaced |
-| M3 | bracketed IPv6 address with a port | replaced, brackets kept around `<redacted>` |
-| M4 | bracketed address without a port | replaced |
+| M3 | bracketed IPv6 address with a port | replaced with the brackets and the port: `<redacted>` (*corrected after b3-1: this plan said "brackets kept around `<redacted>`"*) |
+| M4 | bracketed address without a port | replaced with the brackets: `<redacted>` (*corrected after b3-1*) |
 | M5 | `<user>@<dotted host>` | replaced |
 | M6 | `<user>@<single label>` | replaced (`user@` always redacts) |
 | M7 | fixed reason: `FAILED_PRECONDITION` `incarnation rejected: …` with an identifier after it | stored exactly `write failed: <code>: incarnation rejected` |
@@ -631,8 +633,8 @@ driver (2026-11-30). No host was used.
    was wrong; `delete_shard_if` is never retried (one RPC per (copy,
    member)).
 4. **B2:** a cold group without a member of its own now FAILs the setup;
-   the reclaim retention behind "retained + 108" is stated and set on the
-   command line.
+   the reclaim retention behind "retained + 108" (*96: corrected after
+   b2-1*) is stated and set on the command line.
 5. **B3:** no repair pass while the tasks are created; a precondition of
    12 flipped shards and 12 unattempted `ChecksumMismatch` tasks; the
    proxy serves only classes not yet stored; results labelled per class.
@@ -664,12 +666,139 @@ After a third review (2026-11-30):
 
 ## Results
 
-Binary: a release build of main `2e95976d` (with #90), sha256
-`764e9c5dd1392ab9d33d189d6edd6f11eecb85620af5af3c3522795cfc8d6401`, rustc
-1.99.1, built on HOST_B; the same file on HOST_C. Attempts are counted in
-the operator's ledger.
+Runs of 2026-11-30 on HOST_B and HOST_C (boot ids unchanged throughout;
+HOST_A not used). Raw evidence is kept privately by the operator, one
+directory per attempt with a manifest and SHA-256 sums.
 
-| Attempt | Driver | Verdicts | Classification |
-| --- | --- | --- | --- |
-| B1 `b1-1` | `2e95976d` | setup FAIL | driver: HOST_C's cluster file written empty (fixed in #92, with the bucket name `hb`, too short for S3) |
-| B1 `b1-2` | `3b426033` | setup, G1, G2, G3 PASS; C1 FAIL at its precondition; C2, C3 NOT RUN | driver: the precondition "at most 2 copies" could not hold, the read-backs refill the cache (step 3 changed) |
+**Binary under test:** a release build of main `2e95976d` (#90 included),
+**not the published 0.2.1**; it prints `arca-lake 0.2.1` because that is
+the workspace version at that commit. sha256
+`764e9c5dd1392ab9d33d189d6edd6f11eecb85620af5af3c3522795cfc8d6401`, built
+by `hardening-b.py build` on HOST_B with `cargo build --release --locked -p
+arca-lake --features fdb`, rustc 1.99.1, record kind `rehearsal-build`;
+copied to HOST_C and checked by SHA-256. It can be rebuilt from
+`2e95976d` with that command and toolchain; a rebuild being bit-identical
+was not checked.
+
+**Attempts** (the operator's ledger; at most 3 per scenario):
+
+| Attempt | Driver | Verdicts | Classification | Load |
+| --- | --- | --- | --- | --- |
+| B1 `b1-1` | `2e95976d` | setup FAIL | driver: HOST_C's cluster file written empty; the controller and gateway there exited (fixed in #92, which also renamed the bucket `hb`, too short for S3) | 34 HTTP attempts, 0 bytes, 209 s |
+| B1 `b1-2` | `3b426033` | setup, G1, G2, G3 PASS; C1 FAIL at its precondition; C2, C3 NOT RUN | driver: the precondition "at most 2 copies" could not hold, every case's read-back refills the cache (fixed in #93) | 44, 8 MiB, 186 s |
+| B1 `b1-3` | `055ee4b8` | setup, G1, G2, G3, C1, C2, C3 PASS | (last B1 attempt) | 68, 8 MiB, 714 s |
+| B2 `b2-1` | `055ee4b8` | setup, tier moves PASS | | 97, 22 MiB, 471 s |
+| B3 `b3-1` | `055ee4b8` | setup PASS; redaction PASS for M1-M9, M10 recorded | | 25, 12 MiB, 244 s |
+
+Ledger at the end: B1 3 of 3, B2 1 of 3, B3 1 of 3. Every attempt stayed
+inside the envelope (no stop condition; at most 24 live objects); every
+teardown left no process and removed the run directories.
+
+### B1 (`b1-3`)
+
+| Case | Verdict | Evidence |
+| --- | --- | --- |
+| G1 gateway normal | PASS | population over capacity rejected (+1), its copy deleted on `k0`; gateway refused +0, failed +0; no warning; 4 copies before and after |
+| G2 gateway refused (local) | PASS | fence closed (`k0` reports it closed); gateway refused +1, failed +0; one warning `delete fence closed in this process: no delete is sent`; `k0`'s fence refusals +0; after the release reconciliation deleted the orphan (`deleted=1`) |
+| G3 gateway transport | PASS | `k0` stopped: 4 cached reads fell back with the exact bytes; `fallback_node` +4, gateway failed +4, refused +0 (`Connection refused`); a GET populated again after `k0`'s start |
+| C1 controller normal | PASS | first evict pass fenced (4 → 4 copies); the judged pass: evicted 3, `delete_failures` 0; leader refused 0, failed 0; no warning |
+| C2 controller refused at `k0` | PASS | fence closed 27.5 s before the pass, after the last health pass: evicted 3, `delete_failures` 3; leader refused 3, failed 0; `k0`'s fence refusals +3; three warnings `delete fence: node holds generation 10 (closed)`; health pass count unchanged over the window; no other sender with a pass in it; released afterwards |
+| C3 controller transport | PASS | `k0` stopped 27.1 s before the pass: evicted 3, `delete_failures` 3; leader refused 0, failed 3 (`Connection refused`) |
+
+In G1-G3 the gateway was one process throughout (pid and start time); in
+C1-C3 the leader was `ctl-1`, one process from the fault to the end of the
+judged pass; the follower stayed at refused 0, failed 0; every controller
+stop was a SIGTERM and a new lease holder appeared at once. Besides
+`evict`, only `recovery` and `upgrade` had passes in the C windows:
+`recovery` returns at once outside a restore and `upgrade` only calls
+`Health` on nodes (`crates/controller/src/upgrade.rs`), so neither sends a
+delete or a reclaim. Every object read back exactly after every case.
+
+Observed outside the judged windows (recorded, not judged): in C3's
+read-back, 10 s after `k0`'s restart, `k0` refused four of the gateway's
+cache deletes that carried its own open generation (`delete fence: node
+holds generation 13 (open), request carries 13`). A restarted node holds
+its rejoin lease in memory only and refuses deletes until the leader's
+next fence push (`crates/storage-node/src/service.rs:517-549`, the lease
+check); with the C cases' 60 s health interval that window is up to
+60 s. Fail-closed as designed; the copies are left to reconciliation.
+Recorded as follow-up E4 in `docs/release/after-0.2.0.md` § Follow-ups
+after 0.2.1.
+
+### B2 (`b2-1`)
+
+PASS. All 24 generations moved to `cold` 424 s after the writes: Σ
+`demoted_chunks` 32 (one tiering pass, `skipped_chunks` 0), no `chunk
+migration failed`. Every chunk of every generation was observed in its
+predicted group (`pool[id_salt(gen) % 2]`, probe by stopping `c2`, then
+`c3`): no mismatch; 17 generations in group 2, 7 in group 3. ETag,
+`Content-Length`, `Content-Type`, `x-amz-meta-b2` and the content
+unchanged; `verify-object --decode` exit 0 before and after. Scrubs after
+150 s quiet: `default` group verified 96, retained 96, placed 0; cold
+groups placed 75 and 21 (= 3 × the predicted chunks); 0 errors, findings,
+`unclassified`, `in_flight`.
+
+### B3 (`b3-1`)
+
+PASS for M1-M9; M10 recorded. Precondition met: 12 shards flipped, 12
+`ChecksumMismatch` tasks with `attempts 0`. Five classes were stored in
+the worker's first pass; the proxy then served the other five, stored
+within a minute (75 streams answered in all). Values as stored (`admin
+integrity list`) and logged (24 `stripe repair attempt failed … why=`
+warnings), after `write failed: Internal error: ` unless shown:
+
+| Message | Stored |
+| --- | --- |
+| M1 | `B3M1 upstream <redacted> closed the stream` |
+| M2 | `B3M2 peer <redacted> reset` |
+| M3 | `B3M3 connect <redacted> refused` |
+| M4 | `B3M4 peer <redacted> refused` |
+| M5 | `B3M5 denied for <redacted>` |
+| M6 | `B3M6 denied for <redacted>` |
+| M7 | `write failed: The system is not in a state required for the operation's execution: incarnation rejected` |
+| M8 | unchanged |
+| M9 | `B3M9 part0 <redacted> <redacted> part1 …`, within 256 bytes |
+| M10 | kept, as documented (a single-label host and a non-ASCII host name) |
+
+No synthetic identifier in any stored value or warning. Recovery: the
+proxy back to `pass`, the queue drained (0 unrecoverable, 0 failed),
+read-back exact, decode exit 0.
+
+### What was live, synthetic, not exercised
+
+- **Live:** every process (private FoundationDB with TLS, 8 nodes, 2
+  controllers, gateway); every cleanup path judged in B1 (the gateway's
+  population and invalidation deletes, the controller's eviction), `k0`'s
+  own fence refusals (C2) and transport failures to the stopped `k0` (G3,
+  C3); the B2 tier moves, scrubs and decodes; in B3 the scrub findings,
+  repair tasks, repairs and the redaction itself.
+- **Synthetic:** the B3 error messages, answered by the private TLS proxy
+  (no natural error was seen meanwhile). The B1 faults are operator
+  commands and stopped test processes, not injected errors.
+- **Not exercised:** `admin integrity status` showed none of B3's values
+  (it lists failed and unrecoverable tasks; these were only waiting for a
+  retry), so that display is not covered. B2's per-generation table
+  (generation, predicted and observed group per chunk) was compared in the
+  run but not stored: `b2-1`'s evidence holds the mismatches (none) and
+  the split only, and its raw logs hold no chunk locations to rebuild it
+  from. The driver stores the table from now on.
+
+### Corrections after the runs
+
+Statements of this plan found wrong by the runs, corrected where they
+stand (marked there) and listed here:
+
+1. **B2 chunk count:** 20 objects of one chunk and 4 of three chunks are
+   32 chunks, not 36; the `default` group's retained count rises by
+   3 × 32 = 96, not 108. The driver judged the count it computed from the
+   objects (32, 96); its description text said 36 and 108 and now uses the
+   computed numbers.
+2. **B3 M3 and M4:** a bracketed address is redacted with its brackets
+   (and port): `connect <redacted> refused`, `peer <redacted> refused`.
+   The product's tests specify exactly that: a bracketed IPv6 address,
+   with or without a port, becomes `<redacted>` as a whole, brackets
+   included (`crates/controller/src/integrity.rs:2008, 2011`); the plan's
+   "brackets kept around `<redacted>`" was wrong. The driver's judge did
+   not check brackets. (`sanitised`'s doc comment, which says leading `[`
+   and trailing `]` are kept around the replacement, reads loosely for
+   this case.)
