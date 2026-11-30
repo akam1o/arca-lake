@@ -70,18 +70,20 @@ whole-host loss, network changes or partitions.
   --protection none --failure-domain node` gives one raw group on `k0`.
   Gateway and controllers get `--cache-tier fast --cache-capacity-bytes
   4718592` (4.5 MiB) `--cache-admit-after-misses 1`.
-- **Nodes:** `--capacity-bytes 1GiB`, `--segment-max-bytes 64MiB`.
+- **Nodes:** `--capacity-bytes 1GiB`, `--segment-max-bytes 64MiB`,
+  `--reclaim-retention-secs 86400` (the default, written out); in B1 also
+  `--fence-lease-secs 300` (B1 § Sequencing).
   Controllers: `--failure-domain node --unhealthy-after-secs 600
   --health-interval-secs 5 --reconcile-interval-secs 30
   --min-orphan-age-secs 60 --scrub-interval-secs 0`, with scenario flags
-  below.
+  below (B1's controller cases: `--health-interval-secs 60`).
 
 ## Envelope (each of B1, B2, B3)
 
 | Limit | Value |
 | --- | --- |
 | Wall time per scenario | ≤ 30 min (the driver aborts at 30 min and records the step reached) |
-| Load-starting attempts | ≤ 3 per scenario; failed ones count; all of B ≤ 3 h of load |
+| Load-starting attempts | ≤ 3 per scenario; failed ones count; all of B ≤ 3 h of load. A ledger on the operator's machine (`~/r110-runs/hardening-b-attempts.json`) records each attempt after the preflight and before any process or load starts; the driver refuses a fourth (recorded NOT RUN, nothing started) |
 | Live objects per attempt | ≤ 1,000 (B1: 8, B2: 24, B3: 12) |
 | HTTP attempts per attempt, retries included | ≤ 20,000 (counted by the client; a hard stop) |
 | Logical writes per attempt | ≤ 512 MiB (B1 8 MiB, B2 32 MiB, B3 12 MiB; the client's put budget is set to 512) |
@@ -96,13 +98,19 @@ Only one load scenario runs on the hosts at a time.
 - a free-space floor is crossed;
 - the envelope's time, attempt or write limit is reached;
 - a host's boot id changes;
-- a process this run did not start appears in the run area;
+- a process this run did not start appears in the run area. Checked every
+  60 s on both hosts: every process whose command line names the run
+  directory must be one of the run's pid files (pid and start time,
+  `/proc/<pid>/stat` field 22) or a command of this driver (an
+  environment marker with the run id, set on every remote command);
 - an assertion of the running sub-case fails: the scenario stops there,
   its later sub-cases are NOT RUN, and the evidence is kept.
 
-**Teardown:** stop every process by pid file, check its command line names
-the run directory, confirm none is left, copy the logs and remove the run
-directory, as the three-host driver does. The build output is removed
+**Teardown:** stop every process by pid file; a process is signalled only
+when its pid, its start time (recorded in the pid file at start) and a
+command line naming the run directory all match (also for every stop and
+restart during a scenario). Confirm none is left, copy the logs and remove
+the run directory, as the three-host driver does. The build output is removed
 after the build.
 
 ## B1: cleanup counters through real cleanup paths
@@ -153,41 +161,109 @@ after the build.
 
 All are existing product features or private test processes:
 
-- **Explicit node refusal:** `admin delete-fence close --reason … --yes`.
-  An existing operator command (ADR-0023), released afterwards with
-  `admin delete-fence release`. With the fence closed every node refuses
-  deletes with `FAILED_PRECONDITION "delete fence: …"`
-  (`crates/storage-node/src/service.rs:517-549`) and counts
-  `arca_node_delete_fence_refusals_total`. Fencing is not removed or
-  weakened; it is used as designed.
+- **Fence closed:** `admin delete-fence close --reason … --yes`, an
+  existing operator command (ADR-0023), released afterwards with `admin
+  delete-fence release`. Fencing is not removed or weakened; it is used as
+  designed. Who refuses depends on who has learned of the close:
+  - the command records a closed generation and pushes it to every node,
+    exiting 0 only once every node acknowledged
+    (`crates/cli/src/main.rs:2809-2814`). From then on a node refuses
+    deletes with `FAILED_PRECONDITION "delete fence: node holds generation
+    …"` and counts `arca_node_delete_fence_refusals_total`
+    (`crates/storage-node/src/service.rs:517-549`);
+  - the gateway re-reads the record every 2 s
+    (`crates/gateway/src/cluster/backend.rs:276, 1124-1129`) and drops its
+    own fence. A delete without one is refused inside the process with
+    `FAILED_PRECONDITION "delete fence closed in this process: no delete is
+    sent"` (`crates/protocol/src/client.rs:1612-1617`): nothing reaches a
+    node;
+  - the controller leader sets its own fence only in its health pass
+    (`crates/controller/src/process.rs:1534`), so it learns of the close at
+    its next health pass. Until then its deletes reach the nodes.
 - **Transport failure:** the test's own `k0` process is stopped (SIGTERM),
-  so deletes get `UNAVAILABLE` (connection refused) after the pool's
-  retries. It is started again afterwards.
+  so deletes get `UNAVAILABLE` (connection refused). It is started again
+  afterwards.
+
+**Which path each case reaches:**
+
+| Case | Path |
+| --- | --- |
+| G1 | the delete reaches `k0` and succeeds |
+| G2 | local refusal in the gateway (its fence closed); nothing reaches `k0` |
+| G3 | the delete is sent to the stopped `k0`: transport error |
+| C1 | the deletes reach `k0` and succeed |
+| C2 | the deletes reach `k0`, which refuses them: `k0`'s fence is closed, the leader's still open (no health pass between the close and the end of the evict pass) |
+| C3 | the deletes are sent to the stopped `k0`: transport error |
 
 ### Sub-cases
 
 | Sub-case | Setup | Event | Expected (from the code) |
 | --- | --- | --- | --- |
 | G1 gateway normal | controllers at `--cache-high-watermark 1.0 --cache-low-watermark 0.5` (they never evict); GET o1–o4 (4 copies, 4 MiB of 4.5) | GET o5: populated, then rejected over capacity, its copy deleted | `admission_rejected_capacity` +1; gateway refused +0, failed +0; no `cache copy not deleted` warning; the tier's recorded usage (`admin cache-usage`) unchanged; `k0`'s index entries recorded, not judged (a delete retires the record for the reclaim retention, so the count does not drop) |
-| G2 gateway refused | fence closed | GET o6: rejected over capacity, delete refused | gateway refused +1, failed +0; `admission_rejected_capacity` +1; `k0` fence refusals ≥ +1; one `cache copy not deleted` warning naming the fence. Then release |
+| G2 gateway refused (local) | fence closed (`k0` reports it closed), then 10 s (5 gateway refreshes) | GET o6: rejected over capacity, delete refused in the gateway | gateway refused +1, failed +0; `admission_rejected_capacity` +1; one `cache copy not deleted` warning with `delete fence closed in this process`; `k0`'s fence refusals +0 (nothing reached it). Then release |
 | G3 gateway transport | `k0` stopped | GET o1 (cached): read fails, falls back, invalidates, delete fails | GET 200 with o1's exact bytes; `fallback_node` +1; gateway failed +1, refused +0. Then start `k0` |
-| C1 controller normal | controllers restarted at `--cache-high-watermark 0.5 --cache-low-watermark 0.25`, fence open, `k0` up | evict pass | `arca_controller_cache_evicted_total` ≥ 1 on the leader; `evict pass` lines with `delete_failures: 0`; leader refused 0, failed 0; follower 0, 0 |
-| C2 controller refused | controllers back at 1.0, refilled to 4 copies, fence closed, controllers restarted at 0.5 | evict pass | leader refused = Σ `delete_failures` of its `evict pass` lines (≥ 1), failed 0; follower 0, 0. Then release, controllers at 1.0 |
-| C3 controller transport | refilled to 4 copies, `k0` stopped, controllers restarted at 0.5 | evict pass | leader failed = Σ `delete_failures` (≥ 1), refused 0; follower 0, 0. Then start `k0`, controllers at 1.0 |
+| C1 controller normal | Sequencing below; no fault | the second evict pass | leader `evict pass` lines: evicted ≥ 1, `delete_failures` 0, no `cache copy not deleted` warning; leader refused 0, failed 0; follower 0, 0 |
+| C2 controller refused (node) | Sequencing below; fault: `delete-fence close` | the second evict pass | leader refused = Σ `delete_failures` (≥ 1), failed 0; one warning per failure, each with `delete fence: node holds generation` and none with `closed in this process`; `k0`'s fence refusals + Σ `delete_failures`; the leader's health pass count unchanged from the fault to the end of the pass; follower 0, 0. Then release (the fence open on every node again) |
+| C3 controller transport | Sequencing below; fault: `k0` stopped | the second evict pass | leader failed = Σ `delete_failures` (≥ 1), refused 0; one warning per failure; follower 0, 0. Then start `k0` |
 
-**What counts as one increment:** one cleanup delete RPC, for one
-(copy, member) pair, that ends in an error other than `NOT_FOUND` or
-`ABORTED`.
-- The node pool retries transport errors inside that call, up to
-  `--node-max-attempts` (3); the call still counts once.
-- `FAILED_PRECONDITION` is not retried.
+### Sequencing of the controller cases
+
+A new leader holds no fence of its own until a whole round of node reports
+in its term, then opens a new generation in its next health pass
+(`crates/metadata/src/ops/delete_fence.rs:380-395`,
+`process.rs:1534, 1893`); its evict scheduler starts with its other leader
+tasks (`process.rs:580-...`, `730-749`), and the scheduler runs a pass at
+once. An evict pass right after the restart with the cache over the
+watermark would have every delete refused locally. So each case:
+
+1. **Before:** at most 2 copies in the cache (below 0.5 × 4.5 MiB), or the
+   case FAILs; the record's fence generation is read.
+2. **Restart** both controllers with `--cache-high-watermark 0.5
+   --cache-low-watermark 0.25 --evict-interval-secs 150
+   --health-interval-secs 60`; the nodes run `--fence-lease-secs 300`
+   (B1 only), so a 60 s health interval never lets their rejoin lease
+   lapse.
+3. **The first evict pass** (at the leader's start) finds the cache below
+   the watermark: nothing evicted, the leader's counters 0. Its end is
+   observed from `arca_controller_passes_total{task="evict"}` and
+   `arca_controller_pass_running_since_seconds{task="evict"}`
+   (`crates/controller/src/metrics.rs:762-793`), polled every 0.5 s; the
+   second pass is due 150 s later.
+4. **Refill** through the gateway to 4 copies.
+5. **Fault slot:** at each health pass end
+   (`arca_controller_passes_total{task="health"}`), the fault is applied
+   when the second evict pass is ≥ 20 s away and the next health pass
+   comes ≥ 10 s after it, and when the leader's fence is open: the
+   leader's `arca_controller_delete_fence_open` 1 with a generation above
+   the one read in step 1, and `k0`'s `arca_node_delete_fence_generation`
+   equal to it and `arca_node_delete_fence_open` 1. With health passes at
+   0, 60, 120 s and evict passes at 0, 150 s, that is the health pass at
+   120 s. If no slot is left before the evict pass, the case FAILs
+   (driver sequencing), recorded as such.
+6. **The second evict pass** is judged (its `evict pass` line, the
+   leader's counters, the warnings in its log since the restart).
+
+The evict path checks the cluster state only, not the fence record
+(`crates/metadata/src/guard.rs:201-215`), and removes each placement before
+deleting its copy (`crates/tiering/src/cache.rs:492-510`): the cache usage
+drops whether or not the deletes succeed, so the next case starts below
+the watermark.
+
+**What counts as one increment:** one cleanup delete for one (copy,
+member) pair that ends in an error other than `NOT_FOUND` or `ABORTED`,
+a local refusal included (it is counted the same way).
+- `delete_shard_if` runs through `with_faults`, not `with_retry`
+  (`crates/protocol/src/client.rs:953-976, 1600-1620`): one RPC per
+  (copy, member), never retried, whatever the error.
 - A raw cache copy has one member, so one copy is one increment.
 
 **Samples:** before and after each event. Each sample records:
 - for each process (`gw`, `ctl-1`, `ctl-2`), all four counters, its pid
   and its start time (`/proc/<pid>/stat`);
 - the leader (`admin status`);
-- `k0`'s `index_entries` and `delete_fence_refusals_total`;
+- `k0`'s `index_entries`, `delete_fence_refusals_total`, and its fence
+  generation and state;
+- the leaders' pass counts (`evict`, `health`) and fence metrics;
 - the gateway's cache counters;
 - the RPC or event: the log lines of the event's window.
 
@@ -209,6 +285,8 @@ samples is detected.
   (`populated_total` +1);
 - after C2 and C3 the orphans are recorded (the controllers' reconcile
   lines), not judged.
+- after C2, the fence is released and open on every node again before C3
+  (`admin delete-fence status`).
 
 Counter values for the cases the scenario does not reach are recorded, not
 judged: there is no gateway `delete_written` failure and no
@@ -243,6 +321,9 @@ judged: there is no gateway `delete_written` failure and no
 
 ### Setup and event
 
+- **Setup check:** each of the two cold groups has a member in no other
+  cold group (the node the mapping probe stops, condition 2). If not, the
+  setup FAILs before any object is written.
 - **Objects:** 24 written through the gateway, with a fixed user metadata
   header `x-amz-meta-b2` and a content type:
   - 20 of one chunk (sizes 100 kB to 1 MiB);
@@ -284,7 +365,12 @@ judged: there is no gateway `delete_written` failure and no
      counts every classified shard, placed, in flight and retained alike
      (`crates/controller/src/integrity.rs:801-870`);
    - the `default` group holds no placed shard of these generations, and
-     its `retained` count rose by 3 × 36;
+     its `retained` count rose by 3 × 36. A retired shard record stays
+     until a reclaim observes it at least the node's
+     `--reclaim-retention-secs` after its retirement
+     (`crates/cli/src/main.rs:644-651`). The nodes run the default,
+     86,400 s, written out on their command line; the scenario lasts at
+     most 30 min, so no retired record of this run can be reclaimed;
    - every scrub has 0 errors, 0 `unclassified` and 0 findings, and 0 `in_flight` after the quiet period.
 
 **One increment** is one chunk moved: its chunk record placed in a cold
@@ -367,13 +453,24 @@ product change and no new product API.
   - generations from `verify-object`;
   - `h2` stopped; chunk 0 of each object flipped at `h2`'s index with
     `storage-node corrupt-shard`; `h2` started;
-  - with the proxy in `pass`, `integrity scrub --group <it> --wait` (12
-    `ChecksumMismatch`, 12 tasks).
-- **Event:** proxy to `grpc-error` with the messages below. The worker's
-  next pass (`--stripe-repair-interval-secs 20`) attempts each task; each
-  attempt stores the message of the stream that failed it (above). The
-  driver samples `admin integrity list` every 10 s for 5 min and keeps
-  every distinct `last_error` with the attempt count it was seen at.
+  - the controllers run `--stripe-repair-interval-secs 600` until the
+    event: their worker's first pass, at their start, found no task, so
+    no repair runs while the tasks are created;
+  - with the proxy in `pass`, `integrity scrub --group <it> --wait`;
+  - **precondition:** 12 shards flipped and `admin integrity list` shows
+    12 `ChecksumMismatch` tasks with `attempts 0`; otherwise B3 FAILs
+    here, before the proxy changes mode.
+- **Event:** proxy to `grpc-error` with the messages below, then the
+  controllers restarted with `--stripe-repair-interval-secs 20` (the
+  worker's first pass runs at the leader's start). Each attempt stores
+  the message of the stream that failed it (above). The driver samples
+  `admin integrity list` every 5 s for 5 min and keeps every distinct
+  `last_error` with the attempt count it was seen at.
+- **Only classes not yet stored are served:** as soon as a class's marker
+  appears in `admin integrity list`, the driver rewrites the proxy's
+  control file without that message; the proxy rotates over the rest.
+  When every class is stored the proxy goes back to `pass`. The proxy's
+  log records, per stream, the index and the head of the text served.
 - **Messages:** 10, each carrying a unique ordinary marker word
   (`B3M1` … `B3M10`) by which the stored text is matched back to its
   message. The literal identifiers are generated in the driver from
@@ -411,7 +508,9 @@ the exact read-back of the 12 objects.
 **NOT RUN** (never a pass) if no task received a proxied error. A class
 whose message was never stored in the 5 minutes is NOT RUN for that class
 (the per-stream rotation does not guarantee every class), recorded with
-the messages that were stored.
+the messages that were stored. The result is labelled per class, for
+example `PASS for M1,M2,M3,M5,M6,M7,M8,M9; NOT RUN for M4` (M10 recorded,
+not judged); any judged class failing makes it `FAIL for M…`.
 
 **One increment** is one repair attempt that stored a `last_error` from
 one proxied message. This is usually the message of the attempt's
@@ -427,6 +526,34 @@ samples.
 - Promotion between tiers, and tier moves of replicated groups.
 - Natural (non-synthetic) occurrences of the F2 identifier classes.
 - Performance and scale.
+
+## Pre-run changes
+
+Changes made before any run, after an independent review of the plan and
+driver (2026-11-30). No host was used.
+
+1. **B1 G2** reached the gateway's local refusal, not `k0`: the gateway
+   drops its own fence within its 2 s refresh. G2 now asserts that path
+   (warning `delete fence closed in this process`, `k0` fence refusals
+   +0); the earlier `k0` refusal check is dropped.
+2. **B1 C1–C3** restarted the controllers straight into watermark 0.5:
+   the new leader's first evict pass would run before its fence opened,
+   with every delete refused locally. The cases now follow § Sequencing
+   of the controller cases (long evict interval, fence open observed on
+   the leader and `k0`, refill, fault in a slot before the second pass).
+   C2 now reaches `k0` and checks it.
+3. **B1 increment:** the statement that the pool retries a cleanup delete
+   was wrong; `delete_shard_if` is never retried (one RPC per (copy,
+   member)).
+4. **B2:** a cold group without a member of its own now FAILs the setup;
+   the reclaim retention behind "retained + 108" is stated and set on the
+   command line.
+5. **B3:** no repair pass while the tasks are created; a precondition of
+   12 flipped shards and 12 unattempted `ChecksumMismatch` tasks; the
+   proxy serves only classes not yet stored; results labelled per class.
+6. **Envelope:** a persistent per-scenario attempt ledger refusing a
+   fourth attempt; a stop on an unknown process in the run area; every
+   stop and the teardown check pid, start time and command line.
 
 ## Results
 
