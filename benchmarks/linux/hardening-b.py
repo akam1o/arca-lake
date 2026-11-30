@@ -343,6 +343,50 @@ def attribute_k0_refusals(k0_ref, fails, window, senders=None):
     return True, f"k0 refused {k0_ref} = the pass's delete failures; no other sender in the window"
 
 
+def new_leader(old_holder, leader, now):
+    """The controller id of a live lease holder other than `old_holder`
+    (full holder string, id and instance), or None."""
+    if not leader or leader["lease_until_ms"] / 1000 <= now:
+        return None
+    if old_holder is not None and leader.get("holder_full") == old_holder:
+        return None
+    return leader["holder"]
+
+
+def population_outcome(before, after):
+    """refill: what a GET's population did, from the gateway's counters
+    (`populated`, `rejected` over capacity) before and after, or None
+    while neither moved."""
+    if (after.get("populated") or 0) > (before.get("populated") or 0):
+        return "populated"
+    if (after.get("rejected") or 0) > (before.get("rejected") or 0):
+        return "rejected"
+    return None
+
+
+def quiet_between(end, now, mode):
+    """B1 C cases: nothing of the previous controllers evicted between the
+    previous case's end (`end`) and just before they are stopped (`now`),
+    both sample() results. `mode` "c": controllers of a C case (evict every
+    150 s): their evict pass counts unchanged. "setup": the setup's
+    controllers (watermark 1.0, evict every 5 s: passes go on but cannot
+    evict, usage <= capacity): evicted copies and cleanup counters
+    unchanged. Same processes in both. Returns (ok, why)."""
+    for cid in CONTROLLERS:
+        a, b = end.get(cid) or {}, now.get(cid) or {}
+        if (a.get("pid"), a.get("start")) != (b.get("pid"), b.get("start")):
+            return False, f"{cid} is not the same process at the previous case's end and before the stop"
+        if mode == "c":
+            pa, pb = (a.get("passes") or {}).get("evict"), (b.get("passes") or {}).get("evict")
+            if pa != pb:
+                return False, f"{cid} ran an evict pass between the cases ({pa} -> {pb})"
+        names = ("arca_controller_cache_evicted_total",) + CLEANUP["ctl"]
+        moved = [n for n in names if (a.get("metrics") or {}).get(n) != (b.get("metrics") or {}).get(n)]
+        if moved:
+            return False, f"{cid}: {moved} changed between the cases"
+    return True, f"{mode} controllers quiet between the cases"
+
+
 def first_pass_ok(pre_copies, after_copies, fenced, counters_zero):
     """B1 C cases: the new leader's first evict pass (at its start) deletes
     nothing. Either the cache is below the 0.5 watermark (at most 2 of the
@@ -534,16 +578,22 @@ def signal(h, name, sig):
 
 
 def stop(h, name, secs=30):
+    """Stop a process of the run: "TERM", "KILL" (it needed SIGKILL) or
+    "not running"."""
+    if not alive(h, name):
+        return "not running"
+    how = "TERM"
+    signal(h, name, "TERM")
+    end = time.time() + secs
+    while time.time() < end and alive(h, name):
+        time.sleep(0.5)
     if alive(h, name):
-        signal(h, name, "TERM")
-        end = time.time() + secs
-        while time.time() < end and alive(h, name):
-            time.sleep(0.5)
-        if alive(h, name):
-            signal(h, name, "KILL")
-            time.sleep(1)
-        if alive(h, name):
-            raise RuntimeError(f"{name} on host {h} still runs after SIGKILL")
+        how = "KILL"
+        signal(h, name, "KILL")
+        time.sleep(1)
+    if alive(h, name):
+        raise RuntimeError(f"{name} on host {h} still runs after SIGKILL")
+    return how
 
 
 def proc_identity(h, name):
@@ -585,7 +635,8 @@ def status():
                                        "members": [int(x) for x in m.group(8).split(",") if x.strip()]}
         m = re.match(r"^leader (\S+) token (\d+) lease_until_ms (\d+)", line)
         if m:
-            leader = {"holder": m.group(1).split("@")[0], "lease_until_ms": int(m.group(3))}
+            leader = {"holder": m.group(1).split("@")[0], "holder_full": m.group(1),
+                      "lease_until_ms": int(m.group(3))}
     return {"groups": groups, "leader": leader, "raw": out}
 
 
@@ -1040,9 +1091,23 @@ def k0_delta(before, after, name):
     return a - b if same and a is not None and b is not None else None
 
 
-def restart_controllers(scenario, high, low, evict=5, health=5, repair=B3_REPAIR, quiet=False):
-    for cid, h in CONTROLLERS.items():
-        stop(h, cid)
+LEASE_SECS = 10  # the controllers' --lease-secs default
+TAKEOVER_SECS = 60  # waiting for a new leader after a clean stop
+TAKEOVER_AFTER_KILL_SECS = 90  # after a SIGKILL the old lease runs out first
+
+
+def stop_controllers():
+    """Stop both controllers: (the lease holder before, {cid: how})."""
+    st = status()
+    old = (st["leader"] or {}).get("holder_full")
+    return old, {cid: stop(h, cid) for cid, h in CONTROLLERS.items()}
+
+
+def start_controllers(scenario, high, low, old_holder, stops, evict=5, health=5, repair=B3_REPAIR, quiet=False):
+    """Start both controllers and wait for a leader that is one of them: a
+    lease holder other than `old_holder` (a SIGKILLed leader's lease stays
+    in the record until it runs out, under the same controller id), bounded.
+    Returns (leader id, log offsets, start time, takeover record)."""
     STATE["ctl_watermarks"] = (high, low)
     offsets = {}
     for cid, h in CONTROLLERS.items():
@@ -1050,23 +1115,42 @@ def restart_controllers(scenario, high, low, evict=5, health=5, repair=B3_REPAIR
         start(h, cid, ctl_cmd(cid, scenario, high, low, evict, health, repair, quiet),
               f"{node_tls(h, cid)} {fdb_tls(h, cid)}")
     t0 = time.time()
+    killed = sorted(c for c, how in stops.items() if how == "KILL")
+    bound = TAKEOVER_AFTER_KILL_SECS if killed else TAKEOVER_SECS
+    lead = wait_for("new leader", lambda: new_leader(old_holder, status()["leader"], time.time()), bound)
+    takeover = {"stops": stops, "killed": killed, "old_holder_changed": bool(lead), "bound_s": bound,
+                "waited_s": round(time.time() - t0, 1)}
+    if killed:
+        log(f"controllers {killed} needed SIGKILL: waited {takeover['waited_s']} s for a new lease holder")
+    return lead, offsets, t0, takeover
 
-    def lead():
-        st = status()
-        return (st["leader"] or {}).get("holder") if st["leader"] and st["leader"]["lease_until_ms"] / 1000 > time.time() else None
-    return wait_for("leader", lead, 60), offsets, t0
+
+def restart_controllers(scenario, high, low, evict=5, health=5, repair=B3_REPAIR, quiet=False):
+    old, stops = stop_controllers()
+    lead, offsets, t0, takeover = start_controllers(scenario, high, low, old, stops, evict, health, repair, quiet)
+    STATE.setdefault("takeovers", []).append(takeover)
+    return lead, offsets, t0
+
+
+def gw_population(s):
+    m = s["gw"]["metrics"]
+    return {"populated": m.get(GW_CACHE[0]), "rejected": m.get(GW_CACHE[1])}
 
 
 def refill(objects, target_copies=4):
-    """GET objects until the cache holds `target_copies` copies."""
+    """GET objects until the cache holds `target_copies` copies. A key
+    whose population is rejected (over capacity) is passed over at once,
+    not waited for. Returns (last sample, {key: outcome})."""
+    outcomes = {}
     for k in sorted(objects):
         s = sample()
         if (copies(s) or 0) >= target_copies:
-            return s
-        populated = s["gw"]["metrics"][GW_CACHE[0]] or 0
+            return s, outcomes
+        before = gw_population(s)
         s3([{"op": "get", "key": k}])
-        wait_metric("gw", GW_CACHE[0], populated + 1, 30)
-    return sample()
+        got = wait_for("population", lambda: population_outcome(before, gw_population(sample())), 30)
+        outcomes[k] = got or "no population in 30 s"
+    return sample(), outcomes
 
 
 def warning_lines(text):
@@ -1182,9 +1266,22 @@ def b1_controller_case(o, keys, case, fault):
     the watermark; refill; apply the fault right after the last health pass
     before the second evict pass, once the new leader's fence is open on
     k0; judge that pass."""
-    pre = sample()
+    before_stop = sample()
+    quiet, quiet_why = quiet_between(STATE.get("case_end") or {}, before_stop, STATE.get("ctl_mode", "setup"))
+    if not quiet:
+        return result(case, "FAIL", {"sequencing": quiet_why, "case_end": STATE.get("case_end"),
+                                     "before_stop": before_stop},
+                      "sequencing: the previous controllers evicted nothing between the previous case's end and "
+                      "their stop")
     gen_before = (fence_status() or {}).get("generation", 0)
-    lead, offsets, t0 = restart_controllers("b1", 0.5, 0.25, C_EVICT, C_HEALTH, quiet=True)
+    old_holder, stops = stop_controllers()
+    pre = sample()  # no controller runs: the cache as the new leader finds it
+    lead, offsets, t0, takeover = start_controllers("b1", 0.5, 0.25, old_holder, stops, C_EVICT, C_HEALTH,
+                                                    quiet=True)
+    STATE["ctl_mode"] = "c"
+    if not lead:
+        return result(case, "FAIL", {"takeover": takeover}, "a new leader (a lease holder other than the "
+                                                            "stopped one) within the bound")
     first = lead and wait_for("first evict pass", lambda: (lambda p: p if p[1] >= 1 and not p[3] else None)(
         passes(lead)), 60, every=0.5)
     if not first:
@@ -1202,10 +1299,11 @@ def b1_controller_case(o, keys, case, fault):
                                      "why": first_why},
                       "the new leader's first evict pass deletes nothing: the cache below the 0.5 watermark, or the "
                       "pass fenced (#90: evict_fenced_passes_total >= 1, no copy evicted), cleanup counters 0")
-    refilled = refill(keys)
+    refilled, refill_outcomes = refill(keys)
     ev = {"leader": lead, "fence_generation_before": gen_before, "first_pass_counters_zero": first_clean,
           "first_pass": first_why, "evict_fenced_passes_first": fenced, "copies_before_restart": copies(pre),
-          "copies_refilled": copies(refilled)}
+          "copies_refilled": copies(refilled), "refill": refill_outcomes, "between_cases": quiet_why,
+          "takeover": takeover}
     applied, h_seen = None, passes(lead)[2]
     while applied is None:
         ENV.check()
@@ -1305,12 +1403,14 @@ def b1_controller_case(o, keys, case, fault):
 def b1(objs):
     o = put_objects(objs, BUCKET)
     keys = sorted(o)
+    STATE["ctl_mode"] = "setup"
     for step in (lambda: b1_gateway(o, keys), lambda: b1_gateway_transport(o, keys),
                  lambda: b1_controller_case(o, keys, "B1-C1-controller-normal", None),
                  lambda: b1_controller_case(o, keys, "B1-C2-controller-refused-node", "fence"),
                  lambda: b1_controller_case(o, keys, "B1-C3-controller-transport", "k0")):
         if step() != "PASS":
             return
+        STATE["case_end"] = sample()  # after the case's read-back and recovery
 
 
 # --- B2 ---------------------------------------------------------------------------
