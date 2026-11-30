@@ -23,11 +23,14 @@ experimental and R-110 stays open.
 | A1 | [#88](https://github.com/akam1o/arca-lake/pull/88) | `6aaf39c7` | R-110 tooling: a lost or stuck baseline probe stops the run, never Passed |
 | A2 | [#89](https://github.com/akam1o/arca-lake/pull/89) | `194f6482` | R-110 tooling: a churn cut short is never a completed stage 6 |
 
-**Reviews.** Every PR above had an independent review by a
-separate-context reviewer agent (not cross-model) before merge; every
-High and Medium finding was fixed in the PR (the review texts are in the
-coordinator's private records; summaries are in the PR comments where
-present).
+**Reviews.** Every PR #85–#94 had an independent review by
+separate-context reviewer agents (not cross-model) before merge; none
+was reviewed only after merge. Every High and Medium finding was fixed
+in the PR. The review texts are in the coordinator's private records. A
+summary of the review fixes appears in the PR itself for #88 and #89
+(comments) and #90 (a comment and its description); #93's description
+names one review nit only; no review summary appears in #85, #86, #87,
+#91, #92 or #94.
 
 **CI** (push runs on main, workflow CI): `6285441b` success; `d321fc92`
 cancelled (superseded by the next push; its successor `941752c0`
@@ -74,14 +77,15 @@ success (run 46456638812). F's own run is recorded with this PR.
   `stage-deadline`, `live-limit`) and its plan; stage 6 is completed
   only for `schedule-done` with at least 90 % of the planned iterations
   (`judge.churn_floor`, exact arithmetic), no error and the plan
-  matching the configuration; a `live-limit` end stops the run as a
-  limit (Inconclusive). The churn runs on a fixed schedule. The judge
+  matching the configuration (a `stopped`, `stage-deadline` or
+  `live-limit` end, an unknown end or an error is never completed); a
+  `live-limit` end stops the run as a limit (Inconclusive). The churn runs on a fixed schedule. The judge
   keeps C3b and C4 Inconclusive otherwise. The per-600 s-window floor
   is T8 of the next plan, not implemented.
 - **Tests, fail before and pass after:** `test_load.ChurnEnd` (`KeyError:
   'end_reason'`); `test_driver -k churn` (failures 7, errors 2: stage 6
   completed for a live-limit end, an unknown end, an error, a short
-  schedule, 0 iterations); `test_integration.ChurnCutShort` with a real
+  schedule, 0 iterations, `stopped`); `test_integration.ChurnCutShort` with a real
   load (completed before; a `live-limit` stop and C3b/C4 Inconclusive
   after); the floor tests (4,000 and 4,859 iterations completed before).
   **Positive controls:** a schedule-done churn, a real 2 s churn, and
