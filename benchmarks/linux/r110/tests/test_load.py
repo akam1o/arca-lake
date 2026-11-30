@@ -1095,6 +1095,117 @@ class BaselineProbeStall(Base):
         ld._probe.join(10)
         self.assertIsNone(ld.stopped())
         self.assertEqual((ld.probe_snapshot()["state"], n["gets"]), ("ended", 50))
+        # Its ticks one interval apart (monotonic), the end included.
+        self.assertLessEqual(ld.probe_snapshot()["max_gap_s"], 1.0)
+
+    def test_slow_workers_holding_the_other_slots_never_starve_the_probe(self):
+        """Re-review of #88: four workers with slow requests (30 s client
+        timeouts) used to hold all four concurrency slots, so a healthy
+        probe waited for one and was stopped as stuck. One of the four is
+        kept for the probe: three workers get theirs, the fourth waits, and
+        the probe's next GET is sent at once. (Without the kept slot the
+        probe waits, and the slow requests are held 3.5 intervals.)"""
+        events = {k: threading.Event() for k in ("slept", "go", "tick2", "done", "probe_blocked", "settled")}
+        sleeps = {"n": 0}
+
+        def gate():
+            if threading.get_ident() != getattr(ld._probe, "ident", None):
+                return
+            sleeps["n"] += 1
+            if sleeps["n"] == 1:
+                events["slept"].set()
+                self.assertTrue(events["go"].wait(10))
+            else:
+                events["tick2"].set()
+                events["done"].wait(10)
+
+        clock = GatedClock(gate)
+        c = fakes.Scripted(clock, lambda m, p, d: s3.Response(200, b"x", sent=True, seconds=0.01))
+        ld = self.load(c, {"rate_per_s": 1000, "burst": 50, "concurrency": 4}, clock)
+        workers, held, lock = set(), [], threading.Lock()
+        release = threading.Event()
+        real_wait = ld.budget._lock.wait
+
+        def wait(timeout=None):
+            me = threading.get_ident()
+            if me == getattr(ld._probe, "ident", None):
+                events["probe_blocked"].set()
+            elif me in workers:
+                events["settled"].set()  # a worker waits: the slots it may use are taken
+            return real_wait(timeout)
+
+        ld.budget._lock.wait = wait
+
+        def worker():
+            with lock:
+                workers.add(threading.get_ident())
+            p = ld.budget.acquire("op", 0)
+            with lock:
+                held.append(p)
+                if len(held) == 4:
+                    events["settled"].set()  # every slot taken by the workers
+            release.wait(10)
+            p.release()
+
+        ld.start_probe("base", interval=1.0)
+        self.assertTrue(events["slept"].wait(10))
+        ts = [threading.Thread(target=worker, daemon=True) for _ in range(4)]
+        for t in ts:
+            t.start()
+        try:
+            self.assertTrue(events["settled"].wait(10))
+            events["go"].set()
+            while not (events["tick2"].wait(0.01) or events["probe_blocked"].is_set()):
+                pass
+            if events["probe_blocked"].is_set() and not events["tick2"].is_set():
+                clock.advance(3.5)  # the slow requests hold their slots on
+            self.assertIsNone(ld.stopped())
+            self.assertTrue(events["tick2"].is_set(), "the probe waited for a slot")
+            self.assertEqual(len(held), 3)
+            self.assertLessEqual(ld.budget.snapshot()["inflight"], 4)
+        finally:
+            release.set()
+            events["done"].set()
+            events["go"].set()
+            ld._probe_end.set()
+            for t in ts:
+                t.join(10)
+            ld._probe.join(10)
+        self.assertEqual(ld.probe_snapshot()["state"], "ended")
+
+    def test_the_gap_to_the_probes_end_counts(self):
+        """The time from its last answered GET to its end is a gap too
+        (here 5 intervals in its third wait, then the load's end)."""
+        holder = {"n": 0}
+
+        def gate():
+            ld = holder.get("ld")
+            if ld is None or threading.get_ident() != getattr(ld._probe, "ident", None):
+                return
+            holder["n"] += 1
+            if holder["n"] == 3:
+                clock.advance(5.0)
+                ld._probe_end.set()
+
+        clock = GatedClock(gate)
+        c = fakes.Scripted(clock, lambda m, p, d: s3.Response(200, b"x", sent=True, seconds=0.01))
+        ld = holder["ld"] = self.load(c, {"rate_per_s": 1000, "burst": 50}, clock)
+        ld.start_probe("base", interval=1.0)
+        ld._probe.join(10)
+        st = ld.probe_snapshot()
+        self.assertEqual((st["state"], st["gets"]), ("ended", 3))
+        self.assertGreaterEqual(st["max_gap_s"], 5.0)
+
+    def test_the_kept_slot_is_given_back_when_the_probe_ends(self):
+        clock = common.FakeClock()
+        c = fakes.Scripted(clock, lambda m, p, d: s3.Response(200, b"x", sent=True, seconds=0.01))
+        ld = self.load(c, {"rate_per_s": 1000, "burst": 50, "concurrency": 4}, clock)
+        ld.start_probe("base", interval=1.0)
+        ld.stop_probe()
+        permits = [ld.budget.acquire("op", 0) for _ in range(4)]  # all four again, none blocked
+        for p in permits:
+            p.release()
+        self.assertEqual(ld.budget.snapshot()["inflight"], 0)
 
     def test_a_run_stop_and_the_loads_end_together_are_run_stopped(self):
         """The load's end sets the probe's end event after a stop (the
