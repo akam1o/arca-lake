@@ -350,6 +350,23 @@ muts = [
  ('T6: a changed file sent', 'r110/remote.py', '            if pin is not None and pin["files"].get(f) != sent[f]:', '            if False:', 'test_c3'),
  ("T6: the copies on the host not read back", "r110/remote.py", "        ok = there == sent", "        ok = True", "test_c3"),
  ('T6: unverified tools let the run go on', 'r110/driver.py', '            if not (isinstance(self.tl["tools"], dict) and self.tl["tools"].get("verified")):', '            if False:', 'test_c3'),
+ # T3, T4, T5: per-process samples by identity, the free-space floors.
+ ('T3: the start time not checked', 'r110/sampler.py', '        if rest[19] != str(start):', '        if False:', 'test_c3_hosts'),
+ ('T3: the command line not checked', 'r110/sampler.py', '            if not _in_order(t.get("expect") or [], cmd):', '            if False:', 'test_c3_hosts'),
+ ('T3: a changed command line sampled', 'r110/sampler.py', '        elif cmd != self.cmdline:', '        elif False:', 'test_c3_hosts'),
+ ('T3: the expected words in any order', 'r110/sampler.py', '    return bool(words) and all(any(w == c for c in it) for w in words)', '    return all(w in cmd for w in words)', 'test_c3_hosts'),
+ ('T3: no measurement targets', 'r110/remote.py', '            t += self.measurement_targets()', '            pass', 'test_c3_hosts'),
+ ('T4: the per cent floor dropped', 'r110/common.py', '        floor = max(floor, math.ceil(total * pct / 100))', '        pass', 'test_c3_hosts'),
+ ('T4: the guard by GiB only', 'r110/guard.py', '    return free(args.data_dir) < common.free_floor(total(args.data_dir) if pct else 0, args.min_free_gib, pct)', '    return free(args.data_dir) < args.min_free_gib * GIB', 'test_c3_hosts'),
+ ('T4: host tools take a looser floor', 'r110/guard.py', '    if floor and (args.min_free_gib < floor[0] or args.min_free_pct < floor[1]):', '    if False:', 'test_c3_hosts'),
+ ('T4: the watchdog data floor off', 'r110/watchdog.py', '                    if r["free_data"] < floor:', '                    if False:', 'test_c3_hosts'),
+ ('T4: the operator file systems unwatched', 'r110/watchdog.py', '        out += self.local()', '        out += []', 'test_c3_hosts'),
+ ('T4: the preflight without the cap', 'r110/remote.py', '        need = self.cfg["stop_rules"]["max_test_dir_bytes"] + floor', '        need = floor', 'test_c3_hosts'),
+ ('T4: the evidence root without 20 GiB', 'r110/remote.py', '            paths.append(("evidence", self.evidence_root, c3.EVIDENCE_MIN_FREE_GIB << 30))', '            paths.append(("evidence", self.evidence_root, 0))', 'test_c3_hosts'),
+ ('T4: a looser configured floor', 'r110/campaign.py', 'FREE_FLOOR_PCT <= g["min_free_pct"] <= 100', '0 <= g["min_free_pct"] <= 100', 'test_c3_hosts'),
+ ('T5: the watchdog root floor off', 'r110/watchdog.py', '                    if r["free_root"] < floor:', '                    if False:', 'test_c3_hosts'),
+ ('T5: the preflight root floor off', 'r110/remote.py', '                ok = r["free_root"] >= floor', '                ok = True', 'test_c3_hosts'),
+ ('T5: a looser configured root floor', 'r110/campaign.py', '        if not (_num(sr.get(name)) and low <= sr[name] <= 100):', '        if not (_num(sr.get(name)) and 0 <= sr[name] <= 100):', 'test_c3_hosts'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

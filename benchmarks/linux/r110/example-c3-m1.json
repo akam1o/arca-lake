@@ -59,13 +59,16 @@
  "stage_max_s": {},
  "stop_rules": {
   "guard": {
-   "min_free_gib": 3.0,
+   "min_free_gib": 10.0,
    "min_mem_mib": 1024.0,
-   "heartbeat_timeout_s": 120.0
+   "heartbeat_timeout_s": 120.0,
+   "min_free_pct": 20.0
   },
   "preflight_free_gib": 12.2,
   "max_test_dir_bytes": 12884901888,
-  "fdb_dir_cap_bytes": 6442450944
+  "fdb_dir_cap_bytes": 6442450944,
+  "root_min_free_pct_system_fdb": 7,
+  "preflight_root_min_free_pct_system_fdb": 10
  },
  "judgement": {
   "shard_bytes_per_object": 1536

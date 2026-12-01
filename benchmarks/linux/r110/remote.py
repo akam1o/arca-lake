@@ -182,10 +182,12 @@ for l in open("/proc/meminfo"):
 out["load1"] = float(open("/proc/loadavg").read().split()[0])
 s = os.statvfs("/")
 out["free_root"] = s.f_bavail * s.f_frsize
+out["total_root"] = s.f_blocks * s.f_frsize
 # The data mount's free space where the host has it (null: not there).
 if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]):
     s = os.statvfs(sys.argv[1])
     out["free_data"] = s.f_bavail * s.f_frsize
+    out["total_data"] = s.f_blocks * s.f_frsize
 else:
     out["free_data"] = None
 out["boot_id"] = open("/proc/sys/kernel/random/boot_id").read().strip()
@@ -261,7 +263,8 @@ class SshCluster:
         return (["space", "dirs_absent", "ports_free", "binary", "tools", "proc_stat", "kernel_log",
                  "fdb_memory", "fdb_memory_fits", "retained"] + [f"host {h}" for h in hosts] + [f"clock {h}" for h in hosts]
                 + [f"system_fdb {h}" for h in self.cfg.get("system_fdb_hosts", [])]
-                + (["archive"] if self.cfg["binary"].get("archive_sha256") else []))
+                + (["archive"] if self.cfg["binary"].get("archive_sha256") else [])
+                + (["local_space"] if c3.label(self.cfg["run_id"]) else []))
 
     def clock_offset_ms(self, host=None):
         """The host's wall clock minus this machine's, in ms (the midpoint
@@ -284,6 +287,9 @@ class SshCluster:
         need = self.cfg["stop_rules"].get("preflight_free_gib", 12.2) - (1.0 if s["allotment_bytes"] < (1 << 30) else 0)
         c["space"] = {"ok": data >= need * (1 << 30) and root >= 3 * (1 << 30), "data": data, "root": root,
                       "need_gib": need}
+        if c3.label(self.cfg["run_id"]):
+            c["space"] = self._space_c3(data, root)
+            c["local_space"] = self._local_space()
         c["dirs_absent"] = {"ok": self.run_dir not in out and self.fdb_data not in out}
         ports = "|".join(str(p) for p in self.ports.values())
         busy = self.ssh(f"ss -ltnH | awk '{{print $4}}' | grep -E ':({ports})$' || true", check=False).strip()
@@ -318,6 +324,13 @@ class SshCluster:
                     and (r["free_data"] is None or r["free_data"] >= 3 << 30)
             except (ValueError, IndexError, KeyError, TypeError):
                 r, ok = {"raw": raw[-200:]}, False
+            if ok and c3.label(self.cfg["run_id"]) and h in self.cfg.get("system_fdb_hosts", []):
+                # T5: a host whose system FoundationDB is on / keeps 10 % of it
+                # free at the preflight (the run stops below 7 %).
+                floor = common.free_floor(r["total_root"], 0, self.cfg["stop_rules"]
+                                          ["preflight_root_min_free_pct_system_fdb"])
+                r["root_floor"] = floor
+                ok = r["free_root"] >= floor
             c[f"host {h}"] = dict(r, ok=ok)
             try:
                 c[f"clock {h}"] = {"ok": True, "offset_ms": self.clock_offset_ms(h)}
@@ -341,6 +354,43 @@ class SshCluster:
             c["fdb_memory_fits"] = {"ok": False, "error": str(e)[:200]}
         c["retained"] = self._retained()
         return c
+
+    def _space_c3(self, data, root):
+        """T4 (§8, §9): the load host's data mount keeps the test-directory
+        cap above its floor, max(10 GiB, 20 % of its size)."""
+        out = self.ssh(f"df -B1 --output=size {Q(self.mount)} | tail -1", check=False).strip()
+        try:
+            total = int(out)
+        except ValueError:
+            return {"ok": False, "detail": out[-200:]}
+        g = self.cfg["stop_rules"]["guard"]
+        floor = common.free_floor(total, g["min_free_gib"], g["min_free_pct"])
+        need = self.cfg["stop_rules"]["max_test_dir_bytes"] + floor
+        return {"ok": data >= need and root >= 3 * (1 << 30), "data": data, "data_total": total, "root": root,
+                "floor": floor, "need": need}
+
+    def _local_space(self):
+        """T4: the operator's file systems the run writes (its watchdog
+        directory, the evidence root) above the floor, and the evidence
+        root with at least 20 GiB (§9)."""
+        g = self.cfg["stop_rules"]["guard"]
+        res, ok = {}, True
+        paths = [("local_dir", self.cfg["local_dir"], 0)]
+        if getattr(self, "evidence_root", None):
+            paths.append(("evidence", self.evidence_root, c3.EVIDENCE_MIN_FREE_GIB << 30))
+        else:
+            ok = False
+            res["evidence"] = {"ok": False, "detail": "the evidence root not known"}
+        for name, p, extra in paths:
+            q = p
+            while not os.path.exists(q):
+                q = os.path.dirname(q)
+            s = os.statvfs(q)
+            free, total = s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize
+            floor = max(common.free_floor(total, g["min_free_gib"], g["min_free_pct"]), extra)
+            res[name] = {"ok": free >= floor, "free": free, "floor": floor}
+            ok = ok and free >= floor
+        return dict(res, ok=ok)
 
     def _archive(self):
         """0.2.0 plan §5: the candidate archive on the load host has the
@@ -458,9 +508,11 @@ class SshCluster:
         if not c3.label(self.cfg["run_id"]):
             return []
         name = c3.ceilings_name(self.cfg["run_id"])
+        # T4: the data file system's floor in per cent too.
+        pct = ["--min-free-pct", self.cfg["stop_rules"]["guard"]["min_free_pct"]]
         if not sentinel:
-            return ["--campaign", name]
-        return ["--campaign", name, "--max-seconds", c3.run_max_s(self.cfg) + 1800 + 1800]
+            return ["--campaign", name, *pct]
+        return ["--campaign", name, *pct, "--max-seconds", c3.run_max_s(self.cfg) + 1800 + 1800]
 
     def stop_sentinel(self):
         return self._stop("sentinel.json", 120)
@@ -550,7 +602,27 @@ class SshCluster:
               {"name": "gateway0", "kind": "metrics", "url": f"http://127.0.0.1:{p['gateway_metrics']}/metrics",
                "families": gw_fams},
               {"name": "controller-log", "kind": "log", "path": f"{self.run_dir}/logs/controller.log"}]
+        if c3.label(self.cfg["run_id"]):
+            t += self.measurement_targets()
         return {"run_id": self.cfg["run_id"], "interval": judge.VALUES["interval_s"], "targets": t}
+
+    def measurement_targets(self):
+        """The third campaign's (r110-next-plan.md §10, T3): every process's
+        RSS and CPU by its service record and command line, the host's
+        memory, the private FoundationDB's data and trace directories."""
+        p, svc, addr = self.ports, f"{self.run_dir}/services", "127.0.0.1"
+        expect = {"fdb": ["fdbserver", "-p", f"{addr}:{p['fdb']}"],
+                  "controller": [self.bin, "controller", "--cluster-file"],
+                  "gateway0": [self.bin, "gateway", "--listen", f"{addr}:{p['gateway']}"],
+                  "load": ["python3", "run", "--run-dir", self.load_dir],
+                  "sampler": ["python3", "--config", f"{self.run_dir}/sampler.json"]}
+        for i in range(self.cfg["settings"]["nodes"]):
+            expect[f"node{i}"] = [self.bin, "storage-node", "--listen", f"{addr}:{p['node'] + i}"]
+        t = [{"name": f"proc-{n}", "kind": "proc", "record": f"{svc}/{n}.json", "expect": e}
+             for n, e in expect.items()]
+        return t + [{"name": "host", "kind": "host"},
+                    {"name": "fdb-data", "kind": "dir", "path": f"{self.fdb_data}/d"},
+                    {"name": "fdb-trace", "kind": "dir", "path": f"{self.fdb_data}/l"}]
 
     def start_sampler(self):
         self.ssh(f"cat > {Q(self.run_dir)}/sampler.json", stdin=json.dumps(self.sampler_config()))
@@ -731,7 +803,12 @@ class SshCluster:
                "local_dir": self.cfg["local_dir"], "optional_checks": self.cfg.get("optional_checks", []),
                # 0.2.0 plan §4.5: the preflight's boot IDs, the first reference.
                "boot_ids": getattr(self, "boot_seed", None) or {},
-               "limits": {"max_test_dir_bytes": self.cfg["stop_rules"]["max_test_dir_bytes"]}}
+               "limits": {"max_test_dir_bytes": self.cfg["stop_rules"]["max_test_dir_bytes"],
+                          **self._watchdog_floors()}}
+        if c3.label(self.cfg["run_id"]):
+            # The operator's file systems the run writes (T4).
+            cfg["local_paths"] = [self.cfg["local_dir"]] + (
+                [self.evidence_root] if getattr(self, "evidence_root", None) else [])
         os.makedirs(self.cfg["local_dir"], exist_ok=False)
         path = os.path.join(self.cfg["local_dir"], "watchdog.json")
         with open(path, "w") as f:
@@ -739,6 +816,14 @@ class SshCluster:
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         code = f"import sys; sys.path.insert(0, {here!r}); from r110.watchdog import main; sys.exit(main())"
         self.watchdog = subprocess.Popen([sys.executable, "-I", "-c", code, "--config", path])
+
+    def _watchdog_floors(self):
+        """The third campaign's free-space floors for the watchdog (T4, T5)."""
+        if not c3.label(self.cfg["run_id"]):
+            return {}
+        sr = self.cfg["stop_rules"]
+        return {"data_min_free_gib": sr["guard"]["min_free_gib"], "data_min_free_pct": sr["guard"]["min_free_pct"],
+                "root_min_free_pct_system_fdb": sr["root_min_free_pct_system_fdb"]}
 
     def _load_run_id(self):
         return self.cfg["run_id"]
