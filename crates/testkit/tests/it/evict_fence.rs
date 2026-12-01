@@ -520,7 +520,24 @@ async fn unacknowledged_node_gets_no_delete(mode: u8) {
     let generation = opened_by(&k.c, &second.ctl, first).await;
     if mode == FAIL {
         // Progress: a member that does not answer does not stop eviction.
-        k.evicted().await;
+        // Safety, checked all along: no delete is sent to it, and nothing
+        // is refused.
+        let t = Instant::now();
+        loop {
+            assert_eq!(
+                (second.sent.load(Ordering::SeqCst), second.refused()),
+                (0, (0, 0)),
+                "deletes sent to (or refused by) a node that has not acknowledged generation {generation}"
+            );
+            if k.usage().await == 0 {
+                break;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "the tier is not evicted"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     } else {
         second.waits().await;
     }

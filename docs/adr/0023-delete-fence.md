@@ -125,6 +125,13 @@ change is acknowledged.
       reconciliation; so one member down does not stop a single-group
       tier from evicting. A held push holds the health pass, and so
       eviction, until it answers or times out (the node RPC timeout).
+      Residual: a health pass that ends early on an error (a per-node
+      metadata write that fails) does not complete the round; if it fails
+      on every pass, eviction stays fenced after a new generation, visible
+      as `arca_controller_evict_fenced_passes_total` and
+      `arca_controller_task_errors_total` rising together. Deletes that
+      remove no metadata first (GC, reconciliation) go on to the nodes
+      acknowledged meanwhile.
     - Deletes still carry `G` and every node-side check is unchanged:
       the acknowledgment only avoids sending deletes a node would refuse.
       It does not replace the node's check (a node can close or restart
