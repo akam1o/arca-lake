@@ -2341,3 +2341,155 @@ async fn the_guards_refusal_trips_too() {
     ctl.abort();
     c.shutdown().await;
 }
+
+/// docs/release/after-0.2.0.md E4 (ADR-0024 § Rejoin fence): a restarted
+/// node keeps its open generation but starts without a lease. Deletes
+/// carrying that same generation are refused from its start until the
+/// leader's first fence push reaches it (here held by the test, then
+/// released), saying so, and admitted after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::many_single_char_names)]
+async fn a_restarted_node_refuses_deletes_until_the_leaders_first_push() {
+    use arca_lake_controller::process::{ControllerConfig, RpcFaultHook, spawn};
+    use arca_lake_protocol::client::{FaultAction, Rpc};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let mut c = cluster().await;
+    put(&c, "gone", 16).await;
+    let deletes = decided_deletes(&c, "gone").await;
+    s3::delete(&c.backend, BUCKET, "gone").await.unwrap();
+    let addr0 = c.nodes[0].addr.to_string();
+    let on0: Vec<_> = deletes.iter().filter(|d| d.0 == addr0).cloned().collect();
+    let (addr, shard, epoch) = on0.first().cloned().expect("a shard on node 0");
+    // The leader's health RPCs to node 0 are held once armed: its fence
+    // push reaches the restarted node only when the test releases it.
+    let armed = Arc::new(AtomicBool::new(false));
+    let held_calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut cfg = ControllerConfig::new("ctl-rejoin");
+    cfg.health_interval = Duration::from_millis(100);
+    cfg.gc_interval = Duration::from_secs(3600);
+    cfg.reconcile_interval = Duration::from_secs(3600);
+    cfg.failure_domain = "host".into();
+    cfg.rpc_fault_hook = Some(RpcFaultHook({
+        let (armed, held_calls, gate, addr0) = (
+            Arc::clone(&armed),
+            Arc::clone(&held_calls),
+            Arc::clone(&gate),
+            addr0.clone(),
+        );
+        Arc::new(move |ctx| {
+            if ctx.rpc == Rpc::Health && ctx.addr == addr0 && armed.load(Ordering::SeqCst) {
+                held_calls.fetch_add(1, Ordering::SeqCst);
+                FaultAction::Hold(Arc::clone(&gate))
+            } else {
+                FaultAction::None
+            }
+        })
+    }));
+    let ctl = spawn(Arc::clone(&c.meta), cfg).await.unwrap();
+    // The leader's generation open, with a lease, on every node, and every
+    // identity acknowledged (stamped on the deletes as the leader's are).
+    let t = Instant::now();
+    let g = loop {
+        let rec = delete_fence::current(c.meta.as_ref()).await.unwrap();
+        let ids = arca_lake_metadata::ops::node_lifecycle::identities(c.meta.as_ref())
+            .await
+            .unwrap();
+        let mut ready = rec.open && rec.leader_token != 0 && ctl.is_leader();
+        for n in &c.nodes {
+            let h = c.clients.health(&n.addr.to_string()).await.unwrap();
+            ready &= h.delete_fence_open
+                && h.delete_fence_generation == rec.generation
+                && h.delete_fence_lease_ms > 0
+                && ids.get(&n.id).is_some_and(|i| i.acknowledged);
+        }
+        if ready {
+            break rec.generation;
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "{rec:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let old = frozen_controller(&c).await;
+    old.set_delete_fence(Some(g));
+    // Restart node 0; the leader's pushes to it are held.
+    armed.store(true, Ordering::SeqCst);
+    c.stop_node(0).await;
+    c.start_node_quiet(0).await;
+    let t = Instant::now();
+    while held_calls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the leader never tried node 0"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Same open generation as the deletes, no lease: every delete refused,
+    // and the refusal says it awaits the leader's push.
+    let h = c.clients.health(&addr0).await.unwrap();
+    assert!(
+        h.delete_fence_open && h.delete_fence_generation == g && h.delete_fence_lease_ms == 0,
+        "{h:?}"
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            deliver(&old, &on0).await,
+            Delivered {
+                fenced: on0.len(),
+                ..Delivered::default()
+            }
+        );
+    }
+    let e = old.delete_shard(&addr, shard, epoch).await.unwrap_err();
+    assert!(
+        NodeClients::is_fenced(&e)
+            && e.message().starts_with(&format!(
+                "delete fence: node holds generation {g} (open), request carries {g} at protocol"
+            ))
+            && e.message().ends_with(
+                "; no rejoin lease since the node's start (awaiting the leader's fence push)"
+            ),
+        "{e}"
+    );
+    assert_eq!(
+        c.clients
+            .health(&addr0)
+            .await
+            .unwrap()
+            .delete_fence_lease_ms,
+        0
+    );
+    // Release the push: once it reached the node, the deletes apply.
+    gate.add_permits(1_000);
+    let t = Instant::now();
+    while c
+        .clients
+        .health(&addr0)
+        .await
+        .unwrap()
+        .delete_fence_lease_ms
+        == 0
+    {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "no push reached node 0"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        c.clients
+            .health(&addr0)
+            .await
+            .unwrap()
+            .delete_fence_generation,
+        g
+    );
+    assert_eq!(
+        deliver(&old, &on0).await,
+        Delivered {
+            applied: on0.len(),
+            ..Delivered::default()
+        }
+    );
+    ctl.shutdown().await;
+    c.shutdown().await;
+}

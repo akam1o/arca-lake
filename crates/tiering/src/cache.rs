@@ -231,10 +231,13 @@ fn tokens_of(written: &[(String, ShardRef, RecordToken)]) -> Vec<CacheShardToken
 /// member without one (a copy recorded before tokens, or an older node)
 /// is not deleted: an unconditional delete could remove a copy populated
 /// meanwhile, which its new placement then names; reconciliation removes
-/// it once no placement does (it lists fresh tokens). A member whose node
-/// has not acknowledged this process's delete fence generation is sent
-/// nothing (counted in `cleanup_unacknowledged`). Returns the deletes that
-/// failed or were not sent (orphans for reconciliation).
+/// it once no placement does (it lists fresh tokens). Returns the deletes
+/// that failed (orphans for reconciliation). A copy of which any shard is
+/// not confirmed deleted (refused, failed, not sent, or found rewritten
+/// since) is counted once in [`NodeClients::note_cleanup_left`] and
+/// logged (E3). A member whose node has not acknowledged this process's
+/// delete fence generation (opened per node, ADR-0023) is sent nothing:
+/// not sent.
 pub async fn delete_copy(
     clients: &NodeClients,
     group: &GroupRecord,
@@ -244,9 +247,13 @@ pub async fn delete_copy(
     tokens: &CacheCopyTokens,
 ) -> usize {
     let mut failed = 0;
+    // Deletes refused or failed, shards not sent a delete, and shards
+    // holding a newer record.
+    let (mut errors, mut not_sent, mut changed) = (0usize, 0usize, 0usize);
     for (i, member) in group.members.iter().enumerate() {
         let Some(addr) = addr_of(member.node_id) else {
             failed += 1;
+            not_sent += 1;
             continue;
         };
         let index = u16::try_from(i).unwrap_or(0);
@@ -264,25 +271,27 @@ pub async fn delete_copy(
                 sequence: t.sequence,
             })
         else {
+            not_sent += 1;
             continue;
         };
         // Opened per node and not acknowledged there (ADR-0023 follow-up E1):
         // a delete would carry a generation the node may not hold yet. Not
         // sent; the copy is left to reconciliation.
         if clients.delete_fence().is_some() && clients.delete_fence_to(&addr).is_none() {
-            clients.note_cleanup_unacknowledged();
             tracing::debug!(
                 node = %addr,
                 group = shard.group_id,
                 shard = shard.shard_index,
-                "cache copy not deleted: the node has not acknowledged the delete fence generation; left to reconciliation"
+                "cache copy shard not deleted: the node has not acknowledged the delete fence generation"
             );
             failed += 1;
+            not_sent += 1;
             continue;
         }
         match clients.delete_shard_if(&addr, shard, epoch, token).await {
             Ok(()) => {}
-            Err(s) if s.code() == tonic::Code::NotFound || NodeClients::is_changed(&s) => {}
+            Err(s) if s.code() == tonic::Code::NotFound => {}
+            Err(s) if NodeClients::is_changed(&s) => changed += 1,
             Err(s) => {
                 // Left to reconciliation (an eviction's, an invalidation's
                 // or a failed population's delete): counted and logged.
@@ -295,10 +304,43 @@ pub async fn delete_copy(
                     "cache copy not deleted: left to reconciliation"
                 );
                 failed += 1;
+                errors += 1;
             }
         }
     }
+    if errors + not_sent + changed > 0 {
+        clients.note_cleanup_left();
+        tracing::warn!(
+            group = group.id,
+            chunk = %hex(&chunk_id),
+            errors,
+            not_sent,
+            changed,
+            "cache copy not confirmed deleted: left to reconciliation"
+        );
+    }
     failed
+}
+
+/// A copy whose group this process does not know: nothing can be sent;
+/// counted and logged, left to reconciliation (E3).
+fn note_copy_left(clients: &NodeClients, group_id: u64, chunk_id: &[u8; 16]) {
+    clients.note_cleanup_left();
+    tracing::warn!(
+        group = group_id,
+        chunk = %hex(chunk_id),
+        "cache copy of a group unknown here not deleted: left to reconciliation"
+    );
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 /// A chunk served from the cache.
@@ -413,8 +455,17 @@ pub async fn repair_shards<S: KvStore>(
     Ok(written.len())
 }
 
-/// Remove a cache placement and (best effort) its shards on every member
-/// of `group`. Idempotent.
+/// Remove the cache placement `read` (the one a reader found bad), then
+/// (best effort) delete that copy's shards on every member of `group`.
+/// The placement goes first, so that the copy is never served again; the
+/// delete names the removed copy's own tokens, taken with the removal, so
+/// it never deletes a copy written under the same key since. A placement
+/// populated again since `read` is not removed (`false`). Shards not
+/// confirmed deleted are counted and left to reconciliation (E3).
+/// Idempotent. The gateway runs it in a spawned task: a task that ends
+/// (a process exit, a panic) after the removal and before the deletes
+/// leaves the copy unreferenced and uncounted; cache reconciliation
+/// removes it like any other orphan.
 ///
 /// # Errors
 ///
@@ -426,20 +477,23 @@ pub async fn invalidate<S: KvStore>(
     addr_of: AddrOf<'_>,
     generation: &GenId,
     index: u32,
+    read: &CachePlacement,
 ) -> Result<bool, TierError> {
-    let Some((p, tokens)) = meta_cache::remove_with_tokens(meta, generation, index).await? else {
+    let Some((p, tokens)) =
+        meta_cache::remove_copy_with_tokens(meta, generation, index, read).await?
+    else {
         return Ok(false);
     };
-    if let Some(g) = group.filter(|g| g.id == p.group_id) {
-        delete_copy(
-            clients,
-            g,
-            addr_of,
-            chunk_id(generation, index),
-            p.epoch,
-            &tokens,
-        )
-        .await;
+    let cid = chunk_id(generation, index);
+    match group.filter(|g| g.id == p.group_id) {
+        // At the group's current epoch, as cache repair does: a member
+        // replaced since the copy was written moved the nodes past
+        // `p.epoch` (a delete at it is refused as stale), and the tokens
+        // alone decide which record is deleted.
+        Some(g) => {
+            delete_copy(clients, g, addr_of, cid, p.epoch.max(g.epoch), &tokens).await;
+        }
+        None => note_copy_left(clients, p.group_id, &cid),
     }
     Ok(true)
 }
@@ -475,7 +529,7 @@ pub struct EvictReport {
 /// The same while a generation opened per node has not been pushed to
 /// every node once (follow-up E1). After that, a member that did not
 /// acknowledge the generation is sent no delete; its copy is counted
-/// (`cleanup_unacknowledged`) and left to reconciliation, as one whose
+/// (`cleanup_left`) and left to reconciliation, as one whose
 /// delete failed, and eviction goes on.
 ///
 /// # Errors
@@ -526,19 +580,13 @@ pub async fn evict_tier<S: KvStore>(
             {
                 report.evicted += 1;
                 report.usage_after = report.usage_after.saturating_sub(removed.bytes);
-                match groups.get(&removed.group_id) {
-                    Some(g) => {
-                        report.delete_failures += delete_copy(
-                            clients,
-                            g,
-                            addr_of,
-                            chunk_id(generation, *index),
-                            removed.epoch,
-                            &tokens,
-                        )
-                        .await;
-                    }
-                    None => report.delete_failures += 1,
+                let cid = chunk_id(generation, *index);
+                if let Some(g) = groups.get(&removed.group_id) {
+                    report.delete_failures +=
+                        delete_copy(clients, g, addr_of, cid, removed.epoch, &tokens).await;
+                } else {
+                    report.delete_failures += 1;
+                    note_copy_left(clients, removed.group_id, &cid);
                 }
             }
         }

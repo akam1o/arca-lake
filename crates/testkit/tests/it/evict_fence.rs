@@ -187,7 +187,7 @@ async fn a_leader_evicts_only_once_its_delete_fence_is_open() {
     assert_eq!(
         ctl.metrics
             .node_rpc
-            .cleanup_unacknowledged
+            .cleanup_left
             .load(std::sync::atomic::Ordering::Relaxed),
         0
     );
@@ -451,11 +451,11 @@ impl Second {
         )
     }
 
-    fn unacknowledged(&self) -> u64 {
+    fn left_copies(&self) -> u64 {
         self.ctl
             .metrics
             .node_rpc
-            .cleanup_unacknowledged
+            .cleanup_left
             .load(Ordering::Relaxed)
     }
 
@@ -503,7 +503,7 @@ impl Second {
 /// - Its push failing (a member down): the round ends without it, and
 ///   eviction still empties the single-group tier: each placement is
 ///   removed, its replicas deleted on the members that acknowledged, and
-///   the watched node's left, counted (`cleanup_unacknowledged`). Once the
+///   the watched node's left, counted (`cleanup_left`). Once the
 ///   node answers, the leader's deletes reach it, and reconciliation
 ///   removes what was left.
 ///
@@ -538,11 +538,11 @@ async fn unacknowledged_node_gets_no_delete(mode: u8) {
         // The other members acknowledged: their replicas were deleted; the
         // watched node's are left, and counted.
         assert_eq!(k.copies_elsewhere(), 0);
-        assert_eq!(second.unacknowledged(), 4);
+        assert_eq!(second.left_copies(), 4);
     } else {
         // Waiting for the round: nothing evicted, nothing left.
         assert_eq!(k.usage().await, k.usage_before);
-        assert_eq!(second.unacknowledged(), 0);
+        assert_eq!(second.left_copies(), 0);
     }
 
     // Positive control: once it answers, it acknowledges, and the leader's
@@ -550,7 +550,7 @@ async fn unacknowledged_node_gets_no_delete(mode: u8) {
     // cached since).
     second.reach();
     k.watched_holds(generation).await;
-    let unsent = second.unacknowledged();
+    let unsent = second.left_copies();
     if mode == FAIL {
         let d = payload(200 << 10, 9);
         s3::put(&k.c.backend, BUCKET, "e", d.clone(), &PutOptions::default())
@@ -568,7 +568,7 @@ async fn unacknowledged_node_gets_no_delete(mode: u8) {
     }
     k.evicted().await;
     assert_eq!(second.refused(), (0, 0));
-    assert_eq!(second.unacknowledged(), unsent);
+    assert_eq!(second.left_copies(), unsent);
     if mode == HOLD {
         let t = Instant::now();
         while k.copies_on_watched() + k.copies_elsewhere() > 0 {
@@ -683,17 +683,18 @@ async fn a_push_answered_after_a_close_acknowledges_nothing() {
     k.watched_holds(reopened).await;
     assert!(second.sent.load(Ordering::SeqCst) > 0);
     assert_eq!(second.refused(), (0, 0));
-    // What is left on the nodes is what was counted as not sent (the
+    // What is left on the nodes is what was counted as left (the
     // placements the leader evicted before it saw the close, when no cache
     // node had acknowledged): left to reconciliation.
     let left = || u64::try_from(k.copies_on_watched() + k.copies_elsewhere()).unwrap();
     let t = Instant::now();
-    while left() != second.unacknowledged() {
+    // Three replicas per copy, none acknowledged.
+    while left() != 3 * second.left_copies() {
         assert!(
             t.elapsed() < Duration::from_secs(20),
             "{} left, {} not sent",
             left(),
-            second.unacknowledged()
+            second.left_copies()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
