@@ -89,9 +89,12 @@ pub(crate) struct ClusterFacts {
     /// End of the rejoin lease of the open fence (memory only: a start
     /// begins without one).
     open_until: Option<std::time::Instant>,
-    /// When this process first started a rejoin lease (memory only; it
-    /// only words a refusal, admits nothing).
+    /// When this process first started a rejoin lease, and the open
+    /// generation the last one was started for, cleared when the fence
+    /// closes or changes generation (memory only; they only word a
+    /// refusal, admit nothing).
     first_lease: Option<std::time::Instant>,
+    leased_opening: Option<u64>,
 }
 
 /// Largest jump a node takes in one adoption, and the headroom kept below
@@ -154,6 +157,7 @@ impl ClusterFacts {
             unknown_token: 0,
             open_until: None,
             first_lease: None,
+            leased_opening: None,
         };
         let migrated = dir.join(MARKER).exists();
         let damaged = match std::fs::read_to_string(&facts.path) {
@@ -384,6 +388,9 @@ impl ClusterFacts {
             self.fence_opener = std::mem::take(&mut self.next_opener);
         }
         (self.fence_generation, self.fence_open, self.fence_hold) = next;
+        if !next.1 || next.0 != before.0 {
+            self.leased_opening = None;
+        }
         if next.2 != Some(UNKNOWN_HOLD) {
             self.unknown_token = 0;
         }
@@ -486,12 +493,14 @@ impl ClusterFacts {
     ) {
         if !self.fence_open {
             self.open_until = None;
+            self.leased_opening = None;
         } else if open
             && generation == self.fence_generation
             && (caller.is_some() || self.incarnation.is_none())
         {
             self.open_until = Some(until);
             self.first_lease.get_or_insert_with(std::time::Instant::now);
+            self.leased_opening = Some(generation);
         }
     }
 
@@ -529,10 +538,23 @@ impl ClusterFacts {
         self.open_until.is_some_and(|t| now < t)
     }
 
-    /// Whether a rejoin lease was started since this process started: a
-    /// node that never had one awaits the leader's first fence push.
-    pub(crate) fn lease_started(&self) -> bool {
-        self.first_lease.is_some()
+    /// Why a delete under `generation` that passed the protocol check is
+    /// refused (wording only: [`Self::fence_admits`] and
+    /// [`Self::lease_live`] decide).
+    pub(crate) fn refusal_reason(&self, generation: u64) -> &'static str {
+        if self.fence_generation == 0 {
+            "no fence adopted yet"
+        } else if !self.fence_open {
+            "fence closed"
+        } else if !self.fence_admits(generation) {
+            "generation mismatch"
+        } else if self.leased_opening == Some(self.fence_generation) {
+            "rejoin lease expired (no fence push from the leader within the lease)"
+        } else if self.first_lease.is_none() {
+            "no rejoin lease since the node's start (awaiting the leader's fence push)"
+        } else {
+            "no rejoin lease since the fence was (re)opened (awaiting the leader's fence push)"
+        }
     }
 
     /// What is left of the rejoin lease at `now`.
@@ -747,6 +769,52 @@ fn parse_floors(text: &str) -> Option<Floors> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/release/after-0.2.0.md E4: the refusal names what is missing.
+    /// No fence adopted is not a closed one; a lease is awaited, not
+    /// expired, after the node's start and after each (re)opening, also of
+    /// the generation it had leased before. Wording only: admission is
+    /// `fence_admits` and `lease_live`.
+    #[test]
+    fn the_refusal_reason_names_what_is_missing() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = ClusterFacts::open(dir.path());
+        let inc = Some([5; 16]);
+        assert_eq!(f.refusal_reason(1), "no fence adopted yet");
+        assert_eq!(f.refusal_reason(0), "no fence adopted yet");
+        assert!(f.adopt_incarnation([5; 16], 100).unwrap());
+        assert!(f.adopt_fence_held(3, true, None, false, inc, 0).unwrap());
+        let awaiting_start =
+            "no rejoin lease since the node's start (awaiting the leader's fence push)";
+        let awaiting_open =
+            "no rejoin lease since the fence was (re)opened (awaiting the leader's fence push)";
+        let expired = "rejoin lease expired (no fence push from the leader within the lease)";
+        assert_eq!(f.refusal_reason(3), awaiting_start);
+        assert_eq!(f.refusal_reason(2), "generation mismatch");
+        assert_eq!(f.refusal_reason(0), "generation mismatch");
+        // A lease that ran out.
+        let now = Instant::now();
+        f.note_fence_push(3, true, inc, now);
+        assert!(f.fence_admits(3) && !f.lease_live(now));
+        assert_eq!(f.refusal_reason(3), expired);
+        // Closed, then the same generation open again (however the node
+        // gets there): its lease is awaited, not expired.
+        assert!(f.adopt_fence_held(3, false, None, false, inc, 0).unwrap());
+        f.note_fence_push(3, false, inc, now);
+        assert_eq!(f.refusal_reason(3), "fence closed");
+        f.fence_open = true;
+        assert_eq!(f.refusal_reason(3), awaiting_open);
+        // A later generation opened: awaited until its push starts a lease.
+        assert!(f.adopt_fence_held(4, false, None, false, inc, 0).unwrap());
+        assert!(f.adopt_fence_held(5, true, None, false, inc, 0).unwrap());
+        assert_eq!(f.refusal_reason(5), awaiting_open);
+        f.note_fence_push(5, true, inc, now + Duration::from_secs(3600));
+        assert!(f.fence_admits(5) && f.lease_live(now));
+        // Lapsed again: expired.
+        f.note_fence_push(5, true, inc, now);
+        assert_eq!(f.refusal_reason(5), expired);
+    }
 
     /// Phase 3.11 re-review: a hold set before the node had an incarnation
     /// (zeros) is lifted by an open of any incarnation it adopts later;

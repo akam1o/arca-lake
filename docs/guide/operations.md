@@ -222,10 +222,17 @@ What it looks like:
 
 Nothing is lost: the refused shards stay, GC retries its deletes, and
 reconciliation removes cache copies left behind. Other reasons the same
-message ends with: `generation mismatch` (a request decided under another
-generation), `fence closed`, `protocol below V`, and `rejoin lease
-expired (no fence push from the leader within the lease)` (the node has
-not heard the leader for `--fence-lease-secs`). Those, and a
-`no rejoin lease since the node's start` that persists past a few health
+message ends with:
+
+- `no rejoin lease since the fence was (re)opened (awaiting the leader's
+  fence push)`: the same wait, after the fence was closed and opened
+  again while the node ran;
+- `rejoin lease expired (no fence push from the leader within the
+  lease)`: the node has not heard the leader for `--fence-lease-secs`;
+- `generation mismatch`: a request decided under another generation;
+- `fence closed`; `no fence adopted yet` (a new node no leader has
+  reached); `protocol below V`.
+
+An expired lease, and an awaited one that persists past a few health
 passes, need a look at the leader and the fence (`admin delete-fence
 status`).

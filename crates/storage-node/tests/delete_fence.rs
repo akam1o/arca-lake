@@ -411,7 +411,10 @@ async fn deletes_need_the_open_fence_generation_the_node_holds() {
     // Nothing adopted: refused whatever the caller believes.
     c.set_delete_fence(Some(1));
     let e = c.delete_shard(&addr, shard(1), 0).await.unwrap_err();
-    assert!(NodeClients::is_fenced(&e), "{e}");
+    assert!(
+        NodeClients::is_fenced(&e) && e.message().ends_with("; no fence adopted yet"),
+        "{e}"
+    );
     // The client without a fence sends nothing.
     c.set_delete_fence(None);
     let e = c.delete_shard(&addr, shard(1), 0).await.unwrap_err();

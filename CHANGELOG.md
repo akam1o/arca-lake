@@ -37,8 +37,9 @@ break compatibility).
   unchanged `delete fence: node holds generation G (open|closed), request
   carries G at protocol P` part (same `FAILED_PRECONDITION` status):
   `no rejoin lease since the node's start (awaiting the leader's fence
-  push)`, `rejoin lease expired (...)`, `generation mismatch`, `fence
-  closed` or `protocol below V`. A restarted node refusing deletes that
+  push)`, `no rejoin lease since the fence was (re)opened (...)`,
+  `rejoin lease expired (...)`, `generation mismatch`, `fence closed`,
+  `no fence adopted yet` or `protocol below V`. A restarted node refusing deletes that
   carry the generation it holds open, until the leader's next fence push
   (about one health interval when the leader and network are healthy;
   ADR-0024), no longer reads like a fence fault. Behaviour is unchanged:
