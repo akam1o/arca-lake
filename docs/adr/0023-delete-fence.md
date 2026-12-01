@@ -153,7 +153,9 @@ compatibility. Callers keep what was refused:
 - Reconciliation and cache reconciliation count the shard as kept
   (`kept_fenced`).
 - Cache eviction and migration clean-up leave orphans, which a later
-  reconciliation removes.
+  reconciliation removes. Eviction checks the fence before each
+  placement it removes and ends the pass at a close, so a close costs at
+  most the placement whose check preceded it (follow-up E2).
 
 ### Wire
 

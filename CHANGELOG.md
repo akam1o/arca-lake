@@ -41,6 +41,14 @@ break compatibility).
   applies at once, and an answer to a push made before a close or
   another generation opens nothing. No node-side check, protocol or
   metadata change. Gateways are unchanged.
+- A cache eviction pass checks the delete fence before each eviction
+  (ADR-0023, follow-up E2): once it sees this process's fence closed
+  during the pass (a phase change, a trip, a lost lease), it removes no
+  further placement and ends. Before, it checked once at its start, and
+  the rest of the pass removed placements whose deletes then failed
+  locally, the copies left to reconciliation. A close between an
+  entry's check and its removal still costs at most that one placement
+  (its copy left to reconciliation).
 
 ## [0.2.1] - 2026-11-30
 
