@@ -933,9 +933,10 @@ No run made; no value of this plan moved.
    root floors cannot be dropped by leaving one out. The preflight also
    detects a system FoundationDB on every host, read only (its
    `/etc/foundationdb` files, an `fdbmonitor`, an `fdbserver` of
-   `/etc/foundationdb`; a test's private FoundationDB is not one) and
-   refuses when the detection disagrees with `system_fdb_hosts` either way
-   or cannot be made. The operator's free-space check walks up from the
+   `/etc/foundationdb`, also as `--cluster-file=/etc/foundationdb/…`; a
+   test's private FoundationDB is not one) and refuses when the detection
+   disagrees with `system_fdb_hosts` either way or cannot be made (an
+   `/etc/foundationdb` that cannot be read is not taken as absent). The operator's free-space check walks up from the
    absolute path of a directory not made yet (a relative evidence root
    never ended the walk before).
 
