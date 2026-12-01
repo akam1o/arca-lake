@@ -579,10 +579,10 @@ pub enum EvictStep {
 ///
 /// An eviction starts with its fence check and commits with the removal
 /// transaction of its placement. The check reads this process's fence
-/// (closed, or not settled: the pass ends), never holding a lock across the removal or an
-/// RPC, so a close
-/// never waits for the pass. What this guarantees: after the pass has
-/// seen a close, no placement is removed. A close that lands after an
+/// (closed, or not settled: the pass ends), never holding a lock across
+/// the removal or an RPC, so a close never waits for the pass. What this
+/// guarantees: after the pass has seen a close (or an unsettled reopen),
+/// no placement is removed. A close that lands after an
 /// entry's check and before its removal commits is not seen by that entry:
 /// at most that one placement is removed after the close, its deletes then
 /// fail locally (this process's fence is closed) or are refused by the

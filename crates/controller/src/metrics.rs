@@ -261,8 +261,9 @@ pub struct Metrics {
     /// this process's delete fence was not open, or not yet pushed to every
     /// node once (ADR-0023).
     pub evict_fenced_passes_total: AtomicU64,
-    /// Evict passes that stopped part-way: the delete fence closed during
-    /// the pass (follow-up E2).
+    /// Evict passes that stopped part-way: the delete fence closed (or
+    /// reopened, not yet pushed to every node) during the pass (follow-up
+    /// E2).
     pub evict_stopped_passes_total: AtomicU64,
     /// Cache usage (bytes) after the last eviction pass (last tier).
     pub cache_usage_bytes: AtomicU64,
