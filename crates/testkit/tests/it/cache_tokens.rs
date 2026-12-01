@@ -429,3 +429,71 @@ async fn invalidation_leftovers_are_counted_and_reconciled() {
     );
     s.c.shutdown().await;
 }
+
+/// E3 review: an invalidation after a member replacement (the nodes at a
+/// newer group epoch than the copy's) deletes at the group's current
+/// epoch, as cache repair does; at the copy's epoch the node refused the
+/// delete as stale and the copy was left to reconciliation.
+#[tokio::test]
+async fn an_invalidation_deletes_at_the_groups_current_epoch() {
+    let s = Setup::new().await;
+    s.c.sync_delete_fence().await;
+    assert_eq!(s.populate().await, PopulateOutcome::Inserted);
+    let read = meta_cache::get(s.c.meta.as_ref(), &s.generation, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.epoch, s.group.epoch);
+    // The group moves on (as after a member replacement): the node and the
+    // gateway's group record are at the next epoch.
+    let moved = GroupRecord {
+        epoch: s.group.epoch + 1,
+        ..s.group.clone()
+    };
+    s.c.clients
+        .update_epoch(&s.addr(), moved.id, moved.epoch)
+        .await
+        .unwrap();
+    let before = s.c.clients.stats();
+    let addr_of = |id: u64| s.nodes.get(&id).map(|n| n.address.clone());
+    assert!(
+        tcache::invalidate(
+            s.c.meta.as_ref(),
+            &s.c.clients,
+            Some(&moved),
+            &addr_of,
+            &s.generation,
+            0,
+            &read,
+        )
+        .await
+        .unwrap()
+    );
+    let after = s.c.clients.stats();
+    let shard = ShardRef {
+        group_id: s.group.id,
+        chunk_id: chunk_id(&s.generation, 0),
+        shard_index: 0,
+    };
+    assert!(
+        s.c.clients
+            .get_shard(&s.addr(), shard, moved.epoch, 0)
+            .await
+            .is_err(),
+        "the copy was left behind"
+    );
+    assert_eq!(
+        (
+            after.cleanup_left,
+            after.cleanup_refused,
+            after.cleanup_failed
+        ),
+        (
+            before.cleanup_left,
+            before.cleanup_refused,
+            before.cleanup_failed
+        ),
+        "{after:?}"
+    );
+    s.c.shutdown().await;
+}

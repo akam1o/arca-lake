@@ -446,7 +446,10 @@ pub async fn repair_shards<S: KvStore>(
 /// it never deletes a copy written under the same key since. A placement
 /// populated again since `read` is not removed (`false`). Shards not
 /// confirmed deleted are counted and left to reconciliation (E3).
-/// Idempotent.
+/// Idempotent. The gateway runs it in a spawned task: a task that ends
+/// (a process exit, a panic) after the removal and before the deletes
+/// leaves the copy unreferenced and uncounted; cache reconciliation
+/// removes it like any other orphan.
 ///
 /// # Errors
 ///
@@ -467,8 +470,12 @@ pub async fn invalidate<S: KvStore>(
     };
     let cid = chunk_id(generation, index);
     match group.filter(|g| g.id == p.group_id) {
+        // At the group's current epoch, as cache repair does: a member
+        // replaced since the copy was written moved the nodes past
+        // `p.epoch` (a delete at it is refused as stale), and the tokens
+        // alone decide which record is deleted.
         Some(g) => {
-            delete_copy(clients, g, addr_of, cid, p.epoch, &tokens).await;
+            delete_copy(clients, g, addr_of, cid, p.epoch.max(g.epoch), &tokens).await;
         }
         None => note_copy_left(clients, p.group_id, &cid),
     }

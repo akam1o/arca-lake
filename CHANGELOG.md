@@ -37,7 +37,9 @@ break compatibility).
   it now deletes them by the removed copy's own delete tokens. Cache
   repair and a gateway's invalidation of a copy found bad remove the
   placement only while it still names the copy that was read, so a
-  copy populated since keeps its placement and shards. The placement
+  copy populated since keeps its placement and shards. Both delete at
+  the group's current epoch, so a member replacement since the copy was
+  written no longer gets the delete refused as stale. The placement
   is still removed before any delete, so a bad copy is never served
   again. New counters `arca_gateway_cache_cleanup_left_total` and
   `arca_controller_cleanup_left_total` count, once per copy, cache

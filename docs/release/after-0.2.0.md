@@ -15,8 +15,10 @@ N3 stay open.
 Status (2026-12-01): the two follow-ups from the review of #78 (under
 F5) are addressed on main after 0.2.1 by [#88](https://github.com/akam1o/arca-lake/pull/88) (merge `6aaf39c`)
 and [#89](https://github.com/akam1o/arca-lake/pull/89) (merge `194f648`); they are tooling changes, not in
-the published 0.2.1. E1 to E3 (follow-ups after 0.2.1, from the review
-of #90) and E4 (from the post-0.2.1 hardening runs) are open. T8 (a
+the published 0.2.1. E1 to E3 are follow-ups after 0.2.1, from the
+review of #90; E3 is addressed by
+[#98](https://github.com/akam1o/arca-lake/pull/98), not in the published
+0.2.1. E1, E2 and E4 (from the post-0.2.1 hardening runs) are open. T8 (a
 per-600 s-window churn floor on top of #89's whole-run floor) is a
 prerequisite of the [next R-110 plan](../verification/r110-next-plan.md)
 and not implemented yet. Summary of the hardening:
@@ -334,10 +336,27 @@ group, or a newer record found under the key) is logged and counted
 once per copy in the new `arca_gateway_cache_cleanup_left_total` and
 `arca_controller_cleanup_left_total`, and left to cache reconciliation,
 which removes it once no placement names it. No new queue, no format,
-protocol or schema change. Residual: two populations of the same chunk
-in one group within the same millisecond are not told apart by the
-placement; the removal then takes the newer placement and deletes that
-copy by its own tokens (never served bad, repopulated on the next read).
+protocol or schema change. Both delete at the group's current epoch
+(`max` of the copy's and the group's), so a member replacement since the
+copy was written does not get the delete refused as stale. Residuals:
+
+- **Same-millisecond identity:** a copy is identified by its placement
+  (group, group epoch, population time in milliseconds). Two
+  populations of the same chunk in one group within the same
+  millisecond, with a removal in between, are not told apart; a stale
+  removal then takes the newer placement and deletes that copy by its
+  own tokens (never served bad, repopulated on the next read). Cache
+  repair could compare the stored token tuples (the copy's per-shard
+  store epoch and sequence, read with the placement before its shards)
+  instead, at the cost of one more metadata read per repaired chunk; not
+  done here.
+- **Invalidation task ends early:** the gateway runs an invalidation in
+  a spawned task. A task that ends (a process exit, a panic) after the
+  placement removal and before the deletes leaves the copy unreferenced
+  and **not counted** in `arca_gateway_cache_cleanup_left_total`; cache
+  reconciliation removes it like any other orphan. The same holds for
+  any process that stops between a removal and its deletes (an
+  eviction, a cache repair).
 
 - **Evidence:** cache invalidation (`invalidate` in
   `crates/tiering/src/cache.rs`) removes the placement and then deletes
