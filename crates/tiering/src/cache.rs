@@ -518,8 +518,9 @@ pub struct EvictReport {
     /// fence is not open, ADR-0023): at its start (nothing evicted) or
     /// before a later eviction (follow-up E2).
     pub fenced: bool,
-    /// The pass saw the fence close after it started and stopped there,
-    /// before a later eviction (follow-up E2).
+    /// The pass saw the fence close (or reopen under a generation not yet
+    /// pushed to every node) after it started and stopped there, before a
+    /// later eviction (follow-up E2).
     pub stopped: bool,
 }
 
@@ -537,7 +538,8 @@ pub struct EvictReport {
 /// delete failed, and eviction goes on.
 ///
 /// The fence is checked again before each eviction (follow-up E2): once
-/// the pass sees it closed, it removes no further placement, ends, and
+/// the pass sees it closed, or reopened under a generation not yet pushed
+/// to every node, it removes no further placement, ends, and
 /// reports `fenced` and `stopped`. An eviction starts with that check and
 /// commits with the removal transaction of its placement; the check is not
 /// atomic with the removal: a close that lands between them is not seen by
@@ -577,7 +579,7 @@ pub enum EvictStep {
 ///
 /// An eviction starts with its fence check and commits with the removal
 /// transaction of its placement. The check reads this process's fence
-/// (closed: the pass ends), never holding a lock across the removal or an
+/// (closed, or not settled: the pass ends), never holding a lock across the removal or an
 /// RPC, so a close
 /// never waits for the pass. What this guarantees: after the pass has
 /// seen a close, no placement is removed. A close that lands after an
@@ -635,8 +637,9 @@ pub async fn evict_tier_observed<S: KvStore>(
                 continue;
             }
             // Closed since the pass started (a phase change, a trip, a lost
-            // lease): no further placement is removed (follow-up E2).
-            if clients.delete_fence().is_none() {
+            // lease), or reopened under a generation not yet pushed to every
+            // node: no further placement is removed (follow-up E2).
+            if !clients.delete_fence_settled() {
                 report.fenced = true;
                 report.stopped = true;
                 break 'pass;

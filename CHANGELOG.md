@@ -63,8 +63,9 @@ break compatibility).
   format, protocol or schema change.
 - A cache eviction pass checks the delete fence before each eviction
   (ADR-0023, follow-up E2): once it sees this process's fence closed
-  during the pass (a phase change, a trip, a lost lease), it removes no
-  further placement and ends. Before, it checked once at its start, and
+  during the pass (a phase change, a trip, a lost lease), or reopened
+  under a generation not yet pushed to every node, it removes no further
+  placement and ends. Before, it checked once at its start, and
   the rest of the pass removed placements whose deletes then failed
   locally, the copies left to reconciliation. A close between an
   entry's check and its removal still costs at most that one placement

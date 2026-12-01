@@ -320,7 +320,8 @@ refuses until the next push (E4).
 
 **Addressed** (post-0.2.1 follow-up E2, [#100](https://github.com/akam1o/arca-lake/pull/100)): the evict pass checks
 this process's fence before each eviction and ends at the first close it
-sees, removing no further placement (`evict_tier`; with #99 a pass also
+sees (or a reopen under a generation not yet pushed to every node),
+removing no further placement (`evict_tier`; with #99 a pass also
 waits for the first round of pushes of a generation). An eviction starts with that check and
 commits with its placement's removal transaction. Not atomic: a close
 between an entry's check and its commit is not seen by that entry, so at

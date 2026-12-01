@@ -874,3 +874,46 @@ async fn a_close_between_check_and_removal_costs_at_most_that_placement() {
     assert_eq!(pool.stats().cleanup_refused, 0);
     c.shutdown().await;
 }
+
+/// E2 (re-review): the fence closes and reopens (another generation, opened
+/// per node) during a pass, after its first eviction. The pass stops at the
+/// next check: the new generation has not been pushed to every node yet, so
+/// a further eviction could only leave its copies. Before, the check tested
+/// only for a closed fence, and the pass removed every other placement and
+/// left every copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopen_during_a_pass_stops_it_until_the_round_ends() {
+    let (c, cfg) = cached_cluster(&KEYS).await;
+    let (copies, placed) = cached_state(&c, &KEYS).await;
+    let pool = own_pool(&c);
+    let generation = pool.delete_fence().unwrap();
+    let map = c.backend.map();
+    let addr_of = |id: u64| map.node_addr(id).map(str::to_string);
+    let removed = AtomicU64::new(0);
+    let observe = |step: EvictStep| {
+        if step == EvictStep::Removed && removed.fetch_add(1, Ordering::SeqCst) == 0 {
+            pool.stop_deletes(false);
+            pool.open_delete_fence_on_ack(Some(generation + 1));
+        }
+    };
+    let r = evict_tier_observed(
+        c.meta.as_ref(),
+        &pool,
+        &cfg,
+        &map.groups,
+        &addr_of,
+        &observe,
+    )
+    .await
+    .unwrap();
+    assert!(
+        r.evicted == 1 && r.fenced && r.stopped && r.over_watermark,
+        "{r:?}"
+    );
+    // The first eviction's copy is left (its delete was not sent: no node
+    // has acknowledged the new generation), every other placement stays.
+    assert_eq!(cached_state(&c, &KEYS).await, (copies, placed - 1));
+    assert_eq!(pool.stats().cleanup_left, 1);
+    assert_eq!(pool.stats().cleanup_refused, 0);
+    c.shutdown().await;
+}
