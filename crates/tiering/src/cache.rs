@@ -235,7 +235,9 @@ fn tokens_of(written: &[(String, ShardRef, RecordToken)]) -> Vec<CacheShardToken
 /// that failed (orphans for reconciliation). A copy of which any shard is
 /// not confirmed deleted (refused, failed, not sent, or found rewritten
 /// since) is counted once in [`NodeClients::note_cleanup_left`] and
-/// logged (E3).
+/// logged (E3). A member whose node has not acknowledged this process's
+/// delete fence generation (opened per node, ADR-0023) is sent nothing:
+/// not sent.
 pub async fn delete_copy(
     clients: &NodeClients,
     group: &GroupRecord,
@@ -272,6 +274,20 @@ pub async fn delete_copy(
             not_sent += 1;
             continue;
         };
+        // Opened per node and not acknowledged there (ADR-0023 follow-up E1):
+        // a delete would carry a generation the node may not hold yet. Not
+        // sent; the copy is left to reconciliation.
+        if clients.delete_fence().is_some() && clients.delete_fence_to(&addr).is_none() {
+            tracing::debug!(
+                node = %addr,
+                group = shard.group_id,
+                shard = shard.shard_index,
+                "cache copy shard not deleted: the node has not acknowledged the delete fence generation"
+            );
+            failed += 1;
+            not_sent += 1;
+            continue;
+        }
         match clients.delete_shard_if(&addr, shard, epoch, token).await {
             Ok(()) => {}
             Err(s) if s.code() == tonic::Code::NotFound => {}
@@ -510,6 +526,11 @@ pub struct EvictReport {
 /// reconciliation). While this process's delete fence is not open (a new
 /// leader before its first round of node reports, ADR-0023) every delete
 /// would fail locally: nothing is evicted, and the pass reports `fenced`.
+/// The same while a generation opened per node has not been pushed to
+/// every node once (follow-up E1). After that, a member that did not
+/// acknowledge the generation is sent no delete; its copy is counted
+/// (`cleanup_left`) and left to reconciliation, as one whose
+/// delete failed, and eviction goes on.
 ///
 /// # Errors
 ///
@@ -531,7 +552,7 @@ pub async fn evict_tier<S: KvStore>(
         return Ok(report);
     }
     let target = cfg.low_bytes();
-    if clients.delete_fence().is_none() {
+    if !clients.delete_fence_settled() {
         report.fenced = true;
         report.over_watermark = report.usage_after > target;
         return Ok(report);
