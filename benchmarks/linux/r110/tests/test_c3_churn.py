@@ -222,7 +222,7 @@ class LoadClock(tl_.Base):
 class ProductFailure(tl_.Base):
     """The review of #103: the churn as load.py runs it (the S plan, 5,400 s
     at 5/s, the live set at L1 with the baseline object), its ledger judged.
-    A product that does not acknowledge ~15 % of the PUTs sends fewer
+    A product that does not acknowledge about 14 % of the PUTs (1 in 7) sends fewer
     DELETEs (an iteration whose PUT was not acknowledged leaves the live
     set at its minimum) and the churn is not established: C3b is still
     Failed on its own rule. A pure sending shortfall with every request
@@ -248,7 +248,7 @@ class ProductFailure(tl_.Base):
         sm = samples(out["start_wall_ms"], out["end_wall_ms"])
         return out, records, tl, judge.c3b(sm, records, tl, judge.VALUES)
 
-    def test_15_pct_puts_not_acknowledged_is_failed(self):
+    def test_one_in_seven_puts_not_acknowledged_is_failed(self):
         n = {"puts": 0}
 
         def answer(method, *a):

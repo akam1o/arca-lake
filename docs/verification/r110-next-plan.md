@@ -985,7 +985,9 @@ for the tool:
    stage 6, as A2's floor), and C3b and C4 recompute it from the ledger on
    a timeline marked `churn_windows_required` and are Inconclusive without
    it. This is apart from C3b's own rule (99 % of the PUTs acknowledged),
-   judged only once the churn is established. M records its churn's one
+   judged only once the churn is established. *(Superseded by "T8 after
+   its independent review", item 1: C3b's rule is judged whether or not
+   the churn is established.)* M records its churn's one
    window for the gate (§6.4: 5+5/s sustained); it is not part of M4's
    "measured". Timelines without the mark (the 0.2.0 driver's) are
    judged as before.
@@ -1010,11 +1012,19 @@ No run made; no value of this plan moved. Changes to T8 (#103):
    stays Inconclusive without it. Stage 6's schedule
    (`schedule_completed`: A2's end and floor) is recorded apart from its
    completion (which also needs T8).
+   **What C3b judges** (unchanged rule, stated): stage 6's PUT
+   operations, each by its first attempt's outcome (acknowledged or not;
+   a refusal on any attempt also fails it), at least 99 % acknowledged.
+   The success of the churn's DELETEs is not judged by C3b; they count
+   only for T8's floor (sent, by first attempt).
 2. **Attribution.** The load records, per 600 s window, why an iteration
    sent no DELETE (`put-not-acknowledged` or `at-min-live`); the judge
    lists, from the ledger, the PUT operations never acknowledged per
-   window and the windows whose DELETE shortfall they account for. This
-   is evidence only: such a churn is never established.
+   window (a PUT counts as acknowledged there if any of its attempts
+   was, unlike C3b's first-attempt rule: the attribution is evidence of
+   why no DELETE was sent, not a judgement) and the windows whose DELETE
+   shortfall they account for. This is evidence only: such a churn is
+   never established.
 3. **S's plan required.** On S's timeline the configured churn must be
    5,400 s at 5 per second (not only equal to the churn step's own).
 4. **Wording.** §4.2, §10 and §13 say where the windows start: the churn
