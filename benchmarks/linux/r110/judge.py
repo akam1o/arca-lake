@@ -575,6 +575,9 @@ def churn_floor(planned_seconds, rate):
 
 
 CHURN_WINDOW_S = 600
+# The third campaign's stage 6 (r110-next-plan.md §4.2): 5,400 s at 5 PUT
+# and 5 DELETE per second.
+S_CHURN_PLAN = (5400, 5)
 # The load's wall clock against its monotonic clock over the churn: more
 # apart than this and the intents' times cannot be placed in the windows.
 CHURN_CLOCK_TOLERANCE_MS = 1000
@@ -616,6 +619,11 @@ def churn_windows(records, tl, stage="6"):
         out["reasons"].append(f"the churn's plan ({ch.get('planned_seconds')} s at {ch.get('rate')}/s) is not the "
                               f"configuration's ({plan.get('seconds')} s at {plan.get('rate')}/s)")
         return out
+    if tl.get("churn_windows_required") and stage == "6" and (
+            _exact(plan.get("seconds")), _exact(plan.get("rate"))) != (S_CHURN_PLAN[0], S_CHURN_PLAN[1]):
+        out["reasons"].append(f"the configuration's churn ({plan.get('seconds')} s at {plan.get('rate')}/s) is not "
+                              f"the plan's ({S_CHURN_PLAN[0]} s at {S_CHURN_PLAN[1]}/s)")
+        return out
     floors = churn_window_floors(plan.get("seconds"), plan.get("rate"))
     if floors is None:
         out["reasons"].append("the planned churn is not whole 600 s windows at a positive rate")
@@ -637,6 +645,12 @@ def churn_windows(records, tl, stage="6"):
     win = CHURN_WINDOW_S * 1000
     counts = {"PUT": [0] * n, "DELETE": [0] * n}
     outside = {"PUT": 0, "DELETE": 0}
+    # Per window, the PUT operations never acknowledged (in any attempt):
+    # at the minimum live set each is one iteration without a DELETE, so a
+    # DELETE shortfall they account for is the product's, recorded as such
+    # (it never makes the churn established).
+    acked = {r.get("op_id") for r in records if r.get("type") == "outcome" and r.get("result") == "ack"}
+    put_not_acked = [0] * n
     seen = set()
     for r in records:
         if r.get("type") != "intent" or r.get("stage") != stage or r.get("kind") != "op" or r.get("attempt") != 1 \
@@ -647,9 +661,11 @@ def churn_windows(records, tl, stage="6"):
         if not isinstance(t, int) or isinstance(t, bool):
             out["reasons"].append(f"an intent without its time (op {r.get('op_id')})")
             return out
-        i = (t - start) // win if t >= start else -1
+        i = (t - start) // win
         if 0 <= i < n:
             counts[r["op"]][int(i)] += 1
+            if r["op"] == "PUT" and r.get("op_id") not in acked:
+                put_not_acked[int(i)] += 1
         else:
             outside[r["op"]] += 1
     for op in ("PUT", "DELETE"):
@@ -661,6 +677,10 @@ def churn_windows(records, tl, stage="6"):
         if short:
             out["reasons"].append(f"{op} intents below {per} in windows {short} "
                                   f"({', '.join(str(counts[op][i]) for i in short)})")
+    out["put_not_acknowledged"] = put_not_acked
+    out["delete_shortfall_from_unacknowledged_puts"] = [
+        i for i, c in enumerate(counts["DELETE"]) if c < per <= c + put_not_acked[i]]
+    out["delete_skipped_by_the_load"] = ch.get("delete_skipped")
     out["established"] = not out["reasons"]
     return out
 
@@ -710,17 +730,33 @@ def churn_not_done(tl):
 
 
 def c3b(samples, records, tl, v, gateways=("gateway0",)):
+    """C3b; on a timeline marked ``churn_windows_required`` (T8), the PUTs'
+    acknowledged share is judged on the PUTs actually sent whether or not
+    the churn was established: a share that fails is Failed; a share that
+    holds on a churn not established is Inconclusive (never Passed)."""
+    res = _c3b(samples, records, tl, v, gateways)
+    est = churn_not_established(records, tl)
+    if est:
+        res["evidence"]["churn_established"] = False
+        if res["outcome"] == PASSED:
+            res["outcome"] = INCONCLUSIVE
+            res["reasons"].append(est)
+        elif res["outcome"] == FAILED:
+            res["reasons"].append("(" + est + ")")
+    return res
+
+
+def _c3b(samples, records, tl, v, gateways):
     s6 = tl.get("6")
     if not s6:
         return verdict("C3b", NOT_RUN)
-    if not s6.get("completed"):
+    # T8's timeline: stage 6 ran its schedule (``schedule_completed``) even if
+    # it was not established (``completed`` false); c3b decides that apart.
+    ran = s6.get("schedule_completed") if tl.get("churn_windows_required") else s6.get("completed")
+    if not ran:
         return verdict("C3b", INCONCLUSIVE, ["stage 6 did not run its full time"])
     if churn_not_done(tl):
         return verdict("C3b", INCONCLUSIVE, [churn_not_done(tl)])
-    # T8: the churn sent its planned PUTs and DELETEs (establishment), apart
-    # from the PUTs' acknowledged share below (the product's result).
-    if churn_not_established(records, tl):
-        return verdict("C3b", INCONCLUSIVE, [churn_not_established(records, tl)])
     w = _admission_window(samples, s6["start_ms"], s6["end_ms"], v, gateways)
     if w is None:
         return verdict("C3b", INCONCLUSIVE, ["stage 6 not sampled"])

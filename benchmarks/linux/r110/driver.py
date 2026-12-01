@@ -444,7 +444,7 @@ def churn_end(result, planned_seconds, rate):
            "error": r.get("error"), "result_read": isinstance(result, dict),
            # T8's time base: the load's clock (its ledger's).
            "start_wall_ms": r.get("start_wall_ms"), "end_wall_ms": r.get("end_wall_ms"),
-           "monotonic_s": r.get("monotonic_s")}
+           "monotonic_s": r.get("monotonic_s"), "delete_skipped": r.get("delete_skipped")}
     num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)  # noqa: E731
     out["done"] = bool(out["end_reason"] == "schedule-done" and not out["error"]
                        and num(out["seconds"]) and out["seconds"] >= planned_seconds
@@ -1128,8 +1128,6 @@ class Run:
                 self.ev.failures.append(f"ledger for the churn's windows: {e}"[:300])
                 records = None
             ch["windows"] = judge.churn_windows(records, self.tl, stage)
-            if self.kind == "s" and not ch["windows"]["established"]:
-                ch["done"] = False
         stopped = self._stopped(stage)
         if not stopped and ch["end_reason"] == "live-limit":
             # The run's live-set limit (plan §6.1) cut the churn: a limit,
@@ -1139,6 +1137,13 @@ class Run:
         # Completed only when the load says the planned schedule ran to its
         # end; a missing result, an unknown end or an error never is.
         self.tl[stage]["completed"] = ch["done"] and not stopped
+        if self.kind == "s":
+            # T8: and only with the planned PUTs and DELETEs sent. The
+            # schedule's own end is kept apart: C3b judges the PUTs that were
+            # sent whether or not the churn was established.
+            self.tl[stage]["schedule_completed"] = self.tl[stage]["completed"]
+            if not ch["windows"]["established"]:
+                self.tl[stage]["completed"] = False
         return self.tl[stage]["completed"]
 
     def s7(self, st, deadline):

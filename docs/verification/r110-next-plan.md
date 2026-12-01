@@ -141,13 +141,19 @@ A2, extended by T8):
 - it ran its full 5,400 s and was not cut short by the live-set limit
   or a stop (A2);
 - at least **90 %** of the planned operations were sent: ≥ 24,300 PUT
-  intents and ≥ 24,300 DELETE intents in the ledger over the stage
-  (5 × 5,400 × 0.9 each), and in every 600 s window of the stage at
-  least 90 % of that window's planned 3,000 PUTs and 3,000 DELETEs;
+  intents and ≥ 24,300 DELETE intents in the ledger over the churn
+  (5 × 5,400 × 0.9 each), and in every one of its nine 600 s windows at
+  least 90 % of that window's planned 3,000 PUTs and 3,000 DELETEs
+  (2,700 each). The windows start at the **churn step's start on the
+  load's wall clock** (the clock of the ledger's intents), not at the
+  driver's stage start, and are half-open (§15, T8);
 - the live set stayed within ±5 % of L1 (as run 3).
 
-Otherwise stage 6 is not completed, and C3b and C4 are Inconclusive
-(never Passed). If M4 shows that 5+5/s cannot be sustained, S is not run
+Otherwise stage 6 is not completed, and C3b and C4 are not Passed: C4 is
+Inconclusive; C3b's own rule (99 % of the PUTs acknowledged) is still
+judged on the PUTs that were sent, so a churn short of its floor because
+the product did not acknowledge PUTs is **Failed** on that rule, and only
+a churn short of its floor with the rule met is Inconclusive (§15, T8). If M4 shows that 5+5/s cannot be sustained, S is not run
 at a lower churn without re-approval (§6.4).
 
 The run's other settings stay run 3's (segment maximum 64 MiB,
@@ -429,8 +435,9 @@ rely on it never Passed when absent:
 - **The churn completed** (A2, T8): stage 6 is "completed" only under
   the three conditions of §4.2 (its full time, not cut short by the
   live-set limit; at least 90 % of the planned PUTs and DELETEs overall
-  and in every 600 s window; the live set within ±5 % of L1); otherwise
-  C3b and C4 are Inconclusive.
+  and in every 600 s window from the churn step's start on the load's
+  clock; the live set within ±5 % of L1); otherwise C4 is Inconclusive
+  and C3b is never Passed (Failed on its own rule, else Inconclusive).
 - The hold's and the probes' skipped ticks (0.2.0 plan §8, 2026-11-29),
   unchanged.
 
@@ -585,7 +592,7 @@ be a plan change before M.
 | T5 | a percentage floor for `/` on the hosts with a system FoundationDB (7 % stop, 10 % preflight) |
 | T6 | the approval names `tools_sha256`; the driver compares it with the tools it copies |
 | T7 | the load's 1 KiB objects and the churn rate of §4.2 |
-| T8 | stage 6's completion floor of §4.2 (90 % of the planned PUTs and DELETEs, overall and per 600 s window), on top of A2 |
+| T8 | stage 6's completion floor of §4.2 (90 % of the planned PUTs and DELETEs, each, overall and per 600 s window from the churn step's start on the load's clock), on top of A2; C3b's 99 % rule judged on the PUTs sent whether or not the floor is met (a failed rule is Failed, a met rule with the floor missed Inconclusive) |
 
 Every change keeps the 0.2.0 tests and adds its own; none loosens a
 check; the mutation list grows with each.
@@ -971,3 +978,34 @@ Tooling: `judge.churn_windows`, `judge.churn_not_established`, the
 churn step's `start_wall_ms`, `end_wall_ms` and `monotonic_s`,
 `Run._churn`; tests in `test_c3_churn`; eleven `tests/mutate.py`
 entries.
+
+### 2026-12-01, before approval: T8 after its independent review (no run)
+
+No run made; no value of this plan moved. Changes to T8 (#103):
+
+1. **A product failure is not masked.** The churn sends a DELETE only
+   while the live set is above L1; at the minimum, an iteration whose PUT
+   was not acknowledged leaves the live set as it was and sends no
+   DELETE. A product that does not acknowledge about 10 % of the PUTs
+   therefore leaves every window short of DELETEs. C3b now judges its 99 %
+   rule on the PUTs that were sent, whether or not the churn was
+   established: a rule that fails is **Failed**; a rule met on a churn
+   not established is Inconclusive; never Passed without the floor. C4
+   stays Inconclusive without it. Stage 6's schedule
+   (`schedule_completed`: A2's end and floor) is recorded apart from its
+   completion (which also needs T8).
+2. **Attribution.** The load records, per 600 s window, why an iteration
+   sent no DELETE (`put-not-acknowledged` or `at-min-live`); the judge
+   lists, from the ledger, the PUT operations never acknowledged per
+   window and the windows whose DELETE shortfall they account for. This
+   is evidence only: such a churn is never established.
+3. **S's plan required.** On S's timeline the configured churn must be
+   5,400 s at 5 per second (not only equal to the churn step's own).
+4. **Wording.** §4.2, §10 and §13 say where the windows start: the churn
+   step's start on the load's wall clock, not the driver's stage start.
+5. Tests: a ledger written by the load's own churn with about 14 % of the
+   PUTs unanswered (C3b Failed, the DELETE shortfall attributed in all
+   nine windows) and a 700 s stall with every request acknowledged (C3b
+   Inconclusive); the boundary tests assert where the intent went (no
+   window, not the last one). Six more `tests/mutate.py` entries (the
+   windows' lower and upper bounds among them).

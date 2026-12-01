@@ -476,6 +476,11 @@ class Load:
             # is the planned churn; an exception leaves none (the step's
             # result then carries ``error``).
             why = None
+            # Why an iteration sent no DELETE, per 600 s window of the churn
+            # (T8): its PUT not acknowledged (the live set did not grow), or
+            # the live set at its minimum otherwise.
+            nwin = max(1, math.ceil(s["seconds"] / 600))
+            skipped = {"put-not-acknowledged": [0] * nwin, "at-min-live": [0] * nwin}
             while True:
                 if self.clock.monotonic() >= end:
                     why = "schedule-done"
@@ -488,7 +493,8 @@ class Load:
                     break
                 try:
                     k = f"{prefix}{i:06d}"
-                    if self.operation(stage, "op", "PUT", k, deadline) == "ack":
+                    put = self.operation(stage, "op", "PUT", k, deadline)
+                    if put == "ack":
                         self.live_order.append(k)
                     with self._lock:
                         # The oldest live key that is not protected.
@@ -497,6 +503,9 @@ class Load:
                             idx is not None and len(self.live_order) > s.get("min_live", 0)) else None
                     if old is not None:
                         self.operation(stage, "op", "DELETE", old, deadline)
+                    else:
+                        w = min(nwin - 1, int((self.clock.monotonic() - t0) // 600))
+                        skipped["put-not-acknowledged" if put != "ack" else "at-min-live"][w] += 1
                 except budget_mod.Stopped as e:
                     why = "stage-deadline" if e.reason == "stage-deadline" else "stopped"
                     break
@@ -522,6 +531,7 @@ class Load:
             # The churn's start and end on the wall clock of the ledger's
             # intents (T8: its 600 s windows start here), and its length on
             # the monotonic clock (a wall clock that moved shows against it).
+            out["delete_skipped"] = skipped
             out["start_wall_ms"] = w0
             out["end_wall_ms"] = self.clock.wall_ms()
             out["monotonic_s"] = round(self.clock.monotonic() - t0, 3)

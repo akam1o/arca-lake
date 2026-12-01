@@ -9,7 +9,7 @@ import copy
 import os
 import unittest
 
-from r110 import driver, judge, ledger as ledger_mod
+from r110 import common, driver, judge, ledger as ledger_mod, s3
 from r110.tests import fakes
 from r110.tests import test_c3 as t3
 from r110.tests import test_driver as td
@@ -23,7 +23,8 @@ def timeline(**churn):
     ch = dict({"planned_seconds": 5400, "rate": 5, "start_wall_ms": S, "end_wall_ms": S + 5_400_000,
                "monotonic_s": 5400.0, "done": True, "end_reason": "schedule-done", "iterations": 27_000}, **churn)
     return {"churn_windows_required": True, "churn_end_recorded": True, "churn_planned": {"seconds": 5400, "rate": 5},
-            "6": {"start_ms": S, "end_ms": S + 5_400_000, "completed": True, "churn": ch}}
+            "6": {"start_ms": S, "end_ms": S + 5_400_000, "completed": True, "schedule_completed": True,
+                  "churn": ch}}
 
 
 class Ledger:
@@ -65,7 +66,7 @@ class Windows(unittest.TestCase):
         w = judge.churn_windows(full().records, timeline())
         self.assertTrue(w["established"], w["reasons"])
         self.assertEqual(w["put"]["windows"], [3000] * 9)
-        self.assertEqual(w["delete"]["total"], 27_000)
+        self.assertEqual(w.get("delete", {}).get("total"), 27_000)
         # Exactly the floors, every window: still established.
         w = judge.churn_windows(full(per={i: {"puts": 2700, "deletes": 2700} for i in range(9)}).records, timeline())
         self.assertTrue(w["established"], w["reasons"])
@@ -86,8 +87,9 @@ class Windows(unittest.TestCase):
         lg = full(per={i: {"deletes": 2600} for i in range(9)})
         w = judge.churn_windows(lg.records, timeline())
         self.assertFalse(w["established"])
-        self.assertTrue(all("DELETE" in r for r in w["reasons"]), w["reasons"])
+        self.assertTrue(w["reasons"] and all("DELETE" in r for r in w["reasons"]), w["reasons"])
         self.assertEqual(w["put"]["total"], 27_000)
+        self.assertEqual(w.get("delete", {}).get("total"), 9 * 2600)
 
     def test_a_boundary_intent_counts_once_in_the_later_window(self):
         lg = full(per={0: {"puts": 2699}, 1: {"puts": 2700}})
@@ -100,12 +102,14 @@ class Windows(unittest.TestCase):
         lg = full(per={8: {"puts": 2699}})
         lg.intent("PUT", S + 9 * WIN)
         w = judge.churn_windows(lg.records, timeline())
-        self.assertEqual((w["put"]["windows"][8], w["put"]["outside"]), (2699, 1))
+        self.assertEqual((w["put"]["windows"][8], w["put"]["outside"], w["put"]["total"]), (2699, 1, 8 * 3000 + 2699))
         self.assertFalse(w["established"])
-        # Just before the start: outside too.
+        # Just before the start: outside too, in no window (not the last).
         lg = full(per={0: {"puts": 2699}})
         lg.intent("PUT", S - 1)
-        self.assertFalse(judge.churn_windows(lg.records, timeline())["established"])
+        w = judge.churn_windows(lg.records, timeline())
+        self.assertEqual((w["put"]["windows"][0], w["put"]["windows"][8], w["put"]["outside"]), (2699, 3000, 1))
+        self.assertFalse(w["established"])
         # The last millisecond of window 0 is window 0's.
         lg = full(per={0: {"puts": 2699}})
         lg.intent("PUT", S + WIN - 1)
@@ -140,8 +144,17 @@ class Windows(unittest.TestCase):
         self.assertFalse(judge.churn_windows(lg.records, timeline(rate=1))["established"])
         tl = timeline(rate=1, planned_seconds=5400)
         tl["churn_planned"] = {"seconds": 5400, "rate": 1}  # the 0.2.0 churn is not this campaign's
-        # Both sides at 1/s: established against 1/s (the judge only checks they agree;
-        # the configuration's own value is the driver's validation, T2).
+        # Both sides at 1/s on S's timeline: not S's plan (5,400 s at 5/s).
+        w = judge.churn_windows(lg.records, tl)
+        self.assertFalse(w["established"])
+        self.assertIn("not the plan's", w["reasons"][0])
+        tl = timeline(rate=5, planned_seconds=6000)
+        tl["churn_planned"] = {"seconds": 6000, "rate": 5}
+        self.assertFalse(judge.churn_windows(lg.records, tl)["established"])
+        # Unmarked (M's own window): its configured plan is the reference.
+        tl = timeline(rate=1)
+        tl.pop("churn_windows_required")
+        tl["churn_planned"] = {"seconds": 5400, "rate": 1}
         self.assertTrue(judge.churn_windows(lg.records, tl)["established"])
         self.assertFalse(judge.churn_windows(lg.records, timeline(planned_seconds=5000))["established"])
 
@@ -206,6 +219,81 @@ class LoadClock(tl_.Base):
         ld.close()
 
 
+class ProductFailure(tl_.Base):
+    """The review of #103: the churn as load.py runs it (the S plan, 5,400 s
+    at 5/s, the live set at L1 with the baseline object), its ledger judged.
+    A product that does not acknowledge ~15 % of the PUTs sends fewer
+    DELETEs (an iteration whose PUT was not acknowledged leaves the live
+    set at its minimum) and the churn is not established: C3b is still
+    Failed on its own rule. A pure sending shortfall with every request
+    acknowledged is Inconclusive."""
+
+    L1 = 10
+
+    def run_churn(self, answer):
+        clock = common.FakeClock()
+        c = fakes.Scripted(clock, answer)
+        ld = self.load(c, {"max_live": 10_000, "max_attempts": 200_000}, clock)
+        ld.step({"kind": "put", "stage": "3", "keys": [f"b{i:05d}" for i in range(self.L1)]})
+        ld.step({"kind": "put", "stage": "3", "keys": [driver.BASE_KEY]})
+        ld.protected.add(driver.BASE_KEY)
+        out = ld.step({"kind": "churn", "stage": "6", "prefix": "c", "seconds": 5400, "rate": 5,
+                       "min_live": self.L1})
+        records, _ = ledger_mod.read(ld.ledger.path)
+        ch = driver.churn_end(out, 5400, 5)
+        tl = {"churn_windows_required": True, "churn_end_recorded": True,
+              "churn_planned": {"seconds": 5400, "rate": 5},
+              "6": {"start_ms": out["start_wall_ms"], "end_ms": out["end_wall_ms"], "churn": ch,
+                    "schedule_completed": ch["done"], "completed": False}}
+        sm = samples(out["start_wall_ms"], out["end_wall_ms"])
+        return out, records, tl, judge.c3b(sm, records, tl, judge.VALUES)
+
+    def test_15_pct_puts_not_acknowledged_is_failed(self):
+        n = {"puts": 0}
+
+        def answer(method, *a):
+            if method == "PUT":
+                n["puts"] += 1
+                if n["puts"] > self.L1 + 1 and n["puts"] % 7 == 0:  # ~14 % of the churn's PUTs lost
+                    return s3.Response(0, b"", error="timeout", sent=True)
+            return fakes.ok(method)
+
+        out, records, tl, res = self.run_churn(answer)
+        w = judge.churn_windows(records, tl)
+        self.assertFalse(w["established"])
+        # DELETE short, every window, and accounted for by the PUTs not acknowledged.
+        self.assertTrue(all("DELETE" in r for r in w["reasons"]), w["reasons"])
+        self.assertEqual(w["delete_shortfall_from_unacknowledged_puts"], list(range(9)))
+        self.assertGreater(sum(out["delete_skipped"]["put-not-acknowledged"]), 3000)
+        self.assertEqual(res["outcome"], judge.FAILED, res["reasons"])
+
+    def test_a_sending_shortfall_with_every_request_acknowledged_is_inconclusive(self):
+        """A stall of 700 s in window 3 (every answer acknowledged): window 3
+        short, the churn not established, nothing for C3b to fail."""
+        holder = {"done": False}
+
+        def answer(method, *a):
+            if method == "PUT" and not holder["done"] and holder["clock"].monotonic() > holder["t"] + 1900:
+                holder["done"] = True
+                holder["clock"].advance(700)
+            return fakes.ok(method)
+
+        clock = common.FakeClock()
+        holder.update(clock=clock, t=clock.monotonic())
+        orig = common.FakeClock
+        try:
+            common.FakeClock = lambda: clock  # the load below runs on this clock
+            out, records, tl, res = self.run_churn(answer)
+        finally:
+            common.FakeClock = orig
+        w = judge.churn_windows(records, tl)
+        self.assertTrue(holder["done"])
+        self.assertFalse(w["established"])
+        self.assertEqual(w["put_not_acknowledged"], [0] * 9)
+        self.assertEqual(res["outcome"], judge.INCONCLUSIVE, res["reasons"])
+        self.assertTrue(any("not established" in r for r in res["reasons"]), res["reasons"])
+
+
 class Driver(td.EngineBase):
     def setUp(self):
         super().setUp()
@@ -229,7 +317,8 @@ class Driver(td.EngineBase):
         churn = [st for st in driver.stages(self.cfg) if st["stage"] == "6"][0]["steps"][0]
         self.assertFalse(run._churn("6", churn, self.clock.monotonic() + 10_000))
         self.assertFalse(run.tl["6"]["churn"]["windows"]["established"])
-        self.assertTrue(run.tl["churn_windows_required"])
+        self.assertTrue(run.tl.get("churn_windows_required"))
+        self.assertEqual((run.tl["6"]["completed"], run.tl["6"].get("schedule_completed")), (False, True))
         run = driver.Run(self.cfg, self.cluster(full(), res), driver.Evidence(
             os.path.join(self.dir, "e2"), self.cfg["run_id"]), self.clock, poll_s=15)
         run.tl["6"] = {}

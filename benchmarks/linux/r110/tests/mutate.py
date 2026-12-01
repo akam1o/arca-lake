@@ -229,7 +229,7 @@ muts = [
  ("0.2.0: seed not given to the cluster", "r110/driver.py", "        cluster.boot_seed = seed", "        pass", "test_campaign"),
  ("0.2.0: watchdog not seeded", "r110/watchdog.py", "        self.boot = dict(cfg.get(\"boot_ids\") or {})", "        self.boot = {}", "test_campaign"),
  ("0.2.0: archive not compared", "r110/remote.py", "        return {\"ok\": len(lines) == 2 and tuple(lines) == want,", "        return {\"ok\": True,", "test_campaign"),
- ("0.2.0: archive check not required", "r110/remote.py", "                + ([\"archive\"] if self.cfg[\"binary\"].get(\"archive_sha256\") else []))", "                + [])", "test_campaign"),
+ ("0.2.0: archive check not required", "r110/remote.py", "                + ([\"archive\"] if self.cfg[\"binary\"].get(\"archive_sha256\") else [])\n", "                + []\n", "test_campaign"),
  ("0.2.0: unrecorded p41 accepted", "r110/remote.py", "        return {\"ok\": now == by_host and not unrecorded,", "        return {\"ok\": now == by_host,", "test_campaign"),
  ("0.2.0: in flight after the settle passes", "r110/judge.py", "    if held.get(\"in_flight\", 0) > 0:", "    if False:", "test_campaign"),
  ("0.2.0: retained not capped", "r110/judge.py", "    if held.get(\"retained\", 0) > 0 and not (isinstance(pend, (int, float)) and held[\"retained\"] <= pend):", "    if False:", "test_campaign"),
@@ -370,15 +370,22 @@ muts = [
  # T8: the churn's windows, PUT and DELETE apart, from the ledger.
  ('T8: a short window accepted', 'r110/judge.py', '        short = [i for i, c in enumerate(counts[op]) if c < per]', '        short = []', 'test_c3_churn'),
  ('T8: DELETE intents not judged', 'r110/judge.py', '    for op in ("PUT", "DELETE"):\n        total = sum(counts[op])', '    for op in ("PUT",):\n        total = sum(counts[op])', 'test_c3_churn'),
- ('T8: windows closed at their end', 'r110/judge.py', '        i = (t - start) // win if t >= start else -1', '        i = (t - start - 1) // win if t > start else -1', 'test_c3_churn'),
+ ('T8: windows closed at their end', 'r110/judge.py', '        i = (t - start) // win', '        i = (t - start - 1) // win', 'test_c3_churn'),
  ('T8: retries counted as intents', 'r110/judge.py', 'or r.get("kind") != "op" or r.get("attempt") != 1 \\', 'or r.get("kind") not in ("op", "retry") \\', 'test_c3_churn'),
  ('T8: an operation counted twice', 'r110/judge.py', '                or r.get("op") not in counts or r.get("op_id") in seen:', '                or r.get("op") not in counts:', 'test_c3_churn'),
  ('T8: a moved wall clock ignored', 'r110/judge.py', '    if abs((end_w - start) - mono * 1000) > CHURN_CLOCK_TOLERANCE_MS:', '    if False:', 'test_c3_churn'),
  ('T8: the plan not compared', 'r110/judge.py', '    if (_exact(ch.get("planned_seconds")), _exact(ch.get("rate"))) != (_exact(plan.get("seconds")),\n                                                                        _exact(plan.get("rate"))):\n        out["reasons"].append(f"the churn\'s plan', '    if False:\n        out["reasons"].append(f"the churn\'s plan', 'test_c3_churn'),
- ('T8: C3b without the windows', 'r110/judge.py', '    if churn_not_established(records, tl):\n        return verdict("C3b"', '    if False:\n        return verdict("C3b"', 'test_c3_churn'),
+ ('T8: C3b without the windows', 'r110/judge.py', '    if est:\n        res["evidence"]["churn_established"] = False', '    if False:\n        res["evidence"]["churn_established"] = False', 'test_c3_churn'),
  ('T8: C4 without the windows', 'r110/judge.py', '    if churn_not_established(records, tl):\n        return verdict("C4"', '    if False:\n        return verdict("C4"', 'test_c3_churn'),
- ('T8: stage 6 completed without the windows', 'r110/driver.py', '            if self.kind == "s" and not ch["windows"]["established"]:', '            if False:', 'test_c3_churn'),
+ ('T8: stage 6 completed without the windows', 'r110/driver.py', '            if not ch["windows"]["established"]:\n                self.tl[stage]["completed"] = False', '            if False:\n                self.tl[stage]["completed"] = False', 'test_c3_churn'),
  ('T8: the windows not required', 'r110/driver.py', '                self.tl["churn_windows_required"] = True', '                pass', 'test_c3_churn'),
+ # Review of #103.
+ ('T8r: a failed ratio masked by establishment', 'r110/judge.py', '    res = _c3b(samples, records, tl, v, gateways)\n    est = churn_not_established(records, tl)\n    if est:', '    est = churn_not_established(records, tl)\n    if est:\n        return verdict("C3b", INCONCLUSIVE, [est])\n    res = _c3b(samples, records, tl, v, gateways)\n    if est:', 'test_c3_churn'),
+ ('T8r: the plan 5,400 s at 5/s not required', 'r110/judge.py', '    if tl.get("churn_windows_required") and stage == "6" and (', '    if False and (', 'test_c3_churn'),
+ ('T8r: no lower bound of the windows', 'r110/judge.py', '        if 0 <= i < n:\n            counts[r["op"]][int(i)] += 1', '        if i < n:\n            counts[r["op"]][int(i)] += 1', 'test_c3_churn'),
+ ('T8r: the end boundary in the last window', 'r110/judge.py', '        if 0 <= i < n:\n            counts[r["op"]][int(i)] += 1', '        if 0 <= i <= n:\n            counts[r["op"]][int(min(i, n - 1))] += 1', 'test_c3_churn'),
+ ('T8r: unacknowledged PUTs not attributed', 'r110/judge.py', '        i for i, c in enumerate(counts["DELETE"]) if c < per <= c + put_not_acked[i]]', '        i for i, c in enumerate(counts["DELETE"]) if False]', 'test_c3_churn'),
+ ("T8r: the load's skip reason lost", 'r110/load.py', 'skipped["put-not-acknowledged" if put != "ack" else "at-min-live"][w] += 1', 'skipped["at-min-live"][w] += 1', 'test_c3_churn'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]
