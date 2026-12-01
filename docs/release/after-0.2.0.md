@@ -273,7 +273,7 @@ refused delete fails closed).
 
 ### E1. The leader opens its fence locally before the nodes have it
 
-**Addressed** (post-0.2.1 follow-up E1, PR-E1): the leader opens a
+**Addressed** (post-0.2.1 follow-up E1, [#99](https://github.com/akam1o/arca-lake/pull/99)): the leader opens a
 generation per node, a delete or reclaim going to a node only once it
 answered the leader's push holding the generation open under the current
 ticket (ADR-0023, "Opened per node"). Tests: `evict_fence` (a held push, a
