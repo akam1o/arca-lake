@@ -92,7 +92,7 @@ muts = [
  ("driver: refusal not held for D1", "r110/driver.py", "            return self.clock.monotonic() >= d1_done + CHAIN_S and self._quiet(s)", "            return self._quiet(s)", "test_driver"),
  ("driver: drain escalation ignored", "r110/driver.py", "                d[\"services\"] = self.c.stop_services()", "                pass", "test_driver"),
  ("driver: approval scope unchecked", "r110/driver.py", "    if not isinstance(sc, list) or not all(isinstance(x, str) and x in SCOPES for x in sc):", "    if False:", "test_driver"),
- ("driver: approval window unbounded", "r110/driver.py", "    if not w0 < w1 or w1 - w0 > datetime.timedelta(hours=MAX_WINDOW_H):", "    if False:", "test_driver"),
+ ("driver: approval window unbounded", "r110/driver.py", "    if not w0 < w1 or w1 - w0 > datetime.timedelta(hours=MAX_WINDOW_H):", "    if False:", "test_c3_binary"),
  ("remote: teardown on a failed check", "r110/remote.py", "        if rc != 0 or not lines or not lines[-1].startswith(\"checked \") or len(lines) > 1:", "        if lines and not lines[-1].startswith((\"checked \", \"unreadable\")):", "test_driver"),
  ("remote: ledger unchecked", "r110/remote.py", "            recs, _torn = ledger_mod.read(f.name)", "            recs = [json.loads(x.split(' ', 1)[1]) for x in open(f.name) if x.strip()]", "test_driver"),
  ("remote: smoke budget not reserved", "r110/budget.py", "        main[k] = approved[k] - sum(share[k] for share in smoke.values())", "        main[k] = approved[k]", "test_driver"),
@@ -146,7 +146,7 @@ muts = [
  ("P1: no live headroom", "r110/load.py", "live_cap=self.budget.limits[\"max_live\"] - headroom)", "live_cap=self.budget.limits[\"max_live\"])", "test_integration"),
  ("P1: a full live set ends the hold", "r110/load.py", "                    self._count(f\"{kind}-live-limit\")", "                    break", "test_load"),
  ("P1: protection counters judged only afterwards", "r110/driver.py", "            bad = self.protection(samples)", "            bad = None", "test_driver"),
- ("P1: approval window only at the start", "r110/driver.py", "    if end > w1:", "    if False:", "test_driver"),
+ ("P1: approval window only at the start", "r110/driver.py", "    if end > w1:", "    if False:", "test_c3_binary"),
  ("P1: recovery only taken as recovered", "r110/driver.py", "        return v is not None and v >= 3", "        return v == 3", "test_driver"),
  ("P1: a live slot leaks in the waits", "r110/budget.py", "            if new_live:\n                self.live_release()\n            raise", "            raise", "test_load"),
  ("P1: a late unknown write forgotten", "r110/ledger.py", "            state[key] = {new} | pending.get(key, set())", "            state[key] = {new}", "test_load"),
@@ -425,6 +425,20 @@ muts = [
  ('T1r3: an orphan of another number or a held line removed', 'r110/campaign.py', '        if not isinstance(rec, dict) or rec.get("seq") != len(shas) + 1 or rec.get("sha256") in shas:', '        if False:', 'test_c3'),
  ('T1r3: a repair beside a line that differs from its sidecar', 'r110/campaign.py', '            if not isinstance(rec, dict) or rec.get("sha256") != sha:\n                raise Refused(f"line {n} differs from its sidecar: no repair")', '            if False:\n                raise Refused(f"line {n} differs from its sidecar: no repair")', 'test_c3'),
  ('T1r3: more than the one orphan removed', 'r110/campaign.py', '        if names != want + [orphan]:', '        if orphan not in names:', 'test_c3'),
+ # Candidate H, E1-E4 evidence, and the campaign's own guards (the window
+ # entries above now run test_c3_binary, whose tests kill them).
+ ("c3: a limit above the campaign's (its own check)", 'r110/campaign.py', '        if name not in ceil or not budget.valid_limit(v) or v > ceil[name]:', '        if name not in ceil or not budget.valid_limit(v):', 'test_c3_binary'),
+ ("H: the record's sha256 not compared", 'r110/remote.py', '        if sha != self.cfg["binary"]["record_sha256"]:', '        if False:', 'test_c3_binary'),
+ ("H: the record's content not checked", 'r110/remote.py', '        return {"ok": not problems, "problems": problems, "record_sha256": sha,', '        return {"ok": True, "problems": problems, "record_sha256": sha,', 'test_c3_binary'),
+ ('H: a published record accepted', 'r110/candidate.py', '    if rec.get("published") is not False:', '    if False:', 'test_c3_binary'),
+ ("H: the record's kind not checked", 'r110/candidate.py', '    if rec.get("kind") != KIND:', '    if False:', 'test_c3_binary'),
+ ("H: the approval's binary not compared", 'r110/campaign.py', '        if a.get("binary") != want:', '        if False:', 'test_c3_binary'),
+ ('H: M and S on another binary', 'r110/campaign.py', '        for item, now in (("archive", cfg_archive), ("tools", tools_tree), ("binary", cfg_binary)):', '        for item, now in (("archive", cfg_archive), ("tools", tools_tree)):', 'test_c3_binary'),
+ ('H: no build record check at the preflight', 'r110/remote.py', '                + (["build_record"] if self.cfg["binary"].get("kind") == candidate.KIND else []))', '                + [])', 'test_c3_binary'),
+ ('H: labelled as a release', 'r110/candidate.py', '        return f"{LABEL}, commit {binary.get(\'commit\', \'\')[:12]}; not the published 0.2.1"', '        return "arca-lake 0.2.1"', 'test_c3_binary'),
+ ('H: an archive accepted for the candidate', 'r110/driver.py', '        if "archive_sha256" in cfg["binary"]:', '        if False:', 'test_c3_binary'),
+ ('E1-E4: the fence counters not sampled', 'r110/remote.py', '            node_fams = node_fams + list(FENCE_FAMILIES["node"])', '            pass', 'test_c3_binary'),
+ ('c3: the window without the collection', 'r110/driver.py', '+ (collect_kw.get("deadline_s", COLLECT_S) if third else 0)', '+ 0', 'test_c3_binary'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

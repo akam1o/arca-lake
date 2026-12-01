@@ -398,7 +398,8 @@ def public_summary(man):
             "excluded": man["excluded"], "capped": [f["path"] for f in files if f.get("capped")],
             "skipped": [s["path"] for s in man.get("skipped", [])], "limits": man.get("limits"),
             "host_rebooted": boot.get("rebooted"), "tools_sha256": man["tools"]["tree"],
-            "binary_sha256": (man.get("meta") or {}).get("binary_sha256")}
+            "binary_sha256": (man.get("meta") or {}).get("binary_sha256"),
+            **({"binary_label": man["meta"]["binary_label"]} if (man.get("meta") or {}).get("binary_label") else {})}
 
 
 def verify_local(dest, man):

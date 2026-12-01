@@ -1,9 +1,12 @@
 # R-110, next campaign: plan for approval (not run)
 
 Status: **plan reviewed, awaiting the maintainer's approval; no run
-made, no host contacted for it** (written 2026-11-30; status
-2026-12-01). The prerequisites A1 and A2 have merged (§15, 2026-12-01);
-the tool changes T1–T8 (§13) are not implemented yet. Written against main `34ebcc30`. It is the "new plan and
+made, no host contacted for it** (written 2026-11-30 against main
+`34ebcc30`; status 2026-12-02). The prerequisites A1 and A2 have merged
+(#88, #89), and the tool changes T1–T8 (§13) are implemented and merged
+(#101 T1, T2, T6, T7; #102 T3–T5; #103 T8; records in §15). The target
+binary is the unpublished candidate H, by the user's instruction of
+2026-12-01 (§3, §15). It is the "new plan and
 new approval" that [after-0.2.0, R-110 next step](../release/after-0.2.0.md#r-110-next-step)
 requires; it implies no budget of runs, host time or load until the
 maintainer approves it (§14). After approval this file changes only by
@@ -56,7 +59,7 @@ run when any differs (the 0.2.0 tooling already checks the first three,
 
 | Item | Pinned to | Checked by |
 | --- | --- | --- |
-| Binary | **the published 0.2.1 archive** (P): `arca-lake-0.2.1-x86_64-unknown-linux-gnu.tar.gz`, sha256 `b5acf8ee…540a2429`, binary `d0dd35c2…73feb5a` ([0.2.1 readiness](../release/0.2.1-readiness.md)). Not a main build: a result should hold for a published binary. If a later release is published before M, the approval names that archive instead, for **every** run of the campaign (M included) | the preflight extracts the archive on the run host and compares both sha256 (§8 of the 0.2.0 plan, item 2) |
+| Binary | **candidate H** (the user's instruction of 2026-12-01; §15 "Target changed to an unpublished candidate H"): the merge commit on main of the PR that records that change, built by `driver.py build-candidate` (`git archive` of the full commit on HOST_B, `cargo build --release --locked -p arca-lake --features fdb`, `CARGO_INCREMENTAL=0`, the pinned toolchain) with its build record (`published: false`). **Unpublished**: its `--version` prints 0.2.1 but it is **not** the published 0.2.1 archive, and no result of this campaign is a result of a published release. The same binary for **every** run (M included); its commit, sha256 and record sha256 are recorded in §15 before M. (Superseded: the published 0.2.1 archive, `b5acf8ee…540a2429`.) | the preflight reads the binary's sha256 and the build record on the host again and refuses any difference from the configuration and the approval; the attempt ledger refuses another binary for a later run without a §15 record |
 | Driver, judge, load, sampler, guard, watchdog | one commit of `benchmarks/linux/r110/` on main, after A1, A2 and the tool changes of §13 have merged | the evidence manifest's `tools.tree` sha256, compared with the approval's `tools_sha256` (T6) |
 | Configuration | its bytes | `config_sha256` in the approval, as before |
 | Plan | this file's commit | named in the approval |
@@ -426,6 +429,16 @@ families:
 - **Client latency**: every attempt's `seconds` in the ledger (recorded
   already); reported per stage and next to the passes' running gauges,
   recorded and not judged (plan v3 §8.2).
+- **The delete fence and cache clean-up** (E1–E4, after 0.2.1), evidence
+  only, no criterion: each node's `arca_node_delete_fence_refusals_total`,
+  generation, open and hold; the controller's fence generation, open,
+  nodes current and stale, refusals, metadata behind,
+  `arca_controller_evict_fenced_passes_total`,
+  `arca_controller_evict_stopped_passes_total`, clean-up left and refused;
+  the gateway's cache clean-up left and refused. A C1b or M5 shortfall can
+  then be told apart from a fence that refused or held deletes. The
+  refusals' reasons are not metrics: they are in the nodes' logs, which
+  the evidence keeps.
 
 Required as evidence of the load itself, each making the criteria that
 rely on it never Passed when absent:
@@ -647,9 +660,9 @@ One approval of this plan, then the per-run approvals as before:
 
 1. **Stages:** M (§6) and S (§4, §5, §12); L is not approved.
 2. **Runs:** at most 4 counted runs (M1, S1–S3), counted as §7.
-3. **Binary and tooling:** the published 0.2.1 archive (or the next
-   published one, for the whole campaign), and the tooling commit after
-   §13, with their sha256.
+3. **Binary and tooling:** candidate H (§3), the same binary for every
+   run, and the tooling commit after §13, with their sha256 (§15 records
+   them before M).
 4. **Placement:** every test process and the load on HOST_B; HOST_A and
    HOST_C read only; the system FoundationDB `status minimal` only.
 5. **Load:** M: ≤ 2 × 10⁴ objects, ≤ 70,000 attempts, ≤ 256 MiB, ≤ 4 h.
@@ -674,12 +687,31 @@ One approval of this plan, then the per-run approvals as before:
    tightened floors of §9.
 11. **Judgement:** §12, values as run 3 except C2's shard bytes (item 7);
     stage 6's completion floor (§4.2).
-12. **Windows:** each run's window (≤ 24 h, containing the run and its
-   drain), approved per run with its configuration sha256, as before.
+12. **Windows:** each run's window (≤ 24 h, containing the run, its
+   drain and the collection of its evidence), approved per run with its
+   configuration sha256, as before.
 
-Each per-run approval also carries the campaign, the run number, the
-archive's and the tools' sha256, the candidate (`final`), and from S2
-on the rerun record.
+Each per-run approval (a preflight's or a run's) carries:
+
+- `config_sha256`, `scope`, `window_start`, `window_end`, `approved_by`
+  (as before);
+- `campaign` (`r110-c3`), `campaign_run` (`m1` … `s3`) and
+  `campaign_slot` (the slot it takes in the attempt ledger);
+- `ledger_anchor` (the attempt ledger's head when approved: sequence
+  number and sha256), checked against the coordinator's record of it;
+- `tools_sha256` (T6), `plan_commit` (this file's commit) and
+  `shard_bytes_per_object` (1,536);
+- the binary: for candidate H `candidate: "H"` and `binary` (`kind`
+  `unpublished-candidate`, `commit`, `sha256`, `record_sha256`), equal to
+  the configuration's; for a published archive `candidate: "final"` and
+  `archive_sha256`;
+- `pin_changes` when a pinned item changed (its §15 record), and from the
+  second run of M or S on the `rerun` record.
+
+The configuration it names fixes `attempt_ledger` and `evidence_root`
+(the campaign's one ledger and evidence root), the host roles, the
+binary (with `remote.build_record_path` for candidate H) and every value
+of §4–§12.
 
 ## 15. Records and deviations
 
@@ -1041,9 +1073,6 @@ No run made; no value of this plan moved. Changes to T8 (#103):
    window, not the last one). Six more `tests/mutate.py` entries (the
    windows' lower and upper bounds among them).
 
-`SshCluster._space_c3`, `_local_space` and `_system_fdb_detected`;
-tests in `test_c3_hosts`; twenty-one `tests/mutate.py` entries.
-
 ### 2026-12-01, before approval: T1 after its independent review (no run)
 
 No run made; no value of this plan moved (item 3 restores one). Changes
@@ -1176,3 +1205,79 @@ No run made; no value of this plan moved.
    its repair (the ledger's bytes unchanged, the run then claimed in the
    same slot), and the repair refused for every other state; three more
    `tests/mutate.py` entries.
+
+### 2026-12-02, before approval: Target changed to an unpublished candidate H (no run)
+
+No run made; no host contacted for the campaign; no value of this plan
+moved except the target binary, by the user's instruction of 2026-12-01.
+
+1. **The target.** For this campaign, "the published 0.2.1 archive" of §3
+   and §14 is replaced by **candidate H**: a reviewed, CI-green commit of
+   main, namely the merge commit on main of the PR that records this
+   change. It is built as an **unpublished** candidate binary by the
+   verification build path, not by `deploy/release/package.sh` (whose
+   release checks are not loosened: it refuses while the CHANGELOG has
+   `[Unreleased]` content, by design): `driver.py build-candidate CONFIG
+   --execute` copies the full commit to HOST_B with `git archive`, builds
+   with `cargo build --release --locked -p arca-lake --features fdb`,
+   `CARGO_INCREMENTAL=0` and the repository's pinned toolchain
+   (`rust-toolchain.toml`), installs the binary at the configuration's
+   path, removes the target directory and writes the build record next to
+   it. H's `--version` prints 0.2.1; it is **not** the published 0.2.1,
+   and the evidence and results name it "candidate H (unpublished)" with
+   its commit and "not the published 0.2.1". M and S run the same binary
+   and the same tools.
+2. **The build record** (JSON, pinned by its sha256): `kind`
+   (`unpublished-candidate`), `source_sha`, `binary_sha256`, `version`,
+   `command`, `features`, `rustc` (`rustc -vV`), `cargo`,
+   `cargo_lock_sha256`, `target`, `built_on` (HOST_B), `built_at`,
+   `glibc_max` (the highest `GLIBC_` version the binary needs), `ldd`,
+   `published: false` and a `note` saying it is not the published 0.2.1.
+3. **Checks.** The configuration names `binary.kind`
+   (`unpublished-candidate`), `commit`, `sha256`, `record_sha256` and
+   `remote.build_record_path`, and no archive. The approval names the same
+   four (`binary`) and `candidate: "H"`. Every preflight (also a run's
+   stage 1) reads the record and the binary's sha256 on HOST_B again and
+   refuses a missing record, another sha256, another kind, another
+   commit or binary, or `published` not false. The attempt ledger records
+   each run's binary (kind, commit, sha256, record sha256) and refuses
+   another one for a later run unless the approval names a §15 pin change,
+   which keeps the attempt budget. A published archive (kind
+   `published-archive`, as the 0.2.0 configurations) is still accepted.
+4. **Next record.** H's commit, its binary's and its record's sha256 and
+   the tools' sha256 are recorded in a following dated section before M.
+5. **Window.** A third-campaign run's approved window must also hold the
+   collection of its evidence after the drain (S: 15 h + 30 min + 30 min).
+6. **E1–E4 evidence** sampled as §10 says (no criterion).
+7. **Mutation survivors** of the full run on the T1–T8 tooling (all also
+   survive on main before T1–T8):
+   - the campaign's own limit check (`campaign.validate`) and the
+     approval window's 24 h bound and end check now have tests that kill
+     their mutants (`test_c3_binary`);
+   - "driver: stage 7 stop unseen" survives: a stop during stage 7's
+     verification is also seen by the next `_stopped` check a few lines
+     later, before the manifests and the scrub, so removing the first
+     check changes nothing observable;
+   - "driver: approval scope unchecked" survives because the tests'
+     approvals with a malformed scope are also refused for their missing
+     campaign fields. Without the check, a scope given as a string would
+     be matched as a substring (`"preflight" in "preflight-only"`); the
+     check stays, and this test gap is recorded, not closed here;
+   - "A2: a short schedule taken as done" survives: the load reports
+     `schedule-done` only once its loop has run the planned seconds, so
+     the driver's seconds check is a second layer behind that end reason
+     (and A2's iteration floor);
+   - "driver: looser limits accepted" and "driver: NaN limits accepted"
+     (0.2.0's limits) survive behind `budget.allocate`, as recorded.
+
+Host test (§13.1): the record's host-side reader (`candidate.FACTS`) run
+once on HOST_B in the tester's own area against a system binary and a
+dummy `Cargo.lock` (no build, no cluster, no load): every field read.
+Candidate H itself is built only after this change is merged (H is its
+merge commit).
+
+Tooling: `candidate.py` (new), `driver.py build-candidate`,
+`SshCluster._build_record`, `remote.FENCE_FAMILIES`,
+`campaign.binary_pin`; tests in `test_c3_binary`; fourteen
+`tests/mutate.py` entries (twelve new, two moved to the tests that kill
+them).

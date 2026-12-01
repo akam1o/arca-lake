@@ -1,0 +1,394 @@
+"""The third campaign's target binary, candidate H (r110-next-plan.md §3,
+§15): an unpublished build of a main commit with its build record, pinned
+by sha256 in the configuration and the approval, read again on the host at
+the preflight; the same binary for M and S; named "candidate H
+(unpublished)" in the evidence, never the published 0.2.1. Also E1-E4's
+counters sampled as evidence, and the approval window's guards the
+campaign relies on. Nothing here connects to a host."""
+
+import contextlib
+import copy
+import datetime
+import io
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from r110 import campaign as c3, candidate, common, driver, evidence, remote
+from r110.tests import test_c3 as t3
+from r110.tests import test_driver as td
+
+SHA = "a" * 40
+BSHA = "b" * 64
+
+
+def h_cfg(run_id="r110-c3-m1-20270101T000000Z", **binary):
+    cfg = t3.m_cfg(run_id) if "-m" in run_id else t3.s_cfg(run_id)
+    cfg["binary"].update(commit=SHA, sha256=BSHA, **binary)
+    return cfg
+
+
+FACTS = {"binary_sha256": BSHA, "version": "arca-lake 0.2.1", "rustc": "rustc 1.99.1\nhost: x86_64-unknown-linux-gnu",
+         "cargo": "cargo 1.99.1", "cargo_lock_sha256": "c" * 64, "target": "x86_64-unknown-linux-gnu",
+         "glibc_max": "2.34", "ldd": ["libc.so.6 => /lib/libc.so.6"]}
+
+
+class Builder:
+    """The load host for ``candidate.build``: answers the facts script and
+    records what is written."""
+
+    def __init__(self, facts=None, fail=None):
+        self.cmds, self.written, self.facts, self.fail = [], {}, dict(facts or FACTS), fail
+
+    def __call__(self, cmd, stdin, timeout):
+        self.cmds.append(cmd)
+        if self.fail and self.fail in cmd:
+            return 1, "", "boom"
+        if stdin == candidate.FACTS:
+            return 0, json.dumps(self.facts) + "\n", ""
+        if cmd.startswith("cat > "):
+            self.written[cmd.split()[2]] = stdin
+        return 0, "", ""
+
+
+def build(cfg, host=None):
+    host = host or Builder()
+    rec, rsha = candidate.build(cfg, host, "/repo", now="2027-01-01T00:00:00Z", archive=lambda sha, d: None)
+    return rec, rsha, host
+
+
+class Record(unittest.TestCase):
+    def test_the_build_writes_every_field_and_pins_its_bytes(self):
+        cfg = h_cfg()
+        rec, rsha, host = build(cfg)
+        self.assertEqual(set(candidate.FIELDS) - set(rec), set())
+        self.assertEqual((rec["kind"], rec["published"], rec["source_sha"], rec["features"], rec["command"]),
+                         (candidate.KIND, False, SHA, ["fdb"], candidate.COMMAND))
+        self.assertIn("not the published 0.2.1", rec["note"])
+        self.assertEqual(rec["built_on"], "HOST_B")
+        raw = host.written[cfg["remote"]["build_record_path"] + ".new"]
+        self.assertEqual(rsha, candidate.record_sha256(raw.encode()))
+        self.assertEqual(json.loads(raw), rec)
+        # Built as the verification builds are: CARGO_INCREMENTAL=0, the
+        # pinned toolchain's cargo, --locked, the target directory removed.
+        text = "\n".join(host.cmds)
+        self.assertIn("CARGO_INCREMENTAL=0", text)
+        self.assertIn("cargo build --release --locked -p arca-lake --features fdb", text)
+        self.assertTrue(any(c.startswith("rm -rf -- ") and c.endswith("/target") for c in host.cmds))
+        self.assertNotIn("package.sh", text)
+
+    def test_a_failed_step_records_nothing(self):
+        cfg = h_cfg()
+        for step in ("cargo build", "cp ", "rm -rf -- "):
+            host = Builder(fail=step)
+            with self.assertRaises(RuntimeError):
+                build(cfg, host)
+            self.assertEqual(host.written, {}, step)
+
+    def test_the_record_is_checked_field_by_field(self):
+        cfg = h_cfg()
+        rec, _, _ = build(cfg)
+        self.assertEqual(candidate.check_record(rec, cfg["binary"]), [])
+        for change, word in (({"kind": "rehearsal-build"}, "kind"), ({"published": True}, "published"),
+                             ({"published": None}, "published"), ({"source_sha": "c" * 40}, "source_sha"),
+                             ({"binary_sha256": "d" * 64}, "binary_sha256"), ({"features": ["fdb", "x"]}, "features"),
+                             ({"command": "package.sh"}, "command"), ({"note": "0.2.1"}, "note")):
+            problems = candidate.check_record(dict(rec, **change), cfg["binary"])
+            self.assertTrue(any(word in p for p in problems), (change, problems))
+        for k in candidate.FIELDS:
+            r = dict(rec)
+            r.pop(k)
+            self.assertTrue(candidate.check_record(r, cfg["binary"]), k)
+        self.assertTrue(candidate.check_record(None, cfg["binary"]))
+
+    def test_a_record_naming_another_binary_from_the_build_is_refused(self):
+        cfg = h_cfg()
+        with self.assertRaises(RuntimeError):
+            build(dict(cfg, binary=dict(cfg["binary"], commit="short")))
+
+
+class Configuration(unittest.TestCase):
+    def refused(self, cfg, text):
+        with self.assertRaisesRegex(driver.ConfigError, text):
+            driver.validate(cfg)
+
+    def test_candidate_h_needs_its_record_and_no_archive(self):
+        driver.validate(h_cfg())
+        driver.validate(h_cfg("r110-c3-s1-20270101T000000Z"))
+        cfg = h_cfg()
+        cfg["binary"].pop("record_sha256")
+        self.refused(cfg, "record_sha256")
+        cfg = h_cfg()
+        cfg["remote"].pop("build_record_path")
+        self.refused(cfg, "build_record_path")
+        self.refused(h_cfg(archive_sha256="0" * 64), "archive_sha256")
+        for kind in (None, "release", "unpublished"):
+            cfg = h_cfg()
+            cfg["binary"]["kind"] = kind
+            self.refused(cfg, "binary.kind")
+
+    def test_a_published_archive_as_before(self):
+        cfg = h_cfg(kind=candidate.PUBLISHED_KIND, archive_sha256="0" * 64)
+        cfg["binary"].pop("record_sha256")
+        cfg["remote"]["archive_path"] = "/mnt/data/r110-bin/arca-lake.tar.gz"
+        driver.validate(cfg)
+        cfg["binary"].pop("archive_sha256")
+        self.refused(cfg, "archive_sha256")
+
+
+class Approval(unittest.TestCase):
+    def setUp(self):
+        self.cfg = driver.validate(h_cfg())
+        self.a = dict(t3.binary_approval(self.cfg), campaign=c3.CAMPAIGN, campaign_run="m1",
+                      tools_sha256="t" * 64, plan_commit="1" * 40, shard_bytes_per_object=1536,
+                      ledger_anchor={"seq": 1, "sha256": "0" * 64}, campaign_slot=1)
+
+    def test_the_approval_names_the_same_binary_and_record(self):
+        c3.check_approval(self.a, self.cfg, "t" * 64)
+        for k in ("kind", "commit", "sha256", "record_sha256"):
+            a = copy.deepcopy(self.a)
+            a["binary"][k] = "x"
+            with self.assertRaisesRegex(c3.Refused, "binary"):
+                c3.check_approval(a, self.cfg, "t" * 64)
+        for change in ({"candidate": "final"}, {"candidate": None}, {"archive_sha256": "0" * 64}, {"binary": None}):
+            with self.assertRaises(c3.Refused, msg=change):
+                c3.check_approval(dict(self.a, **change), self.cfg, "t" * 64)
+
+
+class SameBinary(t3.Ledger):
+    """M and S run the same binary (commit, sha256, record), unless the
+    approval names the §15 change (the attempt budget kept)."""
+
+    def test_s_on_another_binary_is_refused(self):
+        m1 = self.cfg("m1")
+        self.claim(m1)
+        self.finish(m1, c3.COMPLETE)
+        s1 = self.cfg("s1")
+        for k, v in (("sha256", "e" * 64), ("commit", "e" * 40), ("record_sha256", "e" * 64)):
+            other = copy.deepcopy(s1)
+            other["binary"][k] = v
+            with self.assertRaisesRegex(c3.Refused, "another binary"):
+                self.claim(other)
+        other = copy.deepcopy(s1)
+        other["binary"]["sha256"] = "e" * 64
+        ok = self.claim(other, pin_changes=[{"item": "binary", "from": c3.binary_pin(m1["binary"]),
+                                             "record": "§15 2027-01-02: candidate H rebuilt"}])
+        self.assertEqual(ok["slot"], 2)  # the same budget: no slot added
+
+    def test_the_contact_names_the_binary(self):
+        e = self.claim(self.cfg("m1"), "preflight")
+        self.assertEqual(e["binary_pin"], c3.binary_pin(self.cfg("m1")["binary"]))
+        self.assertIn("candidate H (unpublished)", e["binary_label"])
+
+
+class Preflight(td.Base):
+    def cluster(self, record_raw, rc=0):
+        cfg = driver.validate(h_cfg())
+        cfg["binary"]["record_sha256"] = candidate.record_sha256(record_raw.encode())
+        cfg["local_dir"] = os.path.join(self.dir, "operator")
+
+        def runner(target, command, stdin=None, timeout=None):
+            if command.startswith("cat ") and command.endswith("build-record.json"):
+                return rc, record_raw, "" if rc == 0 else "No such file"
+            return 0, "", ""
+        return remote.SshCluster(cfg, runner=runner), cfg
+
+    def good(self):
+        cfg = h_cfg()
+        rec, _, host = build(cfg)
+        return host.written[cfg["remote"]["build_record_path"] + ".new"]
+
+    def test_the_record_is_read_again_on_the_host(self):
+        raw = self.good()
+        c, cfg = self.cluster(raw)
+        r = c._build_record()
+        self.assertTrue(r["ok"], r)
+        self.assertIn("candidate H (unpublished)", r["label"])
+        self.assertIn("build_record", c.required_checks())
+        self.assertNotIn("archive", c.required_checks())
+
+    def test_missing_changed_or_another_records_are_refused(self):
+        raw = self.good()
+        c, cfg = self.cluster(raw, rc=1)
+        self.assertFalse(c._build_record()["ok"])  # missing
+        c, cfg = self.cluster(raw)
+        cfg["binary"]["record_sha256"] = "f" * 64  # sha mismatch
+        self.assertFalse(c._build_record()["ok"])
+        for change in ({"published": True}, {"kind": "rehearsal-build"}, {"binary_sha256": "d" * 64}):
+            rec = dict(json.loads(raw), **change)
+            c, _ = self.cluster(json.dumps(rec))  # its own sha pinned: the content refuses
+            r = c._build_record()
+            self.assertFalse(r["ok"], change)
+        c, _ = self.cluster("not json")
+        self.assertFalse(c._build_record()["ok"])
+
+    def test_the_hosts_binary_is_compared_too(self):
+        c, cfg = self.cluster(self.good())
+        self.assertIn("binary", c.required_checks())
+
+
+class Labels(td.EngineBase):
+    def setUp(self):
+        super().setUp()
+        cfg = h_cfg()
+        cfg["local_dir"] = self.cfg["local_dir"]
+        cfg["fdb_memory"] = "3GiB"
+        self.cfg = driver.validate(cfg)
+
+    def test_the_timeline_result_and_evidence_name_candidate_h(self):
+        c = td.FakeCluster(self.cfg, self.clock)
+        c.tools_transferred = {"verified": True}
+        c.stop_at_stage, c.stop_reason = "3", "disk-free"
+        res, ev = self.go(c)
+        tl = common.read_json(os.path.join(ev.dir, "timeline.json"))
+        for b in (tl["binary"], res["binary"]):
+            self.assertTrue(b["label"].startswith("candidate H (unpublished)"), b)
+            self.assertIn("not the published 0.2.1", b["label"])
+            self.assertEqual((b["kind"], b["commit"], b["sha256"]), (candidate.KIND, SHA, BSHA))
+        meta = {}
+        cl = remote.SshCluster(self.cfg, runner=lambda *a, **k: (0, "", ""))
+        with mock.patch.object(evidence, "collect", lambda call, roots, dest, rid, meta=None, **kw: meta):
+            meta = cl.collect_evidence(self.dir)
+        self.assertTrue(meta["binary_label"].startswith("candidate H (unpublished)"))
+        self.assertEqual(meta["binary_kind"], candidate.KIND)
+        man = {"run_id": "r", "attempt": 1, "complete": True, "files": [], "errors": [], "missing": [],
+               "excluded": [], "tools": {"tree": "t"}, "meta": meta}
+        self.assertIn("candidate H (unpublished)", evidence.public_summary(man)["binary_label"])
+
+
+class BuildCommand(td.Base):
+    def test_only_for_candidate_h_and_with_execute(self):
+        p, _ = self.write(self.cfg)  # a 0.2.0 configuration
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(driver.main(["build-candidate", p, "--execute"]), 2)
+        cfg = h_cfg()
+        cfg["local_dir"] = os.path.join(self.dir, "operator")
+        p, _ = self.write(cfg, "h.json")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(driver.main(["build-candidate", p]), 2)  # no --execute
+
+    def test_the_command_prints_the_record_and_its_sha256(self):
+        cfg = h_cfg()
+        cfg["local_dir"] = os.path.join(self.dir, "operator")
+        p, _ = self.write(cfg, "h.json")
+        host = Builder()
+
+        class Cl:
+            def __init__(self, cfg):
+                self.runner = lambda target, cmd, stdin, timeout: host(cmd, stdin, timeout)
+
+        out = io.StringIO()
+        with mock.patch.object(candidate, "subprocess") as sp, contextlib.redirect_stdout(out):
+            sp.run.return_value = mock.Mock(returncode=0)
+            self.assertEqual(driver.main(["build-candidate", p, "--execute"], cluster_factory=Cl), 0)
+        res = json.loads(out.getvalue())
+        self.assertEqual(res["record"]["kind"], candidate.KIND)
+        self.assertEqual(res["record_sha256"],
+                         candidate.record_sha256(host.written[cfg["remote"]["build_record_path"] + ".new"].encode()))
+        self.assertIn(SHA, sp.run.call_args[0][0])  # git archive of the full commit
+
+
+class FenceEvidence(td.Base):
+    def test_e1_to_e4_counters_are_sampled_for_the_campaign_only(self):
+        cfg = driver.validate(h_cfg())
+        t = {x["name"]: x for x in remote.SshCluster(cfg, runner=lambda *a, **k: (0, "", "")).sampler_config()["targets"]}
+        for name, fams in (("node0", "node"), ("controller", "controller"), ("gateway0", "gateway")):
+            self.assertTrue(set(remote.FENCE_FAMILIES[fams]) <= set(t[name]["families"]), name)
+        self.assertIn("arca_node_delete_fence_refusals_total", t["node3"]["families"])
+        old = driver.validate(copy.deepcopy(self.cfg))
+        t = {x["name"]: x for x in remote.SshCluster(old, runner=lambda *a, **k: (0, "", "")).sampler_config()["targets"]}
+        self.assertFalse(set(remote.FENCE_FAMILIES["node"]) & set(t["node0"]["families"]))
+
+    def test_no_criterion_reads_them(self):
+        from r110 import judge
+        import inspect
+        src = inspect.getsource(judge)
+        for fams in remote.FENCE_FAMILIES.values():
+            for f in fams:
+                self.assertNotIn(f, src)
+
+
+class Window(td.Base):
+    """The approval window's guards (the review of the mutation survivors):
+    at most 24 h, and the command must end inside it."""
+
+    def plain(self, start, end):
+        p, sha = self.write(self.cfg)
+        a = os.path.join(self.dir, "a.json")
+        with open(a, "w") as f:
+            json.dump({"config_sha256": sha, "scope": ["run"], "window_start": start, "window_end": end,
+                       "approved_by": "x"}, f)
+        return a, sha
+
+    def test_at_most_24_hours(self):
+        now = td.NOW
+        a, sha = self.plain("2027-01-01T00:00:00+00:00", "2027-01-02T00:00:00+00:00")
+        driver.check_approval(a, sha, "run", now)
+        a, sha = self.plain("2027-01-01T00:00:00+00:00", "2027-01-02T00:00:01+00:00")
+        with self.assertRaisesRegex(driver.NotApproved, "within 24 h"):
+            driver.check_approval(a, sha, "run", now)
+
+    def test_the_command_must_end_inside_it(self):
+        a, sha = self.plain("2027-01-01T11:00:00+00:00", "2027-01-01T20:00:00+00:00")
+        driver.check_approval(a, sha, "run", td.NOW, 8 * 3600)
+        with self.assertRaisesRegex(driver.NotApproved, "after the approved window"):
+            driver.check_approval(a, sha, "run", td.NOW, 8 * 3600 + 1)
+
+    def test_a_third_campaign_run_counts_its_drain_and_collection(self):
+        """S: 15 h, its 30 min drain and its 30 min collection must fit."""
+        tmp = tempfile.mkdtemp(dir=self.dir)
+        cfg = h_cfg("r110-c3-s1-20270101T000000Z")
+        cfg.update(local_dir=os.path.join(tmp, "operator"), fdb_memory="3GiB",
+                   attempt_ledger=os.path.join(tmp, "attempts.jsonl"), evidence_root=os.path.join(tmp, "ev"))
+        p, sha = self.write(cfg, "s.json")
+        seen = []
+
+        def go(end):
+            a = os.path.join(self.dir, "w.json")
+            with open(a, "w") as f:
+                json.dump(dict(t3.binary_approval(cfg), config_sha256=sha, scope=["run"],
+                               window_start="2027-01-01T11:00:00+00:00", window_end=end, approved_by="x",
+                               campaign=c3.CAMPAIGN, campaign_run="s1", tools_sha256=evidence.tools_sha256()["tree"],
+                               plan_commit="1" * 40, shard_bytes_per_object=1536, campaign_slot=2,
+                               ledger_anchor={"seq": 1, "sha256": "0" * 64},
+                               rerun={"previous_run_id": "r110-c3-m1-20270101T000000Z", "cause": "c",
+                                      "change": "c", "hypothesis": "h"}), f)
+            err = io.StringIO()
+            with td.NoContact(), contextlib.redirect_stderr(err):
+                rc = driver.main(["run", p, "--execute", "--approval", a], now=td.NOW,
+                                 cluster_factory=lambda c: seen.append(c))
+            return rc, err.getvalue()
+        # 12:00 + 15 h + 30 min drain = 03:30; + 30 min collection = 04:00.
+        rc, err = go("2027-01-02T03:59:59+00:00")
+        self.assertIn("after the approved window", err)
+        rc, err = go("2027-01-02T04:00:00+00:00")
+        self.assertNotIn("after the approved window", err)  # refused later (no ledger), not by the window
+        self.assertIn("not approved", err)
+        self.assertEqual(seen, [])
+
+
+class LimitGuard(unittest.TestCase):
+    """campaign.validate's own limit check, without the driver's second
+    layer (budget.allocate)."""
+
+    def test_a_limit_above_the_campaigns_is_refused_here(self):
+        errors = []
+
+        def error(text):
+            errors.append(text)
+            raise driver.ConfigError(text)
+        for k, v in (("max_attempts", 70_001), ("max_body_bytes", (256 << 20) + 1), ("rate_per_s", 20.5),
+                     ("run_seconds", 4 * 3600 + 1)):
+            cfg = h_cfg()
+            cfg["limits"] = {k: v}
+            with self.assertRaisesRegex(driver.ConfigError, f"limit {k}"):
+                c3.validate(cfg, error)
+        cfg = h_cfg()
+        cfg["limits"] = {"max_attempts": 70_000}
+        c3.validate(cfg, error)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -59,7 +59,7 @@ import os
 import re
 import sys
 
-from . import budget, campaign as c3, common, judge, ledger as ledger_mod
+from . import budget, campaign as c3, candidate, common, judge, ledger as ledger_mod
 
 # The plan's values (docs/verification/phase-4.1-r110-retest-plan.md).
 STAGE_MAX_S = {"1": 1800, "2": 1800, "3": 3600, "4": 3600, "5": 3600, "6": 6000, "7": 3600}
@@ -157,7 +157,17 @@ def validate(cfg, execute=False, legacy=False):
             raise ConfigError(f"run_id: the 0.2.0 campaign has at most {CAMPAIGN_RUNS} main runs")
         if cfg.get("campaign") != CAMPAIGN:
             raise ConfigError(f"campaign: {CAMPAIGN!r} for a run ID of the 0.2.0 campaign")
-    if n is not None or third is not None:
+    if third is not None and cfg["binary"].get("kind") not in candidate.KINDS:
+        raise ConfigError(f"binary.kind: one of {candidate.KINDS}")
+    if third is not None and cfg["binary"].get("kind") == candidate.KIND:
+        # The third campaign's unpublished candidate H (§3, §15): its build
+        # record on the load host, no archive.
+        check_path("build_record_path", cfg["remote"].get("build_record_path"))
+        if not re.fullmatch(r"[0-9a-f]{64}", str(cfg["binary"].get("record_sha256", ""))):
+            raise ConfigError("binary.record_sha256: the sha256 of candidate H's build record")
+        if "archive_sha256" in cfg["binary"]:
+            raise ConfigError("binary.archive_sha256: none for an unpublished candidate (no archive)")
+    elif n is not None or third is not None:
         if not re.fullmatch(r"[0-9a-f]{64}", str(cfg["binary"].get("archive_sha256", ""))):
             raise ConfigError("binary.archive_sha256: the candidate archive the binary was extracted from")
         # 0.2.0 plan §5: the preflight extracts it on the load host.
@@ -643,6 +653,11 @@ class Run:
             # by the criteria, an M run by its measurements only.
             self.tl["campaign"] = c3.CAMPAIGN
             self.tl["kind"] = self.kind
+            # The binary under test as evidence and results name it (§3): the
+            # unpublished candidate H is never called a published release.
+            self.tl["binary"] = {k: cfg["binary"].get(k) for k in ("kind", "commit", "sha256", "record_sha256",
+                                                                  "archive_sha256")}
+            self.tl["binary"]["label"] = candidate.label(cfg["binary"])
             if self.kind == "s" and cfg["settings"].get("churn_window_s") == c3.CHURN_WINDOW_S:
                 # T8: stage 6 established only with its planned PUTs and
                 # DELETEs, overall and per 600 s window (judge.churn_windows);
@@ -1408,6 +1423,8 @@ class Run:
             if self.result["outcome"] == judge.M_COMPLETE:
                 self.result["outcome"] = judge.M_INCOMPLETE
                 self.result.setdefault("missing", []).append("evidence: " + "; ".join(self.ev.failures)[:300])
+        if self.tl.get("binary"):
+            self.result["binary"] = self.tl["binary"]
         self.ev.save("result.json", self.result)
 
 
@@ -1449,7 +1466,7 @@ def main(argv=None, now=None, cluster_factory=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("command", nargs="?", default="check", choices=["check", "preflight", "run", "collect", "teardown",
                                                                  "init-ledger", "close",
-                                                                 "repair-orphan-sidecar"])
+                                                                 "repair-orphan-sidecar", "build-candidate"])
     p.add_argument("config")
     p.add_argument("--approval")
     p.add_argument("--execute", action="store_true")
@@ -1507,6 +1524,24 @@ def main(argv=None, now=None, cluster_factory=None):
     if not a.execute:
         print(f"{a.command} contacts the hosts: --execute and an approval are required", file=sys.stderr)
         return 2
+    if a.command == "build-candidate":
+        # Candidate H (§3, §15): built on the load host from the
+        # configuration's commit; not a run (no ledger line, no load). It
+        # prints the record and its sha256 for the configuration.
+        if not third or cfg["binary"].get("kind") != candidate.KIND:
+            print("build-candidate: a third-campaign configuration of an unpublished candidate", file=sys.stderr)
+            return 2
+        from . import remote
+        cl = (cluster_factory or remote.SshCluster)(cfg)
+        repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        try:
+            rec, rsha = candidate.build(cfg, lambda cmd, stdin, timeout: cl.runner(
+                cfg["hosts"][cfg["load_host"]], cmd, stdin, timeout), repo)
+        except (RuntimeError, OSError, ValueError) as e:
+            print(f"build-candidate failed: {e}", file=sys.stderr)
+            return 1
+        print(json.dumps({"record": rec, "record_sha256": rsha}, indent=1))
+        return 0
     if third:
         # The third campaign's evidence root is the approved configuration's
         # (§7): the command line may only repeat it.
@@ -1523,8 +1558,10 @@ def main(argv=None, now=None, cluster_factory=None):
     now = now or datetime.datetime.now(datetime.timezone.utc)
     campaign = a.command in ("preflight", "run") and (campaign_run(cfg["run_id"]) is not None or third)
     try:
-        # A run must end inside the window: its time and the drain's.
-        duration = (min(run_max_s(cfg), cfg["limits"]["run_seconds"]) + DRAIN_OBSERVE_S) if a.command == "run" else 0
+        # A run must end inside the window: its time and the drain's (the
+        # third campaign's: and the collection of its evidence).
+        duration = (min(run_max_s(cfg), cfg["limits"]["run_seconds"]) + DRAIN_OBSERVE_S
+                    + (collect_kw.get("deadline_s", COLLECT_S) if third else 0)) if a.command == "run" else 0
         approval = check_approval(a.approval, sha, a.command, now, duration,
                                   campaign=(cfg, a.evidence) if campaign else None,
                                   tools_tree=tools["tree"] if tools else None)
