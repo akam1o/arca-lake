@@ -175,12 +175,7 @@ def churn_floors(seconds, rate):
     """T8's floors: ``(overall, per window, windows)`` per operation (90 %,
     rounded up, exact arithmetic); None when the churn is not whole
     windows of positive rate."""
-    s, r = judge._exact(seconds), judge._exact(rate)
-    if s is None or r is None or s <= 0 or r <= 0 or s % CHURN_WINDOW_S:
-        return None
-    ceil = lambda f: -(-f.numerator // f.denominator)  # noqa: E731
-    f = judge.CHURN_MIN_FRACTION
-    return ceil(f * s * r), ceil(f * CHURN_WINDOW_S * r), int(s // CHURN_WINDOW_S)
+    return judge.churn_window_floors(seconds, rate, CHURN_WINDOW_S)
 
 
 def _num(v):
