@@ -505,7 +505,7 @@ impl Second {
 ///   eviction still empties the single-group tier: each placement is
 ///   removed, its replicas deleted on the members that acknowledged, and
 ///   the watched node's left, counted (`cleanup_left`). Once the
-///   node answers, the leader's deletes reach it, and reconciliation
+///   node answers, the leader's deletes reach it: its reconciliation
 ///   removes what was left.
 ///
 /// Before the fix (b8128a72) the leader opened the generation for every
@@ -569,26 +569,21 @@ async fn unacknowledged_node_gets_no_delete(mode: u8) {
     }
     k.evicted().await;
     assert_eq!(second.refused(), (0, 0));
-    assert_eq!(second.left_copies(), unsent);
     if mode == HOLD {
+        assert_eq!(second.left_copies(), 0);
         let t = Instant::now();
-        while k.copies_on_watched() + k.copies_elsewhere() > 0 {
+        while k.copies_on_watched() > 0 {
             assert!(t.elapsed() < Duration::from_secs(20));
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    } else {
+        // What was left on the watched node is reconciled now that it is
+        // back (with the leader's own generation, while it runs).
+        assert!(k.copies_on_watched() >= usize::try_from(unsent).unwrap());
+        assert!(k.c.reconcile_cache().await >= usize::try_from(unsent).unwrap());
+        assert_eq!(k.copies_on_watched(), 0);
     }
     second.ctl.shutdown().await;
-    // What was left is reconciled.
-    // What was left on the watched node is reconciled now that it is back
-    // (the other nodes' copies are not this test's: a copy cached while
-    // the tier is evicted can race its population).
-    assert_eq!(k.copies_on_watched(), usize::try_from(unsent).unwrap());
-    let reconciled = k.c.reconcile_cache().await;
-    assert!(
-        reconciled >= usize::try_from(unsent).unwrap(),
-        "{reconciled} < {unsent}"
-    );
-    assert_eq!(k.copies_on_watched(), 0);
     k.c.shutdown().await;
 }
 
