@@ -257,9 +257,14 @@ pub struct Metrics {
     pub nodes_write_ownership_lenient: AtomicU64,
     /// Cache entries evicted.
     pub cache_evicted_total: AtomicU64,
-    /// Evict passes that evicted nothing because this process's delete
-    /// fence was not open (ADR-0023).
+    /// Evict passes fenced at their start: they evicted nothing because
+    /// this process's delete fence was not open, or not yet pushed to every
+    /// node once (ADR-0023).
     pub evict_fenced_passes_total: AtomicU64,
+    /// Evict passes that stopped part-way: the delete fence closed (or
+    /// reopened, not yet pushed to every node) during the pass (follow-up
+    /// E2).
+    pub evict_stopped_passes_total: AtomicU64,
     /// Cache usage (bytes) after the last eviction pass (last tier).
     pub cache_usage_bytes: AtomicU64,
     /// Whether the last eviction pass could not reach the low watermark.
@@ -635,6 +640,10 @@ impl Metrics {
         out += &c(
             "arca_controller_evict_fenced_passes_total",
             self.evict_fenced_passes_total.load(Ordering::Relaxed),
+        );
+        out += &c(
+            "arca_controller_evict_stopped_passes_total",
+            self.evict_stopped_passes_total.load(Ordering::Relaxed),
         );
         out += &g(
             "arca_controller_cache_usage_bytes",

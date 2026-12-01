@@ -14,9 +14,10 @@ use arca_lake_controller::groups::CacheProtection;
 use arca_lake_controller::metrics::Metrics;
 use arca_lake_controller::process::{ControllerConfig, ControllerHandle, RpcFaultHook, spawn};
 use arca_lake_metadata::ops::delete_fence;
-use arca_lake_protocol::client::{FaultAction, Rpc};
+use arca_lake_protocol::client::{FaultAction, NodeClients, Rpc};
 use arca_lake_testkit::s3::{self, PutOptions};
 use arca_lake_testkit::{CACHE_TIER, ClusterOptions, TestCluster};
+use arca_lake_tiering::cache::{CacheTierConfig, EvictStep, evict_tier, evict_tier_observed};
 use bytes::Bytes;
 
 const BUCKET: &str = "evict";
@@ -712,4 +713,207 @@ async fn a_push_answered_after_a_close_acknowledges_nothing() {
     }
     second.ctl.shutdown().await;
     k.c.shutdown().await;
+}
+
+/// A pool of its own (a close in it leaves the cluster's alone) with what
+/// the gateway's deletes carry: the open fence, the incarnation and each
+/// node's identity.
+fn own_pool(c: &TestCluster) -> NodeClients {
+    let gw = c.backend.node_clients();
+    let pool = NodeClients::new(Duration::from_secs(5));
+    pool.set_incarnation(gw.incarnation());
+    pool.set_delete_fence(gw.delete_fence());
+    assert!(pool.delete_fence().is_some());
+    for n in &c.nodes {
+        let addr = n.addr.to_string();
+        pool.note_node_id(&addr, n.id);
+        pool.note_identity(&addr, gw.noted_identity(&addr));
+    }
+    pool
+}
+
+/// Copies on the cache tier's groups, and the placements of `keys`.
+async fn cached_state(c: &TestCluster, keys: &[&str]) -> (usize, usize) {
+    let mut placed = 0;
+    for key in keys {
+        placed += c.cache_placements(BUCKET, key).await.len();
+    }
+    let mut copies = 0;
+    for g in c.groups().await.iter().filter(|g| g.tier == CACHE_TIER) {
+        for i in c.cache_node_indexes() {
+            copies += c.shard_count(i, g.id);
+        }
+    }
+    (copies, placed)
+}
+
+async fn cached_cluster(keys: &[&str]) -> (TestCluster, CacheTierConfig) {
+    let c = TestCluster::start(ClusterOptions {
+        groups: 1,
+        cache_nodes: 3,
+        cache_groups: 1,
+        ..ClusterOptions::rs(3, 2, 1, 256 << 10, 0)
+    })
+    .await;
+    s3::create_bucket(&c.backend, BUCKET).await.unwrap();
+    for (i, key) in keys.iter().enumerate() {
+        let d = payload(200 << 10, u8::try_from(i).unwrap());
+        s3::put(&c.backend, BUCKET, key, d.clone(), &PutOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(s3::get(&c.backend, BUCKET, key).await.unwrap().0, d);
+        c.wait_cached(BUCKET, key, 1, Duration::from_secs(10)).await;
+    }
+    let usage = arca_lake_metadata::ops::cache::usage(c.meta.as_ref(), CACHE_TIER)
+        .await
+        .unwrap();
+    let cfg = CacheTierConfig {
+        capacity_bytes: usage,
+        high_watermark: 0.1,
+        low_watermark: 0.0,
+        ..ClusterOptions::default_cache()
+    };
+    (c, cfg)
+}
+
+const KEYS: [&str; 4] = ["a", "b", "c", "d"];
+
+/// E2: this process's fence closes during an eviction pass, after its
+/// first eviction (here: when that eviction's delete is sent). No further
+/// placement is removed: the rest of the tier stays placed with its
+/// copies, and the pass reports `fenced`. Before (b8128a72) the pass
+/// checked the fence once, at its start: it removed every other placement
+/// and their deletes all failed locally, the copies orphaned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_evict_pass_removes_no_placement_after_a_close() {
+    let (c, cfg) = cached_cluster(&KEYS).await;
+    let (copies, placed) = cached_state(&c, &KEYS).await;
+    assert!(placed >= 4 && copies >= 4, "{copies} {placed}");
+    let pool = own_pool(&c);
+    let closed = Arc::new(AtomicU64::new(0));
+    pool.set_fault_hook(Some({
+        let (pool, closed) = (pool.clone(), Arc::clone(&closed));
+        Arc::new(move |ctx| {
+            if ctx.rpc == Rpc::DeleteShard && closed.fetch_add(1, Ordering::SeqCst) == 0 {
+                pool.stop_deletes(false);
+            }
+            FaultAction::None
+        })
+    }));
+    let map = c.backend.map();
+    let addr_of = |id: u64| map.node_addr(id).map(str::to_string);
+    let r = evict_tier(c.meta.as_ref(), &pool, &cfg, &map.groups, &addr_of)
+        .await
+        .unwrap();
+    assert_eq!(closed.load(Ordering::SeqCst), 1, "{r:?}");
+    assert!(
+        r.evicted == 1 && r.delete_failures == 0 && r.fenced && r.stopped && r.over_watermark,
+        "{r:?}"
+    );
+    assert_eq!(
+        cached_state(&c, &KEYS).await,
+        (copies - 1, placed - 1),
+        "placements removed after the close"
+    );
+    assert_eq!(pool.stats().cleanup_refused, 0);
+    c.shutdown().await;
+}
+
+/// E2: a close at the boundary between an entry's fence check and its
+/// removal is not seen by that entry: that one placement is removed and
+/// its delete fails locally, the copy left to cache reconciliation (the
+/// documented residual of a check that is not atomic with the removal).
+/// No further placement is removed. Positive control: a pass without a
+/// close evicts every entry and deletes every copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_between_check_and_removal_costs_at_most_that_placement() {
+    let (c, cfg) = cached_cluster(&KEYS).await;
+    let (copies, placed) = cached_state(&c, &KEYS).await;
+    let pool = own_pool(&c);
+    let map = c.backend.map();
+    let addr_of = |id: u64| map.node_addr(id).map(str::to_string);
+    let checks = AtomicU64::new(0);
+    let observe = |step: EvictStep| {
+        if step == EvictStep::Checked && checks.fetch_add(1, Ordering::SeqCst) == 0 {
+            pool.stop_deletes(false);
+        }
+    };
+    let r = evict_tier_observed(
+        c.meta.as_ref(),
+        &pool,
+        &cfg,
+        &map.groups,
+        &addr_of,
+        &observe,
+    )
+    .await
+    .unwrap();
+    assert_eq!(checks.load(Ordering::SeqCst), 1, "{r:?}");
+    assert!(
+        r.evicted == 1 && r.delete_failures == 1 && r.fenced && r.stopped,
+        "{r:?}"
+    );
+    // The copy stays (an orphan), every other placement too.
+    assert_eq!(cached_state(&c, &KEYS).await, (copies, placed - 1));
+    assert_eq!(pool.stats().cleanup_refused, 1);
+
+    // Positive control: open again, no close.
+    let pool = own_pool(&c);
+    let r = evict_tier(c.meta.as_ref(), &pool, &cfg, &map.groups, &addr_of)
+        .await
+        .unwrap();
+    assert!(
+        r.evicted == placed - 1
+            && r.delete_failures == 0
+            && !r.fenced
+            && !r.stopped
+            && !r.over_watermark,
+        "{r:?}"
+    );
+    assert_eq!(cached_state(&c, &KEYS).await, (1, 0));
+    assert_eq!(pool.stats().cleanup_refused, 0);
+    c.shutdown().await;
+}
+
+/// E2 (re-review): the fence closes and reopens (another generation, opened
+/// per node) during a pass, after its first eviction. The pass stops at the
+/// next check: the new generation has not been pushed to every node yet, so
+/// a further eviction could only leave its copies. Before, the check tested
+/// only for a closed fence, and the pass removed every other placement and
+/// left every copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopen_during_a_pass_stops_it_until_the_round_ends() {
+    let (c, cfg) = cached_cluster(&KEYS).await;
+    let (copies, placed) = cached_state(&c, &KEYS).await;
+    let pool = own_pool(&c);
+    let generation = pool.delete_fence().unwrap();
+    let map = c.backend.map();
+    let addr_of = |id: u64| map.node_addr(id).map(str::to_string);
+    let removed = AtomicU64::new(0);
+    let observe = |step: EvictStep| {
+        if step == EvictStep::Removed && removed.fetch_add(1, Ordering::SeqCst) == 0 {
+            pool.stop_deletes(false);
+            pool.open_delete_fence_on_ack(Some(generation + 1));
+        }
+    };
+    let r = evict_tier_observed(
+        c.meta.as_ref(),
+        &pool,
+        &cfg,
+        &map.groups,
+        &addr_of,
+        &observe,
+    )
+    .await
+    .unwrap();
+    assert!(
+        r.evicted == 1 && r.fenced && r.stopped && r.over_watermark,
+        "{r:?}"
+    );
+    // The first eviction's copy is left (its delete was not sent: no node
+    // has acknowledged the new generation), every other placement stays.
+    assert_eq!(cached_state(&c, &KEYS).await, (copies, placed - 1));
+    assert_eq!(pool.stats().cleanup_left, 1);
+    assert_eq!(pool.stats().cleanup_refused, 0);
+    c.shutdown().await;
 }

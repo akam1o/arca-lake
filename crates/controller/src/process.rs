@@ -3655,6 +3655,12 @@ async fn evict_pass<S: KvStore>(
         metrics
             .cache_evicted_total
             .fetch_add(r.evicted as u64, Ordering::Relaxed);
+        if r.stopped {
+            metrics
+                .evict_stopped_passes_total
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(tier = %tier.tier, evicted = r.evicted, "evict pass stopped: the delete fence closed (or reopened, not yet pushed to every node) during the pass");
+        }
         metrics
             .cache_usage_bytes
             .store(r.usage_after, Ordering::Relaxed);

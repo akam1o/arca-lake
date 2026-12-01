@@ -61,6 +61,18 @@ break compatibility).
   copies of which a shard was not confirmed deleted (refused, failed,
   not sent, or rewritten since); those stay for reconciliation. No
   format, protocol or schema change.
+- A cache eviction pass checks the delete fence before each eviction
+  (ADR-0023, follow-up E2): once it sees this process's fence closed
+  during the pass (a phase change, a trip, a lost lease), or reopened
+  under a generation not yet pushed to every node, it removes no further
+  placement and ends. Before, it checked once at its start, and
+  the rest of the pass removed placements whose deletes then failed
+  locally, the copies left to reconciliation. A close between an
+  entry's check and its removal still costs at most that one placement
+  (its copy left to reconciliation). Such a pass is counted in the new
+  `arca_controller_evict_stopped_passes_total` (and logged);
+  `arca_controller_evict_fenced_passes_total` counts the passes fenced at
+  their start.
 
 ### Changed
 

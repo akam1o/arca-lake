@@ -514,9 +514,14 @@ pub struct EvictReport {
     /// Usage is still above the low watermark (pinned entries or node
     /// errors prevented reaching it).
     pub over_watermark: bool,
-    /// Nothing was evicted because this process may not delete (its delete
-    /// fence is not open, ADR-0023).
+    /// The pass stopped because this process may not delete (its delete
+    /// fence is not open, ADR-0023): at its start (nothing evicted) or
+    /// before a later eviction (follow-up E2).
     pub fenced: bool,
+    /// The pass saw the fence close (or reopen under a generation not yet
+    /// pushed to every node) after it started and stopped there, before a
+    /// later eviction (follow-up E2).
+    pub stopped: bool,
 }
 
 /// LRU eviction of `tier` down to its low watermark when usage exceeds the
@@ -532,6 +537,17 @@ pub struct EvictReport {
 /// (`cleanup_left`) and left to reconciliation, as one whose
 /// delete failed, and eviction goes on.
 ///
+/// The fence is checked again before each eviction (follow-up E2): once
+/// the pass sees it closed, or reopened under a generation not yet pushed
+/// to every node, it removes no further placement, ends, and
+/// reports `fenced` and `stopped`. An eviction starts with that check and
+/// commits with the removal transaction of its placement; the check is not
+/// atomic with the removal: a close that lands between them is not seen by
+/// that entry, so at most that one placement is removed after the close
+/// (its delete then fails locally or is refused, the copy left to cache
+/// reconciliation). Atomicity would need the fence in the removal
+/// transaction (a metadata change).
+///
 /// # Errors
 ///
 /// Metadata errors.
@@ -542,6 +558,51 @@ pub async fn evict_tier<S: KvStore>(
     cfg: &CacheTierConfig,
     groups: &HashMap<u64, GroupRecord>,
     addr_of: AddrOf<'_>,
+) -> Result<EvictReport, TierError> {
+    evict_tier_observed(meta, clients, cfg, groups, addr_of, &|_| {}).await
+}
+
+/// A step of one eviction in [`evict_tier_observed`] (tests only).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictStep {
+    /// The entry passed the fence check; its removal transaction has not
+    /// started (the check-to-remove boundary).
+    Checked,
+    /// Its removal committed (the eviction's commit point); its copies'
+    /// deletes have not been sent.
+    Removed,
+}
+
+/// [`evict_tier`], calling `observe` at each [`EvictStep`] of each eviction
+/// (tests only: a close at a chosen point; not a stable interface).
+///
+/// An eviction starts with its fence check and commits with the removal
+/// transaction of its placement. The check reads this process's fence
+/// (closed, or not settled: the pass ends), never holding a lock across
+/// the removal or an RPC, so a close never waits for the pass. What this
+/// guarantees: after the pass has seen a close (or an unsettled reopen),
+/// no placement is removed. A close that lands after an
+/// entry's check and before its removal commits is not seen by that entry:
+/// at most that one placement is removed after the close, its deletes then
+/// fail locally (this process's fence is closed) or are refused by the
+/// nodes, and its copies are left to cache reconciliation, as for any
+/// failed eviction delete. The next check sees the close. Making the check
+/// and the removal atomic would need the fence in the removal transaction
+/// (a metadata change), which this does not do.
+///
+/// # Errors
+///
+/// Metadata errors.
+#[doc(hidden)]
+#[allow(clippy::implicit_hasher)]
+pub async fn evict_tier_observed<S: KvStore>(
+    meta: &S,
+    clients: &NodeClients,
+    cfg: &CacheTierConfig,
+    groups: &HashMap<u64, GroupRecord>,
+    addr_of: AddrOf<'_>,
+    observe: &(dyn Fn(EvictStep) + Sync),
 ) -> Result<EvictReport, TierError> {
     let mut report = EvictReport {
         usage_before: meta_cache::usage(meta, &cfg.tier).await?,
@@ -558,7 +619,7 @@ pub async fn evict_tier<S: KvStore>(
         return Ok(report);
     }
     let mut after_ms = 0u64;
-    loop {
+    'pass: loop {
         if report.usage_after <= target {
             break;
         }
@@ -575,9 +636,19 @@ pub async fn evict_tier<S: KvStore>(
                 report.skipped_pinned += 1;
                 continue;
             }
+            // Closed since the pass started (a phase change, a trip, a lost
+            // lease), or reopened under a generation not yet pushed to every
+            // node: no further placement is removed (follow-up E2).
+            if !clients.delete_fence_settled() {
+                report.fenced = true;
+                report.stopped = true;
+                break 'pass;
+            }
+            observe(EvictStep::Checked);
             if let Some((removed, tokens)) =
                 meta_cache::remove_with_tokens(meta, generation, *index).await?
             {
+                observe(EvictStep::Removed);
                 report.evicted += 1;
                 report.usage_after = report.usage_after.saturating_sub(removed.bytes);
                 let cid = chunk_id(generation, *index);

@@ -318,6 +318,22 @@ refuses until the next push (E4).
 
 ### E2. A fence closing during an evict pass
 
+**Addressed** (post-0.2.1 follow-up E2, [#100](https://github.com/akam1o/arca-lake/pull/100)): the evict pass checks
+this process's fence before each eviction and ends at the first close it
+sees (or a reopen under a generation not yet pushed to every node),
+removing no further placement (`evict_tier`; with #99 a pass also
+waits for the first round of pushes of a generation). An eviction starts with that check and
+commits with its placement's removal transaction. Not atomic: a close
+between an entry's check and its commit is not seen by that entry, so at
+most that one placement is removed after a close, its delete failing
+locally and its copy left to cache reconciliation. Atomicity would need
+the fence in the removal transaction (a metadata change), not made.
+A pass stopped so is counted in `arca_controller_evict_stopped_passes_total`.
+Tests: `evict_fence::an_evict_pass_removes_no_placement_after_a_close`,
+`a_close_between_check_and_removal_costs_at_most_that_placement` (a hook
+between check and removal) and
+`a_reopen_during_a_pass_stops_it_until_the_round_ends`.
+
 - **Evidence:** the evict pass checks this process's fence once, at its
   start (#90). A close during the pass (a cluster phase change, a store
   trip) makes the remaining deletes of the pass fail locally after their
