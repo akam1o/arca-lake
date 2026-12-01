@@ -379,6 +379,7 @@ class Load:
         kind, stage = s["kind"], s.get("stage", "")
         self.current_stage = stage
         t0 = self.clock.monotonic()
+        w0 = self.clock.wall_ms()  # t0 on the wall clock the ledger's records use
         deadline = t0 + s["max_seconds"] if s.get("max_seconds") else None
         with self._lock:
             before = dict(self.counts)
@@ -518,6 +519,12 @@ class Load:
             out["end_reason"] = why
             out["planned_seconds"] = s["seconds"]
             out["rate"] = rate
+            # The churn's start and end on the wall clock of the ledger's
+            # intents (T8: its 600 s windows start here), and its length on
+            # the monotonic clock (a wall clock that moved shows against it).
+            out["start_wall_ms"] = w0
+            out["end_wall_ms"] = self.clock.wall_ms()
+            out["monotonic_s"] = round(self.clock.monotonic() - t0, 3)
         elif kind == "list":
             pages = 0
             token = None

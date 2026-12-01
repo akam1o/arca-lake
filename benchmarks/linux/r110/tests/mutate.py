@@ -367,6 +367,18 @@ muts = [
  ('T5: the watchdog root floor off', 'r110/watchdog.py', '                    if r["free_root"] < floor:', '                    if False:', 'test_c3_hosts'),
  ('T5: the preflight root floor off', 'r110/remote.py', '                ok = r["free_root"] >= floor', '                ok = True', 'test_c3_hosts'),
  ('T5: a looser configured root floor', 'r110/campaign.py', '        if not (_num(sr.get(name)) and low <= sr[name] <= 100):', '        if not (_num(sr.get(name)) and 0 <= sr[name] <= 100):', 'test_c3_hosts'),
+ # T8: the churn's windows, PUT and DELETE apart, from the ledger.
+ ('T8: a short window accepted', 'r110/judge.py', '        short = [i for i, c in enumerate(counts[op]) if c < per]', '        short = []', 'test_c3_churn'),
+ ('T8: DELETE intents not judged', 'r110/judge.py', '    for op in ("PUT", "DELETE"):\n        total = sum(counts[op])', '    for op in ("PUT",):\n        total = sum(counts[op])', 'test_c3_churn'),
+ ('T8: windows closed at their end', 'r110/judge.py', '        i = (t - start) // win if t >= start else -1', '        i = (t - start - 1) // win if t > start else -1', 'test_c3_churn'),
+ ('T8: retries counted as intents', 'r110/judge.py', 'or r.get("kind") != "op" or r.get("attempt") != 1 \\', 'or r.get("kind") not in ("op", "retry") \\', 'test_c3_churn'),
+ ('T8: an operation counted twice', 'r110/judge.py', '                or r.get("op") not in counts or r.get("op_id") in seen:', '                or r.get("op") not in counts:', 'test_c3_churn'),
+ ('T8: a moved wall clock ignored', 'r110/judge.py', '    if abs((end_w - start) - mono * 1000) > CHURN_CLOCK_TOLERANCE_MS:', '    if False:', 'test_c3_churn'),
+ ('T8: the plan not compared', 'r110/judge.py', '    if (_exact(ch.get("planned_seconds")), _exact(ch.get("rate"))) != (_exact(plan.get("seconds")),\n                                                                        _exact(plan.get("rate"))):\n        out["reasons"].append(f"the churn\'s plan', '    if False:\n        out["reasons"].append(f"the churn\'s plan', 'test_c3_churn'),
+ ('T8: C3b without the windows', 'r110/judge.py', '    if churn_not_established(records, tl):\n        return verdict("C3b"', '    if False:\n        return verdict("C3b"', 'test_c3_churn'),
+ ('T8: C4 without the windows', 'r110/judge.py', '    if churn_not_established(records, tl):\n        return verdict("C4"', '    if False:\n        return verdict("C4"', 'test_c3_churn'),
+ ('T8: stage 6 completed without the windows', 'r110/driver.py', '            if self.kind == "s" and not ch["windows"]["established"]:', '            if False:', 'test_c3_churn'),
+ ('T8: the windows not required', 'r110/driver.py', '                self.tl["churn_windows_required"] = True', '                pass', 'test_c3_churn'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

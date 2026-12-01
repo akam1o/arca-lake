@@ -923,3 +923,51 @@ Tooling: `sampler.ProcReader`, `sampler.read_host`,
 `data_min_free_*`, `root_min_free_pct_system_fdb` and `local_paths`,
 `SshCluster._space_c3` and `_local_space`; tests in `test_c3_hosts`;
 sixteen `tests/mutate.py` entries.
+
+### 2026-12-01, before approval: T8 in the tooling (no run)
+
+No run made; no value of this plan moved. §4.2's completion floor, fixed
+for the tool:
+
+1. **What is counted.** Stage 6's PUT intents and DELETE intents, each
+   separately, from the ledger: an operation's first attempt (`intent`,
+   kind `op`, attempt 1) of stage 6, once per operation. A retry after a
+   refusal is the same operation, not a new intent; the baseline probe's
+   GETs and stage `5-tail`'s deletes are not the churn's.
+2. **The floors**, from the run's configured churn (5,400 s at 5
+   iterations per second, one PUT and one DELETE each), in exact
+   arithmetic, rounded up: overall ⌈0.9 × 5,400 × 5⌉ = **24,300** each,
+   and in each of the **9** windows ⌈0.9 × 600 × 5⌉ = **2,700** each
+   (`judge.churn_window_floors`). The churn must be whole 600 s windows.
+3. **Time base: the load's clock.** The intents' `wall_ms` are written by
+   the load process on its own wall clock, and the windows start at the
+   churn step's start on that same clock (the load's `start_wall_ms` for
+   the step). The driver's stage start is the same moment only through a
+   clock offset measured over ssh (and some seconds earlier, by the step's
+   delivery), so it is not used: one clock for the boundaries and the
+   intents leaves no offset error at a boundary. The load also records the
+   churn's end on that clock and its length on its monotonic clock; if
+   they differ by more than 1 s the wall clock moved during the churn and
+   no intent is placed (not established).
+4. **Windows** are half-open, [start + 600 i s, start + 600 (i + 1) s),
+   i = 0 … 8: an intent exactly on a boundary belongs to the later window
+   only; one at or after start + 5,400 s, or before the start, to none and
+   not to the overall count, which is the sum of the windows (the same
+   interval, never counted twice).
+5. **Established** only when both PUT and DELETE meet the overall floor
+   and every window's floor; anything missing (the ledger not read, the
+   churn's start, end or length not recorded, an intent without a time)
+   or a churn plan that is not the configuration's is never established.
+   For S the driver then marks stage 6 not completed (the run ends at
+   stage 6, as A2's floor), and C3b and C4 recompute it from the ledger on
+   a timeline marked `churn_windows_required` and are Inconclusive without
+   it. This is apart from C3b's own rule (99 % of the PUTs acknowledged),
+   judged only once the churn is established. M records its churn's one
+   window for the gate (§6.4: 5+5/s sustained); it is not part of M4's
+   "measured". Timelines without the mark (the 0.2.0 driver's) are
+   judged as before.
+
+Tooling: `judge.churn_windows`, `judge.churn_not_established`, the
+churn step's `start_wall_ms`, `end_wall_ms` and `monotonic_s`,
+`Run._churn`; tests in `test_c3_churn`; eleven `tests/mutate.py`
+entries.

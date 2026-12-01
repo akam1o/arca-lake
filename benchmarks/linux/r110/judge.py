@@ -574,6 +574,107 @@ def churn_floor(planned_seconds, rate):
     return max(1, -(-n.numerator // n.denominator))
 
 
+CHURN_WINDOW_S = 600
+# The load's wall clock against its monotonic clock over the churn: more
+# apart than this and the intents' times cannot be placed in the windows.
+CHURN_CLOCK_TOLERANCE_MS = 1000
+
+
+def churn_window_floors(seconds, rate, window=CHURN_WINDOW_S):
+    """T8 (r110-next-plan.md §4.2): ``(overall, per window, windows)``, the
+    fewest PUT intents and the fewest DELETE intents a churn of ``seconds``
+    at ``rate`` iterations per second must send: ceil(9/10 x planned), in
+    exact arithmetic; None unless it is whole windows at a positive rate."""
+    s, r = _exact(seconds), _exact(rate)
+    if s is None or r is None or s <= 0 or r <= 0 or s % window:
+        return None
+    up = lambda f: -(-f.numerator // f.denominator)  # noqa: E731
+    return up(CHURN_MIN_FRACTION * s * r), up(CHURN_MIN_FRACTION * window * r), int(s // window)
+
+
+def churn_windows(records, tl, stage="6"):
+    """T8: whether the churn of ``stage`` sent its planned PUTs and DELETEs,
+    each separately, overall and in every 600 s window. Counted from the
+    ledger: an operation's first attempt (``intent``, kind ``op``, attempt
+    1; a retry is not a new intent), once per operation. Time base: the
+    intents' ``wall_ms``, written by the load on its own clock, and the
+    churn's start on the same clock (the step's ``start_wall_ms``); window
+    i is [start + 600 i s, start + 600 (i + 1) s), half-open, i from 0 to
+    seconds / 600 - 1, so an intent on a boundary is in the later window
+    only and one at or after the last end in none. The overall count is
+    the sum of the windows' (the same interval). The planned seconds and
+    rate must be the run's configuration's. ``{"established", "reasons",
+    ...}``: anything missing is never established."""
+    ch = (tl.get(stage) or {}).get("churn")
+    plan = tl.get("churn_planned") or {}
+    out = {"established": False, "reasons": []}
+    if not isinstance(ch, dict):
+        out["reasons"].append("the churn's end not recorded")
+        return out
+    if (_exact(ch.get("planned_seconds")), _exact(ch.get("rate"))) != (_exact(plan.get("seconds")),
+                                                                        _exact(plan.get("rate"))):
+        out["reasons"].append(f"the churn's plan ({ch.get('planned_seconds')} s at {ch.get('rate')}/s) is not the "
+                              f"configuration's ({plan.get('seconds')} s at {plan.get('rate')}/s)")
+        return out
+    floors = churn_window_floors(plan.get("seconds"), plan.get("rate"))
+    if floors is None:
+        out["reasons"].append("the planned churn is not whole 600 s windows at a positive rate")
+        return out
+    overall, per, n = floors
+    out["floors"] = {"overall": overall, "per_window": per, "windows": n}
+    start, end_w, mono = ch.get("start_wall_ms"), ch.get("end_wall_ms"), ch.get("monotonic_s")
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+               for x in (start, end_w, mono)):
+        out["reasons"].append("the churn's start, end or length not recorded")
+        return out
+    if abs((end_w - start) - mono * 1000) > CHURN_CLOCK_TOLERANCE_MS:
+        out["reasons"].append(f"the load's wall clock moved {(end_w - start) - mono * 1000:.0f} ms against its "
+                              "monotonic clock during the churn")
+        return out
+    if records is None:
+        out["reasons"].append("the ledger not read")
+        return out
+    win = CHURN_WINDOW_S * 1000
+    counts = {"PUT": [0] * n, "DELETE": [0] * n}
+    outside = {"PUT": 0, "DELETE": 0}
+    seen = set()
+    for r in records:
+        if r.get("type") != "intent" or r.get("stage") != stage or r.get("kind") != "op" or r.get("attempt") != 1 \
+                or r.get("op") not in counts or r.get("op_id") in seen:
+            continue
+        seen.add(r.get("op_id"))
+        t = r.get("wall_ms")
+        if not isinstance(t, int) or isinstance(t, bool):
+            out["reasons"].append(f"an intent without its time (op {r.get('op_id')})")
+            return out
+        i = (t - start) // win if t >= start else -1
+        if 0 <= i < n:
+            counts[r["op"]][int(i)] += 1
+        else:
+            outside[r["op"]] += 1
+    for op in ("PUT", "DELETE"):
+        total = sum(counts[op])
+        out[op.lower()] = {"total": total, "windows": counts[op], "outside": outside[op]}
+        if total < overall:
+            out["reasons"].append(f"{total} {op} intents, {overall} needed")
+        short = [i for i, c in enumerate(counts[op]) if c < per]
+        if short:
+            out["reasons"].append(f"{op} intents below {per} in windows {short} "
+                                  f"({', '.join(str(counts[op][i]) for i in short)})")
+    out["established"] = not out["reasons"]
+    return out
+
+
+def churn_not_established(records, tl):
+    """C3b's and C4's T8 condition on a timeline the driver marked
+    ``churn_windows_required`` (recomputed from the ledger, never taken
+    from the record); None on an unmarked one."""
+    if not tl.get("churn_windows_required"):
+        return None
+    w = churn_windows(records, tl, "6")
+    return None if w["established"] else "the churn was not established: " + "; ".join(w["reasons"])
+
+
 def churn_not_done(tl):
     """Why stage 6's churn cannot be shown to have run its planned
     schedule, or None. On a timeline the driver marked
@@ -616,6 +717,10 @@ def c3b(samples, records, tl, v, gateways=("gateway0",)):
         return verdict("C3b", INCONCLUSIVE, ["stage 6 did not run its full time"])
     if churn_not_done(tl):
         return verdict("C3b", INCONCLUSIVE, [churn_not_done(tl)])
+    # T8: the churn sent its planned PUTs and DELETEs (establishment), apart
+    # from the PUTs' acknowledged share below (the product's result).
+    if churn_not_established(records, tl):
+        return verdict("C3b", INCONCLUSIVE, [churn_not_established(records, tl)])
     w = _admission_window(samples, s6["start_ms"], s6["end_ms"], v, gateways)
     if w is None:
         return verdict("C3b", INCONCLUSIVE, ["stage 6 not sampled"])
@@ -649,6 +754,8 @@ def c4(samples, records, tl, v, nodes, gateways=("gateway0",)):
         return verdict("C4", INCONCLUSIVE, ["stage 6 did not run its full time"])
     if churn_not_done(tl):
         return verdict("C4", INCONCLUSIVE, [churn_not_done(tl)])
+    if churn_not_established(records, tl):
+        return verdict("C4", INCONCLUSIVE, [churn_not_established(records, tl)])
     t1 = s6["end_ms"]
     t0 = t1 - v["c4_window_s"] * 1000
     iv = v["interval_s"] * 1000

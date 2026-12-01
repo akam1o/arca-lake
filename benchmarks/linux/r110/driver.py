@@ -441,7 +441,10 @@ def churn_end(result, planned_seconds, rate):
     out = {"end_reason": r.get("end_reason"), "iterations": r.get("iterations"), "seconds": r.get("seconds"),
            "planned_seconds": planned_seconds, "rate": rate,
            "min_iterations": judge.churn_floor(planned_seconds, rate),
-           "error": r.get("error"), "result_read": isinstance(result, dict)}
+           "error": r.get("error"), "result_read": isinstance(result, dict),
+           # T8's time base: the load's clock (its ledger's).
+           "start_wall_ms": r.get("start_wall_ms"), "end_wall_ms": r.get("end_wall_ms"),
+           "monotonic_s": r.get("monotonic_s")}
     num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)  # noqa: E731
     out["done"] = bool(out["end_reason"] == "schedule-done" and not out["error"]
                        and num(out["seconds"]) and out["seconds"] >= planned_seconds
@@ -639,6 +642,10 @@ class Run:
             # by the criteria, an M run by its measurements only.
             self.tl["campaign"] = c3.CAMPAIGN
             self.tl["kind"] = self.kind
+            if self.kind == "s":
+                # T8: stage 6 established only with its planned PUTs and
+                # DELETEs, overall and per 600 s window (judge.churn_windows).
+                self.tl["churn_windows_required"] = True
         self.stop = None
         self.current = None
         self.offset_ms = 0
@@ -1112,6 +1119,17 @@ class Run:
             ch["done"] = False
             ch["plan_mismatch"] = {"step": [churn["seconds"], churn["rate"]],
                                    "planned": [plan.get("seconds"), plan.get("rate")]}
+        if self.kind:
+            # T8: the planned PUTs and DELETEs counted from the ledger (S: a
+            # condition of completion; M: recorded for the gate, §6.4).
+            try:
+                records = self.c.ledger_records()
+            except Exception as e:  # noqa: BLE001 - an unread ledger is never established
+                self.ev.failures.append(f"ledger for the churn's windows: {e}"[:300])
+                records = None
+            ch["windows"] = judge.churn_windows(records, self.tl, stage)
+            if self.kind == "s" and not ch["windows"]["established"]:
+                ch["done"] = False
         stopped = self._stopped(stage)
         if not stopped and ch["end_reason"] == "live-limit":
             # The run's live-set limit (plan §6.1) cut the churn: a limit,
