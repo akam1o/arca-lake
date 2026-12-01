@@ -88,5 +88,6 @@
   "scope": "run-directories-and-processes"
  },
  "_campaign_note": "Third campaign (docs/verification/r110-next-plan.md): run IDs r110-c3-m<n>-<UTC time> (M, n 1 or 2) and r110-c3-s<n>-<UTC time> (S, n 1 to 3); one attempt ledger in the evidence root counts all of them (at most 4). An S configuration replaces the m_* settings by r_b (M1's) and the values it gives (l0, d1, stage4_max_new, l1) and churn_seconds 5400.",
- "attempt_ledger": "/var/lib/r110-c3/attempts.jsonl"
+ "attempt_ledger": "/var/lib/r110-c3/attempts.jsonl",
+ "evidence_root": "/var/lib/r110-c3/evidence"
 }

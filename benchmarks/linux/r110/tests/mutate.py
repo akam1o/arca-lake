@@ -333,7 +333,7 @@ muts = [
  ('T1: a changed result taken as Complete', 'r110/campaign.py', '    if _sha(raw) != v.get("result_sha256") or', '    if False or', 'test_c3'),
  ("T1: pins not compared across runs", "r110/campaign.py", "            if was != now and (item, was) not in changes:", "            if False:", "test_c3"),
  ("T1: the rerun record not compared", "r110/campaign.py", "            if not isinstance(rec, dict) or any(rec.get(x) != r[x] for x in RERUN_FIELDS):", "            if False:", "test_c3"),
- ('T1: no slot taken before the first contact', 'r110/driver.py', '            c3.claim(cfg, a.command, approval, tools["tree"], approval_sha, now.isoformat(), a.evidence)', '            pass', 'test_c3'),
+ ('T1: no slot taken before the first contact', 'r110/driver.py', '            claimed = c3.claim(cfg, a.command, approval, tools["tree"], approval_sha, now.isoformat(), a.evidence)', '            claimed = {}', 'test_c3'),
  ("T1: M judged Passed", "r110/judge.py", "        outcome = M_COMPLETE", "        outcome = PASSED", "test_c3"),
  ("T1: a missing measurement still Complete", "r110/judge.py", "    elif stop or missing or findings:", "    elif stop or findings:", "test_c3"),
  ('T2: S values not by their formula', 'r110/campaign.py', '            if not _num(s.get(name)) or s.get(name) != want[name]:', '            if False:', 'test_c3'),
@@ -353,9 +353,8 @@ muts = [
  # Review of #101.
  ('T1r: a missing ledger read as empty', 'r110/campaign.py', '        raise Refused(f"no attempt ledger at {path}: it is created once (`driver.py init-ledger`), never by a "\n                      "run") from None', '        return [], []', 'test_c3'),
  ('T1r: init over an existing ledger', 'r110/campaign.py', '        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)', '        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)', 'test_c3'),
- ("T1r: the approval's anchor not checked", 'r110/campaign.py', '        check_anchor(entries, shas, approval.get("ledger_anchor"), rid)', '        pass', 'test_c3'),
+ ("T1r: the approval's anchor not checked", 'r110/campaign.py', '        check_anchor(entries, shas, approval.get("ledger_anchor"), rid, slot, approval.get("campaign_slot"))', '        pass', 'test_c3'),
  ("T1r: the anchor's line not compared", 'r110/campaign.py', '    if a["seq"] > len(shas) or shas[a["seq"] - 1] != a["sha256"]:', '    if a["seq"] > len(shas):', 'test_c3'),
- ('T1r: other runs after the anchor accepted', 'r110/campaign.py', '    if later:', '    if False:', 'test_c3'),
  ('T1r: another S after a Passed one', 'r110/campaign.py', '        if v is None or v == judge.PASSED:', '        if v is None:', 'test_c3'),
  ('T1r: an S without a recorded verdict passed over', 'r110/campaign.py', '        if v is None or v == judge.PASSED:', '        if v == judge.PASSED:', 'test_c3'),
  ("T1r: a closed run's later result ignored", 'r110/campaign.py', '        return v.get("outcome") if not os.path.exists(p) and', '        return v.get("outcome") if True and', 'test_c3'),
@@ -368,6 +367,16 @@ muts = [
  ('T1r: an S passed without the windows', 'r110/judge.py', '    if overall == PASSED and unwindowed:', '    if False:', 'test_c3'),
  ("T1r: the churn's keys ignored", 'r110/load.py', '                        k = s["keys"][i]', '                        k = f"{prefix}{i:06d}"', 'test_c3'),
  ('T1r: M deletes before the 2 x 10^4 point', 'r110/driver.py', '        self._point("4", "2", s["m_fill1"] + 1 + s["m_fill2"])', '        self._point("4", "2", s["m_fill1"] + 1 + s["m_fill2"] - s["m_delete"])', 'test_c3'),
+ # Re-review of #101 (a line number is also never written twice: O_EXCL,
+ # a second layer behind the sidecar check, not listed).
+ ('T1r2: the sidecar not checked', 'r110/campaign.py', '    _check_heads(path, shas)\n', '\n', 'test_c3'),
+ ('T1r2: a first contact not at the head', 'r110/campaign.py', '        if a["seq"] != len(shas):', '        if False:', 'test_c3'),
+ ("T1r2: the approval's slot not compared", 'r110/campaign.py', '        if approved_slot != slot:', '        if False:', 'test_c3'),
+ ("T1r2: a later contact after other runs' lines", 'r110/campaign.py', '    if later:\n        raise Refused(f"the attempt ledger has {len(later)} line(s) of other runs after the approval\'s anchor: "\n                      "a new approval names the head")\n    if entries[-1].get("run_id") != run_id:', '    if False:', 'test_c3'),
+ ('T1r2: close takes a result the driver did not record', 'r110/campaign.py', '        if os.path.lexists(p):\n            raise Refused(f"{p} exists without', '        if False:\n            raise Refused(f"{p} exists without', 'test_c3'),
+ ('T1r2: no campaign_slot in the approval', 'r110/campaign.py', '    if type(a.get("campaign_slot")) is not int or not 1 <= a["campaign_slot"] <= MAX_RUNS:', '    if False:', 'test_c3'),
+ ('T1r2: the evidence root from the command line', 'r110/driver.py', '        if a.evidence and os.path.abspath(a.evidence) != cfg["evidence_root"]:', '        if False:', 'test_c3'),
+ ('T1r2: no ledger head with the evidence', 'r110/driver.py', '        ev.save("ledger-head.json", claimed["ledger_head"])', '        pass', 'test_c3'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

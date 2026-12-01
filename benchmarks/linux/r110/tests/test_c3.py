@@ -329,15 +329,20 @@ class Ledger(unittest.TestCase):
         rid = f"r110-c3-{lb}-2027010{day}T000000Z"
         cfg = m_cfg(rid) if lb[0] == "m" else s_cfg(rid)
         cfg["attempt_ledger"] = self.path
+        cfg["evidence_root"] = self.root
         return driver.validate(cfg)
 
     def head(self):
         return c3.anchor(c3.read(self.path)[1])
 
+    def slot(self, cfg):
+        rs = c3.runs(c3.read(self.path)[0])
+        return rs[cfg["run_id"]]["slot"] if cfg["run_id"] in rs else len(rs) + 1
+
     def approval(self, cfg, **extra):
         a = {"campaign": c3.CAMPAIGN, "campaign_run": c3.label(cfg["run_id"]), "archive_sha256": ZERO,
              "candidate": "final", "tools_sha256": self.tools, "plan_commit": PLAN_COMMIT,
-             "shard_bytes_per_object": 1536, "ledger_anchor": self.head()}
+             "shard_bytes_per_object": 1536, "ledger_anchor": self.head(), "campaign_slot": min(4, self.slot(cfg))}
         a.update(extra)
         return a
 
@@ -455,10 +460,21 @@ class Ledger(unittest.TestCase):
         os.remove(self.path)
         with self.assertRaisesRegex(c3.Refused, "no attempt ledger"):
             c3.claim(m1, "preflight", a, self.tools, ZERO, "t", self.root)
+        with self.assertRaisesRegex(c3.Refused, "created once"):
+            c3.init(self.path, "2027-01-02T00:00:00+00:00")  # its sidecar is still there
+        import shutil
+        shutil.rmtree(c3.heads_dir(self.path))
         a = c3.init(self.path, "2027-01-02T00:00:00+00:00")
+        self.assertEqual(a, self.head())
         with self.assertRaisesRegex(c3.Refused, "created once"):
             c3.init(self.path, "2027-01-02T00:00:00+00:00")
-        self.assertEqual(a, self.head())
+        # The ledger itself is never overwritten, its sidecar gone or not.
+        raw = open(self.path, "rb").read()
+        shutil.rmtree(c3.heads_dir(self.path))
+        with self.assertRaisesRegex(c3.Refused, "created once"):
+            c3.init(self.path, "2027-01-02T00:00:00+00:00")
+        self.assertEqual(open(self.path, "rb").read(), raw)
+        self.assertEqual(a, {"seq": 1, "sha256": c3._sha(raw)})
         with self.assertRaisesRegex(c3.Refused, "not a directory"):
             c3.init(os.path.join(self.tmp.name, "nowhere", "x.jsonl"), "t")
 
@@ -467,32 +483,93 @@ class Ledger(unittest.TestCase):
         self.claim(m1, "preflight")
         a = self.approval(m1)  # names the head after m1's preflight
         raw = open(self.path, "rb").read()
-        # Truncated (its last line removed): the anchor is gone.
         lines = raw.splitlines(keepends=True)
+        # Truncated (its last line removed): its sidecar says so.
         with open(self.path, "wb") as f:
             f.write(b"".join(lines[:-1]))
-        with self.assertRaisesRegex(c3.Refused, "anchor"):
+        with self.assertRaisesRegex(c3.Refused, "sidecar"):
             c3.claim(m1, "run", a, self.tools, ZERO, "t", self.root)
-        # Deleted and re-created: another init line, another chain.
+        # A ledger re-created over the old sidecar: refused by init.
         os.remove(self.path)
+        with self.assertRaisesRegex(c3.Refused, "created once"):
+            c3.init(self.path, "2027-01-01T00:00:00+00:00")
+        # Both removed and re-created (the residual of §15: not detectable
+        # here): another init line, the approval's anchor is not in it.
+        import shutil
+        shutil.rmtree(c3.heads_dir(self.path))
         c3.init(self.path, "2027-01-01T00:00:00+00:00")
         with self.assertRaisesRegex(c3.Refused, "anchor"):
             c3.claim(m1, "run", a, self.tools, ZERO, "t", self.root)
-        # Re-created and grown to the anchor's length: its line differs.
+        # ... and grown to the anchor's length: its line differs.
         self.claim(m1, "preflight")
         with self.assertRaisesRegex(c3.Refused, "anchor"):
             c3.claim(m1, "run", a, self.tools, ZERO, "t", self.root)
-        # With the old file back, the anchor holds.
+
+    def test_the_review_probe_truncate_and_claim_again(self):
+        """Re-review of #101: M1 approved at init, claimed, its verdict
+        recorded, the ledger cut back to its init line, M1 claimed again
+        with the same approval and another evidence root: refused."""
+        m1 = self.cfg("m1")
+        a = self.approval(m1)
+        c3.claim(m1, "run", a, self.tools, ZERO, "t", self.root)
+        self.finish(m1, c3.INCOMPLETE)
+        lines = open(self.path, "rb").read().splitlines(keepends=True)
         with open(self.path, "wb") as f:
-            f.write(raw)
-        self.assertEqual(c3.claim(m1, "run", a, self.tools, ZERO, "t", self.root)["slot"], 1)
+            f.write(lines[0])
+        other = os.path.join(self.tmp.name, "evidence-2")
+        os.makedirs(other)
+        with self.assertRaisesRegex(c3.Refused, "sidecar"):
+            c3.claim(m1, "run", a, self.tools, ZERO, "t", other)
+        # Some sidecars removed: one of a cut line left still refuses (all of
+        # them removed with the lines is the residual of §15).
+        import shutil
+        keep = os.path.join(self.tmp.name, "keep")
+        os.makedirs(keep)
+        for n in os.listdir(c3.heads_dir(self.path)):
+            if n != "00000001" and n != "00000002":
+                shutil.move(os.path.join(c3.heads_dir(self.path), n), keep)
+        with self.assertRaises(c3.Refused):
+            c3.claim(m1, "run", a, self.tools, ZERO, "t", other)
+
+    def test_an_edited_line_or_a_lost_sidecar_refuses(self):
+        m1 = self.cfg("m1")
+        self.claim(m1, "preflight")
+        side = os.path.join(c3.heads_dir(self.path), "00000002")
+        rec = common.read_json(side)
+        with open(side, "w") as f:
+            json.dump(dict(rec, sha256="1" * 64), f)
+        self.refused(m1, "run", text="differs from its sidecar")
+        with open(side, "w") as f:
+            json.dump(rec, f)
+        os.remove(side)
+        self.refused(m1, "run", text="sidecar")
+        with open(side, "w") as f:
+            json.dump(rec, f)
+        open(os.path.join(c3.heads_dir(self.path), "00000009"), "w").close()
+        self.refused(m1, "run", text="sidecar")
+
+    def test_a_later_contact_after_another_runs_line(self):
+        """M1 preflighted (not Complete), M2 claimed: M1's run with an
+        approval anchored before M2's line is refused."""
+        m1 = self.cfg("m1")
+        self.claim(m1, "preflight")
+        a = self.approval(m1)
+        self.claim(self.cfg("m2"))
+        with self.assertRaisesRegex(c3.Refused, "other runs|own last line"):
+            c3.claim(m1, "run", a, self.tools, ZERO, "t", self.root)
+
+    def test_the_approvals_slot(self):
+        m1 = self.cfg("m1")
+        with self.assertRaisesRegex(c3.Refused, "campaign_slot"):
+            self.claim(m1, "preflight", campaign_slot=2)
+        self.assertEqual(self.claim(m1, "preflight")["slot"], 1)
 
     def test_an_anchor_followed_by_another_runs_lines_is_stale(self):
         m1 = self.cfg("m1")
         self.claim(m1)
         a = self.approval(self.cfg("s1"))  # approved before m1's verdict
         self.finish(m1, c3.COMPLETE)
-        with self.assertRaisesRegex(c3.Refused, "after the approval's anchor"):
+        with self.assertRaisesRegex(c3.Refused, "not the approval's anchor"):
             c3.claim(self.cfg("s1"), "run", a, self.tools, ZERO, "t", self.root)
         for bad in (None, {"seq": 0, "sha256": ZERO}, {"seq": 2, "sha256": "1" * 64}, {"seq": 99, "sha256": ZERO},
                     {"seq": True, "sha256": ZERO}):
@@ -570,13 +647,16 @@ class Ledger(unittest.TestCase):
             c3.close(s1)
         self.assertEqual(self.claim(self.cfg("s2"))["slot"], 3)
 
-    def test_close_takes_a_saved_result_as_it_is(self):
+    def test_close_never_takes_a_result_the_driver_did_not_record(self):
         s1 = self.s1_done(None)
         d = os.path.join(self.root, s1["run_id"])
         os.makedirs(d, exist_ok=True)
-        common.atomic_write_json(os.path.join(d, "result.json"), {"outcome": judge.PASSED})
-        self.assertEqual(c3.close(s1)["outcome"], judge.PASSED)
-        self.refused(self.cfg("s2"), text="Passed")
+        for outcome in (judge.PASSED, judge.FAILED):
+            common.atomic_write_json(os.path.join(d, "result.json"), {"outcome": outcome})
+            with self.assertRaisesRegex(c3.Refused, "not trusted"):
+                c3.close(s1)
+        # The campaign holds (fail closed) until a §15 repair.
+        self.refused(self.cfg("s2"), text="not recorded")
 
     def test_a_closed_run_whose_result_appears_is_not_known(self):
         s1 = self.s1_done(None)
@@ -634,8 +714,10 @@ class Ledger(unittest.TestCase):
                 mock.patch.object(c3.fcntl, "flock",
                                   lambda fd, op: calls.append(("flock", op)) or real_flock(fd, op)):
             self.claim(self.cfg("m1"), "preflight")
-        # (fsync_dir syncs the directory with an fsync of its own.)
-        self.assertEqual(calls, [("flock", c3.fcntl.LOCK_EX), "fsync", "fsync_dir", "fsync"])
+        # The sidecar (file, directory), then the line (file, directory);
+        # fsync_dir syncs with an fsync of its own.
+        self.assertEqual(calls, [("flock", c3.fcntl.LOCK_EX), "fsync", "fsync_dir", "fsync", "fsync", "fsync_dir",
+                                 "fsync"])
 
     def test_the_approvals_fields(self):
         cfg = self.cfg("m1")
@@ -646,6 +728,8 @@ class Ledger(unittest.TestCase):
                              ({"tools_sha256": None}, "tools_sha256"), ({"plan_commit": "x"}, "plan_commit"),
                              ({"shard_bytes_per_object": 3072}, "shard"), ({"ledger_anchor": None}, "ledger_anchor"),
                              ({"ledger_anchor": {"seq": 1}}, "ledger_anchor"),
+                             ({"campaign_slot": None}, "campaign_slot"), ({"campaign_slot": 0}, "campaign_slot"),
+                             ({"campaign_slot": "1"}, "campaign_slot"), ({"campaign_slot": 5}, "campaign_slot"),
                              ({"pin_changes": [{"item": "binary", "from": ZERO, "record": "r"}]}, "pin_changes")):
             with self.assertRaisesRegex(c3.Refused, text):
                 c3.check_approval(self.approval(cfg, **change), cfg, self.tools)
@@ -663,19 +747,35 @@ class Driver(td.Base):
         os.makedirs(self.root)
         os.makedirs(os.path.join(self.dir, "ledger"))
         self.cfg["attempt_ledger"] = os.path.join(self.dir, "ledger", "attempts.jsonl")
+        self.cfg["evidence_root"] = self.root
         self.tools = evidence.tools_sha256()["tree"]
 
     def init(self):
+        # Not under NoContact: init makes the ledger's sidecar directory.
         p, _ = self.write(self.cfg)
-        with td.NoContact():
+        with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(driver.main(["init-ledger", p], now=td.NOW), 0)
 
     def approval(self, sha, scope=("run",), **extra):
         a = {"campaign": c3.CAMPAIGN, "campaign_run": "m1", "candidate": "final", "archive_sha256": ZERO,
              "tools_sha256": self.tools, "plan_commit": PLAN_COMMIT, "shard_bytes_per_object": 1536,
-             "ledger_anchor": c3.anchor(c3.read(self.cfg["attempt_ledger"])[1])}
+             "ledger_anchor": c3.anchor(c3.read(self.cfg["attempt_ledger"])[1]), "campaign_slot": 1}
         a.update(extra)
         return super().approval(sha, scope, **a)
+
+    def test_the_evidence_root_is_the_configurations(self):
+        self.init()
+        p, sha = self.write(self.cfg)
+        other = os.path.join(self.dir, "evidence-2")
+        made = []
+        with td.NoContact(), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                rc = driver.main(["preflight", p, "--execute", "--approval", self.approval(sha, ("preflight",)),
+                                  "--evidence", other], now=td.NOW, cluster_factory=lambda c: made.append(c))
+            except Exception as e:  # noqa: BLE001 - a run that went on is the failure asserted below
+                rc = f"went on: {e!r}"
+        self.assertEqual((rc, made), (2, []))
+        self.assertEqual([e["event"] for e in c3.read(self.cfg["attempt_ledger"])[0]], ["init"])
 
     def invoke(self, argv, factory=None):
         made = []
@@ -695,7 +795,7 @@ class Driver(td.Base):
             json.dump({"config_sha256": sha}, f)
         self.assertEqual(self.invoke(["preflight", p, "--execute", "--approval", a]), (2, []))
         self.init()
-        with td.NoContact(), contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(driver.main(["init-ledger", p], now=td.NOW), 2)  # never twice
 
     def test_the_preflight_takes_the_slot_before_its_first_contact(self):
@@ -769,8 +869,12 @@ class Driver(td.Base):
             # Not under NoContact: the run's evidence directory is made.
             self.assertEqual(driver.main(["run", p, "--execute", "--approval", self.approval(sha), "--evidence",
                                           self.root], now=td.NOW, cluster_factory=td.FakeCluster), 0)
-        entries, _ = c3.read(self.cfg["attempt_ledger"])
+        entries, shas = c3.read(self.cfg["attempt_ledger"])
         self.assertEqual([e["event"] for e in entries], ["init", "contact", "contact", "verdict"])
+        # The head the run's own claim wrote, kept with its evidence.
+        head = os.path.join(self.root, self.cfg["run_id"], "ledger-head.json")
+        self.assertTrue(os.path.exists(head), "the run's evidence holds no ledger head")
+        self.assertEqual(common.read_json(head), {"seq": 3, "sha256": shas[2]})
         self.assertEqual(c3.verdict(entries, self.cfg["run_id"]), c3.COMPLETE)
 
 
