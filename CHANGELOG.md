@@ -26,10 +26,21 @@ break compatibility).
   in the new `arca_controller_evict_fenced_passes_total`, keeps the
   cache usage and over-watermark gauges current, and evicts once the
   fence is open. No data was at risk: the copies were unreferenced cache
-  copies. Left open (a follow-up): the leader opens its fence locally
-  before its health pass has pushed the new generation to every node; a
-  delete sent in between is refused by the node (fails closed), and an
-  eviction then leaves that copy to reconciliation.
+  copies.
+- The controller leader opens a new delete fence generation per node
+  (ADR-0023, follow-up E1): it sends a delete or reclaim carrying the
+  generation to a node only once that node answered the leader's push
+  holding it open. Before, the leader opened the generation locally as
+  soon as it recorded it, so deletes sent before the push reached a node
+  (milliseconds normally, longer with a slow or unreachable node) were
+  refused there ("node holds generation g (open), request carries G"),
+  and an eviction left those copies to reconciliation. Now such deletes
+  fail locally before any RPC (GC defers, reconciliation keeps, eviction
+  keeps the placements of that node's groups and evicts the others); a
+  node that does not answer blocks only its own deletes. A close still
+  applies at once, and an answer to a push made before a close or
+  another generation opens nothing. No node-side check, protocol or
+  metadata change. Gateways are unchanged.
 
 ## [0.2.1] - 2026-11-30
 

@@ -273,6 +273,16 @@ refused delete fails closed).
 
 ### E1. The leader opens its fence locally before the nodes have it
 
+**Addressed** (post-0.2.1 follow-up E1, PR-E1): the leader opens a
+generation per node, a delete or reclaim going to a node only once it
+answered the leader's push holding the generation open under the current
+ticket (ADR-0023, "Opened per node"). Tests: `evict_fence` (a held push, a
+failed push, a push answered after a close; phase 2 without its
+`DeleteShard` hold) and the `NodeClients` unit tests (stale ticket,
+generation, close, latch). Remaining: gateways still take the recorded
+generation for every node; a node that restarts after acknowledging
+refuses until the next push (E4).
+
 - **Evidence:** the health pass sets the leader pool's fence
   (`set_delete_fence(Some(G))` in `crates/controller/src/process.rs`)
   before the same pass pushes generation `G` to the nodes. A delete

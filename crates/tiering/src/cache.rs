@@ -447,6 +447,9 @@ pub struct EvictReport {
     /// Nothing was evicted because this process may not delete (its delete
     /// fence is not open, ADR-0023).
     pub fenced: bool,
+    /// Entries kept because a member of their group has not acknowledged
+    /// this process's delete fence generation yet (ADR-0023).
+    pub skipped_unacknowledged: usize,
 }
 
 /// LRU eviction of `tier` down to its low watermark when usage exceeds the
@@ -456,6 +459,9 @@ pub struct EvictReport {
 /// reconciliation). While this process's delete fence is not open (a new
 /// leader before its first round of node reports, ADR-0023) every delete
 /// would fail locally: nothing is evicted, and the pass reports `fenced`.
+/// An entry whose group has a member that may not take this process's
+/// deletes yet (opened per node, not acknowledged there) is kept and
+/// counted in `skipped_unacknowledged`; the pass goes on with the others.
 ///
 /// # Errors
 ///
@@ -498,6 +504,17 @@ pub async fn evict_tier<S: KvStore>(
             }
             if p.pinned {
                 report.skipped_pinned += 1;
+                continue;
+            }
+            // A member that may not take this process's deletes yet (it has
+            // not acknowledged the leader's generation, ADR-0023 follow-up
+            // E1): the placement stays, so that its copy is not orphaned.
+            if groups.get(&p.group_id).is_some_and(|g| {
+                g.members.iter().any(|m| {
+                    addr_of(m.node_id).is_some_and(|a| clients.delete_fence_to(&a).is_none())
+                })
+            }) {
+                report.skipped_unacknowledged += 1;
                 continue;
             }
             if let Some((removed, tokens)) =

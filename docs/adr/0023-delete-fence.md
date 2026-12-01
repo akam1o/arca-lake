@@ -81,6 +81,42 @@ change is acknowledged.
     Recovery's own push never carries the hold.
   - The record is written through the leader's fenced metadata store, so
     a former leader cannot open a generation.
+  - **Opened per node** (since the post-0.2.1 follow-up E1). Recording a
+    generation opens it nowhere: the leader's process sends a delete (or
+    a reclaim) carrying `G` to a node only once that node answered one
+    of this process's pushes holding `G` open. Before, the process opened
+    `G` for every node as soon as it recorded it, and a delete sent before
+    the push reached a node was refused there ("node holds generation g
+    (open), request carries G"). The rules:
+    - An acknowledgment is the node's answer to the health pass's push of
+      `G` open, from the disk this node acknowledged (the identity checks
+      of that pass passed), reporting `G` open. A probe, a push of
+      another generation, an answer holding another generation or a
+      closed one, or a failed push acknowledges nothing; a failed push or
+      an answer that no longer holds `G` withdraws an earlier
+      acknowledgment, and a node the pass did not push to keeps none.
+    - Every acknowledgment belongs to a ticket that changes whenever the
+      process's generation changes or its deletes stop (a close by the
+      pass, a trip, a lost lease). A reply to a push made under an earlier
+      ticket opens nothing, so a stale acknowledgment (a former
+      generation, a reply that arrives after a close, or a former term:
+      each term has a new node client pool) never opens the fence. The
+      same generation in the next pass keeps the ticket and the
+      acknowledgments, so deletes do not pause at every pass.
+    - A close applies at once: the generation and every acknowledgment
+      are dropped under a lock held only for that change, never across
+      an RPC.
+    - Progress: a node that does not answer blocks only the deletes to
+      that node (GC defers the generation, reconciliation keeps the
+      shard, eviction keeps the placements of that node's groups and
+      evicts the others, the reclaim pass skips the node); every other
+      node is opened as soon as its own push is answered.
+    - Deletes still carry `G` and every node-side check is unchanged:
+      the acknowledgment only avoids sending deletes a node would refuse.
+      It does not replace the node's check (a node can close or restart
+      after acknowledging; it then refuses, failing closed).
+    - Gateways (which delete only their own partial writes and do not
+      push) still take the recorded generation for every node.
 - **Gateways** delete only their own partial writes. They take the
   recorded generation at start and on every 2 s refresh. A failed read
   closes the fence in the gateway.
@@ -107,7 +143,8 @@ change is acknowledged.
 ### Clients
 
 `NodeClients` sends a delete only at protocol version ≥ 3 with its
-current generation. Without an open generation it fails locally,
+current generation. Without an open generation, or (in the controller
+leader) to a node that has not acknowledged it, it fails locally,
 before any RPC. A node that negotiated an older version receives no
 delete at all, so the client never sends an unfenced delete for
 compatibility. Callers keep what was refused:

@@ -540,9 +540,9 @@ pub struct NodeClients {
     negotiated: Arc<Mutex<HashMap<String, NodeCaps>>>,
     /// Cluster incarnation stamped on `DeleteShard` (RFC-015 §5.3).
     incarnation: Arc<Mutex<Option<[u8; 16]>>>,
-    /// Delete fence generation stamped on `DeleteShard` (ADR-0023);
-    /// `None`: this process may not delete (deletes fail locally).
-    delete_fence: Arc<Mutex<Option<u64>>>,
+    /// Delete fence generation stamped on `DeleteShard` (ADR-0023), and
+    /// the nodes that acknowledged it when it is opened per node.
+    delete_fence: Arc<Mutex<DeleteFence>>,
     /// Deletes stopped for good (Phase 3.11, [`NodeClients::stop_deletes`]):
     /// no later [`NodeClients::set_delete_fence`] reopens them.
     deletes_latched: Arc<AtomicBool>,
@@ -567,6 +567,30 @@ pub struct NodeClients {
 
 /// A node's identity: its id and the token it acknowledged.
 type NodeIdentity = (u64, [u8; 16]);
+
+/// This process's delete fence (ADR-0023).
+#[derive(Debug, Default)]
+struct DeleteFence {
+    /// The generation deletes carry; `None`: this process may not delete
+    /// (deletes fail locally).
+    generation: Option<u64>,
+    /// Opened per node ([`NodeClients::open_delete_fence_on_ack`]): a delete
+    /// goes only to an address in `acked`. Otherwise to every address.
+    per_node: bool,
+    /// Changes whenever the generation is set or deletes stop: an
+    /// acknowledgment noted under another ticket is ignored.
+    ticket: u64,
+    /// Addresses whose node acknowledged `generation` open in a push
+    /// answered under `ticket`.
+    acked: std::collections::HashSet<String>,
+}
+
+impl DeleteFence {
+    fn generation_to(&self, addr: &str) -> Option<u64> {
+        self.generation
+            .filter(|_| !self.per_node || self.acked.contains(addr))
+    }
+}
 
 /// How a delete fence is pushed ([`NodeClients::push_delete_fence_with`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -743,41 +767,150 @@ impl NodeClients {
     /// before any RPC). Nodes enforce the generation; this is what the
     /// process believes it holds.
     pub fn set_delete_fence(&self, generation: Option<u64>) {
-        let mut g = self
+        let mut f = self
             .delete_fence
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *g = generation
+        f.generation = generation
             .filter(|g| *g > 0)
             .filter(|_| !self.deletes_latched.load(Ordering::SeqCst));
-        if let Some(v) = *g {
+        f.per_node = false;
+        f.ticket += 1;
+        f.acked.clear();
+        if let Some(v) = f.generation {
             self.last_delete_fence.fetch_max(v, Ordering::SeqCst);
+        }
+    }
+
+    /// The controller leader's [`Self::set_delete_fence`] (follow-up E1 of
+    /// ADR-0023): `generation` is opened per node, a delete going only to a
+    /// node that acknowledged it open ([`Self::note_delete_fence_ack`])
+    /// under the returned ticket; the others fail locally, before any RPC.
+    /// The same generation again keeps the acknowledgments and the ticket;
+    /// another one, or `None`, drops them at once.
+    pub fn open_delete_fence_on_ack(&self, generation: Option<u64>) -> u64 {
+        let mut f = self
+            .delete_fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let generation = generation
+            .filter(|g| *g > 0)
+            .filter(|_| !self.deletes_latched.load(Ordering::SeqCst));
+        if generation.is_some() && f.per_node && f.generation == generation {
+            return f.ticket;
+        }
+        f.generation = generation;
+        f.per_node = true;
+        f.ticket += 1;
+        f.acked.clear();
+        if let Some(v) = f.generation {
+            self.last_delete_fence.fetch_max(v, Ordering::SeqCst);
+        }
+        f.ticket
+    }
+
+    /// The node at `addr` answered a push made under `ticket` with
+    /// `(generation, open)`. It is acknowledged only if the ticket is still
+    /// current and it holds this process's generation open; any other
+    /// answer under the current ticket withdraws an earlier acknowledgment.
+    /// A ticket no longer current (the fence was closed or changed since)
+    /// changes nothing. Returns whether `addr` is acknowledged.
+    pub fn note_delete_fence_ack(&self, addr: &str, ticket: u64, reported: (u64, bool)) -> bool {
+        let mut f = self
+            .delete_fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !f.per_node || f.ticket != ticket {
+            return false;
+        }
+        if reported.1 && f.generation == Some(reported.0) {
+            f.acked.insert(addr.to_string());
+            true
+        } else {
+            f.acked.remove(addr);
+            false
+        }
+    }
+
+    /// Withdraw the acknowledgment of the node at `addr` (its push failed,
+    /// or it is no longer pushed to), if `ticket` is current.
+    pub fn withdraw_delete_fence_ack(&self, addr: &str, ticket: u64) {
+        let mut f = self
+            .delete_fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if f.ticket == ticket {
+            f.acked.remove(addr);
+        }
+    }
+
+    /// Keep only the acknowledgments of `addrs`, if `ticket` is current.
+    pub fn retain_delete_fence_acks(&self, ticket: u64, addrs: &std::collections::HashSet<String>) {
+        let mut f = self
+            .delete_fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if f.ticket == ticket {
+            f.acked.retain(|a| addrs.contains(a));
         }
     }
 
     /// Stop this process's deletes now and return the generation they
     /// carried. With `latch`, they stay stopped: a later
     /// [`Self::set_delete_fence`] (a health pass already under way) does
-    /// not reopen them (Phase 3.11).
+    /// not reopen them (Phase 3.11). Acknowledgments are dropped: a reply
+    /// to a push made before, answered after, opens nothing.
     pub fn stop_deletes(&self, latch: bool) -> Option<u64> {
-        let mut g = self
+        let mut f = self
             .delete_fence
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if latch {
             self.deletes_latched.store(true, Ordering::SeqCst);
         }
-        g.take()
+        f.ticket += 1;
+        f.acked.clear();
+        f.generation
+            .take()
             .or_else(|| Some(self.last_delete_fence.load(Ordering::SeqCst)).filter(|v| *v > 0))
     }
 
-    /// The delete fence generation stamped on deletes, if any.
+    /// The delete fence generation stamped on deletes, if any (opened per
+    /// node: not every node may take them yet, see
+    /// [`Self::delete_fence_to`]).
     #[must_use]
     pub fn delete_fence(&self) -> Option<u64> {
-        *self
-            .delete_fence
+        self.delete_fence
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .generation
+    }
+
+    /// The generation a delete to `addr` carries, or `None` when none may
+    /// be sent there now: the fence is not open, or it is opened per node
+    /// and the node there has not acknowledged it.
+    #[must_use]
+    pub fn delete_fence_to(&self, addr: &str) -> Option<u64> {
+        self.delete_fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .generation_to(addr)
+    }
+
+    fn delete_fence_or_refusal(&self, addr: &str, what: &str) -> Result<u64, tonic::Status> {
+        let f = self
+            .delete_fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match (f.generation, f.generation_to(addr)) {
+            (_, Some(g)) => Ok(g),
+            (None, None) => Err(tonic::Status::failed_precondition(format!(
+                "delete fence closed in this process: no {what} is sent"
+            ))),
+            (Some(g), None) => Err(tonic::Status::failed_precondition(format!(
+                "delete fence generation {g} not yet acknowledged by the node: no {what} is sent"
+            ))),
+        }
     }
 
     /// Whether `status` is a node's (or this client's) delete fence
@@ -1610,11 +1743,7 @@ impl NodeClients {
             shard: Some(shard),
             group_id: Some(shard.group_id),
         };
-        let Some(fence) = self.delete_fence() else {
-            return Err(tonic::Status::failed_precondition(
-                "delete fence closed in this process: no delete is sent",
-            ));
-        };
+        let fence = self.delete_fence_or_refusal(addr, "delete")?;
         let identity = self.identity_of(addr);
         self.with_faults(ctx, |_| {
             self.unary(async {
@@ -1733,11 +1862,7 @@ impl NodeClients {
             shard: Some(shard),
             group_id: Some(shard.group_id),
         };
-        let Some(fence) = self.delete_fence() else {
-            return Err(tonic::Status::failed_precondition(
-                "delete fence closed in this process: no reclaim is sent",
-            ));
-        };
+        let fence = self.delete_fence_or_refusal(addr, "reclaim")?;
         let identity = self.identity_of(addr);
         self.with_faults(ctx, |_| {
             self.unary(async {
@@ -2344,5 +2469,158 @@ mod tests {
         );
         assert_eq!(retirement(true, false), Some(false));
         assert_eq!(retirement(true, true), Some(true));
+    }
+
+    fn refused_locally(r: &Result<(), tonic::Status>, why: &str) -> bool {
+        r.as_ref()
+            .is_err_and(|e| NodeClients::is_fenced(e) && e.message().contains(why))
+    }
+
+    const SHARD: ShardRef = ShardRef {
+        group_id: 1,
+        chunk_id: [0; 16],
+        shard_index: 0,
+    };
+
+    /// Follow-up E1 of ADR-0023: a generation opened per node goes to a
+    /// node only once it acknowledged it open under the current ticket. A
+    /// reply under an earlier ticket (the fence closed or changed since),
+    /// another generation, or a closed fence acknowledges nothing; a close
+    /// drops every acknowledgment at once; the same generation again keeps
+    /// them; the plain `set_delete_fence` is not per node.
+    #[tokio::test]
+    async fn a_generation_opened_per_node_goes_only_where_it_was_acknowledged() {
+        let pool = NodeClients::new(Duration::from_secs(1));
+        // Nothing listens there: a delete that passes the local fence fails
+        // in transport, one that does not is refused locally.
+        let (a, b) = ("127.0.0.1:1", "127.0.0.1:2");
+        let t = pool.open_delete_fence_on_ack(Some(5));
+        assert_eq!(pool.delete_fence(), Some(5));
+        assert_eq!(
+            (pool.delete_fence_to(a), pool.delete_fence_to(b)),
+            (None, None)
+        );
+        let r = pool.delete_shard(a, SHARD, 1).await;
+        assert!(
+            refused_locally(&r, "generation 5 not yet acknowledged"),
+            "{r:?}"
+        );
+        // Not acknowledged: an older generation, the generation closed, a
+        // later one.
+        for reported in [(4, true), (5, false), (6, true)] {
+            assert!(!pool.note_delete_fence_ack(a, t, reported), "{reported:?}");
+        }
+        assert_eq!(pool.delete_fence_to(a), None);
+        // Acknowledged: that node only.
+        assert!(pool.note_delete_fence_ack(a, t, (5, true)));
+        assert_eq!(
+            (pool.delete_fence_to(a), pool.delete_fence_to(b)),
+            (Some(5), None)
+        );
+        let r = pool.delete_shard(a, SHARD, 1).await;
+        assert!(
+            r.as_ref().is_err_and(|e| !NodeClients::is_fenced(e)),
+            "{r:?}"
+        );
+        // The same generation again (the next health pass): kept.
+        assert_eq!(pool.open_delete_fence_on_ack(Some(5)), t);
+        assert_eq!(pool.delete_fence_to(a), Some(5));
+        // A later answer that no longer holds it withdraws it.
+        assert!(!pool.note_delete_fence_ack(a, t, (7, false)));
+        assert_eq!(pool.delete_fence_to(a), None);
+        assert!(pool.note_delete_fence_ack(a, t, (5, true)));
+        pool.withdraw_delete_fence_ack(a, t);
+        assert_eq!(pool.delete_fence_to(a), None);
+        assert!(pool.note_delete_fence_ack(a, t, (5, true)));
+        assert!(pool.note_delete_fence_ack(b, t, (5, true)));
+        pool.retain_delete_fence_acks(t, &[b.to_string()].into_iter().collect());
+        assert_eq!(
+            (pool.delete_fence_to(a), pool.delete_fence_to(b)),
+            (None, Some(5))
+        );
+
+        // A stop (a trip) closes at once; a reply to a push made before it
+        // reopens nothing, not even after the same generation is set again.
+        assert_eq!(pool.stop_deletes(false), Some(5));
+        assert_eq!((pool.delete_fence(), pool.delete_fence_to(b)), (None, None));
+        let r = pool.delete_shard(b, SHARD, 1).await;
+        assert!(refused_locally(&r, "closed in this process"), "{r:?}");
+        assert!(!pool.note_delete_fence_ack(b, t, (5, true)));
+        let t2 = pool.open_delete_fence_on_ack(Some(5));
+        assert_ne!(t2, t);
+        assert!(!pool.note_delete_fence_ack(b, t, (5, true)));
+        pool.retain_delete_fence_acks(t, &std::collections::HashSet::new());
+        assert_eq!(pool.delete_fence_to(b), None);
+        assert!(pool.note_delete_fence_ack(b, t2, (5, true)));
+        assert_eq!(pool.delete_fence_to(b), Some(5));
+
+        // Another generation (a new term's, or after a close and reopen):
+        // the acknowledgments of the former one do not carry over.
+        let t3 = pool.open_delete_fence_on_ack(Some(6));
+        assert_eq!(pool.delete_fence_to(b), None);
+        assert!(!pool.note_delete_fence_ack(b, t2, (6, true)));
+        assert!(!pool.note_delete_fence_ack(b, t3, (5, true)));
+        assert!(pool.note_delete_fence_ack(b, t3, (6, true)));
+        // Closed by the health pass: at once, and an answer under the open
+        // ticket after it reopens nothing.
+        let t4 = pool.open_delete_fence_on_ack(None);
+        assert_eq!((pool.delete_fence(), pool.delete_fence_to(b)), (None, None));
+        assert!(!pool.note_delete_fence_ack(b, t3, (6, true)));
+        assert!(!pool.note_delete_fence_ack(b, t4, (6, true)));
+        assert_eq!(pool.delete_fence_to(b), None);
+
+        // A latched stop: nothing reopens, acknowledged or not.
+        let t5 = pool.open_delete_fence_on_ack(Some(8));
+        pool.note_delete_fence_ack(b, t5, (8, true));
+        pool.stop_deletes(true);
+        let t6 = pool.open_delete_fence_on_ack(Some(8));
+        assert!(!pool.note_delete_fence_ack(b, t6, (8, true)));
+        assert_eq!(pool.delete_fence_to(b), None);
+
+        // The plain setter (gateways, tools): every address, as before.
+        let plain = NodeClients::new(Duration::from_secs(1));
+        plain.set_delete_fence(Some(3));
+        assert_eq!(
+            (plain.delete_fence_to(a), plain.delete_fence_to(b)),
+            (Some(3), Some(3))
+        );
+        assert!(!plain.note_delete_fence_ack(a, 0, (3, true)));
+        // Per node after a plain setting: acknowledgments are needed again.
+        plain.open_delete_fence_on_ack(Some(3));
+        assert_eq!(plain.delete_fence_to(a), None);
+    }
+
+    /// A close does not wait for a push in flight: the push is held (never
+    /// sent) while deletes are stopped and the fence is closed, and its
+    /// answer, under the ticket of before, opens nothing.
+    #[tokio::test]
+    async fn a_close_applies_while_a_push_is_held() {
+        let c = NodeClients::new(Duration::from_secs(1));
+        let held = Arc::new(tokio::sync::Semaphore::new(0));
+        c.set_fault_hook(Some({
+            let held = Arc::clone(&held);
+            Arc::new(move |ctx: &RpcContext<'_>| {
+                if ctx.rpc == Rpc::Health {
+                    FaultAction::Hold(Arc::clone(&held))
+                } else {
+                    FaultAction::None
+                }
+            })
+        }));
+        let addr = "127.0.0.1:1";
+        let t = c.open_delete_fence_on_ack(Some(9));
+        let push = {
+            let c = c.clone();
+            tokio::spawn(async move { c.push_delete_fence(addr, 9, true).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!push.is_finished());
+        assert_eq!(c.stop_deletes(false), Some(9));
+        assert_eq!(c.open_delete_fence_on_ack(None), t + 2);
+        assert_eq!(c.delete_fence(), None);
+        held.add_permits(1);
+        assert!(push.await.unwrap().is_err());
+        assert!(!c.note_delete_fence_ack(addr, t, (9, true)));
+        assert_eq!(c.delete_fence_to(addr), None);
     }
 }

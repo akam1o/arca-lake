@@ -1530,8 +1530,12 @@ async fn health_pass<S: KvStore>(
     }
     // Only a generation this process opened (a former leader's, kept
     // while the first round of reports is collected, or one restored with
-    // the metadata under a repeated term number, is not).
-    clients.set_delete_fence(ours.then_some(fence.record.generation));
+    // the metadata under a repeated term number, is not). Opened per node:
+    // a delete goes to a node only once it answered this pass's push (or
+    // an earlier one of the same generation and ticket) holding the
+    // generation open (follow-up E1). A close (`None`) applies at once.
+    let ack_ticket = clients.open_delete_fence_on_ack(ours.then_some(fence.record.generation));
+    let mut acked_now = std::collections::HashSet::new();
     // An open generation that is not ours is not pushed (it would renew
     // the nodes' rejoin lease on it): no fence change goes out, and the
     // nodes' leases on it lapse (Phase 3.10 review).
@@ -1737,7 +1741,12 @@ async fn health_pass<S: KvStore>(
             node_req.node_identity = bytes::Bytes::copy_from_slice(&i.token);
             node_req.adopt_identity = !i.acknowledged;
         }
-        match clients.health_with(&n.address, node_req).await {
+        let pushed = clients.health_with(&n.address, node_req).await;
+        if pushed.is_err() {
+            // Whether it took the push is unknown.
+            clients.withdraw_delete_fence_ack(&n.address, ack_ticket);
+        }
+        match pushed {
             Ok(h) => {
                 // ADR-0037: a node that still takes writes without the
                 // cluster's incarnation (the mixed window, or an earlier
@@ -1829,6 +1838,16 @@ async fn health_pass<S: KvStore>(
                     unhealthy += 1;
                     continue;
                 }
+                // Its answer to this push, from the disk this node
+                // acknowledged: deletes go to it from now if it holds this
+                // process's generation open.
+                if clients.note_delete_fence_ack(
+                    &n.address,
+                    ack_ticket,
+                    (h.delete_fence_generation, h.delete_fence_open),
+                ) {
+                    acked_now.insert(n.address.clone());
+                }
                 // A node at this incarnation's sequence with another
                 // incarnation, or above it, refuses this cluster's opens
                 // and deletes until a `recovery begin` marks one above it
@@ -1878,6 +1897,9 @@ async fn health_pass<S: KvStore>(
             }
         }
     }
+    // Nodes not pushed to in this pass (skipped, quarantined, removed, not
+    // answering) keep no acknowledgment of an earlier pass.
+    clients.retain_delete_fence_acks(ack_ticket, &acked_now);
     metrics.nodes_deferring.store(
         in_service.saturating_sub(not_deferring_seen),
         Ordering::Relaxed,
