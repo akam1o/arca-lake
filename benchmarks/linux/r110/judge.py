@@ -847,6 +847,9 @@ def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1",
                 r["outcome"] = INCONCLUSIVE
                 r["reasons"].append(f"stopped: {stop['reason']}")
     probe_lost = baseline_probe_lost(tl)
+    # The third campaign's S run is judged with T8's churn windows only: a
+    # timeline without them is never Passed.
+    unwindowed = tl.get("campaign") in AMENDED[1:] and tl.get("kind") == "s" and not tl.get("churn_windows_required")
     if cls == "integrity" or forbidden or any(r["outcome"] == FAILED and r["criterion"] == "C5" for r in res):
         overall = FAILED
     elif any(r["outcome"] == FAILED for r in res):
@@ -860,8 +863,11 @@ def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1",
         overall = NOT_RUN
     else:
         overall = INCONCLUSIVE
+    if overall == PASSED and unwindowed:
+        overall = INCONCLUSIVE
     return {"outcome": overall, "plan_version": PLAN_VERSION, "campaign": tl.get("campaign"), "criteria": res,
             "stop": stop, "forbidden": forbidden, "baseline_probe_lost": probe_lost,
+            **({"churn_windows_not_required": True} if unwindowed else {}),
             "protections_not_sampled": unwatched, "values": v}
 
 
@@ -969,12 +975,13 @@ def judge_m(samples, records, tl, stop=None, values=None, nodes=("node0", "node1
         got = [x for st in stages_ for x in _attempts(records, st, kind, op) if x != "no-outcome"]
         if not got:
             r.append(f"no {op} answered in stages {', '.join(stages_)}")
-    ch = (tl.get("5") or {}).get("churn")
+    ch = (tl.get("6") or {}).get("churn")
     if not (isinstance(ch, dict) and ch.get("done")):
         r.append("the churn did not run its planned schedule")
     m["M4"] = {"measured": not r and have_records, "missing": r + ([] if have_records else ["the ledger not read"])}
-    s6 = tl.get("6") or {}
-    t_d, t_q = s6.get("deletes_done_ms"), s6.get("quiet_ms")
+    # From the bulk deletes' end (stage 5) to the quiet point after the
+    # churn's deletes (stage 6): the reclaim of all 10^4.
+    t_d, t_q = (tl.get("5") or {}).get("deletes_done_ms"), (tl.get("6") or {}).get("quiet_ms")
     r = []
     if t_d is None or t_q is None:
         r.append("the deletes' chain not over")

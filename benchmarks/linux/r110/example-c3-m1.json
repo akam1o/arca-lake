@@ -52,7 +52,7 @@
   "small_threshold": 0,
   "churn_rate": 5,
   "m_fill1": 9999,
-  "m_fill2": 7000,
+  "m_fill2": 10000,
   "m_delete": 7000,
   "churn_seconds": 600
  },
@@ -95,5 +95,6 @@
   "HOST_A": "host1",
   "HOST_B": "host2",
   "HOST_C": "host3"
- }
+ },
+ "attempt_ledger": "/var/lib/r110-c3/attempts.jsonl"
 }
