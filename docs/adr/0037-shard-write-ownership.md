@@ -278,7 +278,14 @@ not read as a fence or identity one. In 0.2.0 the refused counter
 counted both. The leader's own cleanups (evictions, partial copies of
 cache repairs) are counted the same way in
 `arca_controller_cleanup_refused_total` and
-`arca_controller_cleanup_failed_total`. The cost is one
+`arca_controller_cleanup_failed_total`. Since E3 (after 0.2.1), a
+copy of which any shard is not confirmed deleted (refused, failed, not
+sent for want of a token, an address or the group, or found rewritten
+under the key) is counted once per copy in
+`arca_gateway_cache_cleanup_left_total` and
+`arca_controller_cleanup_left_total`; cache repair deletes the rest of
+an unreadable copy it removes by that copy's tokens, and an
+invalidation removes only the placement its reader read. The cost is one
 range read of the identity records per gateway per refresh (one small
 record per node), whether anything changed or not: no version key moves
 when an identity is acknowledged, and adding one is not worth a
