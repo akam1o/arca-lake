@@ -318,8 +318,9 @@ refused delete fails closed).
 
 ### E3. Placements removed before their copies are deleted
 
-**Addressed on main after 0.2.1** (not in the published 0.2.1; this
-PR): the placement still goes first, so a bad copy is never served
+**Addressed after 0.2.1** by
+[#98](https://github.com/akam1o/arca-lake/pull/98) (not in the
+published 0.2.1): the placement still goes first, so a bad copy is never served
 again. Cache repair now removes the placement of an unreadable cached
 chunk only while it is still the copy it read (same group, group epoch
 and population time, read before its shards), and then deletes that
