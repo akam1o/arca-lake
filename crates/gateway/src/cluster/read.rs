@@ -790,7 +790,7 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
             self.cache_stats
                 .fallback_unknown_group
                 .fetch_add(1, Ordering::Relaxed);
-            self.invalidate_cache(Arc::clone(map), None, generation, index);
+            self.invalidate_cache(Arc::clone(map), None, generation, index, p.clone());
             return None;
         };
         let r = match tcache::read_cached(
@@ -815,7 +815,13 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
                     }
                 };
                 counter.fetch_add(1, Ordering::Relaxed);
-                self.invalidate_cache(Arc::clone(map), Some(group.clone()), generation, index);
+                self.invalidate_cache(
+                    Arc::clone(map),
+                    Some(group.clone()),
+                    generation,
+                    index,
+                    p.clone(),
+                );
                 return None;
             }
         };
@@ -841,6 +847,7 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
         group: Option<GroupRecord>,
         generation: GenId,
         index: u32,
+        read: CachePlacement,
     ) {
         self.cache_stats
             .invalidations
@@ -854,6 +861,7 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
                 &addr_of(&map),
                 &generation,
                 index,
+                &read,
             )
             .await;
         });

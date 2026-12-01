@@ -1121,8 +1121,8 @@ pub async fn reclaim_node<S: KvStore>(
     now: impl Fn() -> u64 + Sync,
 ) -> Result<ReclaimReport, ControlError> {
     let mut report = ReclaimReport::default();
-    if clients.delete_fence().is_none() {
-        // This process deletes nothing now: nothing to judge.
+    if clients.delete_fence_to(node_addr).is_none() {
+        // This process deletes nothing on this node now: nothing to judge.
         return Ok(report);
     }
     let node_err = |status| ControlError::Node {

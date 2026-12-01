@@ -15,8 +15,10 @@ N3 stay open.
 Status (2026-12-01): the two follow-ups from the review of #78 (under
 F5) are addressed on main after 0.2.1 by [#88](https://github.com/akam1o/arca-lake/pull/88) (merge `6aaf39c`)
 and [#89](https://github.com/akam1o/arca-lake/pull/89) (merge `194f648`); they are tooling changes, not in
-the published 0.2.1. E1 to E3 (follow-ups after 0.2.1, from the review
-of #90) and E4 (from the post-0.2.1 hardening runs) are open. T8 (a
+the published 0.2.1. E1 to E3 are follow-ups after 0.2.1, from the
+review of #90; E3 is addressed by
+[#98](https://github.com/akam1o/arca-lake/pull/98), not in the published
+0.2.1. E1, E2 and E4 (from the post-0.2.1 hardening runs) are open. T8 (a
 per-600 s-window churn floor on top of #89's whole-run floor) is a
 prerequisite of the [next R-110 plan](../verification/r110-next-plan.md)
 and not implemented yet. Summary of the hardening:
@@ -273,6 +275,20 @@ refused delete fails closed).
 
 ### E1. The leader opens its fence locally before the nodes have it
 
+**Addressed** (post-0.2.1 follow-up E1, [#99](https://github.com/akam1o/arca-lake/pull/99)): the leader opens a
+generation per node, a delete or reclaim going to a node only once it
+answered the leader's push holding the generation open under the current
+ticket (ADR-0023, "Opened per node"). Eviction waits for the first whole
+round of pushes of a generation, then sends no delete to a member that
+did not acknowledge (counted in
+`arca_controller_cleanup_left_total`, left to reconciliation).
+Tests: `evict_fence` (a held push, a failed push on a single-group tier, a
+push answered after a close; phase 2 without its `DeleteShard` hold), the
+`NodeClients` unit tests (stale ticket, generation, close, latch, round)
+and the health pass's acknowledgment guard. Remaining: gateways still take the recorded
+generation for every node; a node that restarts after acknowledging
+refuses until the next push (E4).
+
 - **Evidence:** the health pass sets the leader pool's fence
   (`set_delete_fence(Some(G))` in `crates/controller/src/process.rs`)
   before the same pass pushes generation `G` to the nodes. A delete
@@ -302,6 +318,22 @@ refused delete fails closed).
 
 ### E2. A fence closing during an evict pass
 
+**Addressed** (post-0.2.1 follow-up E2, [#100](https://github.com/akam1o/arca-lake/pull/100)): the evict pass checks
+this process's fence before each eviction and ends at the first close it
+sees (or a reopen under a generation not yet pushed to every node),
+removing no further placement (`evict_tier`; with #99 a pass also
+waits for the first round of pushes of a generation). An eviction starts with that check and
+commits with its placement's removal transaction. Not atomic: a close
+between an entry's check and its commit is not seen by that entry, so at
+most that one placement is removed after a close, its delete failing
+locally and its copy left to cache reconciliation. Atomicity would need
+the fence in the removal transaction (a metadata change), not made.
+A pass stopped so is counted in `arca_controller_evict_stopped_passes_total`.
+Tests: `evict_fence::an_evict_pass_removes_no_placement_after_a_close`,
+`a_close_between_check_and_removal_costs_at_most_that_placement` (a hook
+between check and removal) and
+`a_reopen_during_a_pass_stops_it_until_the_round_ends`.
+
 - **Evidence:** the evict pass checks this process's fence once, at its
   start (#90). A close during the pass (a cluster phase change, a store
   trip) makes the remaining deletes of the pass fail locally after their
@@ -317,6 +349,44 @@ refused delete fails closed).
 - **Dependencies:** none.
 
 ### E3. Placements removed before their copies are deleted
+
+**Addressed after 0.2.1** by
+[#98](https://github.com/akam1o/arca-lake/pull/98) (not in the
+published 0.2.1): the placement still goes first, so a bad copy is never served
+again. Cache repair now removes the placement of an unreadable cached
+chunk only while it is still the copy it read (same group, group epoch
+and population time, read before its shards), and then deletes that
+copy's remaining shards by the tokens taken with the removal, at the
+group's current epoch; a gateway's invalidation likewise removes only
+the placement its reader read. A copy populated or written under the
+same key since is neither removed nor deleted (conditional deletes,
+R-73). A copy of which any shard is not confirmed deleted (a delete
+refused or failed, not sent for want of a token, an address or the
+group, or a newer record found under the key) is logged and counted
+once per copy in the new `arca_gateway_cache_cleanup_left_total` and
+`arca_controller_cleanup_left_total`, and left to cache reconciliation,
+which removes it once no placement names it. No new queue, no format,
+protocol or schema change. Both delete at the group's current epoch
+(`max` of the copy's and the group's), so a member replacement since the
+copy was written does not get the delete refused as stale. Residuals:
+
+- **Same-millisecond identity:** a copy is identified by its placement
+  (group, group epoch, population time in milliseconds). Two
+  populations of the same chunk in one group within the same
+  millisecond, with a removal in between, are not told apart; a stale
+  removal then takes the newer placement and deletes that copy by its
+  own tokens (never served bad, repopulated on the next read). Cache
+  repair could compare the stored token tuples (the copy's per-shard
+  store epoch and sequence, read with the placement before its shards)
+  instead, at the cost of one more metadata read per repaired chunk; not
+  done here.
+- **Invalidation task ends early:** the gateway runs an invalidation in
+  a spawned task. A task that ends (a process exit, a panic) after the
+  placement removal and before the deletes leaves the copy unreferenced
+  and **not counted** in `arca_gateway_cache_cleanup_left_total`; cache
+  reconciliation removes it like any other orphan. The same holds for
+  any process that stops between a removal and its deletes (an
+  eviction, a cache repair).
 
 - **Evidence:** cache invalidation (`invalidate` in
   `crates/tiering/src/cache.rs`) removes the placement and then deletes
@@ -341,13 +411,37 @@ From the post-0.2.1 hardening runs (B1 attempt `b1-3`, an observation
 outside the judged cases; `docs/verification/post-0.2.1-hardening.md`
 § Results, B1). Low, docs and operations.
 
+**Status:** the message and the documentation are addressed by
+[#97](https://github.com/akam1o/arca-lake/pull/97) (the refusal ends with `no rejoin lease
+since the node's start (awaiting the leader's fence push)`; metric help
+and the [operations guide](../guide/operations.md#delete-refusals-after-a-storage-node-restart);
+testkit test `delete_fence::a_restarted_node_refuses_deletes_until_the_leaders_first_push`).
+The window is about one health interval when the leader and network
+are healthy, not a guaranteed bound. **Not done:** an immediate fence
+push when a restarted node reports. Design cautions for whoever takes it
+up:
+
+- the push must stay the normal health-pass push (the leader's own open
+  generation, its opener and incarnation, only after its first full
+  round of reports); a shortcut that pushes on any report could renew a
+  lease for a generation that is not the leader's (a restored or former
+  leader's), which ADR-0024 forbids;
+- "a node reports" needs a trigger the leader sees: today the leader
+  only learns the node's state from its own `Health` call, so a push
+  "on report" is really an extra out-of-pass `Health` to that node,
+  which must not race the pass's close path (a close must never be
+  overtaken by a late open push);
+- it shortens the window, it does not bound it: an unreachable leader
+  or a partition keeps the node closed whatever the trigger.
+
 - **Evidence:** a storage node keeps its rejoin lease in memory only
   (`open_until` in `crates/storage-node/src/cluster.rs`, around line 89;
   `lease_live`). After a restart it holds its open generation from disk
   but no lease, so `check_delete_fence`
   (`crates/storage-node/src/service.rs`) refuses every delete, also one
   that carries that same generation, until the leader's next push of it
-  (at most one `--health-interval-secs`). In `b1-3`, 10 s after the cache
+  (about one `--health-interval-secs` when the leader and network are
+  healthy; not a guaranteed bound). In `b1-3`, 10 s after the cache
   node's restart, with a 60 s health interval, it refused four of the
   gateway's cache deletes with `delete fence: node holds generation 13
   (open), request carries 13`.
