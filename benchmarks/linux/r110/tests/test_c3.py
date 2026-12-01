@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from r110 import budget, campaign as c3, common, driver, evidence, judge, remote
+from r110 import budget, campaign as c3, candidate, common, driver, evidence, judge, remote
 from r110.tests import fakes
 from r110.tests import test_driver as td
 from r110.tests import test_load as tl_
@@ -30,6 +30,15 @@ def m_cfg(run_id="r110-c3-m1-20270101T000000Z"):
         cfg = json.load(f)
     cfg["run_id"] = run_id
     return cfg
+
+
+def binary_approval(cfg):
+    """The approval's binary fields for the configuration's binary (candidate
+    H, the example's; or a published archive)."""
+    b = cfg["binary"]
+    if b.get("kind") == candidate.KIND:
+        return {"candidate": "H", "binary": {k: b.get(k) for k in ("kind", "commit", "sha256", "record_sha256")}}
+    return {"candidate": "final", "archive_sha256": b["archive_sha256"]}
 
 
 def s_cfg(run_id="r110-c3-s1-20270101T000000Z", r_b=106_000):
@@ -341,8 +350,8 @@ class Ledger(unittest.TestCase):
         return rs[cfg["run_id"]]["slot"] if cfg["run_id"] in rs else len(rs) + 1
 
     def approval(self, cfg, **extra):
-        a = {"campaign": c3.CAMPAIGN, "campaign_run": c3.label(cfg["run_id"]), "archive_sha256": ZERO,
-             "candidate": "final", "tools_sha256": self.tools, "plan_commit": PLAN_COMMIT,
+        a = {"campaign": c3.CAMPAIGN, "campaign_run": c3.label(cfg["run_id"]), **binary_approval(cfg),
+             "tools_sha256": self.tools, "plan_commit": PLAN_COMMIT,
              "shard_bytes_per_object": 1536, "ledger_anchor": self.head(), "campaign_slot": min(4, self.slot(cfg))}
         a.update(extra)
         return a
@@ -791,13 +800,13 @@ class Ledger(unittest.TestCase):
         c3.check_approval(self.approval(cfg), cfg, self.tools)
         for change, text in (({"campaign": "0.2.0"}, "not for run"), ({"campaign_run": "m2"}, "not for run"),
                              ({"campaign_run": 1}, "not for run"), ({"archive_sha256": "1" * 64}, "archive"),
-                             ({"candidate": "interim"}, "final"), ({"tools_sha256": "1" * 64}, "tools_sha256"),
+                             ({"candidate": "interim"}, "candidate"), ({"binary": None}, "binary"), ({"tools_sha256": "1" * 64}, "tools_sha256"),
                              ({"tools_sha256": None}, "tools_sha256"), ({"plan_commit": "x"}, "plan_commit"),
                              ({"shard_bytes_per_object": 3072}, "shard"), ({"ledger_anchor": None}, "ledger_anchor"),
                              ({"ledger_anchor": {"seq": 1}}, "ledger_anchor"),
                              ({"campaign_slot": None}, "campaign_slot"), ({"campaign_slot": 0}, "campaign_slot"),
                              ({"campaign_slot": "1"}, "campaign_slot"), ({"campaign_slot": 5}, "campaign_slot"),
-                             ({"pin_changes": [{"item": "binary", "from": ZERO, "record": "r"}]}, "pin_changes")):
+                             ({"pin_changes": [{"item": "compiler", "from": ZERO, "record": "r"}]}, "pin_changes")):
             with self.assertRaisesRegex(c3.Refused, text):
                 c3.check_approval(self.approval(cfg, **change), cfg, self.tools)
 
@@ -824,7 +833,7 @@ class Driver(td.Base):
             self.assertEqual(driver.main(["init-ledger", p], now=td.NOW), 0)
 
     def approval(self, sha, scope=("run",), **extra):
-        a = {"campaign": c3.CAMPAIGN, "campaign_run": "m1", "candidate": "final", "archive_sha256": ZERO,
+        a = {"campaign": c3.CAMPAIGN, "campaign_run": "m1", **binary_approval(self.cfg), "archive_sha256": None,
              "tools_sha256": self.tools, "plan_commit": PLAN_COMMIT, "shard_bytes_per_object": 1536,
              "ledger_anchor": c3.anchor(c3.read(self.cfg["attempt_ledger"])[1]), "campaign_slot": 1}
         a.update(extra)
@@ -1110,6 +1119,13 @@ class MFake(td.FakeCluster):
 
     def ledger_records(self):
         return list(self.records)
+
+    def service_exe_hashes(self):
+        return dict({n: self.cfg["binary"]["sha256"] for n in self.nodes() + ["controller", "gateway0"]},
+                    fdb="f" * 64)
+
+    def binary_end_hash(self):
+        return {"sha256": self.cfg["binary"]["sha256"], "ok": True}
 
     def collect_evidence(self, dest, meta=None, **kw):
         man = super().collect_evidence(dest, meta, **kw)

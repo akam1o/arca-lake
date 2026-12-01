@@ -18,8 +18,7 @@
   "data_mount": "/mnt/data",
   "run_dir": "/mnt/data/r110-c3-m1-20270101T000000Z/run",
   "fdb_data": "/mnt/data/r110-c3-m1-20270101T000000Z/fdb",
-  "binary_path": "/mnt/data/r110-bin/arca-lake",
-  "archive_path": "/mnt/data/r110-bin/arca-lake-0.2.1-x86_64-unknown-linux-gnu.tar.gz",
+  "binary_path": "/mnt/data/r110-bin/arca-lake-0000000000000000000000000000000000000000",
   "ports": {
    "fdb": 4790,
    "node": 9310,
@@ -27,15 +26,17 @@
    "controller_metrics": 9890,
    "gateway": 9390,
    "gateway_metrics": 9590
-  }
+  },
+  "build_record_path": "/mnt/data/r110-bin/arca-lake-0000000000000000000000000000000000000000.build-record.json"
  },
  "binary": {
+  "kind": "unpublished-candidate",
   "commit": "0000000000000000000000000000000000000000",
   "features": [
    "fdb"
   ],
   "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-  "archive_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  "record_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
  },
  "limits": {},
  "settings": {
@@ -97,5 +98,6 @@
   "HOST_C": "host3"
  },
  "attempt_ledger": "/var/lib/r110-c3/attempts.jsonl",
- "evidence_root": "/var/lib/r110-c3/evidence"
+ "evidence_root": "/var/lib/r110-c3/evidence",
+ "_binary_note": "Candidate H (r110-next-plan.md \u00a73, \u00a715): an unpublished build of a reviewed main commit by `driver.py build-candidate`, its build record's sha256 pinned here and in the approval. A published archive instead: kind published-archive with archive_sha256 and remote.archive_path, as the 0.2.0 configurations."
 }

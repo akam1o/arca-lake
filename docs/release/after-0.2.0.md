@@ -15,13 +15,15 @@ N3 stay open.
 Status (2026-12-01): the two follow-ups from the review of #78 (under
 F5) are addressed on main after 0.2.1 by [#88](https://github.com/akam1o/arca-lake/pull/88) (merge `6aaf39c`)
 and [#89](https://github.com/akam1o/arca-lake/pull/89) (merge `194f648`); they are tooling changes, not in
-the published 0.2.1. E1 to E3 are follow-ups after 0.2.1, from the
-review of #90; E3 is addressed by
-[#98](https://github.com/akam1o/arca-lake/pull/98), not in the published
-0.2.1. E1, E2 and E4 (from the post-0.2.1 hardening runs) are open. T8 (a
-per-600 s-window churn floor on top of #89's whole-run floor) is a
-prerequisite of the [next R-110 plan](../verification/r110-next-plan.md)
-and not implemented yet. Summary of the hardening:
+the published 0.2.1. E1 to E3 (follow-ups after 0.2.1, from the review
+of #90) and E4 (from the post-0.2.1 hardening runs) are addressed on main
+by [#97](https://github.com/akam1o/arca-lake/pull/97) to
+[#100](https://github.com/akam1o/arca-lake/pull/100), not in the
+published 0.2.1. The [next R-110 plan](../verification/r110-next-plan.md)'s
+tool changes T1 to T8 (T8: the per-600 s-window churn floor on top of
+#89's whole-run floor) are implemented by
+[#101](https://github.com/akam1o/arca-lake/pull/101) to
+[#103](https://github.com/akam1o/arca-lake/pull/103). Summary of the hardening:
 [post-0.2.1 hardening](../verification/post-0.2.1-hardening.md).
 
 Grouping:

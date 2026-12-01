@@ -46,7 +46,7 @@ import math
 import os
 import re
 
-from . import budget, common, judge
+from . import budget, candidate, common, judge
 
 CAMPAIGN = "r110-c3"
 RUN_ID = re.compile(r"r110-c3-(m[12]|s[123])-([0-9]{8}T[0-9]{6}Z)")
@@ -56,7 +56,7 @@ COMPLETE, INCOMPLETE, NOT_RUN = "Complete", "Incomplete", "Not run"
 # Each run after the first names the run it follows (its rerun record).
 PREVIOUS = {"m2": "m1", "s2": "s1", "s3": "s2"}
 RERUN_FIELDS = ("previous_run_id", "cause", "change", "hypothesis")
-PIN_ITEMS = ("archive", "tools")
+PIN_ITEMS = ("archive", "tools", "binary")
 
 
 def label(run_id):
@@ -198,6 +198,10 @@ def validate(cfg, error):
     k = kind(rid)
     if cfg.get("campaign") != CAMPAIGN:
         error(f"campaign: {CAMPAIGN!r} for a run ID of the third campaign")
+    # The binary under test (§3): a published archive, or the unpublished
+    # candidate H with its build record (§15).
+    if cfg["binary"].get("kind") not in candidate.KINDS:
+        error(f"binary.kind: one of {candidate.KINDS}")
     s = cfg["settings"]
     for name, v in SETTINGS.items():
         got = s.get(name)
@@ -338,10 +342,20 @@ def check_approval(a, cfg, tools_tree):
     lb = label(cfg["run_id"])
     if a.get("campaign") != CAMPAIGN or a.get("campaign_run") != lb:
         raise Refused(f"the approval is not for run {lb} of the {CAMPAIGN} campaign")
-    if a.get("archive_sha256") != cfg["binary"]["archive_sha256"]:
-        raise Refused("archive_sha256: the approval names another archive")
-    if a.get("candidate") != "final":
-        raise Refused("candidate: \"final\" (the published archive, §3)")
+    b = cfg["binary"]
+    if b.get("kind") == candidate.KIND:
+        # Candidate H (§3, §15): the approval names the same binary and its
+        # build record; there is no archive.
+        want = {k: b.get(k) for k in ("kind", "commit", "sha256", "record_sha256")}
+        if a.get("binary") != want:
+            raise Refused(f"binary: the approval names {a.get('binary')!r}, the configuration {want!r}")
+        if a.get("candidate") != "H" or "archive_sha256" in a:
+            raise Refused("candidate: \"H\" (the unpublished candidate, §3), and no archive_sha256")
+    else:
+        if a.get("archive_sha256") != b["archive_sha256"]:
+            raise Refused("archive_sha256: the approval names another archive")
+        if a.get("candidate") != "final":
+            raise Refused("candidate: \"final\" (the published archive, §3)")
     if type(a.get("campaign_slot")) is not int or not 1 <= a["campaign_slot"] <= MAX_RUNS:
         raise Refused(f"campaign_slot: the slot (1 to {MAX_RUNS}) the run takes in the attempt ledger (§7)")
     la = a.get("ledger_anchor")
@@ -365,7 +379,7 @@ def check_approval(a, cfg, tools_tree):
     if not isinstance(pc, list) or not all(
             isinstance(x, dict) and x.get("item") in PIN_ITEMS and isinstance(x.get("record"), str)
             and x["record"].strip() and re.fullmatch(r"[0-9a-f]{64}", str(x.get("from", ""))) for x in pc):
-        raise Refused("pin_changes: [{item: archive|tools, from: sha256, record: the plan's §15 record}]")
+        raise Refused("pin_changes: [{item: archive|tools|binary, from: sha256, record: the plan's §15 record}]")
 
 
 # -- the attempt ledger ----------------------------------------------------------
@@ -565,6 +579,7 @@ def runs(entries):
             continue
         r = out.setdefault(e["run_id"], {"label": label(e["run_id"]), "slot": len(out) + 1, "commands": [],
                                          "archive_sha256": e.get("archive_sha256"),
+                                         "binary_sha256": e.get("binary_pin"),
                                          "tools_sha256": e.get("tools_sha256"), "evidence_dir": None})
         r["commands"].append(e.get("command"))
         if e.get("command") == "run":
@@ -636,12 +651,21 @@ def check_slot(entries, run_id, command):
     return len(rs) + 1
 
 
-def _pins(rs, approval, cfg_archive, tools_tree):
-    """Every earlier run on the same archive and tools, unless the approval
-    records the change (§3: a pinned item changed is a §15 record)."""
+def binary_pin(binary):
+    """One digest of the binary under test: its kind, commit, sha256 and
+    its build record's or archive's sha256 (M and S must name the same)."""
+    ident = [binary.get("kind", candidate.PUBLISHED_KIND), binary.get("commit"), binary.get("sha256"),
+             binary.get("record_sha256") or binary.get("archive_sha256")]
+    return hashlib.sha256(json.dumps(ident).encode()).hexdigest()
+
+
+def _pins(rs, approval, cfg_archive, tools_tree, cfg_binary):
+    """Every earlier run on the same archive, binary and tools, unless the
+    approval records the change (§3: a pinned item changed is a §15 record;
+    it keeps the attempt budget)."""
     changes = {(x["item"], x["from"]) for x in approval.get("pin_changes", [])}
     for rid, r in rs.items():
-        for item, now in (("archive", cfg_archive), ("tools", tools_tree)):
+        for item, now in (("archive", cfg_archive), ("tools", tools_tree), ("binary", cfg_binary)):
             was = r.get(f"{item}_sha256")
             if was != now and (item, was) not in changes:
                 raise Refused(f"{rid} ran on another {item} ({was}): a changed pin needs its §15 record in the "
@@ -660,7 +684,8 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
         slot = check_slot(entries, rid, command)
         check_anchor(entries, shas, approval.get("ledger_anchor"), rid, slot, approval.get("campaign_slot"))
         rs = runs(entries)
-        _pins({k: v for k, v in rs.items() if k != rid}, approval, cfg["binary"]["archive_sha256"], tools_tree)
+        _pins({k: v for k, v in rs.items() if k != rid}, approval, cfg["binary"].get("archive_sha256"), tools_tree,
+              binary_pin(cfg["binary"]))
         lb = label(rid)
         if lb in PREVIOUS:
             r = approval["rerun"]
@@ -675,7 +700,8 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
             if not isinstance(rec, dict) or any(rec.get(x) != r[x] for x in RERUN_FIELDS):
                 raise Refused("the rerun record in the previous run's evidence differs from the approval's")
         e = {"event": "contact", "run_id": rid, "label": lb, "slot": slot, "command": command, "at": now_iso,
-             "archive_sha256": cfg["binary"]["archive_sha256"], "tools_sha256": tools_tree,
+             "archive_sha256": cfg["binary"].get("archive_sha256"), "tools_sha256": tools_tree,
+             "binary_pin": binary_pin(cfg["binary"]), "binary_label": candidate.label(cfg["binary"]),
              "approval_sha256": approval_sha256, "evidence_dir": os.path.join(evidence_root, rid)}
         _append(path, entries, shas, e)
         return dict(e, ledger_head={"seq": len(entries) + 1, "sha256": read(path)[1][-1]})

@@ -29,7 +29,7 @@ import subprocess
 import tempfile
 import time
 
-from . import campaign as c3, common, judge, ledger as ledger_mod
+from . import campaign as c3, candidate, common, judge, ledger as ledger_mod
 
 Q = shlex.quote
 TOOLS_FILES = ("__init__.py", "common.py", "budget.py", "ledger.py", "s3.py", "load.py", "proc.py",
@@ -198,6 +198,46 @@ print(json.dumps({"found": bool(ev), "evidence": ev[:5]}))
 
 REACH_ATTEMPTS, REACH_WAIT_S = 3, 20.0
 
+# The binary each service runs (``/proc/<pid>/exe``: arca-lake's, and the
+# private FoundationDB's fdbserver as evidence), read only
+# while the pid is still the recorded process (its start time). One JSON
+# line: name -> sha256, or null.
+EXE_HASHES = r'''
+import hashlib, json, os, sys
+d, out = sys.argv[1], {}
+for n in sorted(os.listdir(d)):
+    name = n[:-5]
+    if not n.endswith(".json") or not (name.startswith("node") or name in ("controller", "gateway0", "fdb")):
+        continue
+    try:
+        rec = json.load(open(os.path.join(d, n)))
+        start = open("/proc/%d/stat" % rec["pid"]).read().rsplit(")", 1)[1].split()[19]
+        if start != rec["start"]:
+            raise ValueError("another process")
+        h = hashlib.sha256()
+        with open("/proc/%d/exe" % rec["pid"], "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+        if open("/proc/%d/stat" % rec["pid"]).read().rsplit(")", 1)[1].split()[19] != start:
+            raise ValueError("another process")
+        out[name] = h.hexdigest()
+    except Exception:
+        out[name] = None
+print(json.dumps(out))
+'''
+
+# E1-E4's families sampled in the third campaign (evidence only).
+FENCE_FAMILIES = {
+    "node": ("arca_node_delete_fence_refusals_total", "arca_node_delete_fence_generation",
+             "arca_node_delete_fence_open", "arca_node_delete_fence_hold"),
+    "controller": ("arca_controller_delete_fence_generation", "arca_controller_delete_fence_open",
+                   "arca_controller_delete_fence_nodes_current", "arca_controller_delete_fence_nodes_stale",
+                   "arca_controller_delete_fence_refusals_total", "arca_controller_delete_fence_metadata_behind_total",
+                   "arca_controller_evict_fenced_passes_total", "arca_controller_evict_stopped_passes_total",
+                   "arca_controller_cleanup_left_total", "arca_controller_cleanup_refused_total"),
+    "gateway": ("arca_gateway_cache_cleanup_left_total", "arca_gateway_cache_cleanup_refused_total"),
+}
+
 
 def ssh_runner(target, command, stdin=None, timeout=120):
     r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
@@ -297,7 +337,8 @@ class SshCluster:
                 + [f"system_fdb {h}" for h in self.cfg.get("system_fdb_hosts", [])]
                 + (["archive"] if self.cfg["binary"].get("archive_sha256") else [])
                 + (["local_space"] + [f"system_fdb_detected {h}" for h in hosts]
-                   if c3.label(self.cfg["run_id"]) else []))
+                   if c3.label(self.cfg["run_id"]) else [])
+                + (["build_record"] if self.cfg["binary"].get("kind") == candidate.KIND else []))
 
     def clock_offset_ms(self, host=None):
         """The host's wall clock minus this machine's, in ms (the midpoint
@@ -333,6 +374,8 @@ class SshCluster:
         c["binary"] = {"ok": sha == self.cfg["binary"]["sha256"], "sha256": sha}
         if self.cfg["binary"].get("archive_sha256"):
             c["archive"] = self._archive()
+        if self.cfg["binary"].get("kind") == candidate.KIND:
+            c["build_record"] = self._build_record()
         for h in self.cfg.get("system_fdb_hosts", []):
             o = self.ssh("timeout 20 fdbcli -C /etc/foundationdb/fdb.cluster --exec 'status minimal'",
                          check=False, host=h)
@@ -445,6 +488,39 @@ class SshCluster:
             res[name] = {"ok": free >= floor, "free": free, "floor": floor}
             ok = ok and free >= floor
         return dict(res, ok=ok)
+
+    def binary_end_hash(self):
+        """The binary file's sha256 on the load host now (the run's end)."""
+        out = self.ssh(f"sha256sum -- {Q(self.bin)} | cut -c1-64", check=False, timeout=120).strip()
+        return {"sha256": out or None, "ok": out == self.cfg["binary"]["sha256"]}
+
+    def service_exe_hashes(self):
+        """``name -> sha256`` of each arca-lake service's ``/proc/<pid>/exe``
+        (by its record's pid and start time; None when it cannot be read)."""
+        out = self.py(EXE_HASHES, f"{self.run_dir}/services", check=False, timeout=300)
+        try:
+            return json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return {"error": out[-200:]}
+
+    def _build_record(self):
+        """Candidate H (§3, §15): its build record on the load host has the
+        approved sha256 and names this binary, this commit, kind
+        unpublished-candidate and published false."""
+        p = self.cfg["remote"]["build_record_path"]
+        rc, out, err = self.runner(self.cfg["hosts"][self.host], f"cat {Q(p)}", None, 60)
+        if rc != 0:
+            return {"ok": False, "detail": f"no build record at {p}: {err.strip()[-200:]}"}
+        sha = candidate.record_sha256(out.encode())
+        if sha != self.cfg["binary"]["record_sha256"]:
+            return {"ok": False, "detail": f"the build record's sha256 {sha} is not the approved one"}
+        try:
+            rec = json.loads(out)
+        except ValueError:
+            return {"ok": False, "detail": "the build record does not parse"}
+        problems = candidate.check_record(rec, self.cfg["binary"])
+        return {"ok": not problems, "problems": problems, "record_sha256": sha,
+                "label": candidate.label(self.cfg["binary"])}
 
     def _archive(self):
         """0.2.0 plan §5: the candidate archive on the load host has the
@@ -648,6 +724,14 @@ class SshCluster:
                    "arca_gateway_node_capacity_refusals_total", "arca_gateway_placement_capacity_failures_total",
                    # 0.2.0 (ADR-0041): SlowDown from the commit queue, before any commit.
                    "arca_gateway_commit_queue_refused_full_total", "arca_gateway_commit_queue_refused_wait_total"]
+        if c3.label(self.cfg["run_id"]):
+            # The delete fence and cache clean-up of E1-E4 (after 0.2.1), as
+            # evidence only (no criterion reads them): a C1b or M5 shortfall
+            # can then be told apart from a fence that refused or held
+            # deletes. The refusals' reasons are in the nodes' logs.
+            node_fams = node_fams + list(FENCE_FAMILIES["node"])
+            ctl_fams = ctl_fams + list(FENCE_FAMILIES["controller"])
+            gw_fams = gw_fams + list(FENCE_FAMILIES["gateway"])
         t = [{"name": f"node{i}", "kind": "metrics", "url": f"http://127.0.0.1:{p['node_metrics'] + i}/metrics",
               "families": node_fams} for i in range(n)]
         t += [{"name": f"node{i}-dir", "kind": "dir", "path": f"{self.run_dir}/d{i}"} for i in range(n)]
@@ -1054,6 +1138,9 @@ class SshCluster:
         from . import evidence
         meta = dict(meta or {}, binary_sha256=self.cfg["binary"]["sha256"],
                     binary_commit=self.cfg["binary"]["commit"])
+        if c3.label(self.cfg["run_id"]):
+            meta.update(binary_kind=self.cfg["binary"]["kind"], binary_label=candidate.label(self.cfg["binary"]),
+                        binary_record_sha256=self.cfg["binary"].get("record_sha256"))
         return evidence.collect(self._evidence_call, self.evidence_roots(), dest, self.cfg["run_id"], meta=meta, **kw)
 
     def stop_load(self):
