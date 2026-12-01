@@ -239,6 +239,16 @@ def validate(cfg, error):
     for name, v in j.items():
         if want_j.get(name) != v:
             error(f"judgement value {name}={v}: the plan's is {want_j.get(name)}")
+    roles = cfg.get("host_roles")
+    if not (isinstance(roles, dict) and set(roles) == {"HOST_A", "HOST_B", "HOST_C"}
+            and set(roles.values()) == set(cfg["hosts"]) and len(cfg["hosts"]) == 3):
+        error("host_roles: HOST_A, HOST_B, HOST_C -> the configuration's three hosts (§4.1)")
+    if cfg["load_host"] != roles["HOST_B"]:
+        error("load_host: HOST_B (§4.1)")
+    # The hosts with a system FoundationDB on / (§4.1, §9): their root's
+    # floor depends on being listed (the preflight also detects them).
+    if not {roles["HOST_A"], roles["HOST_B"]} <= set(cfg.get("system_fdb_hosts") or []):
+        error("system_fdb_hosts: HOST_A and HOST_B at least (§4.1, §9, T5)")
     sr = cfg["stop_rules"]
     g = sr.get("guard", {})
     if not (_num(g.get("min_free_gib")) and g["min_free_gib"] >= FREE_FLOOR_GIB

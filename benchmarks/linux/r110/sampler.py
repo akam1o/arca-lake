@@ -186,8 +186,8 @@ class ProcReader:
                 status = f.read()
         except FileNotFoundError:
             return "error", {}, "identity: the process is gone"
-        except OSError as e:
-            return "error", {}, f"{errno.errorcode.get(e.errno, e.errno)}: {e}"
+        except OSError as e:  # unreadable: an error with its errno, never skipped
+            return "error", {}, "%s: %s" % (errno.errorcode.get(e.errno, e.errno), e)
         rest = stat.rsplit(")", 1)[1].split()
         if rest[19] != str(start):
             return "error", {}, "identity: another process on the pid (start time differs)"

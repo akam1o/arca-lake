@@ -229,7 +229,7 @@ muts = [
  ("0.2.0: seed not given to the cluster", "r110/driver.py", "        cluster.boot_seed = seed", "        pass", "test_campaign"),
  ("0.2.0: watchdog not seeded", "r110/watchdog.py", "        self.boot = dict(cfg.get(\"boot_ids\") or {})", "        self.boot = {}", "test_campaign"),
  ("0.2.0: archive not compared", "r110/remote.py", "        return {\"ok\": len(lines) == 2 and tuple(lines) == want,", "        return {\"ok\": True,", "test_campaign"),
- ("0.2.0: archive check not required", "r110/remote.py", "                + ([\"archive\"] if self.cfg[\"binary\"].get(\"archive_sha256\") else []))", "                + [])", "test_campaign"),
+ ("0.2.0: archive check not required", "r110/remote.py", "                + ([\"archive\"] if self.cfg[\"binary\"].get(\"archive_sha256\") else [])\n", "                + []\n", "test_campaign"),
  ("0.2.0: unrecorded p41 accepted", "r110/remote.py", "        return {\"ok\": now == by_host and not unrecorded,", "        return {\"ok\": now == by_host,", "test_campaign"),
  ("0.2.0: in flight after the settle passes", "r110/judge.py", "    if held.get(\"in_flight\", 0) > 0:", "    if False:", "test_campaign"),
  ("0.2.0: retained not capped", "r110/judge.py", "    if held.get(\"retained\", 0) > 0 and not (isinstance(pend, (int, float)) and held[\"retained\"] <= pend):", "    if False:", "test_campaign"),
@@ -367,6 +367,12 @@ muts = [
  ('T5: the watchdog root floor off', 'r110/watchdog.py', '                    if r["free_root"] < floor:', '                    if False:', 'test_c3_hosts'),
  ('T5: the preflight root floor off', 'r110/remote.py', '                ok = r["free_root"] >= floor', '                ok = True', 'test_c3_hosts'),
  ('T5: a looser configured root floor', 'r110/campaign.py', '        if not (_num(sr.get(name)) and low <= sr[name] <= 100):', '        if not (_num(sr.get(name)) and 0 <= sr[name] <= 100):', 'test_c3_hosts'),
+ # Review of #102.
+ ('T4r: a relative evidence root walked for ever', 'r110/remote.py', '            q = os.path.abspath(p)\n            while not os.path.exists(q) and os.path.dirname(q) != q:', '            q = p\n            while not os.path.exists(q):', 'test_c3_hosts'),
+ ('T5r: HOST_A and HOST_B not required', 'r110/campaign.py', '    if not {roles["HOST_A"], roles["HOST_B"]} <= set(cfg.get("system_fdb_hosts") or []):', '    if False:', 'test_c3_hosts'),
+ ('T5r: detection not compared with the configuration', 'r110/remote.py', '        return {"ok": found == listed,', '        return {"ok": True,', 'test_c3_hosts'),
+ ('T5r: detection not required', 'r110/remote.py', '                + (["local_space"] + [f"system_fdb_detected {h}" for h in hosts]', '                + (["local_space"] + []', 'test_c3_hosts'),
+ ('T5r: fdbmonitor not detected', 'r110/remote.py', '    if name == "fdbmonitor" or (name == "fdbserver"', '    if (name == "fdbserver"', 'test_c3_hosts'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

@@ -1490,7 +1490,7 @@ def main(argv=None, now=None, cluster_factory=None):
     if tools is not None:
         cluster.tools_pin = tools
         # T4: the evidence root is one of the file systems the run writes.
-        cluster.evidence_root = a.evidence
+        cluster.evidence_root = os.path.abspath(a.evidence)
     if seed is not None:
         # 0.2.0 plan §4.5: the watchdog starts from the preflight's boot IDs.
         cluster.boot_seed = seed

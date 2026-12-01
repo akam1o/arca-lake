@@ -917,9 +917,21 @@ No run made; no value of this plan moved.
    preflight's size readings, and the tools' copy read back. Nothing from
    it sets a value of this plan.
 
+5. **After the independent review of #102.** The configuration names the
+   hosts' roles (`host_roles`: HOST_A, HOST_B, HOST_C); the load host must
+   be HOST_B and `system_fdb_hosts` must hold HOST_A and HOST_B, so their
+   root floors cannot be dropped by leaving one out. The preflight also
+   detects a system FoundationDB on every host, read only (its
+   `/etc/foundationdb` files, an `fdbmonitor`, an `fdbserver` of
+   `/etc/foundationdb`; a test's private FoundationDB is not one) and
+   refuses when the detection disagrees with `system_fdb_hosts` either way
+   or cannot be made. The operator's free-space check walks up from the
+   absolute path of a directory not made yet (a relative evidence root
+   never ended the walk before).
+
 Tooling: `sampler.ProcReader`, `sampler.read_host`,
 `SshCluster.measurement_targets`, `common.free_floor`,
 `guard.low_on_space` and `--min-free-pct`, the watchdog's
 `data_min_free_*`, `root_min_free_pct_system_fdb` and `local_paths`,
-`SshCluster._space_c3` and `_local_space`; tests in `test_c3_hosts`;
-sixteen `tests/mutate.py` entries.
+`SshCluster._space_c3`, `_local_space` and `_system_fdb_detected`;
+tests in `test_c3_hosts`; twenty-one `tests/mutate.py` entries.
