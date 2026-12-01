@@ -742,3 +742,133 @@ No run made; no value of this plan moved.
    (`load-error`, Inconclusive), and a churn cut by the live-set limit
    stops it as a limit (`live-limit`, Inconclusive); neither is ever
    Passed. Runs 1–3 of 0.2.0 are not re-judged.
+
+### 2026-12-01, before approval: T1, T2, T6, T7 in the tooling (no run)
+
+No run made, no host contacted for the campaign; no value of this plan
+moved. The tool changes fix, before use, the formulas, rounding and
+ceilings this plan states, and where the plan's own numbers do not agree
+they take the tighter reading and say so here.
+
+1. **Run IDs and the attempt ledger (T1, §7).**
+   `r110-c3-m1|m2-<UTC time>` and `r110-c3-s1|s2|s3-<UTC time>`
+   (`campaign.RUN_ID`; the time must be a real UTC time). One ledger for
+   M and S in the evidence root, `r110-c3-attempts.jsonl`: one JSON line
+   per event, each with its sequence number and the sha256 of the line
+   before it, appended under a lock and `fsync`ed.
+   - A `contact` line is written **before a preflight's or a run's first
+     contact with a host**, after the configuration and the approval were
+     accepted: from then on the run's slot is consumed, whatever follows
+     (a failed preflight, an abort, an operator failure). An attempt
+     refused before that line (a refused configuration or approval)
+     consumed nothing. This is stricter than §7's "first contact": the
+     line comes just before it.
+   - A run's preflight and the run share one slot (the same run ID);
+     preflights may repeat until the run, a run never repeats.
+   - Slots: at most 4 run IDs, ever. M1 first; M2 only if M1 is not
+     Complete, and it takes S3's slot (S3 is then refused); S1 only after
+     a Complete M (M2's if made, else M1's); S2 after S1; S3 after S2. A
+     second run ID for a run already in the ledger (a new time, a new
+     session) is refused: the ledger is the only state and it is read
+     again for every command.
+   - "Complete" for these rules: the ledger's `verdict` line for the run
+     (written by the driver at the run's end) whose `result.json` still
+     has the recorded sha256 and outcome. Anything else (no verdict, a
+     changed or missing result) is not Complete.
+   - The ledger refuses everything when it cannot be read, its chain is
+     broken, its last line is torn, or an `r110-c3-*` directory or
+     preflight record in the evidence root is not in it. `collect` and
+     `teardown` of a third-campaign run need its `contact` line.
+   - M2, S2 and S3 need the previous run's rerun record (as 0.2.0 plan
+     §3) with its evidence and in the approval; M2's is M1's (a rerun of
+     M, so the same rule).
+2. **M's verdict (T1, §6.3).** `judge.judge_m`: **Complete** only when
+   every measurement M1–M9 was made (below), the run was not stopped,
+   nothing was found (a protection counter, a node not strict, a key
+   differing, a manifest or scrub finding, an integrity stop) and the
+   evidence is complete; **Not run** when no stage with load started;
+   otherwise **Incomplete**, the missing values listed. Never Passed, no
+   criterion. A finding makes M Incomplete (it goes back to the
+   maintainer; S needs a Complete M).
+3. **M's stages (§6.2, defined for the tool).** The plan gives M's limits,
+   not its steps; within them the tool runs: 1 preflight, 2 smoke (as
+   S); 3 the empty point (every target sampled fresh), PUT 9,999 fill
+   objects and the baseline object (10,000), the baseline probe started,
+   quiet, point 1; 4 PUT 7,000 more, quiet, point 2 (17,000 live); 5 the
+   churn at S's planned 5 PUT + 5 DELETE per second for one 600 s window
+   (3,000 + 3,000); 6 7,000 deletes of the oldest fill objects and their
+   chain to quiet (D1's chain time, as stage 5 of S); 7 verification of
+   every key, the settle, the manifests and the scrub of every group,
+   timed. Totals: 20,000 objects created (10,000 + 7,000 + 3,000), 10,000
+   deletes (3,000 + 7,000), live at most 17,000. **The third measuring
+   point of M1 is at 17,000 live objects, not 2 × 10⁴**: the churn's
+   3,000 PUTs come out of M's 2 × 10⁴ objects (§6.2); M1's "2 × 10⁴" is
+   read as the most M's limits allow with the churn M4 needs.
+   Measurements: M1 and M2, every node's live, available and allocated
+   capacity, live bytes and index entries sampled at each of the three
+   points; and §12.1's check (live gauges' increase from point 0 to point
+   1 per acknowledged object against 1,536, within 1 %), recorded, not
+   part of Complete. M3, every process target, the host's memory over the
+   run and the load during its verification (T3's targets). M4, PUTs,
+   DELETEs and verification GETs answered, and the churn on its planned
+   schedule. M5, the deletes' chain to quiet, the reclaimed counter
+   covered and the passes' durations sampled over it. M6, the manifests'
+   and the scrub's times with both complete. M7, the private
+   FoundationDB's directories (T3's targets) and M8 the node directories
+   sampled over the run. M9, the ledger's bytes per attempt and the
+   samples' bytes per round from a complete collection.
+4. **Values from the configuration (T2, §4.2, §5, §12.1).** The third
+   campaign's configuration states them and the driver accepts only the
+   plan's (`campaign.validate`); the 0.2.0 configurations validate as
+   before.
+   - Every run: four 1 GiB nodes, segment 64 MiB, retention 600 s, skew
+     60 s, `chunk_bytes` and the admission's 1 MiB, **object 1,024 bytes,
+     k = 2, m = 1, `small_threshold` 0** (the cluster's groups and the
+     gateway are started with these values from the configuration), the
+     churn rate 5 (T7) and `judgement.shard_bytes_per_object` stated as
+     **1,536** = `(k + m) × ceil(ceil(b / k) / 64) × 64`
+     (`judge.shard_bytes_per_object`; run 3's 393,216 is the same rule).
+   - S: `r_b` (M1's, an integer) in [74,000, 115,000]; `l0` = ⌊3/5 ×
+     `r_b`⌋, `d1` = ⌊3/20 × `r_b`⌋, `stage4_max_new` = ⌊3/5 × `r_b`⌋, `l1`
+     = ⌊3/10 × `r_b`⌋, exact arithmetic, **rounded down**, each equal to
+     its formula and at most its ceiling (69,000, 17,000, 69,000, 34,000);
+     the live-set limit at most 2 × `l0` (138,000 at most). **A value
+     whose formula is above its ceiling is refused, never clamped.** The
+     §5.3 ceilings are rounded down from the fractions at 115,000 (17,250
+     and 34,500 give 17,000 and 34,000), so `r_b` above **113,336** is
+     refused although inside the band: `l1` would be above 34,000 from
+     113,337 and `d1` above 17,000 from 113,340. That is the tighter
+     reading; a wider one would be a plan change. Churn 5,400 s.
+   - M: 9,999 + 7,000 fill objects, 7,000 deletes, a 600 s churn (above);
+     live set at most 20,000.
+   - Limits (`budget.CEILINGS`, also enforced by the load and the guard
+     on the host): M ≤ 70,000 attempts, 256 MiB, 4 h; S ≤ 500,000
+     attempts, 1 GiB, 15 h; both 20/s, burst 5, concurrency 4. The smoke
+     stage's shares keep their attempts (1,020) with one object's body
+     per attempt (1,020 KiB). Stage maxima at most 30, 30, 150, 200, 150,
+     100, 240 min (M and S); the run at most M's 4 h or S's 15 h.
+   - The test directories: `fdb_dir_cap_bytes` at most 6 GiB, and
+     `max_test_dir_bytes` at most 4 × 1 GiB + that cap + 2 GiB (§9).
+   - Not enforced by the tool: §5.1's estimate of the planned attempts
+     (an estimate, not a formula of this plan).
+5. **Tools' sha256 (T6, §3).** The tools are every `*.py` file directly in
+   `benchmarks/linux/r110/` (not `tests/`), sorted by name; the tree's
+   sha256 is that of the lines `<sha256 of the file>  <name>\n`
+   (`evidence.tools_sha256`, unchanged; `driver.py check` prints it). The
+   approval names it (`tools_sha256`); the driver computes it at each
+   preflight and run and refuses another. The setup checks each file it
+   copies to the host against the same digests before sending it and
+   reads the copies' sha256 back on the host; any difference fails the
+   setup and the run (Inconclusive, before any load). The ledger records
+   each run's archive and tools; a later run on another one needs
+   `pin_changes` naming the §15 record (§3).
+6. **The approval of the third campaign** also carries `campaign`
+   (`r110-c3`), `campaign_run` (`m1` … `s3`), `archive_sha256` (the
+   configuration's), `candidate` `final` (the published archive),
+   `tools_sha256`, `plan_commit` and `shard_bytes_per_object` (1,536).
+
+Tooling: `campaign.py` (new), `driver.validate`, `driver.main`,
+`driver.m_stages`, `Run.m3`–`Run.m6`, `judge.judge_m`,
+`judge.shard_bytes_per_object`, `budget.CEILINGS`, the load's and the
+guard's `--campaign`, `SshCluster.copy_tools`; tests in `test_c3`;
+twenty-seven `tests/mutate.py` entries.

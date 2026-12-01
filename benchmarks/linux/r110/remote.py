@@ -20,6 +20,7 @@ follow, checked by the tests:
   cluster's directories are never named.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -28,7 +29,7 @@ import subprocess
 import tempfile
 import time
 
-from . import budget, common, judge, ledger as ledger_mod
+from . import campaign as c3, common, judge, ledger as ledger_mod
 
 Q = shlex.quote
 TOOLS_FILES = ("__init__.py", "common.py", "budget.py", "ledger.py", "s3.py", "load.py", "proc.py",
@@ -404,14 +405,41 @@ class SshCluster:
         # The boot the run starts on: a later "gone" is told apart from a
         # stop when the host has booted since.
         self.py(BOOT, self.boot_id_path, f"{self.run_dir}/host-boot.json")
-        for f in TOOLS_FILES:
-            with open(os.path.join(self.tools_src, f)) as fh:
-                self.ssh(f"cat > {Q(self.tools)}/r110/{f}", stdin=fh.read())
+        self.copy_tools()
         self.start_watchdog()
         # From here to teardown the sentinel watches on the host itself: the
         # smoke stage, the main run and the drain alike (plan §6.2).
         self.start_sentinel()
         self.cluster_services()
+
+    def copy_tools(self):
+        """The tools the host runs, copied to the run directory. With a pin
+        (``tools_pin``: the approved tree's file digests, T6) each file's
+        bytes are checked against it before they are sent, and read back
+        on the host (sha256) after: any difference fails the setup."""
+        pin = getattr(self, "tools_pin", None)
+        sent = {}
+        for f in TOOLS_FILES:
+            with open(os.path.join(self.tools_src, f), "rb") as fh:
+                data = fh.read()
+            sent[f] = hashlib.sha256(data).hexdigest()
+            if pin is not None and pin["files"].get(f) != sent[f]:
+                self.tools_transferred = {"verified": False, "tree": pin["tree"], "sent": sent,
+                                          "reason": f"{f} differs from the approved tools"}
+                raise RemoteError(f"T6: {f} is not the approved tools' ({sent[f]})")
+            self.ssh(f"cat > {Q(self.tools)}/r110/{f}", stdin=data.decode())
+        if pin is None:
+            return
+        out = self.ssh(f"cd {Q(self.tools)}/r110 && sha256sum -- " + " ".join(Q(f) for f in TOOLS_FILES))
+        there = {}
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                there[parts[1].lstrip("*")] = parts[0]
+        ok = there == sent
+        self.tools_transferred = {"verified": ok, "tree": pin["tree"], "sent": sent, "on_host": there}
+        if not ok:
+            raise RemoteError("T6: the tools on the host differ from those sent")
 
     def start_sentinel(self):
         g = self.cfg["stop_rules"]["guard"]
@@ -420,9 +448,19 @@ class SshCluster:
                         "--services", f"{self.run_dir}/services", "--alarms", f"{self.run_dir}/alarms",
                         "--stop-file", f"{self.load_dir}/stop.json",
                         "--min-free-gib", g["min_free_gib"], "--min-mem-mib", g["min_mem_mib"],
-                        "--heartbeat-timeout", g["heartbeat_timeout_s"])
+                        "--heartbeat-timeout", g["heartbeat_timeout_s"], *self._campaign_args(sentinel=True))
         self.ssh(f"mkdir -p {Q(self.load_dir)}")
         self.start("sentinel", ["sh", "-c", "exec " + cmd])
+
+    def _campaign_args(self, sentinel=False):
+        """The third campaign's limits for a host-side tool (none for the
+        0.2.0 one: its commands are as before)."""
+        if not c3.label(self.cfg["run_id"]):
+            return []
+        name = c3.ceilings_name(self.cfg["run_id"])
+        if not sentinel:
+            return ["--campaign", name]
+        return ["--campaign", name, "--max-seconds", c3.run_max_s(self.cfg) + 1800 + 1800]
 
     def stop_sentinel(self):
         return self._stop("sentinel.json", 120)
@@ -461,15 +499,20 @@ class SshCluster:
         self.ssh(f"{admin} init")
         for i in range(s["nodes"]):
             self.ssh(f"{admin} register-node --address {addr}:{p['node'] + i} --label node=n{i} --label device_class=hdd")
+        # r110-next-plan.md §12.1: the layout C2's unit holds for (the
+        # configuration's, pinned for the third campaign; 2+1, coded from
+        # 0 bytes for the earlier ones).
+        k, m, small = s.get("k", 2), s.get("m", 1), s.get("small_threshold", 0)
         self.ssh(f"{admin} create-groups --tier default --device-class hdd --failure-domain node --count 2 "
-                 f"--k 2 --m 1 --chunk-bytes {s['chunk_bytes']} --small-threshold 0")
+                 f"--k {k} --m {m} --chunk-bytes {s['chunk_bytes']} --small-threshold {small}")
         self.start("controller", env + [self.bin, "controller", "--cluster-file", cf, "--id", "ctl",
                                         "--http", f"{addr}:{p['controller_metrics']}", "--failure-domain", "node",
                                         "--admission-max-chunk-bytes", str(s["admission_max_chunk_bytes"])])
         self.start("gateway0", env + [self.bin, "gateway", "--backend", "cluster", "--cluster-file", cf,
                                       "--allow-anonymous", "--listen", f"{addr}:{p['gateway']}",
-                                      "--metrics-listen", f"{addr}:{p['gateway_metrics']}", "--k", "2", "--m", "1",
-                                      "--chunk-bytes", str(s["chunk_bytes"]), "--small-threshold", "0",
+                                      "--metrics-listen", f"{addr}:{p['gateway_metrics']}", "--k", str(k),
+                                      "--m", str(m), "--chunk-bytes", str(s["chunk_bytes"]),
+                                      "--small-threshold", str(small),
                                       "--failure-domain", "node"])
         self.start_sampler()
 
@@ -525,7 +568,7 @@ class SshCluster:
         g = self.cfg["stop_rules"]["guard"]
         self.ssh(f"mkdir -p {Q(d)}/control && echo {Q(json.dumps({'run_id': rid}))} > {Q(d)}/run.json")
         hb = f"{self.run_dir}/heartbeat.json" if heartbeat else f"{d}/no-heartbeat.json"
-        lim = dict(budget.allocate(self.cfg["limits"])[sub or "main"], **(limits or {}))
+        lim = dict(c3.allocation(self.cfg)[sub or "main"], **(limits or {}))
         if remaining_s is not None:
             lim["run_seconds"] = max(1, min(lim["run_seconds"], int(remaining_s)))
         # Each sub-run has a bucket of its own (the main run's is created by
@@ -536,11 +579,11 @@ class SshCluster:
                          "--object-size", self.cfg["settings"]["object_size"],
                          "--bucket", f"r110-{sub}" if sub else "r110",
                          *(["--heartbeat", hb, "--heartbeat-id", self.cfg["run_id"]] if heartbeat else []),
-                         "--limits", json.dumps(lim))
+                         "--limits", json.dumps(lim), *self._campaign_args())
         guard = self.tool("guard", "run", "--run-dir", d, "--heartbeat", hb, "--data-dir", self.mount,
                           "--min-free-gib", g["min_free_gib"], "--min-mem-mib", g["min_mem_mib"],
                           "--heartbeat-timeout", g["heartbeat_timeout_s"], "--heartbeat-id", self.cfg["run_id"],
-                          "--max-seconds", lim["run_seconds"] + 600,
+                          "--max-seconds", lim["run_seconds"] + 600, *self._campaign_args(),
                           "--record-dir", f"{self.run_dir}/services", "--record-name", "load-" + sub if sub else "load",
                           # A smoke sub-run's exercised stop must not reach the
                           # main run's services: only the main guard gets them.

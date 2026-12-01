@@ -53,6 +53,16 @@ DEFAULTS = {
     "max_live": 8_000,
     "run_seconds": 7.5 * 3600,
 }
+# Each campaign's limits, never exceeded (``DEFAULTS``: the 0.2.0
+# campaign's). The third campaign (docs/verification/r110-next-plan.md
+# §5.1, §6.2): M and S, the rate, burst and concurrency unchanged.
+CEILINGS = {
+    "0.2.0": DEFAULTS,
+    "r110-c3-m": {"rate_per_s": 20.0, "burst": 5, "concurrency": 4, "max_attempts": 70_000,
+                  "max_body_bytes": 256 << 20, "max_live": 20_000, "run_seconds": 4 * 3600},
+    "r110-c3-s": {"rate_per_s": 20.0, "burst": 5, "concurrency": 4, "max_attempts": 500_000,
+                  "max_body_bytes": 1 << 30, "max_live": 138_000, "run_seconds": 15 * 3600},
+}
 
 
 def valid_limit(v):
@@ -69,24 +79,27 @@ SMOKE = {"smoke-hb": {"max_attempts": 400, "max_body_bytes": 128 << 20},
          "smoke-ops": {"max_attempts": 600, "max_body_bytes": 128 << 20}}
 
 
-def allocate(limits):
+def allocate(limits, ceilings=None, smoke=None):
     """``{sub-run or "main": limits}`` from the approved run-wide ``limits``
-    (never above ``DEFAULTS``): each smoke sub-run its fixed share, the main
+    (never above ``ceilings``, default ``DEFAULTS``): each smoke sub-run its
+    fixed share (``smoke``, default ``SMOKE``), the main
     load what is left of the attempts and the bytes; every other limit (the
     rate, the burst, the concurrency, the live set) as approved for each.
     Raises ``ValueError`` when the smoke shares do not fit with something
     left for the main load. Unused smoke shares are not given back (no
     second count of the same attempts)."""
-    approved = dict(DEFAULTS, **limits)
-    bad = {k: v for k, v in approved.items() if k not in DEFAULTS or not valid_limit(v) or v > DEFAULTS[k]}
+    ceilings = DEFAULTS if ceilings is None else ceilings
+    smoke = SMOKE if smoke is None else smoke
+    approved = dict(ceilings, **limits)
+    bad = {k: v for k, v in approved.items() if k not in ceilings or not valid_limit(v) or v > ceilings[k]}
     if bad:
         raise ValueError(f"limits not within the plan's: {bad}")
     out = {}
-    for name, share in SMOKE.items():
+    for name, share in smoke.items():
         out[name] = dict(approved, **share)
     main = dict(approved)
     for k in ("max_attempts", "max_body_bytes"):
-        main[k] = approved[k] - sum(share[k] for share in SMOKE.values())
+        main[k] = approved[k] - sum(share[k] for share in smoke.values())
         if main[k] <= 0:
             raise ValueError(f"{k}={approved[k]}: the smoke stage's {approved[k] - main[k]} leave nothing for the run")
     out["main"] = main

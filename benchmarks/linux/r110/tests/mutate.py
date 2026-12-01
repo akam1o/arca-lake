@@ -95,7 +95,7 @@ muts = [
  ("driver: approval window unbounded", "r110/driver.py", "    if not w0 < w1 or w1 - w0 > datetime.timedelta(hours=MAX_WINDOW_H):", "    if False:", "test_driver"),
  ("remote: teardown on a failed check", "r110/remote.py", "        if rc != 0 or not lines or not lines[-1].startswith(\"checked \") or len(lines) > 1:", "        if lines and not lines[-1].startswith((\"checked \", \"unreadable\")):", "test_driver"),
  ("remote: ledger unchecked", "r110/remote.py", "            recs, _torn = ledger_mod.read(f.name)", "            recs = [json.loads(x.split(' ', 1)[1]) for x in open(f.name) if x.strip()]", "test_driver"),
- ("remote: smoke budget not reserved", "r110/budget.py", "        main[k] = approved[k] - sum(share[k] for share in SMOKE.values())", "        main[k] = approved[k]", "test_driver"),
+ ("remote: smoke budget not reserved", "r110/budget.py", "        main[k] = approved[k] - sum(share[k] for share in smoke.values())", "        main[k] = approved[k]", "test_driver"),
  # Review findings (third round).
  ("remote: sub-runs share the main bucket", "r110/remote.py", "\"--bucket\", f\"r110-{sub}\" if sub else \"r110\",", "\"--bucket\", \"r110\",", "test_driver"),
  ("remote: smoke-hb without its bucket", "r110/remote.py", "        self._send(d, 1, {\"kind\": \"create-bucket\"})\n        self._send(d, 2, {\"kind\": \"put\", \"keys\": [f\"s{i}\" for i in range(10_000)], \"rate\": 2})", "        self._send(d, 1, {\"kind\": \"put\", \"keys\": [f\"s{i}\" for i in range(10_000)], \"rate\": 2})", "test_driver"),
@@ -216,7 +216,7 @@ muts = [
  ("finish: incomplete evidence passes", "r110/driver.py", "            if not man[\"complete\"]:\n                self.ev.failures.append", "            if False:\n                self.ev.failures.append", "test_driver"),
  # 0.2.0 campaign (docs/verification/0.2.0-r110-plan.md).
  ("0.2.0: a fourth main run", "r110/driver.py", "        if not 1 <= n <= CAMPAIGN_RUNS:", "        if False:", "test_campaign"),
- ("0.2.0: campaign approval unchecked", "r110/driver.py", "    if campaign is not None:\n        check_campaign_approval(", "    if False:\n        check_campaign_approval(", "test_campaign"),
+ ("0.2.0: campaign approval unchecked", "r110/driver.py", "    elif campaign is not None:\n        check_campaign_approval(", "    elif False:\n        check_campaign_approval(", "test_campaign"),
  ("0.2.0: rerun record not required", "r110/driver.py", "    if run_n > 1:", "    if False:", "test_campaign"),
  ("0.2.0: last run interim", "r110/driver.py", "        if run_n == CAMPAIGN_RUNS:\n            raise", "        if False:\n            raise", "test_campaign"),
  ("0.2.0: interim after a final run", "r110/driver.py", "        if any(x[\"candidate\"] != \"interim\" for x in earlier):", "        if False:", "test_campaign"),
@@ -235,7 +235,7 @@ muts = [
  ("0.2.0: retained not capped", "r110/judge.py", "    if held.get(\"retained\", 0) > 0 and not (isinstance(pend, (int, float)) and held[\"retained\"] <= pend):", "    if False:", "test_campaign"),
  ("0.2.0: a group without classes passes", "r110/judge.py", "    if not isinstance(held, dict) or s7.get(\"scrub_groups_without_classes\") != []:", "    if not isinstance(held, dict):", "test_campaign"),
  ("0.2.0: groups without classes not recorded", "r110/remote.py", "            if not h:\n                self.last_scrub_unclassed.append(int(g))", "            if False:\n                self.last_scrub_unclassed.append(int(g))", "test_campaign"),
- ("0.2.0: C5 count rule kept", "r110/judge.py", "    if tl.get(\"campaign\") == CAMPAIGN:\n        return _c5_campaign(", "    if False:\n        return _c5_campaign(", "test_campaign"),
+ ("0.2.0: C5 count rule kept", "r110/judge.py", "    if tl.get(\"campaign\") in AMENDED:\n        return _c5_campaign(", "    if False:\n        return _c5_campaign(", "test_campaign"),
  ("0.2.0: a finding beside errors hidden", "r110/judge.py", "    found = sum(by) if isinstance(by, list) else sc", "    found = sc", "test_campaign"),
  ("0.2.0: C5 incomplete passes", "r110/judge.py", "    if not vr.get(\"complete\") or mf is None or sc is None:\n        return verdict(\"C5\", INCONCLUSIVE, [\"the verification, the manifests or the scrub incomplete\"], **ev)", "    if False:\n        return verdict(\"C5\", INCONCLUSIVE, [\"the verification, the manifests or the scrub incomplete\"], **ev)", "test_campaign"),
  ("0.2.0: no classes passes", "r110/judge.py", "    if not isinstance(held, dict) or s7.get(", "    if isinstance(held, dict) and s7.get(", "test_campaign"),
@@ -296,11 +296,11 @@ muts = [
  ("A1r3: gaps measured from answers", "r110/load.py", "                with self._lock:\n                    start_tick()\n                try:", "                try:", "test_load"),
  # A2 (after-0.2.0): a churn cut short is never completed.
  ("A2: a LiveLimit taken as the schedule's end", "r110/load.py", "                    why = \"live-limit\"", "                    why = \"schedule-done\"", "test_load"),
- ("A2: completed by the deadline not reached", "r110/driver.py", "        self.tl[\"6\"][\"completed\"] = ch[\"done\"] and not stopped", "        self.tl[\"6\"][\"completed\"] = bool(r) and not r.get(\"deadline_reached\") and not stopped", "test_driver"),
+ ("A2: completed by the deadline not reached", "r110/driver.py", "        self.tl[stage][\"completed\"] = ch[\"done\"] and not stopped", "        self.tl[stage][\"completed\"] = bool(r) and not r.get(\"deadline_reached\") and not stopped", "test_driver"),
  ("A2: an unknown end taken as done", "r110/driver.py", "    out[\"done\"] = bool(out[\"end_reason\"] == \"schedule-done\" and not out[\"error\"]", "    out[\"done\"] = bool(out[\"end_reason\"] in (\"schedule-done\", None) and not out[\"error\"]", "test_driver"),
  ("A2: a short schedule taken as done", "r110/driver.py", "                       and num(out[\"seconds\"]) and out[\"seconds\"] >= planned_seconds", "                       and num(out[\"seconds\"])", "test_driver"),
  ("A2r: no iteration floor", "r110/driver.py", "and out[\"iterations\"] >= out[\"min_iterations\"])", "and out[\"iterations\"] > 0)", "test_driver"),
- ("A2: the live limit not a stop", "r110/driver.py", "            self._stop(\"6\", \"live-limit\", iterations=ch[\"iterations\"], seconds=ch[\"seconds\"])\n            stopped = True", "            pass", "test_driver"),
+ ("A2: the live limit not a stop", "r110/driver.py", "            self._stop(stage, \"live-limit\", iterations=ch[\"iterations\"], seconds=ch[\"seconds\"])\n            stopped = True", "            pass", "test_driver"),
  ("A2: the judge ignores the churn's end", "r110/judge.py", "    if not tl.get(\"churn_end_recorded\"):\n        return None", "    if True:\n        return None", "test_driver"),
  ("A2: a missing churn record taken as done", "r110/judge.py", "        return \"the churn's end not recorded\"", "        return None", "test_driver"),
  ("A2: the timeline not marked", "r110/driver.py", "                   \"churn_end_recorded\": True,\n", "", "test_driver"),
@@ -320,6 +320,36 @@ muts = [
  ("A2r3: the run's plan not recorded", "r110/driver.py", "\"churn_planned\": {\"seconds\": cfg[\"settings\"][\"churn_seconds\"],", "\"churn_planned\": {\"seconds\": None,", "test_driver"),
  # CI of #89: the probe's token taken by the churn on its fixed schedule.
  ("A2r4: no token priority for the probe", "r110/budget.py", " and (reserved or not self._reserved_token_waiting):", ":", "test_load"),
+ # The third campaign (r110-next-plan.md T1, T2, T6). Two second layers are left
+ # out: the four-run count and M2 taking S3's slot each refuse the fifth
+ # run the other refuses.
+ ('T1: a second run ID for the same run', 'r110/campaign.py', '        raise Refused(f"run {lb} took its slot as {by[lb]}: a new run ID adds none")', '        pass', 'test_c3'),
+ ("T1: S1 without a Complete M", "r110/campaign.py", "        if m is None or verdict(root, entries, m) != COMPLETE:", "        if m is None:", "test_c3"),
+ ('T1: M2 after a Complete M1', 'r110/campaign.py', '        if verdict(root, entries, by["m1"]) == COMPLETE:', '        if False:', 'test_c3'),
+ ('T1: a run repeated', 'r110/campaign.py', '        if "run" in rs[run_id]["commands"]:', '        if False:', 'test_c3'),
+ ('T1: a broken chain read', 'r110/campaign.py', '        if not isinstance(e, dict) or e.get("seq") != n or e.get("prev") != prev:', '        if not isinstance(e, dict):', 'test_c3'),
+ ('T1: a torn ledger read', 'r110/campaign.py', '    if data and not data.endswith(b"\\n"):', '    if False:', 'test_c3'),
+ ("T1: evidence outside the ledger ignored", "r110/campaign.py", "        if label(rid) is not None and rid not in known:", "        if False:", "test_c3"),
+ ('T1: a changed result taken as Complete', 'r110/campaign.py', '    if _sha(raw) != v.get("result_sha256") or', '    if False or', 'test_c3'),
+ ("T1: pins not compared across runs", "r110/campaign.py", "            if was != now and (item, was) not in changes:", "            if False:", "test_c3"),
+ ("T1: the rerun record not compared", "r110/campaign.py", "            if not isinstance(rec, dict) or any(rec.get(x) != r[x] for x in RERUN_FIELDS):", "            if False:", "test_c3"),
+ ('T1: no slot taken before the first contact', 'r110/driver.py', '            c3.claim(a.evidence, cfg, a.command, approval, tools["tree"], approval_sha, now.isoformat())', '            pass', 'test_c3'),
+ ("T1: M judged Passed", "r110/judge.py", "        outcome = M_COMPLETE", "        outcome = PASSED", "test_c3"),
+ ("T1: a missing measurement still Complete", "r110/judge.py", "    elif stop or missing or findings:", "    elif stop or findings:", "test_c3"),
+ ("T2: S values not by their formula", "r110/campaign.py", "            if s.get(name) != want[name]:", "            if False:", "test_c3"),
+ ("T2: a value clamped to its ceiling", "r110/campaign.py", "        if out[k] > S_CEILINGS[k]:", "        if False:", "test_c3"),
+ ("T2: the band of R_b not checked", "r110/campaign.py", "    if not lo <= r_b <= hi:", "    if False:", "test_c3"),
+ ("T2: S values rounded up", "r110/campaign.py", "        out[k] = v.numerator // v.denominator", "        out[k] = -(-v.numerator // v.denominator)", "test_c3"),
+ ('T2: live set above 2 x L0', 'r110/campaign.py', '    if lim["max_live"] > live_max:', '    if False:', 'test_c3'),
+ ("T2: the layout not pinned", "r110/campaign.py", "        if not _num(got) or got != v:", "        if not _num(got):", "test_c3"),
+ ('T2: shard bytes not stated', 'r110/campaign.py', '    if j.get("shard_bytes_per_object") != want_j["shard_bytes_per_object"]:', '    if False:', 'test_c3'),
+ ("T2: shard bytes without the alignment of the coder", "r110/judge.py", "    return (k + m) * (-(-shard // a) * a)", "    return (k + m) * shard", "test_c3"),
+ ("T2: the load bounded by the 0.2.0 limits", "r110/load.py", "    ceil = budget_mod.CEILINGS[args.campaign]", "    ceil = budget_mod.DEFAULTS", "test_c3"),
+ ("T2: the guard's run time not the campaign's", 'r110/guard.py', '    return budget.CEILINGS[args.campaign]["run_seconds"]', '    return 7.5 * 3600', 'test_c3'),
+ ("T6: the approval's tools not compared", 'r110/campaign.py', '    if not isinstance(tools_tree, str) or a.get("tools_sha256") != tools_tree:', '    if False:', 'test_c3'),
+ ('T6: a changed file sent', 'r110/remote.py', '            if pin is not None and pin["files"].get(f) != sent[f]:', '            if False:', 'test_c3'),
+ ("T6: the copies on the host not read back", "r110/remote.py", "        ok = there == sent", "        ok = True", "test_c3"),
+ ('T6: unverified tools let the run go on', 'r110/driver.py', '            if not (isinstance(self.tl["tools"], dict) and self.tl["tools"].get("verified")):', '            if False:', 'test_c3'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]
