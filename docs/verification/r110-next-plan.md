@@ -753,8 +753,9 @@ they take the tighter reading and say so here.
 1. **Run IDs and the attempt ledger (T1, §7).**
    `r110-c3-m1|m2-<UTC time>` and `r110-c3-s1|s2|s3-<UTC time>`
    (`campaign.RUN_ID`; the time must be a real UTC time). One ledger for
-   M and S in the evidence root, `r110-c3-attempts.jsonl`: one JSON line
-   per event, each with its sequence number and the sha256 of the line
+   M and S at the path the configuration names (`attempt_ledger`, created
+   once and anchored by each approval: see the review record below): one
+   JSON line per event, each with its sequence number and the sha256 of the line
    before it, appended under a lock and `fsync`ed.
    - A `contact` line is written **before a preflight's or a run's first
      contact with a host**, after the configuration and the approval were
@@ -794,16 +795,18 @@ they take the tighter reading and say so here.
    not its steps; within them the tool runs: 1 preflight, 2 smoke (as
    S); 3 the empty point (every target sampled fresh), PUT 9,999 fill
    objects and the baseline object (10,000), the baseline probe started,
-   quiet, point 1; 4 PUT 7,000 more, quiet, point 2 (17,000 live); 5 the
-   churn at S's planned 5 PUT + 5 DELETE per second for one 600 s window
-   (3,000 + 3,000); 6 7,000 deletes of the oldest fill objects and their
-   chain to quiet (D1's chain time, as stage 5 of S); 7 verification of
-   every key, the settle, the manifests and the scrub of every group,
-   timed. Totals: 20,000 objects created (10,000 + 7,000 + 3,000), 10,000
-   deletes (3,000 + 7,000), live at most 17,000. **The third measuring
-   point of M1 is at 17,000 live objects, not 2 × 10⁴**: the churn's
-   3,000 PUTs come out of M's 2 × 10⁴ objects (§6.2); M1's "2 × 10⁴" is
-   read as the most M's limits allow with the churn M4 needs.
+   quiet, point 1; 4 PUT 10,000 more, quiet, **point 2 at 2 × 10⁴ live
+   objects** (every PUT of a new key comes before any delete); 5 7,000
+   deletes of the oldest fill objects; 6 the churn at S's planned 5 PUT +
+   5 DELETE per second for one 600 s window (3,000 + 3,000), its PUTs
+   writing again 3,000 of the keys stage 5 deleted (no new object), then
+   the 10⁴ deletes' chain to quiet (D1's chain time, as stage 5 of S); 7
+   verification of every key, the settle, the manifests and the scrub of
+   every group, timed. Totals: 20,000 objects (distinct keys), live at
+   most 20,000, 10,000 deletes (7,000 + 3,000), about 57,000 attempts
+   (20,000 + 3,000 PUTs, 10,000 DELETEs, about 20,000 verification GETs,
+   about 2,900 probe GETs over 4 h, 1,020 for the smoke) under 70,000.
+   M1's three points are §6.1's: 0, 10⁴ and 2 × 10⁴.
    Measurements: M1 and M2, every node's live, available and allocated
    capacity, live bytes and index entries sampled at each of the three
    points; and §12.1's check (live gauges' increase from point 0 to point
@@ -811,12 +814,12 @@ they take the tighter reading and say so here.
    part of Complete. M3, every process target, the host's memory over the
    run and the load during its verification (T3's targets). M4, PUTs,
    DELETEs and verification GETs answered, and the churn on its planned
-   schedule. M5, the deletes' chain to quiet, the reclaimed counter
-   covered and the passes' durations sampled over it. M6, the manifests'
-   and the scrub's times with both complete. M7, the private
-   FoundationDB's directories (T3's targets) and M8 the node directories
-   sampled over the run. M9, the ledger's bytes per attempt and the
-   samples' bytes per round from a complete collection.
+   schedule. M5, from the bulk deletes' end to the quiet point after the
+   churn: the reclaimed counter covered and the passes' durations sampled.
+   M6, the manifests' and the scrub's times with both complete. M7, the
+   private FoundationDB's directories (T3's targets) and M8 the node
+   directories sampled over the run. M9, the ledger's bytes per attempt
+   and the samples' bytes per round from a complete collection.
 4. **Values from the configuration (T2, §4.2, §5, §12.1).** The third
    campaign's configuration states them and the driver accepts only the
    plan's (`campaign.validate`); the 0.2.0 configurations validate as
@@ -872,3 +875,41 @@ Tooling: `campaign.py` (new), `driver.validate`, `driver.main`,
 `judge.shard_bytes_per_object`, `budget.CEILINGS`, the load's and the
 guard's `--campaign`, `SshCluster.copy_tools`; tests in `test_c3`;
 twenty-seven `tests/mutate.py` entries.
+
+### 2026-12-01, before approval: T1 after its independent review (no run)
+
+No run made; no value of this plan moved (item 3 restores one). Changes
+to T1 (#101):
+
+1. **The attempt ledger fails closed.** It lives at one path named by the
+   approved configuration (`attempt_ledger`), independent of the evidence
+   root, and is created once by `driver.py init-ledger` (refused if the
+   file exists); a missing ledger refuses every preflight and run. Its
+   first line is the campaign's `init` (with a random nonce). Every
+   approval of a preflight or a run names the ledger's head when it was
+   written (`ledger_anchor`: sequence number and sha256 of that line);
+   the claim refuses unless that line is in the ledger unchanged and only
+   the same run's own lines follow it. A ledger deleted, re-created,
+   truncated or replaced, or a new evidence root, gives no slot back.
+2. **One Passed S ends the S runs.** S2 and S3 are refused when the
+   previous S run's verdict is Passed, and also when it is not recorded
+   (fail closed). A run that left no verdict (the driver ended first) is
+   recorded by `driver.py close`: the outcome of its `result.json` if
+   there is one, else Inconclusive (S) or Incomplete (M) with no result —
+   never Passed or Complete, and not valid any more if a result appears
+   later.
+3. **M's third point restored to 2 × 10⁴.** The 17,000 of the first
+   version is withdrawn: M's stages now make every PUT of a new key before
+   any delete and the churn writes again keys already deleted, which keeps
+   §6.2's 2 × 10⁴ objects, 10⁴ deletes and 70,000 attempts (item 3 of the
+   T1 record above, rewritten).
+4. **Integers only** for the configuration's settings and S's values
+   (`2.0`, `1024.0` or a boolean refused).
+5. **S needs T8.** An S configuration states `churn_window_s` 600 (T8's
+   windows) or is refused, and the judge never passes an S timeline of
+   this campaign that does not require them.
+6. Tests: a missing ledger, a second `init`, a new evidence root, a
+   truncated and a re-created ledger against the anchor, a stale anchor,
+   a Passed S and an unrecorded S, `close`, no M after an S, the contact
+   line synced (file and directory) under the exclusive lock before the
+   claim returns; seventeen more `tests/mutate.py` entries.

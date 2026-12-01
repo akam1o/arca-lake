@@ -452,12 +452,13 @@ def churn_end(result, planned_seconds, rate):
 
 def m_stages(cfg):
     """The pre-measurement M's stages (r110-next-plan.md §6; a pure
-    description): the fills to 10^4 and to 1.7 x 10^4 live objects (M1's
-    and M2's points with the empty cluster), the churn at S's planned rate
-    for one 600 s window (M4), the deletes and their reclaim chain (M5:
-    10^4 deletes with the churn's), the verification of every key, the
-    manifests and the scrub of every group (M4, M6). 2 x 10^4 objects are
-    created in all (the baseline object, the fills, the churn's PUTs)."""
+    description): the fills to 10^4 and to 2 x 10^4 live objects (M1's
+    and M2's points with the empty cluster; every PUT of a new key before
+    any delete), the bulk deletes, the churn at S's planned rate for one
+    600 s window (M4; its PUTs write again keys the bulk deletes removed,
+    so 2 x 10^4 objects in all), the 10^4 deletes' reclaim chain (M5), the
+    verification of every key, the manifests and the scrub of every group
+    (M4, M6)."""
     s = cfg["settings"]
     a, b = s["m_fill1"], s["m_fill1"] + s["m_fill2"]
     return [
@@ -468,11 +469,11 @@ def m_stages(cfg):
                    {"keys": [BASE_KEY], "kind": "put"}]},
         {"stage": "4", "name": "M: fill", "max_s": stage_max(cfg, "4"),
          "steps": [{"kind": "put", "keys": [f"b{i:05d}" for i in range(a, b)], "rate": 20}]},
-        {"stage": "5", "name": "M: churn", "max_s": stage_max(cfg, "5"),
-         "steps": [{"kind": "churn", "prefix": "c", "seconds": s["churn_seconds"], "rate": s["churn_rate"],
-                    "min_live": 0}]},
-        {"stage": "6", "name": "M: deletes and their reclaim", "max_s": stage_max(cfg, "6"),
-         "steps": [{"kind": "delete", "keys": f"the {s['m_delete']} oldest live fill keys", "rate": 20}]},
+        {"stage": "5", "name": "M: deletes", "max_s": stage_max(cfg, "5"),
+         "steps": [{"kind": "delete", "keys": f"the {s['m_delete']} oldest fill keys", "rate": 20}]},
+        {"stage": "6", "name": "M: churn and the deletes' reclaim", "max_s": stage_max(cfg, "6"),
+         "steps": [{"kind": "churn", "keys": f"the first {s['churn_seconds'] * s['churn_rate']} keys deleted",
+                    "seconds": s["churn_seconds"], "rate": s["churn_rate"], "min_live": 0}]},
         {"stage": "7", "name": "M: verification, manifests and scrub", "max_s": stage_max(cfg, "7"),
          "steps": [{"kind": "verify"}, {"kind": "finish"}]},
     ]
@@ -890,27 +891,30 @@ class Run:
         return True
 
     def m5(self, st, deadline):
-        (churn,) = st["steps"]
-        return self._churn("5", churn, deadline)
-
-    def m6(self, st, deadline):
-        tl = self.tl["6"]
-        records = self.c.ledger_records()
-        live = set(ledger_mod.acknowledged(records, "PUT", stage="3")) | set(
-            ledger_mod.acknowledged(records, "PUT", stage="4"))
-        live -= set(ledger_mod.acknowledged(records, "DELETE"))
-        keys = sorted(k for k in live if k != BASE_KEY)[: self.cfg["settings"]["m_delete"]]
+        tl = self.tl["5"]
+        s = self.cfg["settings"]
+        keys = [f"b{i:05d}" for i in range(s["m_delete"])]  # the oldest fill keys
         tl["deletes_planned"] = len(keys)
-        r = self.run_step({"kind": "delete", "keys": keys, "rate": 20, "stage": "6"}, deadline)
-        if not r or self._stopped("6"):
+        r = self.run_step({"kind": "delete", "keys": keys, "rate": 20, "stage": "5"}, deadline)
+        if not r or self._stopped("5"):
             return False
         counts = r.get("counts", {})
         tl["deletes_acknowledged"] = counts.get("op-DELETE-ack", 0) + counts.get("retry-DELETE-ack", 0)
+        tl["deletes_done_ms"] = self.host_ms()
+        return tl["deletes_acknowledged"] == s["m_delete"]
+
+    def m6(self, st, deadline):
+        (churn,) = st["steps"]
+        s = self.cfg["settings"]
+        # The churn's PUTs write again keys the bulk deletes removed: no new
+        # object (§6.2's 2 x 10^4), the rate and the requests as S's churn.
+        churn = dict(churn, keys=[f"b{i:05d}" for i in range(s["churn_seconds"] * s["churn_rate"])])
+        if not self._churn("6", churn, deadline):
+            return False
+        tl = self.tl["6"]
         dels_done = self.clock.monotonic()
         tl["deletes_done_ms"] = self.host_ms()
-        if tl["deletes_acknowledged"] != self.cfg["settings"]["m_delete"]:
-            return False
-        # M5: the deletes' chain (GC grace, retention, reclaim) to its end.
+        # M5: the 10^4 deletes' chain (GC grace, retention, reclaim) to its end.
         if not self.wait("6", deadline, lambda x: self.clock.monotonic() >= dels_done + CHAIN_S and self._quiet(x)):
             return False
         tl["quiet_ms"] = self.host_ms()
@@ -1419,7 +1423,8 @@ def seconds_arg(s):
 
 def main(argv=None, now=None, cluster_factory=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("command", nargs="?", default="check", choices=["check", "preflight", "run", "collect", "teardown"])
+    p.add_argument("command", nargs="?", default="check", choices=["check", "preflight", "run", "collect", "teardown",
+                                                                 "init-ledger", "close"])
     p.add_argument("config")
     p.add_argument("--approval")
     p.add_argument("--execute", action="store_true")
@@ -1454,6 +1459,24 @@ def main(argv=None, now=None, cluster_factory=None):
                               "steps": [st["kind"] for st in s["steps"]]} for s in stages(cfg)]}, indent=1))
         print("check only: nothing contacted. Connecting needs an approval and --execute.", file=sys.stderr)
         return 0
+    if a.command in ("init-ledger", "close"):
+        # The third campaign's attempt ledger (local only, no host): created
+        # once; a run that left no verdict closed (never as Passed).
+        if not third:
+            print(f"{a.command}: the third campaign's configurations only", file=sys.stderr)
+            return 2
+        try:
+            if a.command == "init-ledger":
+                out = {"attempt_ledger": cfg["attempt_ledger"],
+                       "ledger_anchor": c3.init(cfg["attempt_ledger"], (now or datetime.datetime.now(
+                           datetime.timezone.utc)).isoformat())}
+            else:
+                out = c3.close(cfg)
+        except (OSError, c3.Refused) as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps(out, indent=1))
+        return 0
     if not a.execute:
         print(f"{a.command} contacts the hosts: --execute and an approval are required", file=sys.stderr)
         return 2
@@ -1471,7 +1494,7 @@ def main(argv=None, now=None, cluster_factory=None):
                                   campaign=(cfg, a.evidence) if campaign else None,
                                   tools_tree=tools["tree"] if tools else None)
         seed = preflight_boot_ids(a.evidence, cfg) if campaign and a.command == "run" else None
-        if third and not campaign and not c3.known(a.evidence, cfg["run_id"]):
+        if third and not campaign and not c3.known(cfg, cfg["run_id"]):
             # Collect and teardown only for a run the ledger knows.
             raise NotApproved(f"{cfg['run_id']} made no contact in the campaign's attempt ledger")
         if third and campaign:
@@ -1479,7 +1502,7 @@ def main(argv=None, now=None, cluster_factory=None):
             # its first contact with a host.
             with open(a.approval, "rb") as f:
                 approval_sha = hashlib.sha256(f.read()).hexdigest()
-            c3.claim(a.evidence, cfg, a.command, approval, tools["tree"], approval_sha, now.isoformat())
+            c3.claim(cfg, a.command, approval, tools["tree"], approval_sha, now.isoformat(), a.evidence)
     except (NotApproved, c3.Refused) as e:
         print(f"not approved: {e}", file=sys.stderr)
         return 2
@@ -1515,7 +1538,7 @@ def main(argv=None, now=None, cluster_factory=None):
     res = Run(cfg, cluster, ev, collect=collect_kw).execute()
     if third:
         try:
-            c3.record_verdict(a.evidence, cfg["run_id"], res["outcome"], os.path.join(ev.dir, "result.json"))
+            c3.record_verdict(cfg, res["outcome"], os.path.join(ev.dir, "result.json"))
         except (OSError, c3.Refused) as e:
             # Not recorded: the slot rules take the run as not Complete.
             print(f"verdict not recorded in the attempt ledger: {e}", file=sys.stderr)
