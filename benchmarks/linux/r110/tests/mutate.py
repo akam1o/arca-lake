@@ -373,6 +373,8 @@ muts = [
  ('T5r: detection not compared with the configuration', 'r110/remote.py', '        return {"ok": found == listed,', '        return {"ok": True,', 'test_c3_hosts'),
  ('T5r: detection not required', 'r110/remote.py', '                + (["local_space"] + [f"system_fdb_detected {h}" for h in hosts]', '                + (["local_space"] + []', 'test_c3_hosts'),
  ('T5r: fdbmonitor not detected', 'r110/remote.py', '    if name == "fdbmonitor" or (name == "fdbserver"', '    if (name == "fdbserver"', 'test_c3_hosts'),
+ ('T5r2: a joined --cluster-file= not detected', 'r110/remote.py', 'any("/etc/foundationdb/" in w for w in words)', 'any(w.startswith("/etc/foundationdb/") for w in words)', 'test_c3_hosts'),
+ ('T5r2: an unreadable /etc/foundationdb taken as absent', 'r110/remote.py', '    except OSError as e:  # not readable (a permission): not determined\n        print(json.dumps({"error": str(e)})); sys.exit(1)', '    except OSError as e:  # not readable (a permission): not determined\n        pass', 'test_c3_hosts'),
  # Review of #101.
  ('T1r: a missing ledger read as empty', 'r110/campaign.py', '        raise Refused(f"no attempt ledger at {path}: it is created once (`driver.py init-ledger`), never by a "\n                      "run") from None', '        return [], []', 'test_c3'),
  ('T1r: init over an existing ledger', 'r110/campaign.py', '        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)', '        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)', 'test_c3'),

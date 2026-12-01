@@ -171,8 +171,13 @@ import json, os, sys
 root = sys.argv[1] if len(sys.argv) > 1 else ""  # tests: a tree of their own
 ev = []
 for f in ("/etc/foundationdb/fdb.cluster", "/etc/foundationdb/foundationdb.conf"):
-    if os.path.exists(root + f):
+    try:
+        os.stat(root + f)
         ev.append(f)
+    except FileNotFoundError:
+        pass
+    except OSError as e:  # not readable (a permission): not determined
+        print(json.dumps({"error": str(e)})); sys.exit(1)
 for pid in os.listdir(root + "/proc"):
     if not pid.isdigit():
         continue
@@ -186,7 +191,7 @@ for pid in os.listdir(root + "/proc"):
     if not words:
         continue
     name = os.path.basename(words[0])
-    if name == "fdbmonitor" or (name == "fdbserver" and any(w.startswith("/etc/foundationdb/") for w in words)):
+    if name == "fdbmonitor" or (name == "fdbserver" and any("/etc/foundationdb/" in w for w in words)):
         ev.append("%s %s" % (name, pid))
 print(json.dumps({"found": bool(ev), "evidence": ev[:5]}))
 '''

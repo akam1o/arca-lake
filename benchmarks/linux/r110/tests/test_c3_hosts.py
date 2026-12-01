@@ -399,9 +399,26 @@ class SystemFdbHosts(td.Base):
         rc, out = self.detect(self.tree(procs=[(11, ["/usr/sbin/fdbserver", "--cluster-file",
                                                      "/etc/foundationdb/fdb.cluster"])]))
         self.assertTrue(json.loads(out)["found"])
+        # The option and its value in one word.
+        rc, out = self.detect(self.tree(procs=[(13, ["/usr/sbin/fdbserver",
+                                                     "--cluster-file=/etc/foundationdb/fdb.cluster"])]))
+        self.assertEqual(json.loads(out)["evidence"], ["fdbserver 13"])
         # A private FoundationDB (a test's own cluster file) is not the system's.
         rc, out = self.detect(self.tree(procs=[(12, ["fdbserver", "-C", "/mnt/data/run/fdb.cluster"])]))
         self.assertFalse(json.loads(out)["found"])
+
+    def test_an_unreadable_configuration_directory_is_not_determined(self):
+        root = self.tree(cluster_file=True)
+        d = os.path.join(root, "etc/foundationdb")
+        os.chmod(d, 0)
+        try:
+            if os.access(d, os.X_OK):
+                self.skipTest("running with permissions that ignore the mode")
+            rc, out = self.detect(root)
+        finally:
+            os.chmod(d, 0o755)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("found", json.loads(out))
 
     def preflight(self, answers):
         cfg = driver.validate(t3.m_cfg())
