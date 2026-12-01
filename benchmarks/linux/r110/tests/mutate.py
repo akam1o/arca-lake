@@ -440,7 +440,7 @@ muts = [
  ('E1-E4: the fence counters not sampled', 'r110/remote.py', '            node_fams = node_fams + list(FENCE_FAMILIES["node"])', '            pass', 'test_c3_binary'),
  ('c3: the window without the collection', 'r110/driver.py', '+ (collect_kw.get("deadline_s", COLLECT_S) if third else 0)', '+ 0', 'test_c3_binary'),
  # Review of #104: candidate H's build guards and the binary at the run (the
- # last entry is killed only where /proc exists: CI).
+ # last entry needs /proc: checked on Linux (HOST_B), not run by CI).
  ('H: built over an existing binary', 'r110/candidate.py', '    if pre["existing"]:', '    if False:', 'test_c3_binary'),
  ('H: built while the campaign is live on the host', 'r110/candidate.py', '    if pre["campaign_dirs"] or pre["campaign_procs"]:', '    if False:', 'test_c3_binary'),
  ('H: built while the ledger shows a run under way', 'r110/candidate.py', '    busy = ledger_busy(cfg)\n    if busy:', '    busy = ledger_busy(cfg)\n    if False:', 'test_c3_binary'),
@@ -453,10 +453,16 @@ muts = [
  ('H: a binary path not named by the commit (build)', 'r110/candidate.py', '    if os.path.basename(binary) != f"arca-lake-{sha}":', '    if False:', 'test_c3_binary'),
  ('H: a binary path not named by the commit (config)', 'r110/driver.py', '        if os.path.basename(cfg["remote"]["binary_path"]) != f"arca-lake-{cfg[\'binary\'].get(\'commit\')}":', '        if False:', 'test_c3_binary'),
  ("H: a configured build's record accepted", 'r110/candidate.py', '    if rec.get("cargo_configs") != []:', '    if False:', 'test_c3_binary'),
- ("binary: the services' binaries not judged", 'r110/judge.py', '    bad = sorted(n for n, h in exe.items() if h != want)', '    bad = []', 'test_c3_binary'),
+ ("binary: the services' binaries not judged", 'r110/judge.py', '    bad = sorted(n for n, h in exe.items() if n in ours and h != want)', '    bad = []', 'test_c3_binary'),
  ('binary: the file at the end not judged', 'r110/judge.py', '    if not isinstance(end, dict) or end.get("sha256") != want:', '    if False:', 'test_c3_binary'),
  ('binary: Passed with another binary', 'r110/judge.py', '    if overall == PASSED and bin_bad:', '    if False:', 'test_c3_binary'),
  ('binary: the exe read without the start time (Linux only)', 'r110/remote.py', '        if start != rec["start"]:', '        if False:', 'test_c3_binary'),
+ # Re-review of #104 (the first two need /proc: checked on Linux (HOST_B),
+ # not run by CI).
+ ('H: the precheck takes itself for the campaign', 'r110/candidate.py', '    if not pid.isdigit() or int(pid) in mine:', '    if not pid.isdigit():', 'test_c3_binary'),
+ ('H: another CARGO_HOME accepted', 'r110/candidate.py', 'if set_home and os.path.abspath(set_home) != default_home:', 'if False:', 'test_c3_binary'),
+ ('binary: a missing service taken as shown', 'r110/judge.py', '    if unknown:\n        return f"services\' binaries not read: {unknown}"', '    if False:\n        return f"services\' binaries not read: {unknown}"', 'test_c3_binary'),
+ ('binary: the expected services not required', 'r110/judge.py', '    if not ours or other is None:', '    if False:', 'test_c3_binary'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

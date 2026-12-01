@@ -1121,7 +1121,8 @@ class MFake(td.FakeCluster):
         return list(self.records)
 
     def service_exe_hashes(self):
-        return {n: self.cfg["binary"]["sha256"] for n in self.nodes() + ["controller", "gateway0"]}
+        return dict({n: self.cfg["binary"]["sha256"] for n in self.nodes() + ["controller", "gateway0"]},
+                    fdb="f" * 64)
 
     def binary_end_hash(self):
         return {"sha256": self.cfg["binary"]["sha256"], "ok": True}

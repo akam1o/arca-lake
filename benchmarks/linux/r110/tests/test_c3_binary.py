@@ -54,7 +54,7 @@ class Builder:
             return 1, "", "boom"
         if stdin == candidate.FACTS:
             return 0, json.dumps(self.facts) + "\n", ""
-        if stdin == candidate.PRECHECK:
+        if stdin and stdin.endswith(candidate.PRECHECK):
             return 0, json.dumps(self.pre.pop(0) if len(self.pre) > 1 else self.pre[0]) + "\n", ""
         if cmd.startswith("cat > "):
             self.written[cmd.split()[2]] = stdin
@@ -513,17 +513,29 @@ class BinaryAtRun(unittest.TestCase):
     and the file at the run's end: a difference, or not read, is never
     Passed (or Complete)."""
 
-    def tl(self, exe=None, end=None):
+    EXPECTED = {"arca-lake": ["node0", "controller", "gateway0"], "other": ["fdb"]}
+
+    def tl(self, exe=None, end=None, expected=None):
         return {"campaign": c3.CAMPAIGN, "kind": "s", "3": {"start_ms": 0}, "binary": {"sha256": BSHA},
-                "binary_exe": {"node0": BSHA, "controller": BSHA} if exe is None else exe,
+                "binary_exe": ({"node0": BSHA, "controller": BSHA, "gateway0": BSHA, "fdb": "f" * 64}
+                               if exe is None else exe),
+                "binary_exe_expected": self.EXPECTED if expected is None else expected,
                 "binary_end": {"sha256": BSHA, "ok": True} if end is None else end}
 
     def test_the_reasons(self):
         from r110 import judge
         self.assertIsNone(judge.binary_unverified(self.tl()))
-        for tl in (self.tl(exe={}), self.tl(exe={"error": "x"}), self.tl(exe={"node0": "e" * 64}),
-                   self.tl(exe={"node0": None}), self.tl(end={"sha256": "e" * 64}), self.tl(end={"error": "x"})):
+        full = self.tl()["binary_exe"]
+        for tl in (self.tl(exe={}), self.tl(exe={"error": "x"}), self.tl(exe=dict(full, node0="e" * 64)),
+                   self.tl(exe=dict(full, node0=None)), self.tl(end={"sha256": "e" * 64}), self.tl(end={"error": "x"}),
+                   # A service missing from the hashes (the review of #104), the
+                   # private FoundationDB's included; the expected list missing.
+                   self.tl(exe={k: v for k, v in full.items() if k != "gateway0"}),
+                   self.tl(exe={k: v for k, v in full.items() if k != "fdb"}),
+                   self.tl(expected={}), self.tl(expected={"arca-lake": ["node0"]})):
             self.assertTrue(judge.binary_unverified(tl), tl)
+        # fdbserver's own hash is evidence, not compared with arca-lake's.
+        self.assertIsNone(judge.binary_unverified(self.tl(exe=dict(full, fdb="9" * 64))))
         old = self.tl(exe={"node0": "e" * 64})
         old["campaign"] = "0.2.0"
         self.assertIsNone(judge.binary_unverified(old))
@@ -542,7 +554,7 @@ class BinaryAtRun(unittest.TestCase):
             res = judge.judge([], [], tl)
             self.assertEqual(res["outcome"], judge.INCONCLUSIVE)
             self.assertIn("binary", res["binary_unverified"])
-        m = judge.judge_m([], [], dict(self.tl(exe={"node0": "e" * 64}), kind="m"))
+        m = judge.judge_m([], [], dict(self.tl(exe=dict(self.tl()["binary_exe"], node0="e" * 64)), kind="m"))
         self.assertTrue(any(x.startswith("binary") for x in m["missing"]))
 
     def test_the_exe_script_reads_the_recorded_process(self):
@@ -568,4 +580,55 @@ class BinaryAtRun(unittest.TestCase):
                 p.wait()
         import hashlib
         want = hashlib.sha256(open(os.path.realpath(f"/proc/self/exe"), "rb").read()).hexdigest()
-        self.assertEqual(got, {"node0": want, "gateway0": None})  # another start time: None; fdb: not ours
+        # Another start time: None; fdb read too (its hash recorded as evidence).
+        self.assertEqual(got, {"node0": want, "gateway0": None, "fdb": want})
+
+
+class PrecheckOnTheHost(unittest.TestCase):
+    """The review of #104: PRECHECK run for real, as the build runs it over
+    ssh (``sh -c "python3 -I -"``, the script and its paths on stdin), never
+    takes itself or its shell for a process of the campaign, and finds a
+    process whose command line names the binary's path. Linux /proc only
+    (run on HOST_B and in CI)."""
+
+    def test_it_does_not_match_itself_and_finds_a_campaign_process(self):
+        import subprocess
+        import sys
+        import time
+        if not os.path.isdir("/proc/self"):
+            self.skipTest("Linux /proc only")
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = os.path.join(tmp, "bin", f"arca-lake-{SHA}")
+            paths = (os.path.join(tmp, "build"), binary, binary + ".build-record.json", os.path.join(tmp, "run"),
+                     os.path.join(tmp, "fdb"), tmp)
+
+            def run(shell_args=""):
+                r = subprocess.run(["sh", "-c", f"{sys.executable} -I - {shell_args}"],
+                                   input=candidate.precheck(*paths), capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return json.loads(r.stdout.strip().splitlines()[-1])
+            clean = run()
+            self.assertEqual(clean["campaign_procs"], [], clean)
+            # Even with the paths on its own command line (and its shell's), it
+            # does not match itself.
+            self.assertEqual(run(" ".join(paths))["campaign_procs"], [])
+            sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", binary])
+            try:
+                time.sleep(0.3)
+                found = run()["campaign_procs"]
+            finally:
+                sleeper.kill()
+                sleeper.wait()
+            self.assertEqual([p for p, _ in found], [sleeper.pid])
+
+    def test_another_cargo_home_is_refused(self):
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            if not os.path.isdir("/proc/self"):
+                self.skipTest("Linux /proc only")
+            env = dict(os.environ, CARGO_HOME=os.path.join(tmp, "elsewhere"))
+            r = subprocess.run([sys.executable, "-I", "-"], input=candidate.precheck(tmp, "/x", "/y", "/r", "/f", tmp),
+                               capture_output=True, text=True, timeout=60, env=env)
+            got = json.loads(r.stdout.strip().splitlines()[-1])
+            self.assertTrue(any(str(c[0]).startswith("CARGO_HOME=") for c in got["cargo_configs"]), got)

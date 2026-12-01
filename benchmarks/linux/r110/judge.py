@@ -957,9 +957,16 @@ def binary_unverified(tl):
         return None
     want = (tl.get("binary") or {}).get("sha256")
     exe, end = tl.get("binary_exe"), tl.get("binary_end")
+    expected = tl.get("binary_exe_expected") or {}
     if not isinstance(exe, dict) or not exe or "error" in exe:
         return "the services' binaries not read"
-    bad = sorted(n for n, h in exe.items() if h != want)
+    ours, other = list(expected.get("arca-lake") or []), expected.get("other")
+    if not ours or other is None:
+        return "the services expected not recorded"
+    unknown = sorted(n for n in ours + list(other or []) if not exe.get(n))
+    if unknown:
+        return f"services' binaries not read: {unknown}"
+    bad = sorted(n for n, h in exe.items() if n in ours and h != want)
     if bad:
         return f"services not running the approved binary: {bad}"
     if not isinstance(end, dict) or end.get("sha256") != want:

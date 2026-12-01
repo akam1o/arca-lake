@@ -1329,5 +1329,34 @@ tooling (#104):
    `origin/main`'s ancestry on a repository of the test's own, the record
    refusing a configured build, the binary at the run (judged, and the
    host script against a process of the test's own, on Linux); sixteen
-   more `tests/mutate.py` entries (the host script's start-time check is
-   killed only where `/proc` exists, as in CI).
+   more `tests/mutate.py` entries (the host script's start-time check
+   needs `/proc`: checked on Linux (HOST_B), not run by CI, which runs the
+   unit tests only, never `mutate.py`).
+
+### 2026-12-02, before approval: candidate H after its re-review (no run)
+
+No run made; no value of this plan moved.
+
+1. **The build's pre-check never takes itself for the campaign.** It
+   looks for processes naming the campaign, its directories or the
+   binary's path. Its paths were on its own command line under the ssh
+   session's shell, so on the host it always found itself and refused
+   (the tests had replaced it with a fake). The paths now go on stdin with
+   the script (`candidate.precheck`), and the script's own process and
+   all its ancestors are left out. A real test runs it as the build does
+   (`sh -c "python3 -I -"`), also with the paths on its command line, and
+   finds a process of its own whose command line names the binary's path
+   while not finding itself (Linux `/proc`: on HOST_B and in CI).
+2. **Cargo's home.** The build (`env -i`) uses `~/.cargo`; the pre-check
+   reads `~/.cargo` and refuses when `CARGO_HOME` is set to anything else
+   (a configuration there would not be seen).
+3. **Every service's binary.** The timeline records which services were
+   expected (the four nodes, the controller and the gateway running the
+   approved binary; the private FoundationDB's `fdbserver`, hashed as
+   evidence). A service missing from the hashes, or the list missing, is
+   not shown (never Passed or Complete).
+4. **Mutants that need `/proc`.** CI runs the unit tests, not
+   `tests/mutate.py`. The mutants whose tests need Linux `/proc` (the exe
+   script's start time, the pre-check's own processes, another
+   `CARGO_HOME`) are run on HOST_B in the tester's own area (unit tests
+   only, recorded in its smoke ledger), not by CI; the entries say so.

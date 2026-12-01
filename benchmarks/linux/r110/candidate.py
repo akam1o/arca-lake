@@ -104,17 +104,24 @@ print(json.dumps({"binary_sha256": hashlib.sha256(data).hexdigest(), "version": 
 '''
 
 
-# Run on the load host before the build (``python3 -I - BUILD_DIR BINARY
-# RECORD RUN_DIR FDB_DATA MOUNT``): what would make the build unsafe or not
-# reproducible. One JSON line.
+# Run on the load host before the build (``python3 -I -``, the script and
+# its paths on stdin: ``precheck``): what would make the build unsafe or
+# not reproducible. One JSON line. The paths never appear on a command
+# line, and the script's own process and its ancestors (the ssh session's
+# shell) are never taken for a process of the campaign.
 PRECHECK = r"""
 import glob, hashlib, json, os, sys
-d, binary, record, run_dir, fdb_data, mount = sys.argv[1:7]
+d, binary, record, run_dir, fdb_data, mount = ARGS
 out = {"cargo_configs": [], "existing": [], "campaign_dirs": [], "campaign_procs": []}
 home = os.path.expanduser("~")
+default_home = os.path.join(home, ".cargo")
+set_home = os.environ.get("CARGO_HOME")
+if set_home and os.path.abspath(set_home) != default_home:
+    # The build (env -i) uses ~/.cargo: another home here is refused.
+    out["cargo_configs"].append(["CARGO_HOME=" + set_home, None])
 # Cargo reads its configuration from its home and from ".cargo" in the
 # build's directory (the source, once copied) and every parent of it.
-dirs = [os.environ.get("CARGO_HOME", os.path.join(home, ".cargo"))]
+dirs = [default_home]
 p = os.path.abspath(os.path.join(d, "src"))
 while True:
     dirs.append(os.path.join(p, ".cargo"))
@@ -129,8 +136,17 @@ for c in dirs:
 out["existing"] = [f for f in (binary, record) if os.path.lexists(f)]
 out["campaign_dirs"] = sorted(set(glob.glob(os.path.join(mount, "r110-c3-*")) + [x for x in (run_dir, fdb_data)
                                                                                  if os.path.lexists(x)]))
+def parent(pid):
+    try:
+        return int(open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+mine, pid = set(), os.getpid()
+while pid > 1 and pid not in mine:
+    mine.add(pid)
+    pid = parent(pid)
 for pid in os.listdir("/proc"):
-    if not pid.isdigit():
+    if not pid.isdigit() or int(pid) in mine:
         continue
     try:
         argv = [w.decode(errors="replace") for w in open("/proc/%s/cmdline" % pid, "rb").read().split(b"\0") if w]
@@ -141,6 +157,12 @@ for pid in os.listdir("/proc"):
         out["campaign_procs"].append([int(pid), text[:200]])
 print(json.dumps(out))
 """
+
+
+def precheck(*paths):
+    """PRECHECK with its paths, for stdin (build dir, binary, record, run
+    directory, FoundationDB directory, data mount)."""
+    return f"ARGS = {json.dumps(list(paths))}\n" + PRECHECK
 
 
 def ledger_busy(cfg):
@@ -212,9 +234,8 @@ def build(cfg, ssh, repo, built_on="HOST_B", now=None, archive=None, main=None, 
             raise RuntimeError(f"{cmd.split()[0]}: rc {rc}: {err.strip()[-300:]}")
         return out
 
-    pre = json.loads(run("python3 -I - " + " ".join(Q(x) for x in (d, binary, record_path, r["run_dir"], r["fdb_data"],
-                                                                   r["data_mount"])),
-                         stdin=PRECHECK).strip().splitlines()[-1])
+    pre = json.loads(run("python3 -I -", stdin=precheck(d, binary, record_path, r["run_dir"], r["fdb_data"],
+                                                     r["data_mount"])).strip().splitlines()[-1])
     if pre["existing"]:
         raise RuntimeError(f"{pre['existing']} exist: a binary is never replaced in place (a rebuild needs a new "
                            "path and a §15 pin change)")
@@ -231,9 +252,8 @@ def build(cfg, ssh, repo, built_on="HOST_B", now=None, archive=None, main=None, 
                            shell=True, timeout=600)
         if p.returncode != 0:
             raise RuntimeError("the source copy failed")
-    again = json.loads(run("python3 -I - " + " ".join(Q(x) for x in (d, binary, record_path, r["run_dir"],
-                                                                     r["fdb_data"], r["data_mount"])),
-                           stdin=PRECHECK).strip().splitlines()[-1])
+    again = json.loads(run("python3 -I -", stdin=precheck(d, binary, record_path, r["run_dir"], r["fdb_data"],
+                                                       r["data_mount"])).strip().splitlines()[-1])
     if again["cargo_configs"]:  # the copied source's own .cargo, if any
         raise RuntimeError(f"a cargo configuration would apply: {again['cargo_configs']}")
     # The whole environment (BUILD_ENV), nothing inherited.

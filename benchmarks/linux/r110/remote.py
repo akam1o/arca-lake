@@ -198,7 +198,8 @@ print(json.dumps({"found": bool(ev), "evidence": ev[:5]}))
 
 REACH_ATTEMPTS, REACH_WAIT_S = 3, 20.0
 
-# The binary each arca-lake service runs (``/proc/<pid>/exe``), read only
+# The binary each service runs (``/proc/<pid>/exe``: arca-lake's, and the
+# private FoundationDB's fdbserver as evidence), read only
 # while the pid is still the recorded process (its start time). One JSON
 # line: name -> sha256, or null.
 EXE_HASHES = r'''
@@ -206,7 +207,7 @@ import hashlib, json, os, sys
 d, out = sys.argv[1], {}
 for n in sorted(os.listdir(d)):
     name = n[:-5]
-    if not n.endswith(".json") or not (name.startswith("node") or name in ("controller", "gateway0")):
+    if not n.endswith(".json") or not (name.startswith("node") or name in ("controller", "gateway0", "fdb")):
         continue
     try:
         rec = json.load(open(os.path.join(d, n)))

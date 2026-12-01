@@ -886,6 +886,11 @@ class Run:
         if self.kind:
             self.tl["binary_exe"] = self._call("service_exe_hashes") if hasattr(self.c, "service_exe_hashes") \
                 else {"error": "not read"}
+            # Every service of the run: the four nodes, the controller and the
+            # gateway run the approved binary; the private FoundationDB is
+            # hashed as evidence. One missing is not shown (never Passed).
+            self.tl["binary_exe_expected"] = {"arca-lake": list(self.c.nodes()) + ["controller"]
+                                              + list(self.c.gateways()), "other": ["fdb"]}
 
     def _point(self, stage, label, live):
         """M1's and M2's measuring point (r110-next-plan.md §6.1): the
