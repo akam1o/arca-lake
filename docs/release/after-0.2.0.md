@@ -312,7 +312,7 @@ refuses until the next push (E4).
 
 ### E2. A fence closing during an evict pass
 
-**Addressed** (post-0.2.1 follow-up E2, PR-E2): the evict pass checks
+**Addressed** (post-0.2.1 follow-up E2, [#100](https://github.com/akam1o/arca-lake/pull/100)): the evict pass checks
 this process's fence before each eviction and ends at the first close it
 sees, removing no further placement (`evict_tier`; with #99 an entry with
 an unacknowledged member is kept). An eviction starts with that check and
