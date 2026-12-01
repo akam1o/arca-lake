@@ -276,10 +276,14 @@ refused delete fails closed).
 **Addressed** (post-0.2.1 follow-up E1, [#99](https://github.com/akam1o/arca-lake/pull/99)): the leader opens a
 generation per node, a delete or reclaim going to a node only once it
 answered the leader's push holding the generation open under the current
-ticket (ADR-0023, "Opened per node"). Tests: `evict_fence` (a held push, a
-failed push, a push answered after a close; phase 2 without its
-`DeleteShard` hold) and the `NodeClients` unit tests (stale ticket,
-generation, close, latch). Remaining: gateways still take the recorded
+ticket (ADR-0023, "Opened per node"). Eviction waits for the first whole
+round of pushes of a generation, then sends no delete to a member that
+did not acknowledge (counted in
+`arca_controller_cleanup_unacknowledged_total`, left to reconciliation).
+Tests: `evict_fence` (a held push, a failed push on a single-group tier, a
+push answered after a close; phase 2 without its `DeleteShard` hold), the
+`NodeClients` unit tests (stale ticket, generation, close, latch, round)
+and the health pass's acknowledgment guard. Remaining: gateways still take the recorded
 generation for every node; a node that restarts after acknowledging
 refuses until the next push (E4).
 
@@ -314,13 +318,14 @@ refuses until the next push (E4).
 
 **Addressed** (post-0.2.1 follow-up E2, [#100](https://github.com/akam1o/arca-lake/pull/100)): the evict pass checks
 this process's fence before each eviction and ends at the first close it
-sees, removing no further placement (`evict_tier`; with #99 an entry with
-an unacknowledged member is kept). An eviction starts with that check and
+sees, removing no further placement (`evict_tier`; with #99 a pass also
+waits for the first round of pushes of a generation). An eviction starts with that check and
 commits with its placement's removal transaction. Not atomic: a close
 between an entry's check and its commit is not seen by that entry, so at
 most that one placement is removed after a close, its delete failing
 locally and its copy left to cache reconciliation. Atomicity would need
 the fence in the removal transaction (a metadata change), not made.
+A pass stopped so is counted in `arca_controller_evict_stopped_passes_total`.
 Tests: `evict_fence::an_evict_pass_removes_no_placement_after_a_close`
 and `a_close_between_check_and_removal_costs_at_most_that_placement`
 (a hook between check and removal).

@@ -2,12 +2,15 @@
 //! until the leader's fence is open, every delete of this process fails
 //! locally, so an eviction pass must not remove a placement whose copies
 //! it cannot delete. Once the fence is open, eviction removes placements
-//! and copies as before.
+//! and copies as before, except on a node that has not acknowledged the
+//! leader's generation: no delete is sent there, the copy is counted and
+//! left to reconciliation (follow-up E1).
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use arca_lake_controller::groups::CacheProtection;
 use arca_lake_controller::metrics::Metrics;
 use arca_lake_controller::process::{ControllerConfig, ControllerHandle, RpcFaultHook, spawn};
 use arca_lake_metadata::ops::delete_fence;
@@ -164,10 +167,11 @@ async fn a_leader_evicts_only_once_its_delete_fence_is_open() {
     assert_eq!(c.cache_placements(BUCKET, "a").await.len(), 1);
     assert_eq!(copies(), copies_before);
 
-    // Fence open: the same tier is evicted, copies deleted. The leader's
-    // deletes go to a node only once it acknowledged the generation the
-    // leader opened (follow-up E1), so none is refused by a node still at
-    // the former one, without holding them here.
+    // Fence open: the same tier is evicted, copies deleted. Eviction starts
+    // once the leader's first round of pushes of its generation has ended,
+    // and its deletes go to a node only once it acknowledged that
+    // generation (follow-up E1): none is refused by a node still at the
+    // former one, and none is left unsent, without holding them here.
     let ctl = spawn(Arc::clone(&c.meta), evicting("ctl-open", usage_before))
         .await
         .unwrap();
@@ -181,6 +185,13 @@ async fn a_leader_evicts_only_once_its_delete_fence_is_open() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(usage().await.unwrap(), 0);
+    assert_eq!(
+        ctl.metrics
+            .node_rpc
+            .cleanup_unacknowledged
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
     assert_eq!(c.cache_placements(BUCKET, "a").await.len(), 0);
     let rpc = &ctl.metrics.node_rpc;
     assert_eq!(
@@ -207,18 +218,17 @@ const PASS: u8 = 0;
 const HOLD: u8 = 1;
 const FAIL: u8 = 2;
 
-/// A cluster whose cache tier holds copies of `keys`, and the cache node
-/// of lowest id holding one (the watched node).
+/// A cluster whose cache tier, one group replicated on the three cache
+/// nodes, holds copies of `keys`, and the cache node of lowest id (the
+/// watched node: every copy has a replica there, and the health pass
+/// reaches it before the other cache nodes, so a held push to it holds
+/// theirs too).
 struct Cached {
     c: TestCluster,
     usage_before: u64,
-    /// Cache groups whose only member is the watched node.
-    watched_groups: Vec<u64>,
-    /// The other cache groups holding a copy.
-    other_groups: Vec<u64>,
+    group: u64,
     watched: usize,
     addr: String,
-    keys: Vec<String>,
 }
 
 impl Cached {
@@ -227,80 +237,81 @@ impl Cached {
             groups: 1,
             cache_nodes: 3,
             cache_groups: 1,
+            cache_protection: CacheProtection::Replication { replicas: 3 },
             ..ClusterOptions::rs(3, 2, 1, 256 << 10, 0)
         })
         .await;
         s3::create_bucket(&c.backend, BUCKET).await.unwrap();
-        for (i, key) in keys.iter().enumerate() {
-            let d = payload(200 << 10, u8::try_from(i).unwrap());
-            s3::put(&c.backend, BUCKET, key, d.clone(), &PutOptions::default())
+        let k = {
+            let groups: Vec<_> = c
+                .groups()
                 .await
+                .into_iter()
+                .filter(|g| g.tier == CACHE_TIER)
+                .collect();
+            assert_eq!(groups.len(), 1, "{groups:?}");
+            assert_eq!(groups[0].members.len(), 3, "{groups:?}");
+            let watched = c
+                .cache_node_indexes()
+                .into_iter()
+                .min_by_key(|i| c.nodes[*i].id)
                 .unwrap();
-            assert_eq!(s3::get(&c.backend, BUCKET, key).await.unwrap().0, d);
-            c.wait_cached(BUCKET, key, 1, Duration::from_secs(10)).await;
-        }
-        let groups = c.groups().await;
-        let member = |gid: u64| {
-            let g = groups.iter().find(|g| g.id == gid).unwrap();
-            assert_eq!(g.members.len(), 1, "{g:?}");
-            c.node_index(&g.members[0]).unwrap()
+            assert!(
+                groups[0]
+                    .members
+                    .iter()
+                    .any(|m| m.node_id == c.nodes[watched].id)
+            );
+            Self {
+                addr: c.nodes[watched].addr.to_string(),
+                group: groups[0].id,
+                watched,
+                usage_before: 0,
+                c,
+            }
         };
-        // The holder the health pass reaches first (it goes through the
-        // nodes in id order): a held push to it holds the pushes to every
-        // other cache node too.
-        let mut holders = Vec::new();
+        let mut k = k;
         for key in keys {
-            for (_, p) in c.cache_placements(BUCKET, key).await {
-                holders.push(member(p.group_id));
-            }
+            k.cache(key).await;
         }
-        let watched = holders.into_iter().min_by_key(|i| c.nodes[*i].id).unwrap();
-        let (mut watched_groups, mut other_groups) = (Vec::new(), Vec::new());
-        for key in keys {
-            for (_, p) in c.cache_placements(BUCKET, key).await {
-                if member(p.group_id) == watched {
-                    watched_groups.push(p.group_id);
-                } else {
-                    other_groups.push(p.group_id);
-                }
-            }
-        }
-        for v in [&mut watched_groups, &mut other_groups] {
-            v.sort_unstable();
-            v.dedup();
-        }
-        let usage_before = arca_lake_metadata::ops::cache::usage(c.meta.as_ref(), CACHE_TIER)
+        k.usage_before = k.usage().await;
+        k
+    }
+
+    async fn cache(&self, key: &str) {
+        let d = payload(200 << 10, key.as_bytes()[0]);
+        s3::put(
+            &self.c.backend,
+            BUCKET,
+            key,
+            d.clone(),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(s3::get(&self.c.backend, BUCKET, key).await.unwrap().0, d);
+        self.c
+            .wait_cached(BUCKET, key, 1, Duration::from_secs(10))
+            .await;
+    }
+
+    async fn usage(&self) -> u64 {
+        arca_lake_metadata::ops::cache::usage(self.c.meta.as_ref(), CACHE_TIER)
             .await
-            .unwrap();
-        let addr = c.nodes[watched].addr.to_string();
-        Self {
-            c,
-            usage_before,
-            watched_groups,
-            other_groups,
-            watched,
-            addr,
-            keys: keys.iter().map(|k| (*k).to_string()).collect(),
-        }
+            .unwrap()
     }
 
     fn copies_on_watched(&self) -> usize {
-        self.watched_groups
-            .iter()
-            .map(|g| self.c.shard_count(self.watched, *g))
-            .sum()
+        self.c.shard_count(self.watched, self.group)
     }
 
     fn copies_elsewhere(&self) -> usize {
-        let mut n = 0;
-        for i in self.c.cache_node_indexes() {
-            if i != self.watched {
-                for g in &self.other_groups {
-                    n += self.c.shard_count(i, *g);
-                }
-            }
-        }
-        n
+        self.c
+            .cache_node_indexes()
+            .into_iter()
+            .filter(|i| *i != self.watched)
+            .map(|i| self.c.shard_count(i, self.group))
+            .sum()
     }
 
     /// The fence every node holds open, opened by a first leader that
@@ -325,25 +336,31 @@ impl Cached {
         generation
     }
 
-    /// Placements of the keys on the watched node.
-    async fn watched_placements(&self) -> usize {
-        let mut n = 0;
-        for key in &self.keys {
-            n += self
-                .c
-                .cache_placements(BUCKET, key)
-                .await
-                .iter()
-                .filter(|(_, p)| self.watched_groups.contains(&p.group_id))
-                .count();
-        }
-        n
-    }
-
     /// `(generation, open)` the watched node holds.
     async fn watched_fence(&self) -> (u64, bool) {
         let h = self.c.clients.health(&self.addr).await.unwrap();
         (h.delete_fence_generation, h.delete_fence_open)
+    }
+
+    /// Wait until the tier is under its watermark (empty here).
+    async fn evicted(&self) {
+        let t = Instant::now();
+        while self.usage().await > 0 {
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "the tier is not evicted"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Wait until the watched node holds `generation` open.
+    async fn watched_holds(&self, generation: u64) {
+        let t = Instant::now();
+        while self.watched_fence().await != (generation, true) {
+            assert!(t.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -435,6 +452,32 @@ impl Second {
         )
     }
 
+    fn unacknowledged(&self) -> u64 {
+        self.ctl
+            .metrics
+            .node_rpc
+            .cleanup_unacknowledged
+            .load(Ordering::Relaxed)
+    }
+
+    fn fenced_passes(&self) -> u64 {
+        self.ctl
+            .metrics
+            .evict_fenced_passes_total
+            .load(Ordering::Relaxed)
+    }
+
+    /// Eviction waits: the next passes all count as fenced.
+    async fn waits(&self) {
+        let f0 = self.fenced_passes();
+        self.passes(5).await;
+        assert!(
+            self.fenced_passes() >= f0 + 4,
+            "eviction did not wait: {f0} -> {}",
+            self.fenced_passes()
+        );
+    }
+
     /// Let the watched node's pushes through from now on.
     fn reach(&self) {
         self.mode.store(PASS, Ordering::SeqCst);
@@ -452,64 +495,100 @@ impl Second {
     }
 }
 
-/// While the watched node has not acknowledged the new leader's generation
-/// (its push `mode`: held, or failing), the new leader sends it no delete:
-/// its placements stay, nothing is refused, and the other cache nodes'
-/// copies are evicted. Before the fix (b8128a72) the leader opened the
-/// generation for every node as soon as it recorded it, and its evictions
-/// sent deletes there carrying it, refused by the node ("node holds
-/// generation g (open), request carries G"), the copies orphaned.
+/// While the watched node has not acknowledged the new leader's generation,
+/// the new leader sends it no delete and nothing is refused.
+///
+/// - Its push held (a slow node): the leader's first round of pushes of the
+///   generation has not ended, so eviction waits; once the node answers,
+///   the tier is evicted and every replica deleted.
+/// - Its push failing (a member down): the round ends without it, and
+///   eviction still empties the single-group tier: each placement is
+///   removed, its replicas deleted on the members that acknowledged, and
+///   the watched node's left, counted (`cleanup_unacknowledged`). Once the
+///   node answers, the leader's deletes reach it, and reconciliation
+///   removes what was left.
+///
+/// Before the fix (b8128a72) the leader opened the generation for every
+/// node as soon as it recorded it, and its evictions sent deletes there
+/// carrying it, refused by the node ("node holds generation g (open),
+/// request carries G").
 async fn unacknowledged_node_gets_no_delete(mode: u8) {
     let k = Cached::start(&["a", "b", "c", "d"]).await;
     let first = k.first_leader().await;
     let watched_before = k.copies_on_watched();
-    let placed_before = k.watched_placements().await;
-    assert!(watched_before > 0 && placed_before > 0);
+    assert_eq!(watched_before, 4);
     let second = Second::spawn(&k, mode).await;
     let generation = opened_by(&k.c, &second.ctl, first).await;
-    second.passes(4).await;
+    if mode == FAIL {
+        // Progress: a member that does not answer does not stop eviction.
+        k.evicted().await;
+    } else {
+        second.waits().await;
+    }
+    second.passes(3).await;
     // The window is open: the node still holds the first leader's
     // generation (its rejoin lease on it may have lapsed).
     assert_eq!(k.watched_fence().await.0, first);
-    // Unrelated work goes on: a node that does not answer delays only its
-    // own deletes, the other nodes' copies are evicted. (A held push holds
-    // the health pass, which reaches the other cache nodes after this one:
-    // their pushes wait as well, so they are not acknowledged either.)
-    if mode == FAIL {
-        let t = Instant::now();
-        while k.copies_elsewhere() > 0 {
-            assert!(t.elapsed() < Duration::from_secs(20), "other copies kept");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
     assert_eq!(
         (second.sent.load(Ordering::SeqCst), second.refused()),
         (0, (0, 0)),
         "deletes sent to a node that has not acknowledged generation {generation}"
     );
     assert_eq!(k.copies_on_watched(), watched_before);
-    assert_eq!(
-        k.watched_placements().await,
-        placed_before,
-        "a placement on the watched node was removed"
-    );
+    if mode == FAIL {
+        // The other members acknowledged: their replicas were deleted; the
+        // watched node's are left, and counted.
+        assert_eq!(k.copies_elsewhere(), 0);
+        assert_eq!(second.unacknowledged(), 4);
+    } else {
+        // Waiting for the round: nothing evicted, nothing left.
+        assert_eq!(k.usage().await, k.usage_before);
+        assert_eq!(second.unacknowledged(), 0);
+    }
 
-    // Positive control: once it answers, it acknowledges, and its copies
-    // are evicted and deleted, none refused.
+    // Positive control: once it answers, it acknowledges, and the leader's
+    // deletes reach it, none refused (in the failing case, through a copy
+    // cached since).
     second.reach();
+    k.watched_holds(generation).await;
+    let unsent = second.unacknowledged();
+    if mode == FAIL {
+        let d = payload(200 << 10, 9);
+        s3::put(&k.c.backend, BUCKET, "e", d.clone(), &PutOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(s3::get(&k.c.backend, BUCKET, "e").await.unwrap().0, d);
+    }
     let t = Instant::now();
-    while k.copies_on_watched() > 0 {
+    while second.sent.load(Ordering::SeqCst) == 0 {
         assert!(
-            t.elapsed() < Duration::from_secs(30),
-            "copies left: {}",
-            k.copies_on_watched()
+            t.elapsed() < Duration::from_secs(20),
+            "no delete reached it"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(k.watched_fence().await, (generation, true));
-    assert!(second.sent.load(Ordering::SeqCst) > 0);
+    k.evicted().await;
     assert_eq!(second.refused(), (0, 0));
+    assert_eq!(second.unacknowledged(), unsent);
+    if mode == HOLD {
+        let t = Instant::now();
+        while k.copies_on_watched() + k.copies_elsewhere() > 0 {
+            assert!(t.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
     second.ctl.shutdown().await;
+    // What was left is reconciled.
+    // What was left on the watched node is reconciled now that it is back
+    // (the other nodes' copies are not this test's: a copy cached while
+    // the tier is evicted can race its population).
+    assert_eq!(k.copies_on_watched(), usize::try_from(unsent).unwrap());
+    let reconciled = k.c.reconcile_cache().await;
+    assert!(
+        reconciled >= usize::try_from(unsent).unwrap(),
+        "{reconciled} < {unsent}"
+    );
+    assert_eq!(k.copies_on_watched(), 0);
     k.c.shutdown().await;
 }
 
@@ -519,7 +598,8 @@ async fn a_node_whose_push_is_held_gets_no_delete_until_it_acknowledges() {
     unacknowledged_node_gets_no_delete(HOLD).await;
 }
 
-/// E1: the new generation's push to a node fails (unreachable).
+/// E1: the new generation's push to one member of a single-group cache
+/// tier fails (unreachable): eviction still empties the tier.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_whose_push_failed_gets_no_delete_until_it_acknowledges() {
     unacknowledged_node_gets_no_delete(FAIL).await;
@@ -527,8 +607,8 @@ async fn a_node_whose_push_failed_gets_no_delete_until_it_acknowledges() {
 
 /// E1: an operator close lands while the new leader's push to the watched
 /// node is held. The held push, delivered after the close, is answered
-/// with the closed generation: it acknowledges nothing, and no delete goes
-/// to that node until the leader, after the release, opens a later
+/// with the closed generation: no delete goes to that node (or any other
+/// cache node), and nothing is refused, until the leader, after the release, opens a later
 /// generation and the node acknowledges that one. Before the fix the
 /// leader's deletes went there before any acknowledgment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -536,12 +616,11 @@ async fn a_node_whose_push_failed_gets_no_delete_until_it_acknowledges() {
 async fn a_push_answered_after_a_close_acknowledges_nothing() {
     let k = Cached::start(&["a", "b", "c", "d"]).await;
     let first = k.first_leader().await;
-    let watched_before = k.copies_on_watched();
-    let placed_before = k.watched_placements().await;
-    assert!(watched_before > 0 && placed_before > 0);
     let second = Second::spawn(&k, HOLD).await;
     let generation = opened_by(&k.c, &second.ctl, first).await;
-    second.passes(4).await;
+    second.waits().await;
+    // Waiting for the round of pushes the held one belongs to.
+    assert_eq!(k.usage().await, k.usage_before);
     assert_eq!(k.watched_fence().await.0, first);
     assert_eq!(
         (second.sent.load(Ordering::SeqCst), second.refused()),
@@ -562,7 +641,9 @@ async fn a_push_answered_after_a_close_acknowledges_nothing() {
     assert!(closed.not_acknowledged().is_empty(), "{closed:?}");
     let gc = closed.record.generation;
     assert!(gc > generation);
-    // The held push goes out now: the node keeps the close.
+    // The held push goes out now: the node keeps the close, and so do the
+    // nodes after it, so none acknowledges (whatever the leader evicts
+    // before it sees the close is sent nowhere, and counted).
     second.reach();
     let t = Instant::now();
     loop {
@@ -576,17 +657,19 @@ async fn a_push_answered_after_a_close_acknowledges_nothing() {
         assert!(t.elapsed() < Duration::from_secs(20));
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // A copy cached now stays: this leader's fence is closed.
+    k.cache("e").await;
     second.passes(3).await;
+    assert!(k.usage().await > 0);
     assert_eq!(k.watched_fence().await, (gc, false));
     assert_eq!(
         (second.sent.load(Ordering::SeqCst), second.refused()),
         (0, (0, 0))
     );
-    assert_eq!(k.copies_on_watched(), watched_before);
-    assert_eq!(k.watched_placements().await, placed_before);
 
     // Released: the leader opens a later generation, the node acknowledges
-    // it, and the copies go, none refused.
+    // it, and the copy cached under the close is evicted on every member,
+    // none refused.
     let (_, still) = arca_lake_controller::delete_fence::release_and_push(
         k.c.meta.as_ref(),
         &k.c.clients,
@@ -597,13 +680,24 @@ async fn a_push_answered_after_a_close_acknowledges_nothing() {
     .unwrap();
     assert_eq!(still, Vec::<u64>::new());
     let reopened = opened_by(&k.c, &second.ctl, gc).await;
+    k.evicted().await;
+    k.watched_holds(reopened).await;
+    assert!(second.sent.load(Ordering::SeqCst) > 0);
+    assert_eq!(second.refused(), (0, 0));
+    // What is left on the nodes is what was counted as not sent (the
+    // placements the leader evicted before it saw the close, when no cache
+    // node had acknowledged): left to reconciliation.
+    let left = || u64::try_from(k.copies_on_watched() + k.copies_elsewhere()).unwrap();
     let t = Instant::now();
-    while k.copies_on_watched() + k.copies_elsewhere() > 0 {
-        assert!(t.elapsed() < Duration::from_secs(30));
+    while left() != second.unacknowledged() {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "{} left, {} not sent",
+            left(),
+            second.unacknowledged()
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(k.watched_fence().await, (reopened, true));
-    assert_eq!(second.refused(), (0, 0));
     second.ctl.shutdown().await;
     k.c.shutdown().await;
 }
@@ -700,7 +794,7 @@ async fn an_evict_pass_removes_no_placement_after_a_close() {
         .unwrap();
     assert_eq!(closed.load(Ordering::SeqCst), 1, "{r:?}");
     assert!(
-        r.evicted == 1 && r.delete_failures == 0 && r.fenced && r.over_watermark,
+        r.evicted == 1 && r.delete_failures == 0 && r.fenced && r.stopped && r.over_watermark,
         "{r:?}"
     );
     assert_eq!(
@@ -743,7 +837,7 @@ async fn a_close_between_check_and_removal_costs_at_most_that_placement() {
     .unwrap();
     assert_eq!(checks.load(Ordering::SeqCst), 1, "{r:?}");
     assert!(
-        r.evicted == 1 && r.delete_failures == 1 && r.fenced,
+        r.evicted == 1 && r.delete_failures == 1 && r.fenced && r.stopped,
         "{r:?}"
     );
     // The copy stays (an orphan), every other placement too.
@@ -756,7 +850,11 @@ async fn a_close_between_check_and_removal_costs_at_most_that_placement() {
         .await
         .unwrap();
     assert!(
-        r.evicted == placed - 1 && r.delete_failures == 0 && !r.fenced && !r.over_watermark,
+        r.evicted == placed - 1
+            && r.delete_failures == 0
+            && !r.fenced
+            && !r.stopped
+            && !r.over_watermark,
         "{r:?}"
     );
     assert_eq!(cached_state(&c, &KEYS).await, (1, 0));
