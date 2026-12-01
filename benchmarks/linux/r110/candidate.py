@@ -38,7 +38,12 @@ FEATURES = ["fdb"]
 NOTE = "candidate H: an unpublished build of a main commit; not the published 0.2.1 (whatever --version prints)"
 LABEL = "candidate H (unpublished)"
 FIELDS = ("kind", "source_sha", "binary_sha256", "version", "command", "features", "rustc", "cargo",
-          "cargo_lock_sha256", "target", "built_on", "built_at", "glibc_max", "ldd", "published", "note")
+          "cargo_lock_sha256", "target", "built_on", "built_at", "glibc_max", "ldd", "published", "note",
+          "main_at_build", "rustup_active_toolchain", "toolchain_file_sha256", "cargo_configs", "build_env")
+# The build's whole environment (``env -i``): nothing of the host's shell
+# (RUSTFLAGS, RUSTC_WRAPPER, RUSTUP_TOOLCHAIN, CARGO_BUILD_*, CARGO_PROFILE_*,
+# CARGO_TARGET_*, CC, CFLAGS and the rest) reaches cargo.
+BUILD_ENV = ("HOME", "PATH", "CARGO_INCREMENTAL", "CARGO_TARGET_DIR")
 Q = shlex.quote
 
 
@@ -69,6 +74,10 @@ def check_record(rec, binary):
             out.append(f"{k} {rec.get(k)!r}, not {want!r}")
     if "not the published" not in str(rec.get("note", "")):
         out.append("note: must say it is not the published release")
+    if rec.get("cargo_configs") != []:
+        out.append(f"cargo_configs {rec.get('cargo_configs')!r}: a build under a cargo configuration")
+    if rec.get("build_env") != list(BUILD_ENV):
+        out.append(f"build_env {rec.get('build_env')!r}, not {list(BUILD_ENV)!r}")
     return out
 
 
@@ -88,22 +97,113 @@ print(json.dumps({"binary_sha256": hashlib.sha256(data).hexdigest(), "version": 
                   "rustc": rustc, "cargo": run("cargo", "-V", cwd=src),
                   "cargo_lock_sha256": hashlib.sha256(open(os.path.join(src, "Cargo.lock"), "rb").read()).hexdigest(),
                   "target": next((l.split(":", 1)[1].strip() for l in rustc.splitlines() if l.startswith("host:")), None),
-                  "glibc_max": glibc, "ldd": [l.strip() for l in run("ldd", b).splitlines()]}))
+                  "glibc_max": glibc, "ldd": [l.strip() for l in run("ldd", b).splitlines()],
+                  "rustup_active_toolchain": run("rustup", "show", "active-toolchain", cwd=src),
+                  "toolchain_file_sha256": hashlib.sha256(open(os.path.join(src, "rust-toolchain.toml"),
+                                                              "rb").read()).hexdigest()}))
 '''
 
 
-def build(cfg, ssh, repo, built_on="HOST_B", now=None, archive=None):
+# Run on the load host before the build (``python3 -I - BUILD_DIR BINARY
+# RECORD RUN_DIR FDB_DATA MOUNT``): what would make the build unsafe or not
+# reproducible. One JSON line.
+PRECHECK = r"""
+import glob, hashlib, json, os, sys
+d, binary, record, run_dir, fdb_data, mount = sys.argv[1:7]
+out = {"cargo_configs": [], "existing": [], "campaign_dirs": [], "campaign_procs": []}
+home = os.path.expanduser("~")
+# Cargo reads its configuration from its home and from ".cargo" in the
+# build's directory (the source, once copied) and every parent of it.
+dirs = [os.environ.get("CARGO_HOME", os.path.join(home, ".cargo"))]
+p = os.path.abspath(os.path.join(d, "src"))
+while True:
+    dirs.append(os.path.join(p, ".cargo"))
+    if p == os.path.dirname(p):
+        break
+    p = os.path.dirname(p)
+for c in dirs:
+    for n in ("config", "config.toml"):
+        f = os.path.join(c, n)
+        if os.path.isfile(f):
+            out["cargo_configs"].append([f, hashlib.sha256(open(f, "rb").read()).hexdigest()])
+out["existing"] = [f for f in (binary, record) if os.path.lexists(f)]
+out["campaign_dirs"] = sorted(set(glob.glob(os.path.join(mount, "r110-c3-*")) + [x for x in (run_dir, fdb_data)
+                                                                                 if os.path.lexists(x)]))
+for pid in os.listdir("/proc"):
+    if not pid.isdigit():
+        continue
+    try:
+        argv = [w.decode(errors="replace") for w in open("/proc/%s/cmdline" % pid, "rb").read().split(b"\0") if w]
+    except OSError:
+        continue
+    text = " ".join(argv)
+    if argv and ("r110-c3-" in text or run_dir in text or fdb_data in text or binary in text):
+        out["campaign_procs"].append([int(pid), text[:200]])
+print(json.dumps(out))
+"""
+
+
+def ledger_busy(cfg):
+    """Why the attempt ledger says a run is under way (its last contact is
+    a run's, with no verdict after it), or None. A ledger not created yet
+    holds no run."""
+    from . import campaign as c3
+    path = cfg.get("attempt_ledger")
+    if not path or not os.path.exists(path):
+        return None
+    entries, _ = c3.read(path)
+    last = entries[-1]
+    if last.get("event") == "contact" and last.get("command") == "run":
+        return f"the attempt ledger's last line is {last['run_id']}'s run contact with no verdict"
+    return None
+
+
+def local_watchdogs():
+    """The operator's live R-110 watchdogs (their command lines)."""
+    try:
+        out = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError(f"the operator's processes cannot be listed: {e}") from None
+    return [ln.strip() for ln in out.splitlines() if "from r110.watchdog import main" in ln]
+
+
+def on_main(repo, sha):
+    """origin/main's commit, if ``sha`` is it or one of its ancestors; else
+    ``RuntimeError`` (candidate H is a reviewed commit of main)."""
+    main = subprocess.run(["git", "-C", repo, "rev-parse", "origin/main"], capture_output=True, text=True)
+    if main.returncode != 0:
+        raise RuntimeError("origin/main cannot be read")
+    r = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, "origin/main"])
+    if r.returncode != 0:
+        raise RuntimeError(f"{sha} is not origin/main ({main.stdout.strip()}) nor one of its ancestors")
+    return main.stdout.strip()
+
+
+def build(cfg, ssh, repo, built_on="HOST_B", now=None, archive=None, main=None, watchdogs=None):
     """Build the configuration's ``binary.commit`` on the load host into
-    ``remote.binary_path``, write its record at ``remote.build_record_path``
-    and return ``(record, its bytes' sha256)``. ``ssh(command, stdin=None,
-    timeout=...)`` runs on the load host (``rc, out, err``); ``archive``
-    (tests) replaces the local ``git archive`` and its copy. Raises
-    ``RuntimeError`` on any failure (nothing is recorded then)."""
+    ``remote.binary_path`` (a new path: refused if it exists) with its record
+    at ``remote.build_record_path``, and return ``(record, its bytes'
+    sha256)``. Refused while a run of the campaign may be under way (the
+    attempt ledger, a watchdog here, a campaign directory or process on the
+    host), for a commit not on origin/main, or under a cargo configuration.
+    ``ssh(command, stdin=None, timeout=...)`` runs on the load host (``rc,
+    out, err``); ``archive``, ``main`` and ``watchdogs`` replace the local
+    git and process reads (tests). Raises ``RuntimeError``; nothing is
+    installed or recorded then."""
     sha = cfg["binary"]["commit"]
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise RuntimeError("binary.commit: a full commit id")
     r = cfg["remote"]
     binary, record_path = r["binary_path"], r["build_record_path"]
+    if os.path.basename(binary) != f"arca-lake-{sha}":
+        raise RuntimeError(f"remote.binary_path: a new path named by the commit (arca-lake-{sha})")
+    busy = ledger_busy(cfg)
+    if busy:
+        raise RuntimeError(busy)
+    wd = watchdogs() if watchdogs else local_watchdogs()
+    if wd:
+        raise RuntimeError(f"a watchdog is live here: {wd[0][:200]}")
+    main_sha = main(sha) if main else on_main(repo, sha)
     d = f"{os.path.dirname(binary)}/build-{sha[:12]}"
 
     def run(cmd, timeout=600, stdin=None):
@@ -112,6 +212,16 @@ def build(cfg, ssh, repo, built_on="HOST_B", now=None, archive=None):
             raise RuntimeError(f"{cmd.split()[0]}: rc {rc}: {err.strip()[-300:]}")
         return out
 
+    pre = json.loads(run("python3 -I - " + " ".join(Q(x) for x in (d, binary, record_path, r["run_dir"], r["fdb_data"],
+                                                                   r["data_mount"])),
+                         stdin=PRECHECK).strip().splitlines()[-1])
+    if pre["existing"]:
+        raise RuntimeError(f"{pre['existing']} exist: a binary is never replaced in place (a rebuild needs a new "
+                           "path and a §15 pin change)")
+    if pre["campaign_dirs"] or pre["campaign_procs"]:
+        raise RuntimeError(f"the campaign is live on the host: {pre['campaign_dirs'][:3]} {pre['campaign_procs'][:3]}")
+    if pre["cargo_configs"]:
+        raise RuntimeError(f"a cargo configuration would apply: {pre['cargo_configs']}")
     run(f"rm -rf -- {Q(d)} && mkdir -p {Q(d)}/src {Q(os.path.dirname(binary))}")
     if archive is not None:
         archive(sha, d)
@@ -121,16 +231,26 @@ def build(cfg, ssh, repo, built_on="HOST_B", now=None, archive=None):
                            shell=True, timeout=600)
         if p.returncode != 0:
             raise RuntimeError("the source copy failed")
-    run(f"cd {Q(d)}/src && export PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 && "
+    again = json.loads(run("python3 -I - " + " ".join(Q(x) for x in (d, binary, record_path, r["run_dir"],
+                                                                     r["fdb_data"], r["data_mount"])),
+                           stdin=PRECHECK).strip().splitlines()[-1])
+    if again["cargo_configs"]:  # the copied source's own .cargo, if any
+        raise RuntimeError(f"a cargo configuration would apply: {again['cargo_configs']}")
+    # The whole environment (BUILD_ENV), nothing inherited.
+    run(f"cd {Q(d)}/src && env -i HOME=\"$HOME\" PATH=\"$HOME/.cargo/bin:/usr/bin:/bin\" CARGO_INCREMENTAL=0 "
         f"CARGO_TARGET_DIR={Q(d)}/target timeout 5400 nice {COMMAND} > {Q(d)}/build.log 2>&1", timeout=5500)
-    run(f"cp {Q(d)}/target/release/arca-lake {Q(binary)}.new && mv {Q(binary)}.new {Q(binary)}")
-    facts = json.loads(run(f"python3 -I - {Q(binary)} {Q(d)}/src", stdin=FACTS).strip().splitlines()[-1])
+    # A new path only: never over an existing file.
+    run(f"cp {Q(d)}/target/release/arca-lake {Q(binary)}.new && ln {Q(binary)}.new {Q(binary)} && "
+        f"rm -- {Q(binary)}.new")
+    facts = json.loads(run(f"cd {Q(d)}/src && env -i HOME=\"$HOME\" PATH=\"$HOME/.cargo/bin:/usr/bin:/bin\" "
+                           f"python3 -I - {Q(binary)} {Q(d)}/src", stdin=FACTS).strip().splitlines()[-1])
     run(f"rm -rf -- {Q(d)}/target")
     rec = {"kind": KIND, "source_sha": sha, "command": COMMAND, "features": FEATURES, "built_on": built_on,
            "built_at": now or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "published": False,
-           "note": NOTE, **facts}
+           "note": NOTE, "main_at_build": main_sha, "cargo_configs": [], "build_env": list(BUILD_ENV), **facts}
     raw = (json.dumps(rec, indent=1, sort_keys=True) + "\n").encode()
-    run(f"cat > {Q(record_path)}.new && mv {Q(record_path)}.new {Q(record_path)}", stdin=raw.decode())
+    run(f"cat > {Q(record_path)}.new && ln {Q(record_path)}.new {Q(record_path)} && rm -- {Q(record_path)}.new",
+        stdin=raw.decode())
     problems = check_record(rec, dict(cfg["binary"], sha256=rec["binary_sha256"]))
     if problems:
         raise RuntimeError(f"the record does not hold: {problems}")

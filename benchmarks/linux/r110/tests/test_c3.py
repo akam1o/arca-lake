@@ -1120,6 +1120,12 @@ class MFake(td.FakeCluster):
     def ledger_records(self):
         return list(self.records)
 
+    def service_exe_hashes(self):
+        return {n: self.cfg["binary"]["sha256"] for n in self.nodes() + ["controller", "gateway0"]}
+
+    def binary_end_hash(self):
+        return {"sha256": self.cfg["binary"]["sha256"], "ok": True}
+
     def collect_evidence(self, dest, meta=None, **kw):
         man = super().collect_evidence(dest, meta, **kw)
         man["files"] = [{"path": "run/load/ledger.jsonl", "size": 1000}, {"path": "run/samples.jsonl", "size": 5000}]

@@ -167,6 +167,9 @@ def validate(cfg, execute=False, legacy=False):
             raise ConfigError("binary.record_sha256: the sha256 of candidate H's build record")
         if "archive_sha256" in cfg["binary"]:
             raise ConfigError("binary.archive_sha256: none for an unpublished candidate (no archive)")
+        if os.path.basename(cfg["remote"]["binary_path"]) != f"arca-lake-{cfg['binary'].get('commit')}":
+            raise ConfigError("remote.binary_path: candidate H's own path, arca-lake-<commit> (never replaced in "
+                              "place)")
     elif n is not None or third is not None:
         if not re.fullmatch(r"[0-9a-f]{64}", str(cfg["binary"].get("archive_sha256", ""))):
             raise ConfigError("binary.archive_sha256: the candidate archive the binary was extracted from")
@@ -875,6 +878,15 @@ class Run:
         self.tl[stage][name] = acked
         return acked == len(step["keys"])
 
+    def _exe_hashes(self):
+        """The third campaign: the sha256 of each running service's
+        ``/proc/<pid>/exe`` (the binary it runs, by its recorded identity),
+        before the first write (evidence; a difference from the approved
+        binary keeps the run from Passed or Complete)."""
+        if self.kind:
+            self.tl["binary_exe"] = self._call("service_exe_hashes") if hasattr(self.c, "service_exe_hashes") \
+                else {"error": "not read"}
+
     def _point(self, stage, label, live):
         """M1's and M2's measuring point (r110-next-plan.md §6.1): the
         host time and the live objects the ledger acknowledges."""
@@ -885,6 +897,7 @@ class Run:
         bucket, fill, base = st["steps"]
         if not self._strict("3", deadline):
             return False
+        self._exe_hashes()
         self.c.start_load(remaining_s=self.remaining())
         if not self.run_step(dict(bucket, stage="3"), deadline) or self._stopped("3"):
             return False
@@ -954,6 +967,7 @@ class Run:
             self.tl["3"]["write_ownership_strict"] = bool(ok)
             if not ok:
                 return False
+        self._exe_hashes()
         self.c.start_load(remaining_s=self.remaining())
         bucket, fill, base = st["steps"]
         if not self.run_step(dict(bucket, stage="3"), deadline) or self._stopped("3"):
@@ -1364,6 +1378,10 @@ class Run:
             "load_exit": st.get("exit") if isinstance(st, dict) else None,
             "read_error": st.get("error") if isinstance(st, dict) and "error" in st else
             (None if isinstance(st, dict) else f"no status: {st!r}"[:300])}
+        if self.kind:
+            # The binary file again at the run's end (evidence, as above).
+            self.tl["binary_end"] = self._call("binary_end_hash") if hasattr(self.c, "binary_end_hash") \
+                else {"error": "not read"}
         if hasattr(self.c, "boot_check"):
             boot = self.tl["host_boot"] = self._call("boot_check")
             rebooted = boot.get("rebooted") if isinstance(boot, dict) else None

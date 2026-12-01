@@ -947,6 +947,26 @@ def baseline_probe_lost(tl):
     return None
 
 
+def binary_unverified(tl):
+    """The third campaign: why the binary the services ran, or the binary
+    file at the run's end, cannot be shown to be the approved one, or None.
+    Evidence the driver records (``binary_exe`` at stage 3's start,
+    ``binary_end``); missing, unread or different is never Passed (or
+    Complete). Other timelines: None."""
+    if tl.get("campaign") not in AMENDED[1:] or "3" not in tl:
+        return None
+    want = (tl.get("binary") or {}).get("sha256")
+    exe, end = tl.get("binary_exe"), tl.get("binary_end")
+    if not isinstance(exe, dict) or not exe or "error" in exe:
+        return "the services' binaries not read"
+    bad = sorted(n for n, h in exe.items() if h != want)
+    if bad:
+        return f"services not running the approved binary: {bad}"
+    if not isinstance(end, dict) or end.get("sha256") != want:
+        return f"the binary file at the run's end is not the approved one: {end!r}"
+    return None
+
+
 def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1", "node2", "node3"),
           gateways=("gateway0",)):
     """Every criterion and the run's outcome (see the module's order)."""
@@ -1008,9 +1028,13 @@ def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1",
         overall = INCONCLUSIVE
     if overall == PASSED and unwindowed:
         overall = INCONCLUSIVE
+    bin_bad = binary_unverified(tl)
+    if overall == PASSED and bin_bad:
+        overall = INCONCLUSIVE
     return {"outcome": overall, "plan_version": PLAN_VERSION, "campaign": tl.get("campaign"), "criteria": res,
             "stop": stop, "forbidden": forbidden, "baseline_probe_lost": probe_lost,
             **({"churn_windows_not_required": True} if unwindowed else {}),
+            **({"binary_unverified": bin_bad} if bin_bad else {}),
             "protections_not_sampled": unwatched, "values": v}
 
 
@@ -1171,6 +1195,8 @@ def judge_m(samples, records, tl, stop=None, values=None, nodes=("node0", "node1
     if stop and common.reason_class(stop.get("reason")) == "integrity":
         findings.append(f"an integrity stop: {stop.get('reason')}")
     missing = [f"{k}: {'; '.join(x['missing'][:5])}" for k, x in m.items() if not x["measured"]]
+    if binary_unverified(tl):
+        missing.append(f"binary: {binary_unverified(tl)}")
     if span is None:
         outcome = NOT_RUN
     elif stop or missing or findings:

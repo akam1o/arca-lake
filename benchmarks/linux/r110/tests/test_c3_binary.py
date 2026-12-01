@@ -27,20 +27,26 @@ BSHA = "b" * 64
 def h_cfg(run_id="r110-c3-m1-20270101T000000Z", **binary):
     cfg = t3.m_cfg(run_id) if "-m" in run_id else t3.s_cfg(run_id)
     cfg["binary"].update(commit=SHA, sha256=BSHA, **binary)
+    cfg["remote"]["binary_path"] = f"/mnt/data/r110-bin/arca-lake-{SHA}"
+    cfg["remote"]["build_record_path"] = f"/mnt/data/r110-bin/arca-lake-{SHA}.build-record.json"
     return cfg
 
 
 FACTS = {"binary_sha256": BSHA, "version": "arca-lake 0.2.1", "rustc": "rustc 1.99.1\nhost: x86_64-unknown-linux-gnu",
          "cargo": "cargo 1.99.1", "cargo_lock_sha256": "c" * 64, "target": "x86_64-unknown-linux-gnu",
-         "glibc_max": "2.34", "ldd": ["libc.so.6 => /lib/libc.so.6"]}
+         "glibc_max": "2.34", "ldd": ["libc.so.6 => /lib/libc.so.6"],
+         "rustup_active_toolchain": "1.99.1-x86_64-unknown-linux-gnu (overridden by rust-toolchain.toml)",
+         "toolchain_file_sha256": "d" * 64}
+CLEAN = {"cargo_configs": [], "existing": [], "campaign_dirs": [], "campaign_procs": []}
 
 
 class Builder:
     """The load host for ``candidate.build``: answers the facts script and
     records what is written."""
 
-    def __init__(self, facts=None, fail=None):
+    def __init__(self, facts=None, fail=None, pre=None, again=None):
         self.cmds, self.written, self.facts, self.fail = [], {}, dict(facts or FACTS), fail
+        self.pre = [dict(CLEAN, **(pre or {})), dict(CLEAN, **(again or {}))]
 
     def __call__(self, cmd, stdin, timeout):
         self.cmds.append(cmd)
@@ -48,6 +54,8 @@ class Builder:
             return 1, "", "boom"
         if stdin == candidate.FACTS:
             return 0, json.dumps(self.facts) + "\n", ""
+        if stdin == candidate.PRECHECK:
+            return 0, json.dumps(self.pre.pop(0) if len(self.pre) > 1 else self.pre[0]) + "\n", ""
         if cmd.startswith("cat > "):
             self.written[cmd.split()[2]] = stdin
         return 0, "", ""
@@ -55,7 +63,8 @@ class Builder:
 
 def build(cfg, host=None):
     host = host or Builder()
-    rec, rsha = candidate.build(cfg, host, "/repo", now="2027-01-01T00:00:00Z", archive=lambda sha, d: None)
+    rec, rsha = candidate.build(cfg, host, "/repo", now="2027-01-01T00:00:00Z", archive=lambda sha, d: None,
+                                main=lambda sha: "m" * 40, watchdogs=lambda: [])
     return rec, rsha, host
 
 
@@ -280,7 +289,9 @@ class BuildCommand(td.Base):
                 self.runner = lambda target, cmd, stdin, timeout: host(cmd, stdin, timeout)
 
         out = io.StringIO()
-        with mock.patch.object(candidate, "subprocess") as sp, contextlib.redirect_stdout(out):
+        with mock.patch.object(candidate, "subprocess") as sp, contextlib.redirect_stdout(out), \
+                mock.patch.object(candidate, "local_watchdogs", lambda: []), \
+                mock.patch.object(candidate, "on_main", lambda repo, sha: "m" * 40):
             sp.run.return_value = mock.Mock(returncode=0)
             self.assertEqual(driver.main(["build-candidate", p, "--execute"], cluster_factory=Cl), 0)
         res = json.loads(out.getvalue())
@@ -392,3 +403,169 @@ class LimitGuard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BuildGuards(unittest.TestCase):
+    """The review of #104: no build while a run may be under way, never over
+    an existing binary, no cargo configuration, no inherited environment,
+    a commit of main."""
+
+    def refused(self, text, cfg=None, host=None, **kw):
+        cfg = cfg or h_cfg()
+        kw = dict({"main": lambda sha: "m" * 40, "watchdogs": lambda: []}, **kw)
+        host = host or Builder()
+        with self.assertRaisesRegex(RuntimeError, text):
+            candidate.build(cfg, host, "/repo", archive=lambda sha, d: None, **kw)
+        # Nothing was built, installed or recorded.
+        self.assertFalse(any("cargo build" in c for c in host.cmds))
+        self.assertEqual(host.written, {})
+
+    def test_never_over_an_existing_binary_or_record(self):
+        cfg = h_cfg()
+        for f in (cfg["remote"]["binary_path"], cfg["remote"]["build_record_path"]):
+            self.refused("never replaced in place", host=Builder(pre={"existing": [f]}))
+        cfg["remote"]["binary_path"] = "/mnt/data/r110-bin/arca-lake"
+        self.refused("named by the commit", cfg=cfg)
+
+    def test_not_while_the_campaign_is_live_on_the_host(self):
+        self.refused("live on the host", host=Builder(pre={"campaign_dirs": ["/mnt/data/r110-c3-m1-x"]}))
+        self.refused("live on the host", host=Builder(pre={"campaign_procs": [[42, "fdbserver ... r110-c3-m1"]]}))
+
+    def test_not_while_a_watchdog_runs_here(self):
+        self.refused("watchdog", watchdogs=lambda: ["123 python3 -I -c ... from r110.watchdog import main"])
+
+    def test_not_while_the_ledger_shows_a_run_under_way(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = h_cfg()
+            cfg["attempt_ledger"] = os.path.join(tmp, "attempts.jsonl")
+            c3.init(cfg["attempt_ledger"], "t")
+            self.assertIsNone(candidate.ledger_busy(cfg))
+            entries, shas = c3.read(cfg["attempt_ledger"])
+            c3._append(cfg["attempt_ledger"], entries, shas, {"event": "contact", "run_id": cfg["run_id"],
+                                                              "command": "preflight"})
+            self.assertIsNone(candidate.ledger_busy(cfg))  # a preflight is not a run under way
+            entries, shas = c3.read(cfg["attempt_ledger"])
+            c3._append(cfg["attempt_ledger"], entries, shas, {"event": "contact", "run_id": cfg["run_id"],
+                                                              "command": "run"})
+            self.refused("no verdict", cfg=cfg)
+            entries, shas = c3.read(cfg["attempt_ledger"])
+            c3._append(cfg["attempt_ledger"], entries, shas, {"event": "verdict", "run_id": cfg["run_id"],
+                                                              "outcome": c3.INCOMPLETE, "result_sha256": None})
+            self.assertIsNone(candidate.ledger_busy(cfg))
+
+    def test_no_cargo_configuration(self):
+        self.refused("cargo configuration", host=Builder(pre={"cargo_configs": [["/home/u/.cargo/config.toml", "e"]]}))
+        # The source's own .cargo, found after the copy.
+        self.refused("cargo configuration", host=Builder(again={"cargo_configs": [["/b/src/.cargo/config.toml", "e"]]}))
+
+    def test_a_commit_of_main_only(self):
+        def not_main(sha):
+            raise RuntimeError(f"{sha} is not origin/main")
+        self.refused("not origin/main", main=not_main)
+
+    def test_the_environment_is_the_builds_own(self):
+        rec, _, host = build(h_cfg())
+        b = [c for c in host.cmds if "cargo build" in c][0]
+        self.assertIn("env -i ", b)
+        for k in candidate.BUILD_ENV:
+            self.assertIn(f"{k}=", b)
+        self.assertEqual((rec["build_env"], rec["cargo_configs"], rec["main_at_build"]),
+                         (list(candidate.BUILD_ENV), [], "m" * 40))
+        self.assertTrue(rec["rustup_active_toolchain"] and rec["toolchain_file_sha256"])
+        # Installed by a hard link of a new file: never over an existing one.
+        install = [c for c in host.cmds if "target/release/arca-lake" in c][0]
+        self.assertIn(" ln ", f" {install} ")
+        self.assertNotIn("mv ", install)
+
+    def test_the_record_refuses_a_configured_build(self):
+        rec, _, _ = build(h_cfg())
+        b = h_cfg()["binary"]
+        self.assertTrue(candidate.check_record(dict(rec, cargo_configs=[["/x", "e"]]), b))
+        self.assertTrue(candidate.check_record(dict(rec, build_env=["HOME", "PATH", "RUSTFLAGS"]), b))
+
+    def test_on_main_reads_git(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*a):
+                return subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True, check=True).stdout.strip()
+            git("init", "-q")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "a")
+            first = git("rev-parse", "HEAD")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "b")
+            main = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", main)
+            self.assertEqual(candidate.on_main(repo, first), main)
+            self.assertEqual(candidate.on_main(repo, main), main)
+            git("checkout", "-q", "-b", "side", first)
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c")
+            with self.assertRaisesRegex(RuntimeError, "not origin/main"):
+                candidate.on_main(repo, git("rev-parse", "HEAD"))
+
+    def test_the_binary_path_is_the_commits(self):
+        cfg = h_cfg()
+        cfg["remote"]["binary_path"] = "/mnt/data/r110-bin/arca-lake"
+        with self.assertRaisesRegex(driver.ConfigError, "arca-lake-<commit>"):
+            driver.validate(cfg)
+
+
+class BinaryAtRun(unittest.TestCase):
+    """The binary each service ran (``/proc/<pid>/exe`` at stage 3's start)
+    and the file at the run's end: a difference, or not read, is never
+    Passed (or Complete)."""
+
+    def tl(self, exe=None, end=None):
+        return {"campaign": c3.CAMPAIGN, "kind": "s", "3": {"start_ms": 0}, "binary": {"sha256": BSHA},
+                "binary_exe": {"node0": BSHA, "controller": BSHA} if exe is None else exe,
+                "binary_end": {"sha256": BSHA, "ok": True} if end is None else end}
+
+    def test_the_reasons(self):
+        from r110 import judge
+        self.assertIsNone(judge.binary_unverified(self.tl()))
+        for tl in (self.tl(exe={}), self.tl(exe={"error": "x"}), self.tl(exe={"node0": "e" * 64}),
+                   self.tl(exe={"node0": None}), self.tl(end={"sha256": "e" * 64}), self.tl(end={"error": "x"})):
+            self.assertTrue(judge.binary_unverified(tl), tl)
+        old = self.tl(exe={"node0": "e" * 64})
+        old["campaign"] = "0.2.0"
+        self.assertIsNone(judge.binary_unverified(old))
+
+    def test_never_passed_nor_complete(self):
+        from r110 import judge
+        ok = lambda name: (lambda *a, **k: judge.verdict(name, judge.PASSED))  # noqa: E731
+        with contextlib.ExitStack() as st:
+            for f, n in {"c1a": "C1a", "c1b": "C1b", "c2": "C2", "c3a": "C3a", "c3b": "C3b", "c4": "C4"}.items():
+                st.enter_context(mock.patch.object(judge, f, ok(n)))
+            st.enter_context(mock.patch.object(judge, "c5", lambda tl: judge.verdict("C5", judge.PASSED)))
+            st.enter_context(mock.patch.object(judge, "_run_span", lambda tl: None))  # no protection samples here
+            tl = dict(self.tl(), churn_windows_required=True)
+            self.assertEqual(judge.judge([], [], tl)["outcome"], judge.PASSED)
+            tl["binary_end"] = {"sha256": "e" * 64}
+            res = judge.judge([], [], tl)
+            self.assertEqual(res["outcome"], judge.INCONCLUSIVE)
+            self.assertIn("binary", res["binary_unverified"])
+        m = judge.judge_m([], [], dict(self.tl(exe={"node0": "e" * 64}), kind="m"))
+        self.assertTrue(any(x.startswith("binary") for x in m["missing"]))
+
+    def test_the_exe_script_reads_the_recorded_process(self):
+        import subprocess
+        import sys
+        if not os.path.isdir("/proc/self"):
+            self.skipTest("Linux /proc only (CI)")
+        from r110 import proc
+        with tempfile.TemporaryDirectory() as d:
+            p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            try:
+                import time
+                time.sleep(0.3)
+                ident = proc.identity(p.pid)
+                for name, rec in (("node0", ident), ("gateway0", dict(ident, start="1")), ("fdb", ident)):
+                    with open(os.path.join(d, name + ".json"), "w") as f:
+                        json.dump(rec, f)
+                r = subprocess.run([sys.executable, "-I", "-", d], input=remote.EXE_HASHES, capture_output=True,
+                                   text=True, timeout=60)
+                got = json.loads(r.stdout.strip().splitlines()[-1])
+            finally:
+                p.kill()
+                p.wait()
+        import hashlib
+        want = hashlib.sha256(open(os.path.realpath(f"/proc/self/exe"), "rb").read()).hexdigest()
+        self.assertEqual(got, {"node0": want, "gateway0": None})  # another start time: None; fdb: not ours

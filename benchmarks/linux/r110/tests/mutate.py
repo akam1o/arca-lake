@@ -242,7 +242,7 @@ muts = [
  ("0.2.0: strict not judged", "r110/judge.py", "            if span and any(x != 1 for t, x in pts if span[0] <= t <= span[1]):", "            if False:", "test_campaign"),
  ("0.2.0: unproven writes not judged", "r110/judge.py", "        watch += [(n, \"arca_node_writes_unproven_total\") for n in nodes]", "        pass", "test_campaign"),
  ("0.2.0: unproven writes do not stop", "r110/driver.py", "            watch += ((\"arca_node_writes_unproven_total\", None),)", "            pass", "test_campaign"),
- ("0.2.0: fill without strict nodes", "r110/driver.py", "            if not ok:\n                return False\n        self.c.start_load", "            pass\n        self.c.start_load", "test_campaign"),
+ ("0.2.0: fill without strict nodes", "r110/driver.py", "            if not ok:\n                return False\n        self._exe_hashes()", "            pass\n        self._exe_hashes()", "test_campaign"),
  ("0.2.0: queue refusals not subtracted", "r110/judge.py", "        - 3 * parts.get(\"commit_queue_refusals\", 0), parts", "        - 0, parts", "test_campaign"),
  ("0.2.0: queue-refused probes not added", "r110/judge.py", "            probe_puts = len(_attempts(records, \"5\", \"probe\", \"PUT\", t_s, t_j))", "            pass", "test_campaign"),
  ("0.2.0: data mount floor of other hosts", "r110/remote.py", " \\\n                    and (r[\"free_data\"] is None or r[\"free_data\"] >= 3 << 30)", "", "test_campaign"),
@@ -439,6 +439,24 @@ muts = [
  ('H: an archive accepted for the candidate', 'r110/driver.py', '        if "archive_sha256" in cfg["binary"]:', '        if False:', 'test_c3_binary'),
  ('E1-E4: the fence counters not sampled', 'r110/remote.py', '            node_fams = node_fams + list(FENCE_FAMILIES["node"])', '            pass', 'test_c3_binary'),
  ('c3: the window without the collection', 'r110/driver.py', '+ (collect_kw.get("deadline_s", COLLECT_S) if third else 0)', '+ 0', 'test_c3_binary'),
+ # Review of #104: candidate H's build guards and the binary at the run (the
+ # last entry is killed only where /proc exists: CI).
+ ('H: built over an existing binary', 'r110/candidate.py', '    if pre["existing"]:', '    if False:', 'test_c3_binary'),
+ ('H: built while the campaign is live on the host', 'r110/candidate.py', '    if pre["campaign_dirs"] or pre["campaign_procs"]:', '    if False:', 'test_c3_binary'),
+ ('H: built while the ledger shows a run under way', 'r110/candidate.py', '    busy = ledger_busy(cfg)\n    if busy:', '    busy = ledger_busy(cfg)\n    if False:', 'test_c3_binary'),
+ ('H: built beside a live watchdog', 'r110/candidate.py', '    if wd:', '    if False:', 'test_c3_binary'),
+ ('H: a cargo configuration ignored', 'r110/candidate.py', '    if pre["cargo_configs"]:', '    if False:', 'test_c3_binary'),
+ ("H: the copied source's cargo configuration ignored", 'r110/candidate.py', '    if again["cargo_configs"]:', '    if False:', 'test_c3_binary'),
+ ('H: the build inherits the environment', 'r110/candidate.py', '    run(f"cd {Q(d)}/src && env -i HOME=\\"$HOME\\" PATH=\\"$HOME/.cargo/bin:/usr/bin:/bin\\" CARGO_INCREMENTAL=0 "', '    run(f"cd {Q(d)}/src && HOME=\\"$HOME\\" PATH=\\"$HOME/.cargo/bin:/usr/bin:/bin\\" CARGO_INCREMENTAL=0 "', 'test_c3_binary'),
+ ('H: a commit not on main built', 'r110/candidate.py', '    main_sha = main(sha) if main else on_main(repo, sha)', '    main_sha = "unchecked"', 'test_c3_binary'),
+ ('H: ancestry not checked', 'r110/candidate.py', '    if r.returncode != 0:\n        raise RuntimeError(f"{sha} is not origin/main', '    if False:\n        raise RuntimeError(f"{sha} is not origin/main', 'test_c3_binary'),
+ ('H: a binary path not named by the commit (build)', 'r110/candidate.py', '    if os.path.basename(binary) != f"arca-lake-{sha}":', '    if False:', 'test_c3_binary'),
+ ('H: a binary path not named by the commit (config)', 'r110/driver.py', '        if os.path.basename(cfg["remote"]["binary_path"]) != f"arca-lake-{cfg[\'binary\'].get(\'commit\')}":', '        if False:', 'test_c3_binary'),
+ ("H: a configured build's record accepted", 'r110/candidate.py', '    if rec.get("cargo_configs") != []:', '    if False:', 'test_c3_binary'),
+ ("binary: the services' binaries not judged", 'r110/judge.py', '    bad = sorted(n for n, h in exe.items() if h != want)', '    bad = []', 'test_c3_binary'),
+ ('binary: the file at the end not judged', 'r110/judge.py', '    if not isinstance(end, dict) or end.get("sha256") != want:', '    if False:', 'test_c3_binary'),
+ ('binary: Passed with another binary', 'r110/judge.py', '    if overall == PASSED and bin_bad:', '    if False:', 'test_c3_binary'),
+ ('binary: the exe read without the start time (Linux only)', 'r110/remote.py', '        if start != rec["start"]:', '        if False:', 'test_c3_binary'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

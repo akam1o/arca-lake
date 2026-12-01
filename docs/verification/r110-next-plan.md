@@ -59,7 +59,7 @@ run when any differs (the 0.2.0 tooling already checks the first three,
 
 | Item | Pinned to | Checked by |
 | --- | --- | --- |
-| Binary | **candidate H** (the user's instruction of 2026-12-01; §15 "Target changed to an unpublished candidate H"): the merge commit on main of the PR that records that change, built by `driver.py build-candidate` (`git archive` of the full commit on HOST_B, `cargo build --release --locked -p arca-lake --features fdb`, `CARGO_INCREMENTAL=0`, the pinned toolchain) with its build record (`published: false`). **Unpublished**: its `--version` prints 0.2.1 but it is **not** the published 0.2.1 archive, and no result of this campaign is a result of a published release. The same binary for **every** run (M included); its commit, sha256 and record sha256 are recorded in §15 before M. (Superseded: the published 0.2.1 archive, `b5acf8ee…540a2429`.) | the preflight reads the binary's sha256 and the build record on the host again and refuses any difference from the configuration and the approval; the attempt ledger refuses another binary for a later run without a §15 record |
+| Binary | **candidate H** (the user's instruction of 2026-12-01; §15 "Target changed to an unpublished candidate H"): the merge commit on main of the PR that records that change, built by `driver.py build-candidate` (`git archive` of the full commit on HOST_B, `cargo build --release --locked -p arca-lake --features fdb`, `CARGO_INCREMENTAL=0`, the pinned toolchain) with its build record (`published: false`). **Unpublished**: its `--version` prints 0.2.1 but it is **not** the published 0.2.1 archive, and no result of this campaign is a result of a published release. The same binary for **every** run (M included); its commit, sha256 and record sha256 are recorded in §15 before M. (Superseded: the published 0.2.1 archive, `b5acf8ee…540a2429`.) | the preflight reads the binary's sha256 and the build record on the host again and refuses any difference from the configuration and the approval; each service's `/proc/<pid>/exe` is hashed at stage 3's start and the binary file again at the run's end (a difference, or not read, keeps the run from Passed or Complete); the attempt ledger refuses another binary for a later run without a §15 record. The link from the commit to the binary rests on the build record the tool writes and on the approver pinning the sha256 values it prints (§15) |
 | Driver, judge, load, sampler, guard, watchdog | one commit of `benchmarks/linux/r110/` on main, after A1, A2 and the tool changes of §13 have merged | the evidence manifest's `tools.tree` sha256, compared with the approval's `tools_sha256` (T6) |
 | Configuration | its bytes | `config_sha256` in the approval, as before |
 | Plan | this file's commit | named in the approval |
@@ -1281,3 +1281,53 @@ Tooling: `candidate.py` (new), `driver.py build-candidate`,
 `campaign.binary_pin`; tests in `test_c3_binary`; fourteen
 `tests/mutate.py` entries (twelve new, two moved to the tests that kill
 them).
+
+### 2026-12-02, before approval: candidate H after its independent review (no run)
+
+No run made; no value of this plan moved. Changes to the candidate H
+tooling (#104):
+
+1. **When a build may run.** `driver.py build-candidate` refuses while a
+   run of the campaign may be under way: the attempt ledger's last line is
+   a run's contact with no verdict or close after it; an R-110 watchdog is
+   live on the operator's machine; a campaign directory (`r110-c3-*` under
+   the data mount, or the configuration's run or FoundationDB directory)
+   exists on HOST_B, or a process there names the campaign, those
+   directories or the binary's path. It never replaces a binary in place:
+   the binary's path is named by its commit (`arca-lake-<commit>`, checked
+   in the configuration too), the build refuses when that path or the
+   record's exists, and it installs by a hard link of a new file. A
+   deliberate rebuild needs a new path and a §15 pin change.
+2. **The build's environment.** The build runs under `env -i` with only
+   `HOME`, `PATH` (`~/.cargo/bin`, `/usr/bin`, `/bin`), `CARGO_INCREMENTAL=0`
+   and `CARGO_TARGET_DIR` set, so nothing of the host's shell (`RUSTFLAGS`,
+   `CARGO_ENCODED_RUSTFLAGS`, `RUSTC_WRAPPER`, `RUSTC`, `RUSTUP_TOOLCHAIN`,
+   `CARGO_BUILD_*`, `CARGO_PROFILE_*`, `CARGO_TARGET_*`, `CC`, `CXX`, `AR`,
+   `CFLAGS`, `CXXFLAGS` and their target forms) reaches cargo. It refuses
+   when a cargo configuration exists in the cargo home or in `.cargo` of
+   the build directory, the copied source or any parent (checked before
+   and after the source is copied). The record adds `main_at_build`,
+   `rustup_active_toolchain`, `toolchain_file_sha256`, `cargo_configs`
+   (empty, or the record is refused) and `build_env`. `package.sh` is
+   unchanged.
+3. **A commit of main.** The build refuses a commit that is neither
+   `origin/main` (as the operator's repository has it) nor one of its
+   ancestors, and records `origin/main`'s commit then.
+4. **The binary at the run.** Each arca-lake service's `/proc/<pid>/exe`
+   (by its recorded pid and start time) is hashed at stage 3's start, and
+   the binary file again at the run's end; both are in the timeline. A
+   difference from the approved sha256, or a hash not read, keeps an S run
+   from Passed and an M run from Complete (`judge.binary_unverified`).
+5. **What the link rests on.** The commit-to-binary link rests on the
+   build record the tool writes on HOST_B and on the approver pinning the
+   sha256 values `build-candidate` prints (the binary's and the record's)
+   in the configuration and the approval; nothing re-derives the binary
+   from the commit later. Anyone who controls HOST_B between the build and
+   a preflight could replace both the binary and its record, and the
+   preflight would then refuse them only through the pinned sha256 values.
+6. Tests: each refusal of the build, the build's environment and install,
+   `origin/main`'s ancestry on a repository of the test's own, the record
+   refusing a configured build, the binary at the run (judged, and the
+   host script against a process of the test's own, on Linux); sixteen
+   more `tests/mutate.py` entries (the host script's start-time check is
+   killed only where `/proc` exists, as in CI).

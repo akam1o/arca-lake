@@ -198,6 +198,33 @@ print(json.dumps({"found": bool(ev), "evidence": ev[:5]}))
 
 REACH_ATTEMPTS, REACH_WAIT_S = 3, 20.0
 
+# The binary each arca-lake service runs (``/proc/<pid>/exe``), read only
+# while the pid is still the recorded process (its start time). One JSON
+# line: name -> sha256, or null.
+EXE_HASHES = r'''
+import hashlib, json, os, sys
+d, out = sys.argv[1], {}
+for n in sorted(os.listdir(d)):
+    name = n[:-5]
+    if not n.endswith(".json") or not (name.startswith("node") or name in ("controller", "gateway0")):
+        continue
+    try:
+        rec = json.load(open(os.path.join(d, n)))
+        start = open("/proc/%d/stat" % rec["pid"]).read().rsplit(")", 1)[1].split()[19]
+        if start != rec["start"]:
+            raise ValueError("another process")
+        h = hashlib.sha256()
+        with open("/proc/%d/exe" % rec["pid"], "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+        if open("/proc/%d/stat" % rec["pid"]).read().rsplit(")", 1)[1].split()[19] != start:
+            raise ValueError("another process")
+        out[name] = h.hexdigest()
+    except Exception:
+        out[name] = None
+print(json.dumps(out))
+'''
+
 # E1-E4's families sampled in the third campaign (evidence only).
 FENCE_FAMILIES = {
     "node": ("arca_node_delete_fence_refusals_total", "arca_node_delete_fence_generation",
@@ -460,6 +487,20 @@ class SshCluster:
             res[name] = {"ok": free >= floor, "free": free, "floor": floor}
             ok = ok and free >= floor
         return dict(res, ok=ok)
+
+    def binary_end_hash(self):
+        """The binary file's sha256 on the load host now (the run's end)."""
+        out = self.ssh(f"sha256sum -- {Q(self.bin)} | cut -c1-64", check=False, timeout=120).strip()
+        return {"sha256": out or None, "ok": out == self.cfg["binary"]["sha256"]}
+
+    def service_exe_hashes(self):
+        """``name -> sha256`` of each arca-lake service's ``/proc/<pid>/exe``
+        (by its record's pid and start time; None when it cannot be read)."""
+        out = self.py(EXE_HASHES, f"{self.run_dir}/services", check=False, timeout=300)
+        try:
+            return json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return {"error": out[-200:]}
 
     def _build_record(self):
         """Candidate H (§3, §15): its build record on the load host has the
