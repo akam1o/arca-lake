@@ -96,5 +96,6 @@
   "HOST_B": "host2",
   "HOST_C": "host3"
  },
- "attempt_ledger": "/var/lib/r110-c3/attempts.jsonl"
+ "attempt_ledger": "/var/lib/r110-c3/attempts.jsonl",
+ "evidence_root": "/var/lib/r110-c3/evidence"
 }
