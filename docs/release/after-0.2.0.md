@@ -342,7 +342,7 @@ outside the judged cases; `docs/verification/post-0.2.1-hardening.md`
 § Results, B1). Low, docs and operations.
 
 **Status:** the message and the documentation are addressed by
-`fix/e4-restart-lease-refusal` (the refusal ends with `no rejoin lease
+[#97](https://github.com/akam1o/arca-lake/pull/97) (the refusal ends with `no rejoin lease
 since the node's start (awaiting the leader's fence push)`; metric help
 and the [operations guide](../guide/operations.md#delete-refusals-after-a-storage-node-restart);
 testkit test `delete_fence::a_restarted_node_refuses_deletes_until_the_leaders_first_push`).
