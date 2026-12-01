@@ -1,0 +1,93 @@
+{
+ "_note": "EXAMPLE, NOT APPROVED. Placeholders only: host targets, paths, the binary's commit and sha256 are filled in for a run and approved with it. `driver.py check` validates this file; nothing else uses it.",
+ "run_id": "r110-c3-m1-20270101T000000Z",
+ "campaign": "r110-c3",
+ "hosts": {
+  "host1": "host-1.invalid",
+  "host2": "host-2.invalid",
+  "host3": "host-3.invalid"
+ },
+ "load_host": "host2",
+ "system_fdb_hosts": [
+  "host1",
+  "host2"
+ ],
+ "local_dir": "/tmp/r110-c3-m1-20270101T000000Z-operator",
+ "optional_checks": [],
+ "remote": {
+  "data_mount": "/mnt/data",
+  "run_dir": "/mnt/data/r110-c3-m1-20270101T000000Z/run",
+  "fdb_data": "/mnt/data/r110-c3-m1-20270101T000000Z/fdb",
+  "binary_path": "/mnt/data/r110-bin/arca-lake",
+  "archive_path": "/mnt/data/r110-bin/arca-lake-0.2.1-x86_64-unknown-linux-gnu.tar.gz",
+  "ports": {
+   "fdb": 4790,
+   "node": 9310,
+   "node_metrics": 9810,
+   "controller_metrics": 9890,
+   "gateway": 9390,
+   "gateway_metrics": 9590
+  }
+ },
+ "binary": {
+  "commit": "0000000000000000000000000000000000000000",
+  "features": [
+   "fdb"
+  ],
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "archive_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+ },
+ "limits": {},
+ "settings": {
+  "nodes": 4,
+  "allotment_bytes": 1073741824,
+  "segment_max_bytes": 67108864,
+  "reclaim_retention_secs": 600,
+  "reclaim_skew_secs": 60,
+  "chunk_bytes": 1048576,
+  "admission_max_chunk_bytes": 1048576,
+  "object_size": 1024,
+  "k": 2,
+  "m": 1,
+  "small_threshold": 0,
+  "churn_rate": 5,
+  "m_fill1": 9999,
+  "m_fill2": 10000,
+  "m_delete": 7000,
+  "churn_seconds": 600
+ },
+ "stage_max_s": {},
+ "stop_rules": {
+  "guard": {
+   "min_free_gib": 3.0,
+   "min_mem_mib": 1024.0,
+   "heartbeat_timeout_s": 120.0
+  },
+  "preflight_free_gib": 12.2,
+  "max_test_dir_bytes": 12884901888,
+  "fdb_dir_cap_bytes": 6442450944
+ },
+ "judgement": {
+  "shard_bytes_per_object": 1536
+ },
+ "fdb_memory": null,
+ "fdb_cache_memory": null,
+ "_fdb_memory_note": "The test FoundationDB's memory limit (fdbserver --memory, e.g. \"3GiB\", above its --cache-memory: fdb_cache_memory or FoundationDB's default 2GiB): set at preflight; `check` accepts null, every command that runs refuses it.",
+ "retained_record": {
+  "host1": {
+   "/mnt/data/retained-cluster-placeholder": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "host2": {
+   "/mnt/data/retained-cluster-placeholder": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "host3": {
+   "/mnt/data/retained-cluster-placeholder": "0000000000000000000000000000000000000000000000000000000000000000"
+  }
+ },
+ "teardown": {
+  "scope": "run-directories-and-processes"
+ },
+ "_campaign_note": "Third campaign (docs/verification/r110-next-plan.md): run IDs r110-c3-m<n>-<UTC time> (M, n 1 or 2) and r110-c3-s<n>-<UTC time> (S, n 1 to 3); one attempt ledger in the evidence root counts all of them (at most 4). An S configuration replaces the m_* settings by r_b (M1's) and the values it gives (l0, d1, stage4_max_new, l1) and churn_seconds 5400.",
+ "attempt_ledger": "/var/lib/r110-c3/attempts.jsonl",
+ "evidence_root": "/var/lib/r110-c3/evidence"
+}

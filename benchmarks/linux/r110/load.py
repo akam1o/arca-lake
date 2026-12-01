@@ -467,7 +467,7 @@ class Load:
             out["attempts"] = i
         elif kind == "churn":
             end = t0 + s["seconds"]
-            prefix, rate = s["prefix"], s.get("rate", 1.0)
+            prefix, rate = s.get("prefix"), s.get("rate", 1.0)
             i = 0
             # Why the churn ended: ``schedule-done`` (its planned seconds
             # ran), ``stopped`` (the run stopped), ``stage-deadline``, or
@@ -486,7 +486,14 @@ class Load:
                     why = "stage-deadline"
                     break
                 try:
-                    k = f"{prefix}{i:06d}"
+                    # ``keys``: the keys to PUT, in order (M writes again keys
+                    # it deleted); else new keys of ``prefix``.
+                    if "keys" in s:
+                        if i >= len(s["keys"]):
+                            raise ValueError(f"the churn's {len(s['keys'])} keys are used")
+                        k = s["keys"][i]
+                    else:
+                        k = f"{prefix}{i:06d}"
                     if self.operation(stage, "op", "PUT", k, deadline) == "ack":
                         self.live_order.append(k)
                     with self._lock:
@@ -820,17 +827,23 @@ def main(argv=None):
     p.add_argument("command", choices=["run"])
     p.add_argument("--run-dir", required=True)
     p.add_argument("--endpoint", action="append", required=True)
-    p.add_argument("--limits", help="JSON overrides of budget.DEFAULTS (never above them)")
+    p.add_argument("--limits", help="JSON overrides of the campaign's limits (never above them)")
+    p.add_argument("--campaign", default="0.2.0", choices=sorted(budget_mod.CEILINGS),
+                   help="whose limits (budget.CEILINGS) bound --limits")
     p.add_argument("--bucket", default="r110")
     p.add_argument("--object-size", type=int, default=256 << 10)
     p.add_argument("--heartbeat-id", help="the run id the heartbeat names (default: this run's)")
     p.add_argument("--heartbeat", help="the watchdog's heartbeat file (stop 120 s after the last beat)")
     args = p.parse_args(argv)
+    ceil = budget_mod.CEILINGS[args.campaign]
     if args.limits:
         over = {k: v for k, v in json.loads(args.limits).items()
-                if k not in budget_mod.DEFAULTS or not budget_mod.valid_limit(v) or v > budget_mod.DEFAULTS[k]}
+                if k not in ceil or not budget_mod.valid_limit(v) or v > ceil[k]}
         if over:
             p.error(f"limits above the plan's or not finite positive numbers: {over}")
+    # The campaign's limits, then the approved ones: none left at another
+    # campaign's.
+    args.limits = json.dumps(dict(ceil, **(json.loads(args.limits) if args.limits else {})))
     if not 0 < args.object_size <= 256 << 10:
         p.error("object size above the plan's 256 KiB")
     return run(args)

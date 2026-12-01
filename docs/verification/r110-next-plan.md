@@ -266,6 +266,11 @@ it before any S run.
 | M8 | node data directories (`du`, as run 3) | the test-directory cap |
 | M9 | evidence size: ledger bytes per attempt, samples per round | the evidence cap (§10) |
 
+How M's stages make these measurements, and two ways they differ from S
+that the feasibility report (§6.4) accounts for (M5's reclaim runs through
+the 600 s churn; M's churn writes again deleted keys), are recorded in
+§15 (T1).
+
 ### 6.2 M's limits (P, all inside S's)
 
 - At most 2 × 10⁴ objects of 1 KiB (live set ≤ 20,000), 10⁴ deletes,
@@ -742,3 +747,269 @@ No run made; no value of this plan moved.
    (`load-error`, Inconclusive), and a churn cut by the live-set limit
    stops it as a limit (`live-limit`, Inconclusive); neither is ever
    Passed. Runs 1–3 of 0.2.0 are not re-judged.
+
+### 2026-12-01, before approval: T1, T2, T6, T7 in the tooling (no run)
+
+No run made, no host contacted for the campaign; no value of this plan
+moved. The tool changes fix, before use, the formulas, rounding and
+ceilings this plan states, and where the plan's own numbers do not agree
+they take the tighter reading and say so here.
+
+1. **Run IDs and the attempt ledger (T1, §7).**
+   `r110-c3-m1|m2-<UTC time>` and `r110-c3-s1|s2|s3-<UTC time>`
+   (`campaign.RUN_ID`; the time must be a real UTC time). One ledger for
+   M and S at the path the configuration names (`attempt_ledger`, created
+   once and anchored by each approval: see the review record below): one
+   JSON line per event, each with its sequence number and the sha256 of the line
+   before it, appended under a lock and `fsync`ed.
+   - A `contact` line is written **before a preflight's or a run's first
+     contact with a host**, after the configuration and the approval were
+     accepted: from then on the run's slot is consumed, whatever follows
+     (a failed preflight, an abort, an operator failure). An attempt
+     refused before that line (a refused configuration or approval)
+     consumed nothing. This is stricter than §7's "first contact": the
+     line comes just before it.
+   - A run's preflight and the run share one slot (the same run ID);
+     preflights may repeat until the run, a run never repeats.
+   - Slots: at most 4 run IDs, ever. M1 first; M2 only if M1 is not
+     Complete, and it takes S3's slot (S3 is then refused); S1 only after
+     a Complete M (M2's if made, else M1's); S2 after S1; S3 after S2. A
+     second run ID for a run already in the ledger (a new time, a new
+     session) is refused: the ledger is the only state and it is read
+     again for every command.
+   - "Complete" for these rules: the ledger's `verdict` line for the run
+     (written by the driver at the run's end) whose `result.json` still
+     has the recorded sha256 and outcome. Anything else (no verdict, a
+     changed or missing result) is not Complete.
+   - The ledger refuses everything when it cannot be read, its chain is
+     broken, its last line is torn, or an `r110-c3-*` directory or
+     preflight record in the evidence root is not in it. `collect` and
+     `teardown` of a third-campaign run need its `contact` line.
+   - M2, S2 and S3 need the previous run's rerun record (as 0.2.0 plan
+     §3) with its evidence and in the approval; M2's is M1's (a rerun of
+     M, so the same rule).
+2. **M's verdict (T1, §6.3).** `judge.judge_m`: **Complete** only when
+   every measurement M1–M9 was made (below), the run was not stopped,
+   nothing was found (a protection counter, a node not strict, a key
+   differing, a manifest or scrub finding, an integrity stop) and the
+   evidence is complete; **Not run** when no stage with load started;
+   otherwise **Incomplete**, the missing values listed. Never Passed, no
+   criterion. A finding makes M Incomplete (it goes back to the
+   maintainer; S needs a Complete M).
+3. **M's stages (§6.2, defined for the tool).** The plan gives M's limits,
+   not its steps; within them the tool runs: 1 preflight, 2 smoke (as
+   S); 3 the empty point (every target sampled fresh), PUT 9,999 fill
+   objects and the baseline object (10,000), the baseline probe started,
+   quiet, point 1; 4 PUT 10,000 more, quiet, **point 2 at 2 × 10⁴ live
+   objects** (every PUT of a new key comes before any delete); 5 7,000
+   deletes of the oldest fill objects; 6 the churn at S's planned 5 PUT +
+   5 DELETE per second for one 600 s window (3,000 + 3,000), its PUTs
+   writing again 3,000 of the keys stage 5 deleted (no new object), then
+   the 10⁴ deletes' chain to quiet (D1's chain time, as stage 5 of S); 7
+   verification of every key, the settle, the manifests and the scrub of
+   every group, timed. Totals: 20,000 objects (distinct keys), live at
+   most 20,000, 10,000 deletes (7,000 + 3,000), about 57,000 attempts
+   (20,000 + 3,000 PUTs, 10,000 DELETEs, about 20,000 verification GETs,
+   about 2,900 probe GETs over 4 h, 1,020 for the smoke) under 70,000.
+   M1's three points are §6.1's: 0, 10⁴ and 2 × 10⁴.
+   Measurements: M1 and M2, every node's live, available and allocated
+   capacity, live bytes and index entries sampled at each of the three
+   points; and §12.1's check (live gauges' increase from point 0 to point
+   1 per acknowledged object against 1,536, within 1 %), recorded, not
+   part of Complete. M3, every process target, the host's memory over the
+   run and the load during its verification (T3's targets). M4, PUTs,
+   DELETEs and verification GETs answered, and the churn on its planned
+   schedule. M5, from the bulk deletes' end to the quiet point after the
+   churn: the reclaimed counter covered and the passes' durations sampled.
+   M6, the manifests' and the scrub's times with both complete. M7, the
+   private FoundationDB's directories (T3's targets) and M8 the node
+   directories sampled over the run. M9, the ledger's bytes per attempt
+   and the samples' bytes per round from a complete collection.
+4. **Values from the configuration (T2, §4.2, §5, §12.1).** The third
+   campaign's configuration states them and the driver accepts only the
+   plan's (`campaign.validate`); the 0.2.0 configurations validate as
+   before.
+   - Every run: four 1 GiB nodes, segment 64 MiB, retention 600 s, skew
+     60 s, `chunk_bytes` and the admission's 1 MiB, **object 1,024 bytes,
+     k = 2, m = 1, `small_threshold` 0** (the cluster's groups and the
+     gateway are started with these values from the configuration), the
+     churn rate 5 (T7) and `judgement.shard_bytes_per_object` stated as
+     **1,536** = `(k + m) × ceil(ceil(b / k) / 64) × 64`
+     (`judge.shard_bytes_per_object`; run 3's 393,216 is the same rule).
+   - S: `r_b` (M1's, an integer) in [74,000, 115,000]; `l0` = ⌊3/5 ×
+     `r_b`⌋, `d1` = ⌊3/20 × `r_b`⌋, `stage4_max_new` = ⌊3/5 × `r_b`⌋, `l1`
+     = ⌊3/10 × `r_b`⌋, exact arithmetic, **rounded down**, each equal to
+     its formula and at most its ceiling (69,000, 17,000, 69,000, 34,000);
+     the live-set limit at most 2 × `l0` (138,000 at most). **A value
+     whose formula is above its ceiling is refused, never clamped.** The
+     §5.3 ceilings are rounded down from the fractions at 115,000 (17,250
+     and 34,500 give 17,000 and 34,000), so `r_b` above **113,336** is
+     refused although inside the band: `l1` would be above 34,000 from
+     113,337 and `d1` above 17,000 from 113,340. That is the tighter
+     reading; a wider one would be a plan change. Churn 5,400 s.
+   - M: 9,999 + 7,000 fill objects, 7,000 deletes, a 600 s churn (above);
+     live set at most 20,000.
+   - Limits (`budget.CEILINGS`, also enforced by the load and the guard
+     on the host): M ≤ 70,000 attempts, 256 MiB, 4 h; S ≤ 500,000
+     attempts, 1 GiB, 15 h; both 20/s, burst 5, concurrency 4. The smoke
+     stage's shares keep their attempts (1,020) with one object's body
+     per attempt (1,020 KiB). Stage maxima at most 30, 30, 150, 200, 150,
+     100, 240 min (M and S); the run at most M's 4 h or S's 15 h.
+   - The test directories: `fdb_dir_cap_bytes` at most 6 GiB, and
+     `max_test_dir_bytes` at most 4 × 1 GiB + that cap + 2 GiB (§9).
+   - Not enforced by the tool: §5.1's estimate of the planned attempts
+     (an estimate, not a formula of this plan).
+5. **Tools' sha256 (T6, §3).** The tools are every `*.py` file directly in
+   `benchmarks/linux/r110/` (not `tests/`), sorted by name; the tree's
+   sha256 is that of the lines `<sha256 of the file>  <name>\n`
+   (`evidence.tools_sha256`, unchanged; `driver.py check` prints it). The
+   approval names it (`tools_sha256`); the driver computes it at each
+   preflight and run and refuses another. The setup checks each file it
+   copies to the host against the same digests before sending it and
+   reads the copies' sha256 back on the host; any difference fails the
+   setup and the run (Inconclusive, before any load). The ledger records
+   each run's archive and tools; a later run on another one needs
+   `pin_changes` naming the §15 record (§3).
+6. **The approval of the third campaign** also carries `campaign`
+   (`r110-c3`), `campaign_run` (`m1` … `s3`), `archive_sha256` (the
+   configuration's), `candidate` `final` (the published archive),
+   `tools_sha256`, `plan_commit` and `shard_bytes_per_object` (1,536).
+
+Tooling: `campaign.py` (new), `driver.validate`, `driver.main`,
+`driver.m_stages`, `Run.m3`–`Run.m6`, `judge.judge_m`,
+`judge.shard_bytes_per_object`, `budget.CEILINGS`, the load's and the
+guard's `--campaign`, `SshCluster.copy_tools`; tests in `test_c3`;
+twenty-seven `tests/mutate.py` entries.
+
+### 2026-12-01, before approval: T1 after its independent review (no run)
+
+No run made; no value of this plan moved (item 3 restores one). Changes
+to T1 (#101):
+
+1. **The attempt ledger fails closed.** It lives at one path named by the
+   approved configuration (`attempt_ledger`), independent of the evidence
+   root, and is created once by `driver.py init-ledger` (refused if the
+   file exists); a missing ledger refuses every preflight and run. Its
+   first line is the campaign's `init` (with a random nonce). Every
+   approval of a preflight or a run names the ledger's head when it was
+   written (`ledger_anchor`: sequence number and sha256 of that line);
+   the claim refuses unless that line is in the ledger unchanged and only
+   the same run's own lines follow it. A ledger deleted, re-created,
+   truncated or replaced, or a new evidence root, gives no slot back
+   *(as far as it can be detected locally: corrected by the re-review
+   record below)*.
+2. **One Passed S ends the S runs.** S2 and S3 are refused when the
+   previous S run's verdict is Passed, and also when it is not recorded
+   (fail closed). A run that left no verdict (the driver ended first) is
+   recorded by `driver.py close`: the outcome of its `result.json` if
+   there is one, else Inconclusive (S) or Incomplete (M) with no result —
+   never Passed or Complete, and not valid any more if a result appears
+   later. *(Changed by the re-review record below, item 5: `close`
+   refuses a run with a `result.json` the driver did not record.)*
+3. **M's third point restored to 2 × 10⁴.** The 17,000 of the first
+   version is withdrawn: M's stages now make every PUT of a new key before
+   any delete and the churn writes again keys already deleted, which keeps
+   §6.2's 2 × 10⁴ objects, 10⁴ deletes and 70,000 attempts (item 3 of the
+   T1 record above, rewritten).
+4. **Integers only** for the configuration's settings and S's values
+   (`2.0`, `1024.0` or a boolean refused).
+5. **S needs T8.** An S configuration states `churn_window_s` 600 (T8's
+   windows) or is refused, and the judge never passes an S timeline of
+   this campaign that does not require them.
+6. Tests: a missing ledger, a second `init`, a new evidence root, a
+   truncated and a re-created ledger against the anchor, a stale anchor,
+   a Passed S and an unrecorded S, `close`, no M after an S, the contact
+   line synced (file and directory) under the exclusive lock before the
+   claim returns; seventeen more `tests/mutate.py` entries.
+
+### 2026-12-01, before approval: T1 after its re-review (no run)
+
+No run made; no value of this plan moved. The re-review of #101 showed
+that a run approved at the ledger's `init` line, claimed, its verdict
+recorded, and the ledger cut back to that line, could be claimed again
+with the same approval and another evidence root. Changes:
+
+1. **A first contact only at the approved head.** Each approval names the
+   slot its run takes (`campaign_slot`) and the ledger's head when it was
+   written (`ledger_anchor`). A run's first contact (its first `contact`
+   line) needs the ledger's head to be exactly that anchor, with no line
+   after it (not even the same run's), and the slot to be the approval's.
+   The run's later contacts (its preflight again, its run) need the
+   anchor's line unchanged, no other run's line after it, and the head to
+   be the run's own last line, the head its own claim wrote; the claim's
+   head is also saved with the run's evidence (`ledger-head.json`). That
+   file is evidence only: the later-contact rule is enforced from the
+   ledger and its sidecars, never from it.
+2. **A sidecar per line, written once.** Before each line is appended,
+   a file named by its sequence number is created exclusively next to the
+   ledger (`<ledger>.heads/`), holding the line's sha256; `init` creates
+   the directory and refuses if it or the ledger exists. Every read checks
+   that the sidecars name exactly the ledger's lines, each with its
+   sha256: a truncated ledger (a sidecar beyond its end), an edited line
+   or a lost sidecar refuses everything, and a line number is never
+   written twice. The review's probe is refused.
+3. **The evidence root is the approved configuration's** (`evidence_root`);
+   `--evidence` may only repeat it.
+4. **What this protects against, and what it does not.** The ledger, its
+   sidecars and the anchors protect against accidental loss, session
+   restarts, renamed or new evidence roots, a reused approval and an
+   agent's mistakes, and they fail closed. A deliberate rewrite of both the
+   ledger and its sidecars by whoever controls the operator's machine is
+   **not detectable locally**. The out-of-band record is the
+   coordinator's: its state record of the ledger's head (sequence number
+   and sha256) after each claim and verdict, which each approval's anchor
+   must match, and the public records PR that lists every run of the
+   campaign. The earlier text ("a ledger … truncated … gives no slot
+   back") holds only within that limit.
+5. **A result the driver did not record is not trusted.** The driver
+   writes `result.json`'s sha256 into the verdict line at the run's end.
+   `close` records Inconclusive (S) or Incomplete (M) only for a run with
+   no `result.json`; it refuses one with a `result.json` the driver did not
+   record, and a result that appears after such a close makes the run's
+   verdict unknown. Either way the next S run is refused until a §15
+   repair decides (fail closed).
+6. **M's measurements and S (§6.1, §6.4).** In M, the reclaim M5 measures
+   runs from the bulk deletes' end (stage 5) through the 600 s churn
+   (stage 6) to the quiet point, so it is mixed with the churn's traffic
+   and covers its 3,000 deletes too; and M's churn PUTs write again keys
+   the bulk deletes removed, where S's churn writes new keys. The
+   feasibility report after M states both when it extrapolates M5's
+   reclaim rate and M4's churn rate to S.
+7. Tests: the review's probe; an edited line, a lost sidecar and a sidecar
+   beyond the ledger's end; a re-created ledger grown to the anchor's
+   length; a later contact after another run's line; the approval's slot;
+   the evidence root from the configuration; the run's saved head;
+   `close` with a result the driver did not record. Eight more
+   `tests/mutate.py` entries (a sequence number written twice is refused
+   by the exclusive create, a second layer behind the sidecar check, not
+   listed).
+
+### 2026-12-01, before approval: T1 after its third review (no run)
+
+No run made; no value of this plan moved.
+
+1. **The one repair of the ledger: an orphan sidecar.** A claim or a
+   verdict that ends (a crash, a full disk) after creating its line's
+   sidecar and before appending the line leaves one sidecar beyond the
+   ledger's end; every read and claim then refuses (fail closed). Such a
+   claim never reached a host, so it spent no slot. The repair is
+   `driver.py repair-orphan-sidecar CONFIG` (local, no host), which
+   removes that sidecar only when all of these hold, and otherwise
+   refuses and changes nothing:
+   - the ledger reads whole (its chain intact, no torn line);
+   - every line has its own sidecar with its sha256;
+   - exactly one more sidecar exists, numbered the line after the last,
+     naming that number and a sha256 that is no line's.
+
+   No line of the ledger is changed. The command prints what it removed
+   and the ledger's head; both are recorded in a dated §15 section and in
+   the coordinator's record of the head before the next claim. Anything
+   else (a torn line, a line differing from its sidecar, several extra
+   sidecars, a missing one) has no tool repair: it stops the campaign for
+   the maintainer (§15).
+2. **`ledger-head.json` is evidence only** (the T1 re-review record above,
+   item 1, says so too).
+3. Tests: the wedge after a claim cut between its sidecar and its line,
+   its repair (the ledger's bytes unchanged, the run then claimed in the
+   same slot), and the repair refused for every other state; three more
+   `tests/mutate.py` entries.

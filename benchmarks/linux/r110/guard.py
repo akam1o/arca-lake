@@ -43,7 +43,7 @@ import signal
 import subprocess
 import sys
 
-from . import common, proc
+from . import budget, common, proc
 
 GIB, MIB = 1 << 30, 1 << 20
 KEEP_PREFIXES = ("guard", "sampler", "sentinel")
@@ -333,6 +333,12 @@ def _common_args(p):
     p.add_argument("--interval", type=float, default=1.0)
     p.add_argument("--services")
     p.add_argument("--heartbeat-id", help="the run id the heartbeat names (default: this run's)")
+    p.add_argument("--campaign", default="0.2.0", choices=sorted(budget.CEILINGS),
+                   help="whose run time (budget.CEILINGS) bounds --max-seconds")
+
+
+def _run_seconds(args):
+    return budget.CEILINGS[args.campaign]["run_seconds"]
 
 
 def _check_limits(p, args, max_seconds):
@@ -345,8 +351,10 @@ def _check_limits(p, args, max_seconds):
         p.error("check interval above 10 s or deadline above the plan's run time")
 
 
-# The sentinel outlives the run by the drain's observation and a margin.
+# The sentinel outlives the run by the drain's observation and a margin
+# (the run's time: its campaign's).
 SENTINEL_MAX_S = 7.5 * 3600 + 1800 + 1800
+SENTINEL_EXTRA_S = 1800 + 1800
 
 
 def sentinel_main(argv, clock=None, checks=None):
@@ -357,7 +365,7 @@ def sentinel_main(argv, clock=None, checks=None):
     args = p.parse_args(argv)
     if not args.services or not args.heartbeat_id:
         p.error("--services and --heartbeat-id are required")
-    _check_limits(p, args, SENTINEL_MAX_S)
+    _check_limits(p, args, _run_seconds(args) + SENTINEL_EXTRA_S)
     return Sentinel(args, clock, checks).run()
 
 
@@ -379,7 +387,7 @@ def main(argv=None, clock=None, checks=None):
     cmd = argv[i + 1:]
     if not cmd:
         p.error("the load command follows --")
-    _check_limits(p, args, 7.5 * 3600 + 600)
+    _check_limits(p, args, _run_seconds(args) + 600)
     if not (math.isfinite(args.grace) and 0 <= args.grace <= 60):
         p.error("--grace: 0 to 60 s")
     if args.record_dir and not re.fullmatch(r"load(-[a-z0-9-]+)?", args.record_name):

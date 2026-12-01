@@ -59,7 +59,7 @@ import os
 import re
 import sys
 
-from . import budget, common, judge, ledger as ledger_mod
+from . import budget, campaign as c3, common, judge, ledger as ledger_mod
 
 # The plan's values (docs/verification/phase-4.1-r110-retest-plan.md).
 STAGE_MAX_S = {"1": 1800, "2": 1800, "3": 3600, "4": 3600, "5": 3600, "6": 6000, "7": 3600}
@@ -102,6 +102,24 @@ def campaign_run(run_id):
     return int(m.group(1)) if m else None
 
 
+def run_max_s(cfg):
+    """The plan's run time of ``cfg``'s campaign (the third: M's or S's)."""
+    return c3.run_max_s(cfg) if c3.label(cfg["run_id"]) else RUN_MAX_S
+
+
+def stage_max(cfg, stage):
+    plan = c3.STAGE_MAX_S if c3.label(cfg["run_id"]) else STAGE_MAX_S
+    return cfg["stage_max_s"].get(stage, plan[stage])
+
+
+def limit_ceilings(cfg):
+    """``budget.CEILINGS``' entry of ``cfg``'s campaign."""
+    return budget.CEILINGS[c3.ceilings_name(cfg["run_id"])] if c3.label(cfg["run_id"]) else budget.DEFAULTS
+
+
+allocation = c3.allocation
+
+
 class ConfigError(Exception):
     pass
 
@@ -129,13 +147,17 @@ def validate(cfg, execute=False, legacy=False):
         if k not in cfg:
             raise ConfigError(f"{k} missing")
     n = campaign_run(cfg["run_id"])
-    if n is None and not (legacy and isinstance(cfg["run_id"], str) and LEGACY_RUN_ID.fullmatch(cfg["run_id"])):
-        raise ConfigError("run_id: r110-020-<n>-YYYYMMDDTHHMMSSZ (the 0.2.0 campaign's main run n)")
+    third = c3.label(cfg["run_id"])
+    if n is None and third is None and not (
+            legacy and isinstance(cfg["run_id"], str) and LEGACY_RUN_ID.fullmatch(cfg["run_id"])):
+        raise ConfigError("run_id: r110-c3-<m1|m2|s1|s2|s3>-YYYYMMDDTHHMMSSZ (the third campaign), or "
+                          "r110-020-<n>-YYYYMMDDTHHMMSSZ (the 0.2.0 campaign's main run n)")
     if n is not None:
         if not 1 <= n <= CAMPAIGN_RUNS:
             raise ConfigError(f"run_id: the 0.2.0 campaign has at most {CAMPAIGN_RUNS} main runs")
         if cfg.get("campaign") != CAMPAIGN:
             raise ConfigError(f"campaign: {CAMPAIGN!r} for a run ID of the 0.2.0 campaign")
+    if n is not None or third is not None:
         if not re.fullmatch(r"[0-9a-f]{64}", str(cfg["binary"].get("archive_sha256", ""))):
             raise ConfigError("binary.archive_sha256: the candidate archive the binary was extracted from")
         # 0.2.0 plan §5: the preflight extracts it on the load host.
@@ -161,6 +183,32 @@ def validate(cfg, execute=False, legacy=False):
         raise ConfigError("binary features: exactly [\"fdb\"] (a release build without fault-injection)")
     if not re.fullmatch(r"[0-9a-f]{40}", b.get("commit", "")) or not re.fullmatch(r"[0-9a-f]{64}", b.get("sha256", "")):
         raise ConfigError("binary: the full commit and sha256")
+    if third is not None:
+        # The third campaign's values (r110-next-plan.md §4–§6, §9, §12.1):
+        # from its plan and formulas, never the 0.2.0 ones.
+        def error(text):
+            raise ConfigError(text)
+        c3.validate(cfg, error)
+        _guard_rules(cfg)
+    else:
+        _values_020(cfg)
+    _rest(cfg, n, third, execute)
+    return cfg
+
+
+def _guard_rules(cfg):
+    g = cfg["stop_rules"].get("guard", {})
+    pg = STOP_RULES["guard"]
+    if not all(budget.valid_limit(g.get(k)) for k in pg):
+        raise ConfigError("guard stop rules: finite positive numbers")
+    if g.get("min_free_gib", 0) < pg["min_free_gib"] or g.get("min_mem_mib", 0) < pg["min_mem_mib"] \
+            or g.get("heartbeat_timeout_s", 1e9) > pg["heartbeat_timeout_s"]:
+        raise ConfigError("guard stop rules looser than the plan's")
+
+
+def _values_020(cfg):
+    """The 0.2.0 campaign's values (and the 0.1.0 one's, for its
+    leftovers), as before."""
     for k, v in cfg["limits"].items():
         if k not in budget.DEFAULTS or not budget.valid_limit(v) or v > budget.DEFAULTS[k]:
             raise ConfigError(f"limit {k}={v} above the plan's {budget.DEFAULTS.get(k)}")
@@ -177,19 +225,16 @@ def validate(cfg, execute=False, legacy=False):
     for k, v in STAGE_MAX_S.items():
         if not budget.valid_limit(cfg["stage_max_s"].get(k, v)) or cfg["stage_max_s"].get(k, v) > v:
             raise ConfigError(f"stage {k} maximum above the plan's {v} s")
-    g = cfg["stop_rules"].get("guard", {})
-    pg = STOP_RULES["guard"]
-    if not all(budget.valid_limit(g.get(k)) for k in pg):
-        raise ConfigError("guard stop rules: finite positive numbers")
-    if g.get("min_free_gib", 0) < pg["min_free_gib"] or g.get("min_mem_mib", 0) < pg["min_mem_mib"] \
-            or g.get("heartbeat_timeout_s", 1e9) > pg["heartbeat_timeout_s"]:
-        raise ConfigError("guard stop rules looser than the plan's")
+    _guard_rules(cfg)
     for k, v in cfg["judgement"].items():
         if judge.VALUES.get(k) != v:
             raise ConfigError(f"judgement value {k}={v}: the plan's is {judge.VALUES.get(k)}")
     cap = s["nodes"] * s["allotment_bytes"] + (3 << 30)
     if not 0 < cfg["stop_rules"].get("max_test_dir_bytes", 0) <= cap:
         raise ConfigError(f"stop_rules.max_test_dir_bytes: at most the allotments plus 3 GiB ({cap})")
+
+
+def _rest(cfg, n, third, execute):
     check_path("local_dir", cfg.get("local_dir"), depth=2)
     def listing_record(rr):
         return isinstance(rr, dict) and all(
@@ -197,7 +242,7 @@ def validate(cfg, execute=False, legacy=False):
             and isinstance(d, str) and re.fullmatch(r"[0-9a-f]{64}", d) for k, d in rr.items())
 
     rr = cfg.get("retained_record")
-    if n is not None:
+    if n is not None or third is not None:
         # 0.2.0 plan §5: the retained directories of every host, each host
         # named (an empty record: none there; the preflight fails if it finds
         # one the record does not name).
@@ -214,7 +259,7 @@ def validate(cfg, execute=False, legacy=False):
     if not isinstance(opt, list) or not set(opt) <= {"kernel_log", "swap"}:
         raise ConfigError("optional_checks: a list of kernel_log, swap (declared and approved, never implied)")
     try:
-        budget.allocate(cfg["limits"])
+        allocation(cfg)
     except ValueError as e:
         raise ConfigError(f"limits: {e}") from None
     mem = cfg.get("fdb_memory")
@@ -234,7 +279,6 @@ def validate(cfg, execute=False, legacy=False):
             raise ConfigError(str(e)) from None
     if cfg["teardown"] != {"scope": "run-directories-and-processes"}:
         raise ConfigError("teardown scope: the run's own directories and processes only")
-    return cfg
 
 
 def load_config(path, execute=False, legacy=False):
@@ -328,11 +372,13 @@ def preflight_boot_ids(root, cfg):
     return ids
 
 
-def check_approval(path, config_sha, scope, now, duration_s=0, campaign=None):
+def check_approval(path, config_sha, scope, now, duration_s=0, campaign=None, tools_tree=None):
     """Raise ``NotApproved`` unless the approval names this configuration,
     this scope and a window containing ``now`` (an aware datetime).
     ``campaign``: ``(cfg, evidence root)`` of a preflight or run of the
-    0.2.0 campaign (``check_campaign_approval``)."""
+    0.2.0 campaign (``check_campaign_approval``) or of the third
+    (``campaign.check_approval``, with ``tools_tree``: the tools' sha256
+    computed now, T6; its ledger is ``campaign.claim``'s)."""
     if not path:
         raise NotApproved("no approval file")
     try:
@@ -348,7 +394,12 @@ def check_approval(path, config_sha, scope, now, duration_s=0, campaign=None):
         raise NotApproved(f"the approval does not cover {scope}")
     if not a.get("approved_by"):
         raise NotApproved("approved_by missing")
-    if campaign is not None:
+    if campaign is not None and c3.label(campaign[0]["run_id"]):
+        try:
+            c3.check_approval(a, campaign[0], tools_tree)
+        except c3.Refused as e:
+            raise NotApproved(str(e)) from None
+    elif campaign is not None:
         check_campaign_approval(a, campaign[0], campaign_ledger(campaign[1]), campaign[1])
     try:
         w0 = datetime.datetime.fromisoformat(a["window_start"])
@@ -399,9 +450,41 @@ def churn_end(result, planned_seconds, rate):
     return out
 
 
+def m_stages(cfg):
+    """The pre-measurement M's stages (r110-next-plan.md §6; a pure
+    description): the fills to 10^4 and to 2 x 10^4 live objects (M1's
+    and M2's points with the empty cluster; every PUT of a new key before
+    any delete), the bulk deletes, the churn at S's planned rate for one
+    600 s window (M4; its PUTs write again keys the bulk deletes removed,
+    so 2 x 10^4 objects in all), the 10^4 deletes' reclaim chain (M5), the
+    verification of every key, the manifests and the scrub of every group
+    (M4, M6)."""
+    s = cfg["settings"]
+    a, b = s["m_fill1"], s["m_fill1"] + s["m_fill2"]
+    return [
+        {"stage": "1", "name": "preflight", "max_s": stage_max(cfg, "1"), "steps": []},
+        {"stage": "2", "name": "smoke", "max_s": stage_max(cfg, "2"), "steps": []},
+        {"stage": "3", "name": "M: fill to 10^4 objects", "max_s": stage_max(cfg, "3"),
+         "steps": [{"kind": "create-bucket"}, {"kind": "put", "keys": [f"b{i:05d}" for i in range(a)], "rate": 20},
+                   {"keys": [BASE_KEY], "kind": "put"}]},
+        {"stage": "4", "name": "M: fill", "max_s": stage_max(cfg, "4"),
+         "steps": [{"kind": "put", "keys": [f"b{i:05d}" for i in range(a, b)], "rate": 20}]},
+        {"stage": "5", "name": "M: deletes", "max_s": stage_max(cfg, "5"),
+         "steps": [{"kind": "delete", "keys": f"the {s['m_delete']} oldest fill keys", "rate": 20}]},
+        {"stage": "6", "name": "M: churn and the deletes' reclaim", "max_s": stage_max(cfg, "6"),
+         "steps": [{"kind": "churn", "keys": f"the first {s['churn_seconds'] * s['churn_rate']} keys deleted",
+                    "seconds": s["churn_seconds"], "rate": s["churn_rate"], "min_live": 0}]},
+        {"stage": "7", "name": "M: verification, manifests and scrub", "max_s": stage_max(cfg, "7"),
+         "steps": [{"kind": "verify"}, {"kind": "finish"}]},
+    ]
+
+
 def stages(cfg):
     """The stages and the load steps each sends (a pure description)."""
+    if c3.kind(cfg["run_id"]) == "m":
+        return m_stages(cfg)
     s, mx = cfg["settings"], cfg["stage_max_s"]
+    mx = {k: stage_max(cfg, k) for k in STAGE_MAX_S}
     l0 = [f"b{i:05d}" for i in range(s["l0"])]
     d1 = l0[: s["d1"]]
     more = l0[s["d1"]: s["d1"] + (s["l0"] - s["d1"] - s["l1"])]
@@ -551,6 +634,12 @@ class Run:
         if campaign_run(cfg["run_id"]) is not None:
             # The judge applies the 0.2.0 plan's amendments to this timeline.
             self.tl["campaign"] = CAMPAIGN
+        self.kind = c3.kind(cfg["run_id"])
+        if self.kind:
+            # The third campaign (the 0.2.0 amendments too): an S run judged
+            # by the criteria, an M run by its measurements only.
+            self.tl["campaign"] = c3.CAMPAIGN
+            self.tl["kind"] = self.kind
         self.stop = None
         self.current = None
         self.offset_ms = 0
@@ -558,7 +647,7 @@ class Run:
         self.start = self.clock.monotonic()
         # The run's time: the approved limit (never above the plan's 7.5 h),
         # counted once from the run's start, never reset by a stage.
-        self.run_max = min(RUN_MAX_S, cfg["limits"].get("run_seconds", RUN_MAX_S))
+        self.run_max = min(run_max_s(cfg), cfg["limits"].get("run_seconds", run_max_s(cfg)))
         self._prot_n, self._prot_seen = 0, None
 
     def remaining(self):
@@ -737,7 +826,99 @@ class Run:
     def s2(self, st, deadline):
         r = self.c.smoke(remaining_s=self.remaining())  # its own sub-runs: their stops are not this run's
         self.tl["2"]["smoke"] = r
+        if self.kind:
+            # T6: the tools the setup copied to the host, each checked against
+            # the approved tree's digest and read back there.
+            self.tl["tools"] = getattr(self.c, "tools_transferred", None)
+            if not (isinstance(self.tl["tools"], dict) and self.tl["tools"].get("verified")):
+                return False
         return bool(r.get("stop_layers_exercised")) and bool(r.get("limits_exercised")) and r.get("errors") == 0
+
+    def _strict(self, stage, deadline):
+        """0.2.0 plan §4.2: every node strict (ADR-0037) and the controller
+        counting none lenient before the first write of the main run."""
+        ok = self.wait(stage, min(deadline, self.clock.monotonic() + STRICT_WAIT_S), lambda s: self._all_nodes(
+            s, "arca_node_write_ownership_strict", lambda v: v == 1)
+            and self._fresh(s, "controller", "arca_controller_nodes_write_ownership_lenient") == 0)
+        self.tl[stage]["write_ownership_strict"] = bool(ok)
+        return bool(ok)
+
+    def _put_all(self, step, stage, deadline, name):
+        r = self.run_step(dict(step, stage=stage), deadline)
+        if not r or self._stopped(stage):
+            return False
+        counts = r.get("counts", {})
+        acked = counts.get("op-PUT-ack", 0) + counts.get("retry-PUT-ack", 0)
+        self.tl[stage][name] = acked
+        return acked == len(step["keys"])
+
+    def _point(self, stage, label, live):
+        """M1's and M2's measuring point (r110-next-plan.md §6.1): the
+        host time and the live objects the ledger acknowledges."""
+        self.tl.setdefault("m_points", []).append({"label": label, "stage": stage, "ms": self.host_ms(),
+                                                   "live": live})
+
+    def m3(self, st, deadline):
+        bucket, fill, base = st["steps"]
+        if not self._strict("3", deadline):
+            return False
+        self.c.start_load(remaining_s=self.remaining())
+        if not self.run_step(dict(bucket, stage="3"), deadline) or self._stopped("3"):
+            return False
+        # The empty cluster's point: every target sampled fresh.
+        if not self.wait("3", deadline, self._complete):
+            return False
+        self._point("3", "0", 0)
+        for step, name in ((fill, "fill_acknowledged"), (base, "base_acknowledged")):
+            if not self._put_all(step, "3", deadline, name):
+                return False
+        if not self.run_step({"kind": "start-probe", "key": BASE_KEY, "interval": 5.0, "stage": "3"}, deadline):
+            return False
+        self.tl["3"].update(baseline_probe_started=True)
+        if not self.wait("3", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)):
+            return False
+        self._point("3", "1", len(fill["keys"]) + 1)
+        return True
+
+    def m4(self, st, deadline):
+        (fill,) = st["steps"]
+        if not self._put_all(fill, "4", deadline, "fill_acknowledged"):
+            return False
+        if not self.wait("4", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)):
+            return False
+        s = self.cfg["settings"]
+        self._point("4", "2", s["m_fill1"] + 1 + s["m_fill2"])
+        return True
+
+    def m5(self, st, deadline):
+        tl = self.tl["5"]
+        s = self.cfg["settings"]
+        keys = [f"b{i:05d}" for i in range(s["m_delete"])]  # the oldest fill keys
+        tl["deletes_planned"] = len(keys)
+        r = self.run_step({"kind": "delete", "keys": keys, "rate": 20, "stage": "5"}, deadline)
+        if not r or self._stopped("5"):
+            return False
+        counts = r.get("counts", {})
+        tl["deletes_acknowledged"] = counts.get("op-DELETE-ack", 0) + counts.get("retry-DELETE-ack", 0)
+        tl["deletes_done_ms"] = self.host_ms()
+        return tl["deletes_acknowledged"] == s["m_delete"]
+
+    def m6(self, st, deadline):
+        (churn,) = st["steps"]
+        s = self.cfg["settings"]
+        # The churn's PUTs write again keys the bulk deletes removed: no new
+        # object (§6.2's 2 x 10^4), the rate and the requests as S's churn.
+        churn = dict(churn, keys=[f"b{i:05d}" for i in range(s["churn_seconds"] * s["churn_rate"])])
+        if not self._churn("6", churn, deadline):
+            return False
+        tl = self.tl["6"]
+        dels_done = self.clock.monotonic()
+        tl["deletes_done_ms"] = self.host_ms()
+        # M5: the 10^4 deletes' chain (GC grace, retention, reclaim) to its end.
+        if not self.wait("6", deadline, lambda x: self.clock.monotonic() >= dels_done + CHAIN_S and self._quiet(x)):
+            return False
+        tl["quiet_ms"] = self.host_ms()
+        return True
 
     def s3(self, st, deadline):
         if self.tl.get("campaign"):
@@ -921,28 +1102,37 @@ class Run:
         # Plan §7: the churn holds the live set within 5 % of L1 (the
         # baseline object counted on top).
         self.tl["6"]["live_within_5pct_of_l1"] = None if live is None else abs(live - 1 - l1) <= 0.05 * l1
-        self.tl["6"]["churn"] = {"end_reason": None, "planned_seconds": churn["seconds"]}  # unknown until read
-        r = self.run_step(dict(churn, stage="6"), deadline)
-        ch = self.tl["6"]["churn"] = churn_end(r, churn["seconds"], churn["rate"])
+        return self._churn("6", churn, deadline)
+
+    def _churn(self, stage, churn, deadline):
+        """The churn step of ``stage`` (S: 6, M: 5), its end recorded
+        (A2): completed only on its planned schedule."""
+        self.tl[stage]["churn"] = {"end_reason": None, "planned_seconds": churn["seconds"]}  # unknown until read
+        r = self.run_step(dict(churn, stage=stage), deadline)
+        ch = self.tl[stage]["churn"] = churn_end(r, churn["seconds"], churn["rate"])
         plan = self.tl.get("churn_planned") or {}
         if (churn["seconds"], churn["rate"]) != (plan.get("seconds"), plan.get("rate")):
             # A churn step that is not the configuration's: never its planned one.
             ch["done"] = False
             ch["plan_mismatch"] = {"step": [churn["seconds"], churn["rate"]],
                                    "planned": [plan.get("seconds"), plan.get("rate")]}
-        stopped = self._stopped("6")
+        stopped = self._stopped(stage)
         if not stopped and ch["end_reason"] == "live-limit":
             # The run's live-set limit (plan §6.1) cut the churn: a limit,
             # the test not established (Inconclusive), not a product finding.
-            self._stop("6", "live-limit", iterations=ch["iterations"], seconds=ch["seconds"])
+            self._stop(stage, "live-limit", iterations=ch["iterations"], seconds=ch["seconds"])
             stopped = True
         # Completed only when the load says the planned schedule ran to its
         # end; a missing result, an unknown end or an error never is.
-        self.tl["6"]["completed"] = ch["done"] and not stopped
-        return self.tl["6"]["completed"]
+        self.tl[stage]["completed"] = ch["done"] and not stopped
+        return self.tl[stage]["completed"]
 
     def s7(self, st, deadline):
+        v0 = self.host_ms()
         r = self.run_step({"kind": "verify", "stage": "7"}, deadline)
+        # The verification's span (M3: the load's memory while it reads the
+        # whole ledger; M4: its GET rate).
+        self.tl["7"]["verify_ms"] = [v0, self.host_ms()]
         self.tl["7"]["verify"] = r
         if self._stopped("7"):
             return False
@@ -966,10 +1156,15 @@ class Run:
         # shards a scrub read before the settle may excuse (independent review).
         pend = [self._fresh(self.c.samples(), n, "arca_node_reclaim_pending_records") for n in self.c.nodes()]
         tl7["pending_before_scrub"] = sum(pend) if pend and all(p is not None for p in pend) else None
+        t0 = self.clock.monotonic()
         tl7["manifest_findings"] = self.c.integrity("verify-manifests")
+        # M6: the manifests' and the scrub's times (the driver's clock).
+        tl7["manifests_s"] = round(self.clock.monotonic() - t0, 3)
         if self._stopped("7"):
             return False
+        t0 = self.clock.monotonic()
         tl7["scrub_findings"] = self.c.integrity("scrub")
+        tl7["scrub_s"] = round(self.clock.monotonic() - t0, 3)
         tl7["scrub_by_class"] = getattr(self.c, "last_scrub_classes", None)
         tl7["scrub_held"] = getattr(self.c, "last_scrub_held", None)
         tl7["scrub_errors"] = getattr(self.c, "last_scrub_errors", None)
@@ -982,6 +1177,8 @@ class Run:
 
     def execute(self):
         bodies = {"1": self.s1, "2": self.s2, "3": self.s3, "4": self.s4, "5": self.s5, "6": self.s6, "7": self.s7}
+        if self.kind == "m":
+            bodies.update({"3": self.m3, "4": self.m4, "5": self.m5, "6": self.m6})
         # Before the first contact with a host: from here on the attempt
         # counts as made (0.2.0 plan §3, ``campaign_ledger``).
         self.ev.event(self.clock.wall_ms(), "contact")
@@ -1163,17 +1360,45 @@ class Run:
                 self.tl["host_evidence"]["state"] = "complete, writers not confirmed stopped"
             if not man["complete"]:
                 self.ev.failures.append(f"host_evidence: incomplete: {man['incomplete'][:5]}")
+        if self.kind == "m":
+            # M9 (r110-next-plan.md §6.1): the evidence's size, from the saved
+            # manifest (the ledger's bytes per attempt, the samples per round).
+            self.tl["m9"] = m9(man if isinstance(man, dict) else None, parts["ledger"], parts["samples"],
+                               len(self.c.targets()))
         self.ev.save("timeline.json", self.tl)
         for name in ("samples", "ledger"):
             if parts[name] is not None:
                 self.ev.save(f"{name}.json", parts[name])
-        self.result = judge.judge(parts["samples"] or [], parts["ledger"] or [], self.tl, self.stop,
-                                  self.cfg["judgement"], tuple(self.c.nodes()), tuple(self.c.gateways()))
+        if self.kind == "m":
+            # Never Passed: Complete or Incomplete (Not run), §6.3.
+            self.result = judge.judge_m(parts["samples"], parts["ledger"], self.tl, self.stop,
+                                        self.cfg["judgement"], tuple(self.c.nodes()), tuple(self.c.gateways()),
+                                        tuple(self.c.targets()))
+        else:
+            self.result = judge.judge(parts["samples"] or [], parts["ledger"] or [], self.tl, self.stop,
+                                      self.cfg["judgement"], tuple(self.c.nodes()), tuple(self.c.gateways()))
         if self.ev.failures:
             self.result["evidence_failures"] = list(self.ev.failures)
             if self.result["outcome"] == judge.PASSED:
                 self.result["outcome"] = judge.INCONCLUSIVE
+            if self.result["outcome"] == judge.M_COMPLETE:
+                self.result["outcome"] = judge.M_INCOMPLETE
+                self.result.setdefault("missing", []).append("evidence: " + "; ".join(self.ev.failures)[:300])
         self.ev.save("result.json", self.result)
+
+
+def m9(man, ledger, samples, n_targets):
+    """M9's figures from a collection's manifest: the ledger's bytes per
+    attempt and the samples' bytes per round; None where not known."""
+    files = {f["path"]: f for f in (man or {}).get("files", []) if "size" in f}
+    led, smp = files.get("run/load/ledger.jsonl"), files.get("run/samples.jsonl")
+    attempts = sum(1 for r in ledger or [] if r.get("type") == "intent") if ledger is not None else None
+    rounds = (len(samples) / n_targets) if samples is not None and n_targets else None
+    return {"manifest_complete": bool(man and man.get("complete")),
+            "ledger_bytes": led["size"] if led else None, "attempts": attempts,
+            "ledger_bytes_per_attempt": (led["size"] / attempts) if led and attempts else None,
+            "samples_bytes": smp["size"] if smp else None, "sample_rounds": rounds,
+            "samples_bytes_per_round": (smp["size"] / rounds) if smp and rounds else None}
 
 
 def size_arg(s):
@@ -1198,7 +1423,9 @@ def seconds_arg(s):
 
 def main(argv=None, now=None, cluster_factory=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("command", nargs="?", default="check", choices=["check", "preflight", "run", "collect", "teardown"])
+    p.add_argument("command", nargs="?", default="check", choices=["check", "preflight", "run", "collect", "teardown",
+                                                                 "init-ledger", "close",
+                                                                 "repair-orphan-sidecar"])
     p.add_argument("config")
     p.add_argument("--approval")
     p.add_argument("--execute", action="store_true")
@@ -1220,35 +1447,82 @@ def main(argv=None, now=None, cluster_factory=None):
     except (ConfigError, OSError, ValueError) as e:
         print(f"configuration refused: {e}", file=sys.stderr)
         return 2
+    third = c3.label(cfg["run_id"]) is not None
+    # T6: the tools as they are now (every r110/*.py), named by the approval
+    # of the third campaign's preflights and runs; the files the run copies
+    # to the host are checked against the same digests.
+    from . import evidence as evidence_mod
+    tools = evidence_mod.tools_sha256() if third else None
     if a.command == "check":
         print(json.dumps({"run_id": cfg["run_id"], "config_sha256": sha,
+                          **({"tools_sha256": tools["tree"]} if tools else {}),
                           "stages": [{k: v for k, v in s.items() if k != "steps"} | {
                               "steps": [st["kind"] for st in s["steps"]]} for s in stages(cfg)]}, indent=1))
         print("check only: nothing contacted. Connecting needs an approval and --execute.", file=sys.stderr)
         return 0
+    if a.command in ("init-ledger", "close", "repair-orphan-sidecar"):
+        # The third campaign's attempt ledger (local only, no host): created
+        # once; a run that left no verdict closed (never as Passed).
+        if not third:
+            print(f"{a.command}: the third campaign's configurations only", file=sys.stderr)
+            return 2
+        try:
+            if a.command == "init-ledger":
+                out = {"attempt_ledger": cfg["attempt_ledger"],
+                       "ledger_anchor": c3.init(cfg["attempt_ledger"], (now or datetime.datetime.now(
+                           datetime.timezone.utc)).isoformat())}
+            elif a.command == "repair-orphan-sidecar":
+                out = c3.repair_orphan_sidecar(cfg)
+            else:
+                out = c3.close(cfg)
+        except (OSError, c3.Refused) as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps(out, indent=1))
+        return 0
     if not a.execute:
         print(f"{a.command} contacts the hosts: --execute and an approval are required", file=sys.stderr)
         return 2
+    if third:
+        # The third campaign's evidence root is the approved configuration's
+        # (§7): the command line may only repeat it.
+        if a.evidence and os.path.abspath(a.evidence) != cfg["evidence_root"]:
+            print(f"--evidence {a.evidence} is not the configuration's evidence_root {cfg['evidence_root']}",
+                  file=sys.stderr)
+            return 2
+        a.evidence = cfg["evidence_root"]
     if not a.evidence:
         print(f"{a.command} needs --evidence (the evidence root: the campaign's runs and preflights are read and "
               f"saved there; the host's evidence under <root>/{cfg['run_id']} before anything on the host is "
               "removed)", file=sys.stderr)
         return 2
     now = now or datetime.datetime.now(datetime.timezone.utc)
-    campaign = a.command in ("preflight", "run") and campaign_run(cfg["run_id"]) is not None
+    campaign = a.command in ("preflight", "run") and (campaign_run(cfg["run_id"]) is not None or third)
     try:
         # A run must end inside the window: its time and the drain's.
-        duration = (min(RUN_MAX_S, cfg["limits"]["run_seconds"]) + DRAIN_OBSERVE_S) if a.command == "run" else 0
+        duration = (min(run_max_s(cfg), cfg["limits"]["run_seconds"]) + DRAIN_OBSERVE_S) if a.command == "run" else 0
         approval = check_approval(a.approval, sha, a.command, now, duration,
-                                  campaign=(cfg, a.evidence) if campaign else None)
+                                  campaign=(cfg, a.evidence) if campaign else None,
+                                  tools_tree=tools["tree"] if tools else None)
         seed = preflight_boot_ids(a.evidence, cfg) if campaign and a.command == "run" else None
-    except NotApproved as e:
+        if third and not campaign and not c3.known(cfg, cfg["run_id"]):
+            # Collect and teardown only for a run the ledger knows.
+            raise NotApproved(f"{cfg['run_id']} made no contact in the campaign's attempt ledger")
+        if third and campaign:
+            # The run's slot (r110-next-plan.md §7), consumed here, before
+            # its first contact with a host.
+            with open(a.approval, "rb") as f:
+                approval_sha = hashlib.sha256(f.read()).hexdigest()
+            claimed = c3.claim(cfg, a.command, approval, tools["tree"], approval_sha, now.isoformat(), a.evidence)
+    except (NotApproved, c3.Refused) as e:
         print(f"not approved: {e}", file=sys.stderr)
         return 2
     if cluster_factory is None:
         from . import remote
         cluster_factory = remote.SshCluster
     cluster = cluster_factory(cfg)
+    if tools is not None:
+        cluster.tools_pin = tools
     if seed is not None:
         # 0.2.0 plan §4.5: the watchdog starts from the preflight's boot IDs.
         cluster.boot_seed = seed
@@ -1269,12 +1543,21 @@ def main(argv=None, now=None, cluster_factory=None):
                          {k: res[k] for k in ("complete", "attempt", "incomplete", "errors")}, indent=1))
         return 0 if (res.get("complete") if a.command == "collect" else "kept" not in res) else 1
     ev = Evidence(a.evidence, cfg["run_id"])
+    if third:
+        # The ledger's head the run's own claim wrote (§7), with its evidence.
+        ev.save("ledger-head.json", claimed["ledger_head"])
     ev.save("config.json", {"config": cfg, "config_sha256": sha})
     # The campaign's ledger reads the candidate and the archive from here.
     ev.save("approval.json", approval)
     res = Run(cfg, cluster, ev, collect=collect_kw).execute()
+    if third:
+        try:
+            c3.record_verdict(cfg, res["outcome"], os.path.join(ev.dir, "result.json"))
+        except (OSError, c3.Refused) as e:
+            # Not recorded: the slot rules take the run as not Complete.
+            print(f"verdict not recorded in the attempt ledger: {e}", file=sys.stderr)
     print(json.dumps({"outcome": res["outcome"], "evidence": ev.dir}))
-    return 0 if res["outcome"] == judge.PASSED else 1
+    return 0 if res["outcome"] in (judge.PASSED, c3.COMPLETE) else 1
 
 
 if __name__ == "__main__":

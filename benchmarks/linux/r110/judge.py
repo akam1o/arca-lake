@@ -30,6 +30,9 @@ PLAN_VERSION = 3
 # The 0.2.0 campaign's amendments of v3 (docs/verification/0.2.0-r110-plan.md
 # §4), applied to a timeline the driver marked with ``campaign``.
 CAMPAIGN = "0.2.0"
+# The campaigns judged with those amendments: the 0.2.0 one and the third
+# (docs/verification/r110-next-plan.md §12: plan v3 as amended for 0.2.0).
+AMENDED = (CAMPAIGN, "r110-c3")
 
 VALUES = {
     "interval_s": 15,
@@ -61,6 +64,18 @@ VALUES = {
     "allotment_bytes": 1 << 30,
     "shard_bytes_per_object": 3 * (128 << 10),  # 256 KiB object, 2+1, one chunk
 }
+
+
+def shard_bytes_per_object(b, k, m, a):
+    """C2's unit (r110-next-plan.md §12.1): the live payload bytes one
+    object of ``b`` bytes in one chunk of a ``k`` + ``m`` group adds over
+    all nodes, ``(k + m) * ceil(ceil(b / k) / a) * a`` with ``a`` the
+    erasure coder's alignment (integers only; None for anything else)."""
+    if not all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in (b, k, a)) \
+            or isinstance(m, bool) or not isinstance(m, int) or m < 0:
+        return None
+    shard = -(-b // k)
+    return (k + m) * (-(-shard // a) * a)
 
 
 def verdict(name, outcome, reasons=(), **evidence):
@@ -281,7 +296,7 @@ def _c1a(samples, records, tl, v, nodes):
     # Writes a node refused during the fill, before admission showed the
     # refusal, are reclaimed inside it: subtracted from D1's end on.
     bound, parts = d1_reclaimed_bound(samples, t_r, t_e, v, sub_from=s4.get("d1_done_ms"),
-                                      queue=tl.get("campaign") == CAMPAIGN)
+                                      queue=tl.get("campaign") in AMENDED)
     ev.update(gc_collected=collected, d1_reclaimed_at_least=bound, **{f"reclaim_{k}": x for k, x in parts.items()})
     if collected is None or bound is None:
         return verdict("C1a", INCONCLUSIVE, ["GC or reclaim counters not sampled through the refusal"], **ev)
@@ -353,7 +368,7 @@ def c1b(samples, records, tl, v, nodes):
     # The controller counts a reclaim pass after it went over every node: a
     # node can read 0 pending before that pass is counted, so the count is
     # read up to two intervals after the quiet point (independent review).
-    bound, parts = d1_reclaimed_bound(samples, t_d, t_q + 2 * iv, v, queue=tl.get("campaign") == CAMPAIGN)
+    bound, parts = d1_reclaimed_bound(samples, t_d, t_q + 2 * iv, v, queue=tl.get("campaign") in AMENDED)
     need = v["c1_records_per_object"] * d1
     ev.update(d1_reclaimed_at_least=bound, d1_reclaimed_needed=need, **{f"reclaim_{k}": x for k, x in parts.items()})
     if bound is None:
@@ -401,7 +416,7 @@ def c2(samples, records, tl, v, nodes):
     # stricter threshold).
     probe_puts = sum(1 for r in _attempts(records, "5", "probe", "PUT", t_s, t_j) if r != "refused")
     queued = None
-    if tl.get("campaign") == CAMPAIGN:
+    if tl.get("campaign") in AMENDED:
         # 0.2.0 plan §4.3: a probe the commit queue refused had stored its
         # shards first. With any queue refusal in stage 5 (or none known),
         # every refused probe counts as added too: the stricter bound.
@@ -673,7 +688,7 @@ def c5(tl):
     if mf is not None and mf > 0:
         return verdict("C5", FAILED, [f"manifest findings {mf}, scrub findings {sc}"])
     held = s7.get("scrub_held")
-    if tl.get("campaign") == CAMPAIGN:
+    if tl.get("campaign") in AMENDED:
         return _c5_campaign(s7, vr, mf, sc, held)
     if sc is not None and sc > 0 and isinstance(held, dict):
         # 0.2.0 binary: the scrub classifies each shard itself (records kept
@@ -803,7 +818,7 @@ def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1",
     # 0.2.0 plan §4.2: a cluster 0.2.0 initialised is strict from its first
     # write (ADR-0037): no node takes a write without proof of its cluster,
     # and every node is strict over the run's stages with load.
-    strict = [(n, "arca_node_write_ownership_strict") for n in nodes] if tl.get("campaign") == CAMPAIGN else []
+    strict = [(n, "arca_node_write_ownership_strict") for n in nodes] if tl.get("campaign") in AMENDED else []
     if strict:
         watch += [(n, "arca_node_writes_unproven_total") for n in nodes]
     span = _run_span(tl)
@@ -832,6 +847,9 @@ def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1",
                 r["outcome"] = INCONCLUSIVE
                 r["reasons"].append(f"stopped: {stop['reason']}")
     probe_lost = baseline_probe_lost(tl)
+    # The third campaign's S run is judged with T8's churn windows only: a
+    # timeline without them is never Passed.
+    unwindowed = tl.get("campaign") in AMENDED[1:] and tl.get("kind") == "s" and not tl.get("churn_windows_required")
     if cls == "integrity" or forbidden or any(r["outcome"] == FAILED and r["criterion"] == "C5" for r in res):
         overall = FAILED
     elif any(r["outcome"] == FAILED for r in res):
@@ -845,6 +863,177 @@ def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1",
         overall = NOT_RUN
     else:
         overall = INCONCLUSIVE
+    if overall == PASSED and unwindowed:
+        overall = INCONCLUSIVE
     return {"outcome": overall, "plan_version": PLAN_VERSION, "campaign": tl.get("campaign"), "criteria": res,
             "stop": stop, "forbidden": forbidden, "baseline_probe_lost": probe_lost,
+            **({"churn_windows_not_required": True} if unwindowed else {}),
             "protections_not_sampled": unwatched, "values": v}
+
+
+# -- the pre-measurement M (r110-next-plan.md §6) ------------------------------
+
+M_COMPLETE, M_INCOMPLETE = "Complete", "Incomplete"
+# M3's processes (their per-process samples, ``proc-<name>``), the host's
+# memory (``host``), M7's FoundationDB directories, M1's and M2's node
+# gauges.
+M_PROCESSES = ("fdb", "controller", "gateway0", "load", "sampler")
+M_FDB_TARGETS = ("fdb-data", "fdb-trace")
+M1_KEYS = ('arca_node_capacity_bytes{kind="live"}', 'arca_node_capacity_bytes{kind="available"}',
+           'arca_node_capacity_bytes{kind="allocated"}', "arca_node_live_bytes")
+M2_KEYS = ("arca_node_index_entries",)
+M_POINTS = ("0", "1", "2")
+# §12.1: M1's check of C2's unit, within 1 %.
+SHARD_CHECK_TOLERANCE = fractions.Fraction(1, 100)
+
+
+def _family(samples, target, family, t0, t1):
+    """``[(wall_ms, {key: value})]`` of ``target``'s read samples in
+    [t0, t1] that carry any series of ``family`` (labels included)."""
+    out = []
+    for s in samples:
+        if s.get("status") not in ("ok", "partial") or s.get("target") != target:
+            continue
+        t = s["ended_wall_ms"]
+        if t0 <= t <= t1:
+            got = {k: x["value"] for k, x in s["values"].items() if k == family or k.startswith(family + "{")}
+            if got:
+                out.append((t, got))
+    return out
+
+
+def shard_check(samples, records, tl, v, nodes):
+    """§12.1: the live gauges' increase summed over the nodes from M's
+    empty point to its 10^4 point, per object acknowledged in between,
+    against ``shard_bytes_per_object`` (within 1 %). Recorded, not part of
+    Complete: a difference goes back to the maintainer."""
+    pts = {p.get("label"): p for p in tl.get("m_points") or []}
+    if "0" not in pts or "1" not in pts:
+        return {"measured": None, "reason": "points not recorded"}
+    iv = v["interval_s"] * 1000
+    key = 'arca_node_capacity_bytes{kind="live"}'
+    inc = 0
+    for n in nodes:
+        a = at_or_before(series(samples, n, key), pts["0"]["ms"], iv)
+        b = at_or_before(series(samples, n, key), pts["1"]["ms"], iv)
+        if a is None or b is None:
+            return {"measured": None, "reason": f"{n}: live bytes not sampled at both points"}
+        inc += b - a
+    acked = len(ledger_mod.acknowledged(records, "PUT", stage="3"))
+    if not acked:
+        return {"measured": None, "reason": "no acknowledged PUT"}
+    want = v["shard_bytes_per_object"]
+    got = fractions.Fraction(int(inc)) / acked
+    return {"measured": float(got), "expected": want, "objects": acked,
+            "within_1pct": abs(got - want) <= SHARD_CHECK_TOLERANCE * want}
+
+
+def judge_m(samples, records, tl, stop=None, values=None, nodes=("node0", "node1", "node2", "node3"),
+            gateways=("gateway0",), targets=()):
+    """M's outcome (§6.3): ``Complete`` only when every measurement M1 to M9
+    was made, the run was not stopped, nothing was found, and the evidence
+    is complete; ``Not run`` when no stage with load started; otherwise
+    ``Incomplete`` with the missing values listed. Never ``Passed``: M is not
+    judged against C1 to C5. Missing samples or ledger are never taken as
+    measured."""
+    v = dict(VALUES, **(values or {}))
+    iv, gap = v["interval_s"] * 1000, v["max_gap_factor"]
+    have_samples, have_records = samples is not None, records is not None
+    samples, records = samples or [], records or []
+    span = _run_span(tl)
+    m = {}
+
+    def covered_target(t, t0, t1):
+        pts = [(x["ended_wall_ms"], 0) for x in samples if x.get("target") == t
+               and x.get("status") in ("ok", "partial") and x.get("values") and t0 <= x["ended_wall_ms"] <= t1]
+        return covered(pts, t0, t1, iv, gap)
+
+    def over_span(names, label):
+        if span is None:
+            return [f"{label}: the run's stages with load not recorded"]
+        return [f"{t} not sampled over the run" for t in names if t not in targets or not covered_target(t, *span)]
+
+    pts = tl.get("m_points") or []
+    for name, keys in (("M1", M1_KEYS), ("M2", M2_KEYS)):
+        r = []
+        if tuple(p.get("label") for p in pts) != M_POINTS:
+            r.append("the measuring points 0, 1, 2 not all recorded")
+        else:
+            for p in pts:
+                for n in nodes:
+                    r += [f"{n} {k} at point {p['label']}" for k in keys
+                          if at_or_before(series(samples, n, k), p["ms"], iv) is None]
+        m[name] = {"measured": not r, "missing": r[:20]}
+    m["M1"]["shard_bytes"] = shard_check(samples, records, tl, v, nodes)
+    r = over_span(["host"] + [f"proc-{p}" for p in M_PROCESSES + tuple(nodes)], "M3")
+    vm = (tl.get("7") or {}).get("verify_ms")
+    if not (isinstance(vm, list) and len(vm) == 2 and "proc-load" in targets and covered_target("proc-load", *vm)):
+        r.append("the load's memory not sampled over its verification")
+    m["M3"] = {"measured": not r, "missing": r}
+    r = []
+    for op, stages_, kind in (("PUT", ("3", "4"), "op"), ("DELETE", ("5", "6"), "op"), ("GET", ("7",), "verify")):
+        got = [x for st in stages_ for x in _attempts(records, st, kind, op) if x != "no-outcome"]
+        if not got:
+            r.append(f"no {op} answered in stages {', '.join(stages_)}")
+    ch = (tl.get("6") or {}).get("churn")
+    if not (isinstance(ch, dict) and ch.get("done")):
+        r.append("the churn did not run its planned schedule")
+    m["M4"] = {"measured": not r and have_records, "missing": r + ([] if have_records else ["the ledger not read"])}
+    # From the bulk deletes' end (stage 5) to the quiet point after the
+    # churn's deletes (stage 6): the reclaim of all 10^4.
+    t_d, t_q = (tl.get("5") or {}).get("deletes_done_ms"), (tl.get("6") or {}).get("quiet_ms")
+    r = []
+    if t_d is None or t_q is None:
+        r.append("the deletes' chain not over")
+    else:
+        if not covered(series(samples, "controller", "arca_controller_reclaimed_total", t_d, t_q), t_d, t_q, iv, gap):
+            r.append("arca_controller_reclaimed_total not sampled over the chain")
+        if not _family(samples, "controller", "arca_controller_pass_last_seconds", t_d, t_q):
+            r.append("arca_controller_pass_last_seconds not sampled over the chain")
+    m["M5"] = {"measured": not r, "missing": r}
+    s7 = tl.get("7") or {}
+    r = [f"{k} not timed" for k in ("manifests_s", "scrub_s") if not isinstance(s7.get(k), (int, float))]
+    if s7.get("manifest_findings") is None:
+        r.append("the manifests not read")
+    if s7.get("scrub_findings") is None:
+        r.append("the scrub incomplete (errors or a group unread)")
+    m["M6"] = {"measured": not r, "missing": r, "manifests_s": s7.get("manifests_s"), "scrub_s": s7.get("scrub_s")}
+    r = over_span(list(M_FDB_TARGETS), "M7")
+    m["M7"] = {"measured": not r, "missing": r}
+    r = over_span([f"{n}-dir" for n in nodes], "M8")
+    m["M8"] = {"measured": not r, "missing": r}
+    m9 = tl.get("m9") or {}
+    r = [k for k in ("ledger_bytes_per_attempt", "samples_bytes_per_round") if m9.get(k) is None]
+    if not m9.get("manifest_complete"):
+        r.append("the evidence collection not complete")
+    m["M9"] = {"measured": not r, "missing": r}
+    if not have_samples:
+        for k in m:
+            m[k]["measured"] = False
+            m[k]["missing"].append("the samples not read")
+    findings = []
+    watch = [("controller", "arca_controller_gc_skipped_referenced_total")] + \
+        [(n, k) for n in nodes for k in ("arca_node_reclaim_damaged", "arca_node_writes_unproven_total")]
+    findings += [f"{t} {k}" for t, k in watch if any(x > 0 for _, x in series(samples, t, k))]
+    if span:
+        findings += [f"{n} arca_node_write_ownership_strict not 1" for n in nodes
+                     if any(x != 1 for t, x in series(samples, n, "arca_node_write_ownership_strict")
+                            if span[0] <= t <= span[1])]
+    vr = s7.get("verify") or {}
+    if vr.get("violations"):
+        findings.append(f"{len(vr['violations'])} keys differ from every candidate")
+    by = s7.get("scrub_by_class")
+    if (isinstance(by, list) and sum(by)) or (s7.get("manifest_findings") or 0) > 0:
+        findings.append(f"manifest findings {s7.get('manifest_findings')}, scrub findings {by}")
+    if stop and common.reason_class(stop.get("reason")) == "integrity":
+        findings.append(f"an integrity stop: {stop.get('reason')}")
+    missing = [f"{k}: {'; '.join(x['missing'][:5])}" for k, x in m.items() if not x["measured"]]
+    if span is None:
+        outcome = NOT_RUN
+    elif stop or missing or findings:
+        outcome = M_INCOMPLETE
+    else:
+        outcome = M_COMPLETE
+    return {"outcome": outcome, "kind": "m", "campaign": tl.get("campaign"), "measurements": m,
+            "missing": missing + ([f"stopped: {stop.get('reason')}"] if stop else []), "findings": findings,
+            "stop": stop, "values": v, "never_passed": "M is not judged against C1 to C5 (§6.3)"}
