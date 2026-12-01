@@ -318,6 +318,26 @@ refused delete fails closed).
 
 ### E3. Placements removed before their copies are deleted
 
+**Addressed on main after 0.2.1** (not in the published 0.2.1; this
+PR): the placement still goes first, so a bad copy is never served
+again. Cache repair now removes the placement of an unreadable cached
+chunk only while it is still the copy it read (same group, group epoch
+and population time, read before its shards), and then deletes that
+copy's remaining shards by the tokens taken with the removal, at the
+group's current epoch; a gateway's invalidation likewise removes only
+the placement its reader read. A copy populated or written under the
+same key since is neither removed nor deleted (conditional deletes,
+R-73). A copy of which any shard is not confirmed deleted (a delete
+refused or failed, not sent for want of a token, an address or the
+group, or a newer record found under the key) is logged and counted
+once per copy in the new `arca_gateway_cache_cleanup_left_total` and
+`arca_controller_cleanup_left_total`, and left to cache reconciliation,
+which removes it once no placement names it. No new queue, no format,
+protocol or schema change. Residual: two populations of the same chunk
+in one group within the same millisecond are not told apart by the
+placement; the removal then takes the newer placement and deletes that
+copy by its own tokens (never served bad, repopulated on the next read).
+
 - **Evidence:** cache invalidation (`invalidate` in
   `crates/tiering/src/cache.rs`) removes the placement and then deletes
   the copies; a refused delete (fence not open, a node's check) leaves

@@ -255,3 +255,177 @@ async fn repair_records_its_tokens_and_a_restarted_node_refuses_old_ones() {
     assert_eq!(s.copy().await, None);
     s.c.shutdown().await;
 }
+
+/// E3: a reader that found the copy it read bad invalidates it after that
+/// copy's placement was removed and the chunk populated again (same key,
+/// same group): the newer copy keeps its placement and its shards.
+#[tokio::test]
+async fn a_stale_invalidation_does_not_remove_or_delete_a_copy_populated_since() {
+    let s = Setup::new().await;
+    assert_eq!(s.populate().await, PopulateOutcome::Inserted);
+    // The reader reads this placement, then finds its copy bad.
+    let read = meta_cache::get(s.c.meta.as_ref(), &s.generation, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    // Meanwhile another reader invalidates it and a third populates again.
+    meta_cache::remove(s.c.meta.as_ref(), &s.generation, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let addr_of = |id: u64| s.nodes.get(&id).map(|n| n.address.clone());
+    let now = read.created_ms + 1;
+    assert_eq!(
+        tcache::populate(
+            s.c.meta.as_ref(),
+            &s.c.clients,
+            &Coders::default(),
+            &ClusterOptions::default_cache(),
+            &s.group,
+            &addr_of,
+            &s.generation,
+            0,
+            s.chunk.clone(),
+            now,
+        )
+        .await
+        .unwrap(),
+        PopulateOutcome::Inserted
+    );
+    s.c.sync_delete_fence().await;
+    // The first reader's invalidation.
+    let removed = tcache::invalidate(
+        s.c.meta.as_ref(),
+        &s.c.clients,
+        Some(&s.group),
+        &addr_of,
+        &s.generation,
+        0,
+        &read,
+    )
+    .await
+    .unwrap();
+    assert!(!removed, "the newer placement was removed");
+    assert!(
+        meta_cache::get(s.c.meta.as_ref(), &s.generation, 0)
+            .await
+            .unwrap()
+            .is_some_and(|p| p.created_ms == now)
+    );
+    assert!(s.copy().await.is_some(), "the newer copy was deleted");
+    s.c.shutdown().await;
+}
+
+/// E3: the same key overwritten by a concurrent population (which then
+/// found the placement present and recorded nothing) before an
+/// invalidation: the invalidation removes the placement it read and its
+/// delete, by the removed copy's tokens, leaves the newer bytes; that and
+/// deletes refused or lost are counted and left to reconciliation, which
+/// removes them.
+#[tokio::test]
+async fn invalidation_leftovers_are_counted_and_reconciled() {
+    let mut s = Setup::new().await;
+    s.c.sync_delete_fence().await;
+    let addr_of_now = |s: &Setup| {
+        let nodes = s.nodes.clone();
+        move |id: u64| nodes.get(&id).map(|n| n.address.clone())
+    };
+    let invalidate = async |s: &Setup| {
+        let read = meta_cache::get(s.c.meta.as_ref(), &s.generation, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let addr_of = addr_of_now(s);
+        assert!(
+            tcache::invalidate(
+                s.c.meta.as_ref(),
+                &s.c.clients,
+                Some(&s.group),
+                &addr_of,
+                &s.generation,
+                0,
+                &read,
+            )
+            .await
+            .unwrap()
+        );
+    };
+
+    // 1. Overwritten under the same key since the copy was recorded.
+    assert_eq!(s.populate().await, PopulateOutcome::Inserted);
+    let addr_of = addr_of_now(&s);
+    write_coded(
+        &s.c.clients,
+        &s.group,
+        &addr_of,
+        chunk_id(&s.generation, 0),
+        std::slice::from_ref(&s.chunk),
+        None,
+    )
+    .await
+    .unwrap();
+    let before = s.c.clients.stats();
+    invalidate(&s).await;
+    let after = s.c.clients.stats();
+    assert!(s.copy().await.is_some(), "the overwriting copy was deleted");
+    assert_eq!(after.cleanup_left, before.cleanup_left + 1, "{after:?}");
+    assert_eq!(s.c.reconcile_cache().await, 1);
+    assert_eq!(s.copy().await, None);
+
+    // 2. Refused: this process's delete fence is closed.
+    assert_eq!(s.populate().await, PopulateOutcome::Inserted);
+    let fence = s.c.clients.delete_fence();
+    s.c.clients.set_delete_fence(None);
+    let before = s.c.clients.stats();
+    invalidate(&s).await;
+    let after = s.c.clients.stats();
+    s.c.clients.set_delete_fence(fence);
+    assert_eq!(
+        after.cleanup_refused,
+        before.cleanup_refused + 1,
+        "{after:?}"
+    );
+    assert_eq!(after.cleanup_left, before.cleanup_left + 1, "{after:?}");
+    assert!(s.copy().await.is_some());
+    assert_eq!(s.c.reconcile_cache().await, 1);
+    assert_eq!(s.copy().await, None);
+
+    // 3. Failed: the node is down.
+    assert_eq!(s.populate().await, PopulateOutcome::Inserted);
+    let i =
+        s.c.nodes
+            .iter()
+            .position(|n| n.id == s.group.members[0].node_id)
+            .unwrap();
+    s.c.stop_node(i).await;
+    let before = s.c.clients.stats();
+    invalidate(&s).await;
+    let after = s.c.clients.stats();
+    assert_eq!(after.cleanup_failed, before.cleanup_failed + 1, "{after:?}");
+    assert_eq!(after.cleanup_left, before.cleanup_left + 1, "{after:?}");
+    s.c.start_node(i).await;
+    s.nodes = Setup::node_map(&s.c).await;
+    assert!(s.copy().await.is_some());
+    assert_eq!(s.c.reconcile_cache().await, 1);
+    assert_eq!(s.copy().await, None);
+
+    // A delete that went through is not counted.
+    assert_eq!(s.populate().await, PopulateOutcome::Inserted);
+    let before = s.c.clients.stats();
+    invalidate(&s).await;
+    let after = s.c.clients.stats();
+    assert_eq!(s.copy().await, None);
+    assert_eq!(
+        (
+            after.cleanup_left,
+            after.cleanup_refused,
+            after.cleanup_failed
+        ),
+        (
+            before.cleanup_left,
+            before.cleanup_refused,
+            before.cleanup_failed
+        )
+    );
+    s.c.shutdown().await;
+}

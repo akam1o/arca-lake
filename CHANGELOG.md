@@ -30,6 +30,20 @@ break compatibility).
   before its health pass has pushed the new generation to every node; a
   delete sent in between is refused by the node (fails closed), and an
   eviction then leaves that copy to reconciliation.
+- Cache copies whose placement was removed are deleted where that is
+  provably the removed copy, and what is left is counted (E3). Cache
+  repair of a cached chunk with fewer than `k` readable shards removed
+  its placement and left every remaining shard to cache reconciliation;
+  it now deletes them by the removed copy's own delete tokens. Cache
+  repair and a gateway's invalidation of a copy found bad remove the
+  placement only while it still names the copy that was read, so a
+  copy populated since keeps its placement and shards. The placement
+  is still removed before any delete, so a bad copy is never served
+  again. New counters `arca_gateway_cache_cleanup_left_total` and
+  `arca_controller_cleanup_left_total` count, once per copy, cache
+  copies of which a shard was not confirmed deleted (refused, failed,
+  not sent, or rewritten since); those stay for reconciliation. No
+  format, protocol or schema change.
 
 ## [0.2.1] - 2026-11-30
 

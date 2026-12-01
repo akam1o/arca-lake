@@ -1068,6 +1068,10 @@ impl Metrics {
             "arca_controller_cleanup_failed_total",
             self.node_rpc.cleanup_failed.load(Ordering::Relaxed),
         );
+        out += &c(
+            "arca_controller_cleanup_left_total",
+            self.node_rpc.cleanup_left.load(Ordering::Relaxed),
+        );
         out += &arca_lake_protocol::tls::render_metrics(
             "arca_controller",
             self.tls.get().map(|t| &**t),
@@ -1155,6 +1159,7 @@ mod tests {
             ));
             pool.note_cleanup_error(&tonic::Status::unavailable("transport error"));
             pool.note_cleanup_error(&tonic::Status::deadline_exceeded("timeout"));
+            pool.note_cleanup_left();
         }
         let text = m.render();
         assert!(
@@ -1163,6 +1168,10 @@ mod tests {
         );
         assert!(
             text.contains("\narca_controller_cleanup_failed_total 4\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\narca_controller_cleanup_left_total 2\n"),
             "{text}"
         );
     }

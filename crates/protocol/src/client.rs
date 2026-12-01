@@ -400,6 +400,15 @@ pub struct RpcStats {
     /// timeout, a node out of capacity, an invalid argument, a node's
     /// internal error): the copies stay until reconciliation too.
     pub cleanup_failed: AtomicU64,
+    /// Cache copies (a removed placement's, or a population's that was not
+    /// recorded) of which at least one shard was not confirmed deleted:
+    /// its delete was refused or failed (also counted above), not sent (no
+    /// delete token, no known address, a group this process does not know)
+    /// or found a newer record under the key (which reconciliation keeps
+    /// if a placement names it). One per copy, whatever the number of
+    /// shards (unknown when the group is): left to reconciliation
+    /// ([`NodeClients::note_cleanup_left`], E3).
+    pub cleanup_left: AtomicU64,
 }
 
 /// What a node reported in `Health` (RFC-014 §5.1) and the protocol
@@ -493,6 +502,8 @@ pub struct RpcStatsSnapshot {
     pub cleanup_refused: u64,
     /// See [`RpcStats::cleanup_failed`].
     pub cleanup_failed: u64,
+    /// See [`RpcStats::cleanup_left`].
+    pub cleanup_left: u64,
 }
 
 /// How a fault hook shapes a shard stream (see [`FaultAction`]).
@@ -907,6 +918,7 @@ impl NodeClients {
             incompatible: self.stats.incompatible.load(Relaxed),
             cleanup_refused: self.stats.cleanup_refused.load(Relaxed),
             cleanup_failed: self.stats.cleanup_failed.load(Relaxed),
+            cleanup_left: self.stats.cleanup_left.load(Relaxed),
         }
     }
 
@@ -932,6 +944,13 @@ impl NodeClients {
             &self.stats.cleanup_failed
         };
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Count a cache copy left to reconciliation ([`RpcStats::cleanup_left`]).
+    pub fn note_cleanup_left(&self) {
+        self.stats
+            .cleanup_left
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Install (or remove) the fault hook. Shared by every clone.

@@ -5686,6 +5686,7 @@ fn render_cache_stats(
             r.cleanup_refused,
         ),
         ("arca_gateway_cache_cleanup_failed_total", r.cleanup_failed),
+        ("arca_gateway_cache_cleanup_left_total", r.cleanup_left),
     ] {
         let _ = writeln!(out, "# TYPE {name} counter\n{name} {value}");
     }
