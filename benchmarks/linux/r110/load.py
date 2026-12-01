@@ -468,7 +468,7 @@ class Load:
             out["attempts"] = i
         elif kind == "churn":
             end = t0 + s["seconds"]
-            prefix, rate = s["prefix"], s.get("rate", 1.0)
+            prefix, rate = s.get("prefix"), s.get("rate", 1.0)
             i = 0
             # Why the churn ended: ``schedule-done`` (its planned seconds
             # ran), ``stopped`` (the run stopped), ``stage-deadline``, or
@@ -492,7 +492,14 @@ class Load:
                     why = "stage-deadline"
                     break
                 try:
-                    k = f"{prefix}{i:06d}"
+                    # ``keys``: the keys to PUT, in order (M writes again keys
+                    # it deleted); else new keys of ``prefix``.
+                    if "keys" in s:
+                        if i >= len(s["keys"]):
+                            raise ValueError(f"the churn's {len(s['keys'])} keys are used")
+                        k = s["keys"][i]
+                    else:
+                        k = f"{prefix}{i:06d}"
                     put = self.operation(stage, "op", "PUT", k, deadline)
                     if put == "ack":
                         self.live_order.append(k)

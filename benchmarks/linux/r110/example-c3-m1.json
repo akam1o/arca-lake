@@ -52,7 +52,7 @@
   "small_threshold": 0,
   "churn_rate": 5,
   "m_fill1": 9999,
-  "m_fill2": 7000,
+  "m_fill2": 10000,
   "m_delete": 7000,
   "churn_seconds": 600
  },
@@ -90,5 +90,11 @@
  "teardown": {
   "scope": "run-directories-and-processes"
  },
- "_campaign_note": "Third campaign (docs/verification/r110-next-plan.md): run IDs r110-c3-m<n>-<UTC time> (M, n 1 or 2) and r110-c3-s<n>-<UTC time> (S, n 1 to 3); one attempt ledger in the evidence root counts all of them (at most 4). An S configuration replaces the m_* settings by r_b (M1's) and the values it gives (l0, d1, stage4_max_new, l1) and churn_seconds 5400."
+ "_campaign_note": "Third campaign (docs/verification/r110-next-plan.md): run IDs r110-c3-m<n>-<UTC time> (M, n 1 or 2) and r110-c3-s<n>-<UTC time> (S, n 1 to 3); one attempt ledger in the evidence root counts all of them (at most 4). An S configuration replaces the m_* settings by r_b (M1's) and the values it gives (l0, d1, stage4_max_new, l1) and churn_seconds 5400.",
+ "host_roles": {
+  "HOST_A": "host1",
+  "HOST_B": "host2",
+  "HOST_C": "host3"
+ },
+ "attempt_ledger": "/var/lib/r110-c3/attempts.jsonl"
 }

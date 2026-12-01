@@ -164,6 +164,33 @@ if len(sys.argv) > 2:
 print(json.dumps(out))
 '''
 
+# Whether the host has a system FoundationDB, read only: one JSON line,
+# ``found`` true or false; anything it cannot read exits 1.
+SYSTEM_FDB = r'''
+import json, os, sys
+root = sys.argv[1] if len(sys.argv) > 1 else ""  # tests: a tree of their own
+ev = []
+for f in ("/etc/foundationdb/fdb.cluster", "/etc/foundationdb/foundationdb.conf"):
+    if os.path.exists(root + f):
+        ev.append(f)
+for pid in os.listdir(root + "/proc"):
+    if not pid.isdigit():
+        continue
+    try:
+        argv = open(root + "/proc/%s/cmdline" % pid, "rb").read().split(b"\0")
+    except FileNotFoundError:
+        continue
+    except OSError as e:
+        print(json.dumps({"error": str(e)})); sys.exit(1)
+    words = [w.decode(errors="replace") for w in argv if w]
+    if not words:
+        continue
+    name = os.path.basename(words[0])
+    if name == "fdbmonitor" or (name == "fdbserver" and any(w.startswith("/etc/foundationdb/") for w in words)):
+        ev.append("%s %s" % (name, pid))
+print(json.dumps({"found": bool(ev), "evidence": ev[:5]}))
+'''
+
 REACH_ATTEMPTS, REACH_WAIT_S = 3, 20.0
 
 
@@ -264,7 +291,8 @@ class SshCluster:
                  "fdb_memory", "fdb_memory_fits", "retained"] + [f"host {h}" for h in hosts] + [f"clock {h}" for h in hosts]
                 + [f"system_fdb {h}" for h in self.cfg.get("system_fdb_hosts", [])]
                 + (["archive"] if self.cfg["binary"].get("archive_sha256") else [])
-                + (["local_space"] if c3.label(self.cfg["run_id"]) else []))
+                + (["local_space"] + [f"system_fdb_detected {h}" for h in hosts]
+                   if c3.label(self.cfg["run_id"]) else []))
 
     def clock_offset_ms(self, host=None):
         """The host's wall clock minus this machine's, in ms (the midpoint
@@ -288,6 +316,8 @@ class SshCluster:
         c["space"] = {"ok": data >= need * (1 << 30) and root >= 3 * (1 << 30), "data": data, "root": root,
                       "need_gib": need}
         if c3.label(self.cfg["run_id"]):
+            for h in self.cfg["hosts"]:
+                c[f"system_fdb_detected {h}"] = self._system_fdb_detected(h)
             c["space"] = self._space_c3(data, root)
             c["local_space"] = self._local_space()
         c["dirs_absent"] = {"ok": self.run_dir not in out and self.fdb_data not in out}
@@ -355,6 +385,23 @@ class SshCluster:
         c["retained"] = self._retained()
         return c
 
+    def _system_fdb_detected(self, host):
+        """T5 (review of #102): whether ``host`` has a system FoundationDB,
+        read only (its configuration files, an fdbmonitor, an fdbserver of
+        /etc/foundationdb), against ``system_fdb_hosts``: a host whose root
+        floor would otherwise be dropped is refused, and so is one that
+        cannot be told."""
+        out = self.ssh("python3 -I -", stdin=SYSTEM_FDB, check=False, host=host, timeout=60)
+        try:
+            r = json.loads(out.strip().splitlines()[-1])
+            found = r["found"]
+            if not isinstance(found, bool):
+                raise ValueError(r)
+        except (ValueError, IndexError, KeyError, TypeError):
+            return {"ok": False, "detail": f"not determined: {out[-200:]}"}
+        listed = host in self.cfg.get("system_fdb_hosts", [])
+        return {"ok": found == listed, "found": found, "listed": listed, "evidence": r.get("evidence")}
+
     def _space_c3(self, data, root):
         """T4 (§8, §9): the load host's data mount keeps the test-directory
         cap above its floor, max(10 GiB, 20 % of its size)."""
@@ -382,8 +429,10 @@ class SshCluster:
             ok = False
             res["evidence"] = {"ok": False, "detail": "the evidence root not known"}
         for name, p, extra in paths:
-            q = p
-            while not os.path.exists(q):
+            # The nearest existing directory (an absolute path: a relative
+            # one's parents end in "", never an existing one).
+            q = os.path.abspath(p)
+            while not os.path.exists(q) and os.path.dirname(q) != q:
                 q = os.path.dirname(q)
             s = os.statvfs(q)
             free, total = s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize

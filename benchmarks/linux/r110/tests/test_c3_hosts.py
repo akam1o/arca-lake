@@ -201,13 +201,14 @@ class Floors(unittest.TestCase):
 
     def test_the_host_tools_refuse_a_looser_floor_for_the_campaign(self):
         base = ["--run-dir", "/x", "--heartbeat", "/x/h", "--data-dir", "/x", "--campaign", "r110-c3-s"]
-        for extra in (["--min-free-gib", "10"], ["--min-free-gib", "9", "--min-free-pct", "20"],
-                      ["--min-free-gib", "10", "--min-free-pct", "19"],
-                      ["--min-free-gib", "10", "--min-free-pct", "101"]):
-            with self.assertRaises(SystemExit):
-                guard.main(["run", *base, *extra, "--", "true"])
         with mock.patch.object(guard.Guard, "__init__", lambda *a, **k: None), \
                 mock.patch.object(guard.Guard, "run", lambda self, cmd: 0):
+            # Refused at the arguments (a guard that would start returns 0).
+            for extra in (["--min-free-gib", "10"], ["--min-free-gib", "9", "--min-free-pct", "20"],
+                          ["--min-free-gib", "10", "--min-free-pct", "19"],
+                          ["--min-free-gib", "10", "--min-free-pct", "101"]):
+                with self.assertRaises(SystemExit, msg=extra):
+                    guard.main(["run", *base, *extra, "--", "true"])
             self.assertEqual(guard.main(["run", *base, "--min-free-gib", "10", "--min-free-pct", "20", "--",
                                          "true"]), 0)
 
@@ -352,3 +353,95 @@ class Configuration(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SystemFdbHosts(td.Base):
+    """Review of #102: the root floors of the hosts with a system
+    FoundationDB never dropped by a configuration that leaves one out."""
+
+    def test_the_configuration_names_host_a_and_host_b(self):
+        driver.validate(t3.m_cfg())
+        for change in (lambda c: c.update(system_fdb_hosts=["host2"]), lambda c: c.update(system_fdb_hosts=["host1"]),
+                       lambda c: c.pop("host_roles"), lambda c: c["host_roles"].update(HOST_B="host3"),
+                       lambda c: c["host_roles"].update(HOST_C="host1"),
+                       lambda c: c.update(load_host="host1")):
+            cfg = t3.m_cfg()
+            change(cfg)
+            with self.assertRaises(driver.ConfigError):
+                driver.validate(cfg)
+
+    def tree(self, cluster_file=False, procs=()):
+        root = tempfile.mkdtemp(dir=self.dir)
+        os.makedirs(os.path.join(root, "proc"))
+        if cluster_file:
+            os.makedirs(os.path.join(root, "etc/foundationdb"))
+            open(os.path.join(root, "etc/foundationdb/fdb.cluster"), "w").close()
+        for pid, cmd in procs:
+            os.makedirs(os.path.join(root, "proc", str(pid)))
+            with open(os.path.join(root, "proc", str(pid), "cmdline"), "wb") as f:
+                f.write(b"\0".join(w.encode() for w in cmd) + b"\0")
+        return root
+
+    def detect(self, root):
+        import subprocess
+        import sys
+        r = subprocess.run([sys.executable, "-I", "-", root], input=remote.SYSTEM_FDB, capture_output=True, text=True,
+                           timeout=30)
+        return r.returncode, r.stdout
+
+    def test_the_detection_reads_files_and_processes(self):
+        rc, out = self.detect(self.tree())
+        self.assertEqual((rc, json.loads(out)["found"]), (0, False))
+        rc, out = self.detect(self.tree(cluster_file=True))
+        self.assertTrue(json.loads(out)["found"])
+        rc, out = self.detect(self.tree(procs=[(10, ["/usr/lib/foundationdb/fdbmonitor", "--conffile", "x"])]))
+        self.assertEqual(json.loads(out)["evidence"], ["fdbmonitor 10"])
+        rc, out = self.detect(self.tree(procs=[(11, ["/usr/sbin/fdbserver", "--cluster-file",
+                                                     "/etc/foundationdb/fdb.cluster"])]))
+        self.assertTrue(json.loads(out)["found"])
+        # A private FoundationDB (a test's own cluster file) is not the system's.
+        rc, out = self.detect(self.tree(procs=[(12, ["fdbserver", "-C", "/mnt/data/run/fdb.cluster"])]))
+        self.assertFalse(json.loads(out)["found"])
+
+    def preflight(self, answers):
+        cfg = driver.validate(t3.m_cfg())
+        cfg["local_dir"] = os.path.join(self.dir, "operator")
+        runs = iter(answers)
+
+        def runner(target, command, stdin=None, timeout=None):
+            if stdin == remote.SYSTEM_FDB:
+                return next(runs)
+            return 0, "", ""
+        c = remote.SshCluster(cfg, runner=runner)
+        return {h: c._system_fdb_detected(h) for h in cfg["hosts"]}
+
+    def test_detection_must_agree_with_the_configuration(self):
+        yes, no = (0, '{"found": true}\n', ""), (0, '{"found": false}\n', "")
+        res = self.preflight([yes, yes, no])
+        self.assertTrue(all(r["ok"] for r in res.values()), res)
+        # host3 has one the configuration does not name: refused.
+        res = self.preflight([yes, yes, yes])
+        self.assertEqual([r["ok"] for r in res.values()], [True, True, False])
+        # host1 listed but none found: refused too.
+        self.assertFalse(self.preflight([no, yes, no])["host1"]["ok"])
+        # Not determined: refused.
+        for bad in ((1, '{"error": "denied"}\n', ""), (0, "", ""), (0, '{"found": "yes"}\n', "")):
+            self.assertFalse(self.preflight([bad, yes, no])["host1"]["ok"], bad)
+        cfg = driver.validate(t3.m_cfg())
+        c = remote.SshCluster(cfg, runner=lambda *a, **k: (0, "", ""))
+        self.assertTrue({f"system_fdb_detected {h}" for h in cfg["hosts"]} <= set(c.required_checks()))
+
+
+class RelativeEvidenceRoot(td.Base):
+    def test_a_relative_missing_path_ends(self):
+        cfg = driver.validate(t3.m_cfg())
+        cfg["local_dir"] = os.path.join(self.dir, "operator")
+        c = remote.SshCluster(cfg, runner=lambda *a, **k: (0, "", ""))
+        c.evidence_root = "no/such/relative/dir"
+        import threading
+        out = {}
+        t = threading.Thread(target=lambda: out.setdefault("r", c._local_space()), daemon=True)
+        t.start()
+        t.join(10)
+        self.assertFalse(t.is_alive(), "the walk up never ended")
+        self.assertIn("evidence", out["r"])

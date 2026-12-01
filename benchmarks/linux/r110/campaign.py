@@ -6,25 +6,34 @@ or 2) and ``r110-c3-s<n>-<UTC time>`` for the small-object stage S (n 1 to
 3). The label (``m1``, ``m2``, ``s1``, ``s2``, ``s3``) names the run; the
 time only tells attempts apart.
 
-The attempt ledger (``ATTEMPTS`` in the evidence root, §7): one JSON line
-per event, each naming its sequence number and the sha256 of the line
-before it, appended under a lock and ``fsync``ed before anything else
-happens. A ``contact`` line is written before a preflight's or a run's
-first contact with a host: from then on the run's slot is consumed,
-whatever follows (a failed preflight, an abort, an operator failure).
-A run's preflight and the run itself share one slot (the same run ID).
-At most ``MAX_RUNS`` run IDs, ever: a new session, a new time in the run
-ID or a lost evidence directory adds none, because every slot rule is
-read from the ledger and every ``r110-c3-*`` evidence entry in the root
-must be in it. A ledger that cannot be read, whose chain is broken, or
-that misses a run found in the evidence refuses everything (it is never
-taken as empty). Order: M1 first; M2 only when M1 is not Complete, and
-it takes S3's slot; S1 only after a Complete M; S2 after S1, S3 after S2.
+The attempt ledger (§7): one file at the path the approved configuration
+names (``attempt_ledger``), the same for every run of the campaign and
+independent of any evidence root. It is created once, by ``init`` (which
+refuses if it exists), never by a run: a missing ledger refuses
+everything. One JSON line per event (``init``, ``contact``, ``verdict``),
+each naming its sequence number and the sha256 of the line before it,
+appended under a lock and ``fsync``ed. Every approval of a preflight or a
+run names the ledger's head when it was approved (``ledger_anchor``:
+sequence number and sha256 of that line); ``claim`` refuses unless that
+line is in the ledger unchanged and every line after it is the same run's
+(its own preflights): a ledger deleted, re-created or truncated does not
+match an approval written before it. A ``contact`` line is written before
+a preflight's or a run's first contact with a host: from then on the
+run's slot is consumed, whatever follows (a failed preflight, an abort, an
+operator failure). A run's preflight and the run itself share one slot
+(the same run ID). At most ``MAX_RUNS`` run IDs, ever: a new session, a
+new time in the run ID or a new evidence root adds none. A ledger that
+cannot be read, whose chain is broken, or that misses a run found in the
+evidence root refuses everything. Order: M1 first; M2 only when M1 is not
+Complete, and it takes S3's slot; S1 only after a Complete M; S2 after S1
+and S3 after S2, each only when the previous S run's verdict is recorded
+and is not Passed (one Passed S ends the campaign's S runs).
 
+A run's outcome for these rules is the ledger's ``verdict`` line whose
+saved ``result.json`` still has its recorded sha256 and outcome, or a
+``close`` line for a run that left no result (never Passed or Complete).
 M's outcome (§6.3) is ``Complete`` or ``Incomplete`` (or ``Not run``),
-never ``Passed``; for the slot rules anything but a ledger ``verdict``
-line whose saved ``result.json`` still has its recorded sha256 and says
-``Complete`` is not Complete.
+never ``Passed``.
 """
 
 import contextlib
@@ -42,7 +51,6 @@ from . import budget, common, judge
 CAMPAIGN = "r110-c3"
 RUN_ID = re.compile(r"r110-c3-(m[12]|s[123])-([0-9]{8}T[0-9]{6}Z)")
 MAX_RUNS = 4
-ATTEMPTS = "r110-c3-attempts.jsonl"
 GENESIS = "0" * 64
 COMPLETE, INCOMPLETE, NOT_RUN = "Complete", "Incomplete", "Not run"
 # Each run after the first names the run it follows (its rerun record).
@@ -110,10 +118,12 @@ S_LIVE_CEILING = 138_000
 S_CHURN_SECONDS = 5400
 CHURN_WINDOW_S = 600
 
-# M's work (§6.2): 2 x 10^4 objects created in all (the baseline probe's
-# object, the two fills and the churn's PUTs) and 10^4 deletes (the churn's
-# and the bulk deletes), live set at most 2 x 10^4.
-M_SETTINGS = {"m_fill1": 9_999, "m_fill2": 7_000, "m_delete": 7_000, "churn_seconds": 600}
+# M's work (§6.2): 2 x 10^4 objects (distinct keys: the baseline probe's
+# object and the two fills, M1's points at 10^4 and 2 x 10^4 live), then
+# 10^4 deletes (the bulk deletes and the churn's); the churn's PUTs write
+# again keys the bulk deletes removed (no new object). Live set at most
+# 2 x 10^4.
+M_SETTINGS = {"m_fill1": 9_999, "m_fill2": 10_000, "m_delete": 7_000, "churn_seconds": 600}
 M_MAX_OBJECTS, M_MAX_DELETES, M_MAX_LIVE = 20_000, 10_000, 20_000
 
 STAGE_MAX_S = {"1": 1800, "2": 1800, "3": 9000, "4": 12000, "5": 9000, "6": 6000, "7": 14400}
@@ -169,6 +179,13 @@ def churn_floors(seconds, rate):
 
 
 def _num(v):
+    """An integer (never a float, even 2.0, nor a bool): every setting of
+    the plan is a count of bytes, objects, seconds or shards."""
+    return type(v) is int
+
+
+def _real(v):
+    """A finite number (a floor in GiB or per cent may be fractional)."""
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
@@ -194,17 +211,25 @@ def validate(cfg, error):
         except ValueError as e:
             error(str(e))
         for name in S_FRACTIONS:
-            if s.get(name) != want[name]:
+            if not _num(s.get(name)) or s.get(name) != want[name]:
                 error(f"setting {name}={s.get(name)!r}: the formula gives {want[name]} from r_b={s['r_b']}")
         if s.get("churn_seconds") != S_CHURN_SECONDS:
             error(f"churn_seconds: {S_CHURN_SECONDS}")
+        # T8 (§4.2): S's churn is judged by its 600 s windows; an S
+        # configuration without them is refused (S is never Passed without).
+        if s.get("churn_window_s") != CHURN_WINDOW_S or not _num(s.get("churn_window_s")):
+            error(f"churn_window_s: {CHURN_WINDOW_S} (T8)")
         live_max = want["max_live"]
     else:
         for name, v in M_SETTINGS.items():
-            if s.get(name) != v:
+            if not _num(s.get(name)) or s.get(name) != v:
                 error(f"setting {name}={s.get(name)!r}: M's is {v}")
+        churn = s["churn_seconds"] * s["churn_rate"]
+        if s["m_fill1"] + 1 + s["m_fill2"] > M_MAX_OBJECTS or churn > s["m_delete"] \
+                or s["m_delete"] + churn > M_MAX_DELETES:
+            error("M's work outside §6.2: 2 x 10^4 objects, 10^4 deletes")
         live_max = M_MAX_LIVE
-    extra = set(s) - set(SETTINGS) - (set(M_SETTINGS) if k == "m" else set(S_FRACTIONS) | {"r_b", "churn_seconds"})
+    extra = set(s) - set(SETTINGS) - (set(M_SETTINGS) if k == "m" else set(S_FRACTIONS) | {"r_b", "churn_seconds", "churn_window_s"})
     if extra:
         error(f"settings not in the plan: {sorted(extra)}")
     if churn_floors(s["churn_seconds"], s["churn_rate"]) is None:
@@ -234,14 +259,28 @@ def validate(cfg, error):
     for name, v in j.items():
         if want_j.get(name) != v:
             error(f"judgement value {name}={v}: the plan's is {want_j.get(name)}")
+    roles = cfg.get("host_roles")
+    if not (isinstance(roles, dict) and set(roles) == {"HOST_A", "HOST_B", "HOST_C"}
+            and set(roles.values()) == set(cfg["hosts"]) and len(cfg["hosts"]) == 3):
+        error("host_roles: HOST_A, HOST_B, HOST_C -> the configuration's three hosts (§4.1)")
+    if cfg["load_host"] != roles["HOST_B"]:
+        error("load_host: HOST_B (§4.1)")
+    # The hosts with a system FoundationDB on / (§4.1, §9): their root's
+    # floor depends on being listed (the preflight also detects them).
+    if not {roles["HOST_A"], roles["HOST_B"]} <= set(cfg.get("system_fdb_hosts") or []):
+        error("system_fdb_hosts: HOST_A and HOST_B at least (§4.1, §9, T5)")
+    lp = cfg.get("attempt_ledger")
+    if not (isinstance(lp, str) and os.path.isabs(lp) and os.path.normpath(lp) == lp and lp.count("/") >= 2
+            and re.fullmatch(r"[A-Za-z0-9/._-]+", lp)):
+        error("attempt_ledger: the campaign's one attempt ledger, an absolute path (§7)")
     sr = cfg["stop_rules"]
     g = sr.get("guard", {})
-    if not (_num(g.get("min_free_gib")) and g["min_free_gib"] >= FREE_FLOOR_GIB
-            and _num(g.get("min_free_pct")) and FREE_FLOOR_PCT <= g["min_free_pct"] <= 100):
+    if not (_real(g.get("min_free_gib")) and g["min_free_gib"] >= FREE_FLOOR_GIB
+            and _real(g.get("min_free_pct")) and FREE_FLOOR_PCT <= g["min_free_pct"] <= 100):
         error(f"stop_rules.guard: min_free_gib >= {FREE_FLOOR_GIB} and min_free_pct >= {FREE_FLOOR_PCT} (§9, T4)")
     for name, low in (("root_min_free_pct_system_fdb", ROOT_STOP_PCT),
                       ("preflight_root_min_free_pct_system_fdb", ROOT_PREFLIGHT_PCT)):
-        if not (_num(sr.get(name)) and low <= sr[name] <= 100):
+        if not (_real(sr.get(name)) and low <= sr[name] <= 100):
             error(f"stop_rules.{name}: at least {low} (§9, T5)")
     if sr["preflight_root_min_free_pct_system_fdb"] < sr["root_min_free_pct_system_fdb"]:
         error("the preflight's root floor below the stop's")
@@ -299,6 +338,10 @@ def check_approval(a, cfg, tools_tree):
         raise Refused("archive_sha256: the approval names another archive")
     if a.get("candidate") != "final":
         raise Refused("candidate: \"final\" (the published archive, §3)")
+    la = a.get("ledger_anchor")
+    if not (isinstance(la, dict) and type(la.get("seq")) is int and la["seq"] >= 1
+            and re.fullmatch(r"[0-9a-f]{64}", str(la.get("sha256", "")))):
+        raise Refused("ledger_anchor: {seq, sha256} of the attempt ledger's head when approved (§7)")
     if not isinstance(tools_tree, str) or a.get("tools_sha256") != tools_tree:
         raise Refused(f"tools_sha256: the approval names {a.get('tools_sha256')!r}, the tools here are "
                       f"{tools_tree!r} (T6)")
@@ -326,21 +369,22 @@ def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def read(root):
-    """``(entries, last line's sha256)`` of the ledger in ``root``; raises
-    ``Refused`` when it cannot be read, its chain is broken, or an
-    ``r110-c3-*`` entry of the evidence root is not in it."""
-    path = os.path.join(root, ATTEMPTS)
-    entries, prev = [], GENESIS
+def read(path, evidence_root=None):
+    """``(entries, shas)`` of the ledger at ``path`` (``shas[i]``: line
+    i + 1's sha256); raises ``Refused`` when it is missing, cannot be read,
+    its chain is broken or its last line torn, or (``evidence_root``) an
+    ``r110-c3-*`` entry of that evidence root is not in it."""
     try:
         with open(path, "rb") as f:
             data = f.read()
     except FileNotFoundError:
-        data = b""
+        raise Refused(f"no attempt ledger at {path}: it is created once (`driver.py init-ledger`), never by a "
+                      "run") from None
     except OSError as e:
         raise Refused(f"the attempt ledger cannot be read: {e}") from None
-    if data and not data.endswith(b"\n"):
-        raise Refused("the attempt ledger's last line is torn: nothing is taken from it")
+    if not data.endswith(b"\n"):
+        raise Refused("the attempt ledger is empty or its last line is torn: nothing is taken from it")
+    entries, shas, prev = [], [], GENESIS
     for n, raw in enumerate(data.splitlines(keepends=True), 1):
         try:
             e = json.loads(raw)
@@ -348,28 +392,58 @@ def read(root):
             raise Refused(f"the attempt ledger's line {n} does not parse") from None
         if not isinstance(e, dict) or e.get("seq") != n or e.get("prev") != prev:
             raise Refused(f"the attempt ledger's line {n} breaks its chain")
-        if e.get("event") not in ("contact", "verdict") or label(e.get("run_id")) is None:
+        if n == 1:
+            if e.get("event") != "init" or e.get("campaign") != CAMPAIGN:
+                raise Refused("the attempt ledger's first line is not this campaign's init")
+        elif e.get("event") not in ("contact", "verdict") or label(e.get("run_id")) is None:
             raise Refused(f"the attempt ledger's line {n} is not an event of this campaign")
         entries.append(e)
         prev = _sha(raw)
-    known = {e["run_id"] for e in entries if e["event"] == "contact"}
+        shas.append(prev)
+    if evidence_root is not None:
+        known_ids = {e["run_id"] for e in entries if e["event"] == "contact"}
+        try:
+            names = os.listdir(evidence_root)
+        except FileNotFoundError:
+            names = []
+        for name in names:
+            rid = name[:-len(".preflight.json")] if name.endswith(".preflight.json") else name
+            if label(rid) is not None and rid not in known_ids:
+                raise Refused(f"{name} is in the evidence root but not in the attempt ledger: refused")
+    return entries, shas
+
+
+def anchor(shas):
+    """The ledger's head, as an approval names it."""
+    return {"seq": len(shas), "sha256": shas[-1]}
+
+
+def init(path, now_iso):
+    """Create the ledger (its ``init`` line), only if no file is there;
+    returns its anchor. Refuses an existing one: a ledger is never
+    re-created."""
+    d = os.path.dirname(path)
+    if not os.path.isdir(d):
+        raise Refused(f"{d}: not a directory")
     try:
-        names = os.listdir(root)
-    except FileNotFoundError:
-        names = []
-    for name in names:
-        rid = name[:-len(".preflight.json")] if name.endswith(".preflight.json") else name
-        if label(rid) is not None and rid not in known:
-            raise Refused(f"{name} is in the evidence root but not in the attempt ledger: refused")
-    return entries, prev
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        raise Refused(f"{path} exists: the attempt ledger is created once") from None
+    line = (json.dumps({"event": "init", "campaign": CAMPAIGN, "at": now_iso, "nonce": os.urandom(16).hex(),
+                        "seq": 1, "prev": GENESIS}, sort_keys=True) + "\n").encode()
+    try:
+        os.write(fd, line)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    common.fsync_dir(d)
+    return {"seq": 1, "sha256": _sha(line)}
 
 
 @contextlib.contextmanager
-def locked(root):
+def locked(path):
     """The ledger's lock (one writer at a time; a second waits)."""
-    if not os.path.isdir(root):
-        os.makedirs(root)
-    fd = os.open(os.path.join(root, ATTEMPTS + ".lock"), os.O_RDWR | os.O_CREAT, 0o644)
+    fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -377,54 +451,78 @@ def locked(root):
         os.close(fd)
 
 
-def _append(root, entries, prev, rec):
-    line = (json.dumps(dict(rec, seq=len(entries) + 1, prev=prev), sort_keys=True) + "\n").encode()
-    path = os.path.join(root, ATTEMPTS)
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+def _append(path, entries, shas, rec):
+    """Append ``rec``, durable (the file and its directory synced) before
+    this returns: the caller contacts a host only after."""
+    line = (json.dumps(dict(rec, seq=len(entries) + 1, prev=shas[-1]), sort_keys=True) + "\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND)
     try:
         if os.write(fd, line) != len(line):
             raise OSError("short write")
         os.fsync(fd)
     finally:
         os.close(fd)
-    common.fsync_dir(root)
+    common.fsync_dir(os.path.dirname(path))
+
+
+def check_anchor(entries, shas, a, run_id):
+    """The approval's anchor is a line of this ledger, unchanged, and only
+    ``run_id``'s own lines follow it."""
+    if not (isinstance(a, dict) and type(a.get("seq")) is int and 1 <= a["seq"]
+            and re.fullmatch(r"[0-9a-f]{64}", str(a.get("sha256", "")))):
+        raise Refused("ledger_anchor: {seq, sha256} of the attempt ledger's head when approved")
+    if a["seq"] > len(shas) or shas[a["seq"] - 1] != a["sha256"]:
+        raise Refused(f"the attempt ledger does not hold the approval's anchor (line {a['seq']}): truncated, "
+                      "re-created or another ledger")
+    later = [e for e in entries[a["seq"]:] if e.get("run_id") != run_id]
+    if later:
+        raise Refused(f"the attempt ledger has {len(later)} line(s) of other runs after the approval's anchor: "
+                      "a new approval names the head")
 
 
 def runs(entries):
-    """run ID -> {"label", "slot", "commands"} in the order of their first
-    contact."""
+    """run ID -> {"label", "slot", "commands", "evidence_dir", ...} in the
+    order of their first contact."""
     out = {}
     for e in entries:
         if e["event"] != "contact":
             continue
         r = out.setdefault(e["run_id"], {"label": label(e["run_id"]), "slot": len(out) + 1, "commands": [],
                                          "archive_sha256": e.get("archive_sha256"),
-                                         "tools_sha256": e.get("tools_sha256")})
+                                         "tools_sha256": e.get("tools_sha256"), "evidence_dir": None})
         r["commands"].append(e.get("command"))
+        if e.get("command") == "run":
+            r["evidence_dir"] = e.get("evidence_dir")
     return out
 
 
-def verdict(root, entries, run_id):
-    """A run's outcome for the slot rules: the ledger's last ``verdict``
-    for it, if its ``result.json`` still has the recorded sha256 and
-    outcome; else Incomplete (an M run without a readable result is never
-    Complete)."""
+def verdict(entries, run_id):
+    """A run's recorded outcome, or None when it is not known: the
+    ledger's last ``verdict`` line for it, if its run's ``result.json``
+    still has the recorded sha256 and outcome; a line without a result
+    (``close``) only while there is still none and only for an outcome
+    that is not Passed or Complete."""
     vs = [e for e in entries if e["event"] == "verdict" and e["run_id"] == run_id]
-    if not vs:
-        return INCOMPLETE
+    d = runs(entries).get(run_id, {}).get("evidence_dir")
+    if not vs or not d:
+        return None
     v = vs[-1]
+    p = os.path.join(d, "result.json")
+    if v.get("result_sha256") is None:
+        return v.get("outcome") if not os.path.exists(p) and v.get("outcome") not in (
+            judge.PASSED, COMPLETE) else None
     try:
-        with open(os.path.join(root, run_id, "result.json"), "rb") as f:
+        with open(p, "rb") as f:
             raw = f.read()
         res = json.loads(raw)
     except (OSError, ValueError):
-        return INCOMPLETE
+        return None
     if _sha(raw) != v.get("result_sha256") or not isinstance(res, dict) or res.get("outcome") != v.get("outcome"):
-        return INCOMPLETE
+        return None
     return v["outcome"]
 
 
-def check_slot(root, entries, run_id, command):
+def check_slot(entries, run_id, command):
     """The slot ``run_id`` takes (an int), or ``Refused`` (§7)."""
     lb = label(run_id)
     rs = runs(entries)
@@ -442,17 +540,21 @@ def check_slot(root, entries, run_id, command):
             raise Refused("m2 follows m1")
         if any(x in by for x in ("s1", "s2", "s3")):
             raise Refused("no M after an S run")
-        if verdict(root, entries, by["m1"]) == COMPLETE:
+        if verdict(entries, by["m1"]) == COMPLETE:
             raise Refused("m1 is Complete: no second M")
     elif lb == "s1":
         m = by.get("m2") or by.get("m1")
-        if m is None or verdict(root, entries, m) != COMPLETE:
+        if m is None or verdict(entries, m) != COMPLETE:
             raise Refused("S1 needs a Complete M run (§6.3, §7)")
     elif lb in ("s2", "s3"):
         if PREVIOUS[lb] not in by:
             raise Refused(f"{lb} follows {PREVIOUS[lb]}")
         if lb == "s3" and "m2" in by:
             raise Refused("m2 took S3's slot (§7)")
+        v = verdict(entries, by[PREVIOUS[lb]])
+        if v is None or v == judge.PASSED:
+            raise Refused(f"{PREVIOUS[lb]}'s verdict is {v or 'not recorded'}: no further S run after a Passed one, "
+                          "nor before the previous one's outcome is recorded (`driver.py close`)")
     elif lb == "m1" and rs:
         raise Refused("m1 is the campaign's first run")
     return len(rs) + 1
@@ -470,14 +572,17 @@ def _pins(rs, approval, cfg_archive, tools_tree):
                               "approval's pin_changes")
 
 
-def claim(root, cfg, command, approval, tools_tree, approval_sha256, now_iso):
-    """Under the ledger's lock: check the slot rules and the previous run's
-    rerun record, then write the ``contact`` line, before the caller's first
-    contact with a host. Returns the entry. Raises ``Refused``."""
-    rid = cfg["run_id"]
-    with locked(root):
-        entries, prev = read(root)
-        slot = check_slot(root, entries, rid, command)
+def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence_root):
+    """Under the ledger's lock: check the approval's anchor, the slot
+    rules and the previous run's rerun record, then write the ``contact``
+    line, durable, before the caller's first contact with a host. Returns
+    the entry. Raises ``Refused``."""
+    path, rid = cfg["attempt_ledger"], cfg["run_id"]
+    evidence_root = os.path.abspath(evidence_root)
+    with locked(path):
+        entries, shas = read(path, evidence_root)
+        check_anchor(entries, shas, approval.get("ledger_anchor"), rid)
+        slot = check_slot(entries, rid, command)
         rs = runs(entries)
         _pins({k: v for k, v in rs.items() if k != rid}, approval, cfg["binary"]["archive_sha256"], tools_tree)
         lb = label(rid)
@@ -486,33 +591,60 @@ def claim(root, cfg, command, approval, tools_tree, approval_sha256, now_iso):
             by = {x["label"]: k for k, x in rs.items()}
             if by.get(PREVIOUS[lb]) != r["previous_run_id"]:
                 raise Refused(f"rerun.previous_run_id: {by.get(PREVIOUS[lb])} is run {PREVIOUS[lb]}")
+            d = rs[r["previous_run_id"]]["evidence_dir"] or os.path.join(evidence_root, r["previous_run_id"])
             try:
-                rec = common.read_json(os.path.join(root, r["previous_run_id"], "rerun-record.json"))
+                rec = common.read_json(os.path.join(d, "rerun-record.json"))
             except (OSError, ValueError) as e:
                 raise Refused(f"the rerun record of {r['previous_run_id']} not in its evidence: {e}") from None
             if not isinstance(rec, dict) or any(rec.get(x) != r[x] for x in RERUN_FIELDS):
                 raise Refused("the rerun record in the previous run's evidence differs from the approval's")
         e = {"event": "contact", "run_id": rid, "label": lb, "slot": slot, "command": command, "at": now_iso,
              "archive_sha256": cfg["binary"]["archive_sha256"], "tools_sha256": tools_tree,
-             "approval_sha256": approval_sha256}
-        _append(root, entries, prev, e)
+             "approval_sha256": approval_sha256, "evidence_dir": os.path.join(evidence_root, rid)}
+        _append(path, entries, shas, e)
         return e
 
 
-def record_verdict(root, run_id, outcome, result_path):
+def record_verdict(cfg, outcome, result_path):
     """The run's outcome and its ``result.json``'s sha256, appended."""
+    path, run_id = cfg["attempt_ledger"], cfg["run_id"]
     with open(result_path, "rb") as f:
         sha = _sha(f.read())
-    with locked(root):
-        entries, prev = read(root)
-        if run_id not in runs(entries):
-            raise Refused(f"{run_id} has no contact in the attempt ledger")
-        _append(root, entries, prev, {"event": "verdict", "run_id": run_id, "outcome": outcome,
+    with locked(path):
+        entries, shas = read(path)
+        if "run" not in runs(entries).get(run_id, {}).get("commands", []):
+            raise Refused(f"{run_id} has no run contact in the attempt ledger")
+        _append(path, entries, shas, {"event": "verdict", "run_id": run_id, "outcome": outcome,
                                       "result_sha256": sha})
 
 
-def known(root, run_id):
+def close(cfg):
+    """A run whose verdict was not recorded (the driver ended first): its
+    result's outcome if ``result.json`` is there, else Inconclusive (S) or
+    Incomplete (M) with no result (§12: a run without result.json); refused
+    when a verdict is already recorded."""
+    path, run_id = cfg["attempt_ledger"], cfg["run_id"]
+    with locked(path):
+        entries, shas = read(path)
+        r = runs(entries).get(run_id)
+        if not r or "run" not in r["commands"]:
+            raise Refused(f"{run_id} has no run contact in the attempt ledger")
+        if any(e["event"] == "verdict" and e["run_id"] == run_id for e in entries):
+            raise Refused(f"{run_id}'s verdict is recorded already")
+        p = os.path.join(r["evidence_dir"], "result.json")
+        if os.path.exists(p):
+            with open(p, "rb") as f:
+                raw = f.read()
+            outcome, sha = json.loads(raw).get("outcome"), _sha(raw)
+        else:
+            outcome, sha = (INCOMPLETE if kind(run_id) == "m" else judge.INCONCLUSIVE), None
+        rec = {"event": "verdict", "run_id": run_id, "outcome": outcome, "result_sha256": sha, "closed": True}
+        _append(path, entries, shas, rec)
+        return rec
+
+
+def known(cfg, run_id):
     """Whether ``run_id`` made contact (collect and teardown are only for
     those)."""
-    entries, _ = read(root)
+    entries, _ = read(cfg["attempt_ledger"])
     return run_id in runs(entries)
