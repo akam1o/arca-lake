@@ -59,13 +59,16 @@
  "stage_max_s": {},
  "stop_rules": {
   "guard": {
-   "min_free_gib": 3.0,
+   "min_free_gib": 10.0,
    "min_mem_mib": 1024.0,
-   "heartbeat_timeout_s": 120.0
+   "heartbeat_timeout_s": 120.0,
+   "min_free_pct": 20.0
   },
   "preflight_free_gib": 12.2,
   "max_test_dir_bytes": 12884901888,
-  "fdb_dir_cap_bytes": 6442450944
+  "fdb_dir_cap_bytes": 6442450944,
+  "root_min_free_pct_system_fdb": 7,
+  "preflight_root_min_free_pct_system_fdb": 10
  },
  "judgement": {
   "shard_bytes_per_object": 1536
@@ -88,6 +91,11 @@
   "scope": "run-directories-and-processes"
  },
  "_campaign_note": "Third campaign (docs/verification/r110-next-plan.md): run IDs r110-c3-m<n>-<UTC time> (M, n 1 or 2) and r110-c3-s<n>-<UTC time> (S, n 1 to 3); one attempt ledger in the evidence root counts all of them (at most 4). An S configuration replaces the m_* settings by r_b (M1's) and the values it gives (l0, d1, stage4_max_new, l1) and churn_seconds 5400.",
+ "host_roles": {
+  "HOST_A": "host1",
+  "HOST_B": "host2",
+  "HOST_C": "host3"
+ },
  "attempt_ledger": "/var/lib/r110-c3/attempts.jsonl",
  "evidence_root": "/var/lib/r110-c3/evidence"
 }

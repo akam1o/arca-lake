@@ -8,6 +8,7 @@ not zero-pad, ADR-0035 report §7.5).
 """
 
 import json
+import math
 import os
 import threading
 import time
@@ -85,6 +86,16 @@ def atomic_write_json(path, obj):
         os.fsync(f.fileno())
     os.replace(tmp, path)
     fsync_dir(d)
+
+
+def free_floor(total, gib, pct):
+    """The free bytes a file system must keep: ``gib`` GiB, or ``pct`` per
+    cent of its ``total`` bytes if more (r110-next-plan.md §9: max(10 GiB,
+    20 %)), rounded up to a whole byte."""
+    floor = int(gib * (1 << 30))
+    if pct:
+        floor = max(floor, math.ceil(total * pct / 100))
+    return floor
 
 
 def read_json(path):

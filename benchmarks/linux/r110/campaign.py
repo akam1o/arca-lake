@@ -42,6 +42,7 @@ import fcntl
 import fractions
 import hashlib
 import json
+import math
 import os
 import re
 
@@ -131,6 +132,14 @@ RUN_MAX_S = {"m": 4 * 3600, "s": 15 * 3600}
 # FoundationDB's cap (at most 6 GiB) and 2 GiB of logs, samples and ledger.
 FDB_DIR_CAP_MAX = 6 * GIB
 TEST_DIR_EXTRA = 2 * GIB
+# Free space (§9; T4, T5): every file system the run writes keeps max(10
+# GiB, 20 % of its size) (the run stops below it; the preflight also asks
+# the test-directory cap above it on the load host's data mount); the root
+# of a host with a system FoundationDB keeps 7 % (10 % at the preflight);
+# the evidence root at least 20 GiB at the preflight.
+FREE_FLOOR_GIB, FREE_FLOOR_PCT = 10, 20
+ROOT_STOP_PCT, ROOT_PREFLIGHT_PCT = 7, 10
+EVIDENCE_MIN_FREE_GIB = 20
 
 
 def shard_bytes_per_object(cfg_settings):
@@ -178,6 +187,11 @@ def _num(v):
     """An integer (never a float, even 2.0, nor a bool): every setting of
     the plan is a count of bytes, objects, seconds or shards."""
     return type(v) is int
+
+
+def _real(v):
+    """A finite number (a floor in GiB or per cent may be fractional)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
 def validate(cfg, error):
@@ -250,6 +264,16 @@ def validate(cfg, error):
     for name, v in j.items():
         if want_j.get(name) != v:
             error(f"judgement value {name}={v}: the plan's is {want_j.get(name)}")
+    roles = cfg.get("host_roles")
+    if not (isinstance(roles, dict) and set(roles) == {"HOST_A", "HOST_B", "HOST_C"}
+            and set(roles.values()) == set(cfg["hosts"]) and len(cfg["hosts"]) == 3):
+        error("host_roles: HOST_A, HOST_B, HOST_C -> the configuration's three hosts (§4.1)")
+    if cfg["load_host"] != roles["HOST_B"]:
+        error("load_host: HOST_B (§4.1)")
+    # The hosts with a system FoundationDB on / (§4.1, §9): their root's
+    # floor depends on being listed (the preflight also detects them).
+    if not {roles["HOST_A"], roles["HOST_B"]} <= set(cfg.get("system_fdb_hosts") or []):
+        error("system_fdb_hosts: HOST_A and HOST_B at least (§4.1, §9, T5)")
     er = cfg.get("evidence_root")
     if not (isinstance(er, str) and os.path.isabs(er) and os.path.normpath(er) == er and er.count("/") >= 2
             and re.fullmatch(r"[A-Za-z0-9/._-]+", er)):
@@ -259,6 +283,16 @@ def validate(cfg, error):
             and re.fullmatch(r"[A-Za-z0-9/._-]+", lp)):
         error("attempt_ledger: the campaign's one attempt ledger, an absolute path (§7)")
     sr = cfg["stop_rules"]
+    g = sr.get("guard", {})
+    if not (_real(g.get("min_free_gib")) and g["min_free_gib"] >= FREE_FLOOR_GIB
+            and _real(g.get("min_free_pct")) and FREE_FLOOR_PCT <= g["min_free_pct"] <= 100):
+        error(f"stop_rules.guard: min_free_gib >= {FREE_FLOOR_GIB} and min_free_pct >= {FREE_FLOOR_PCT} (§9, T4)")
+    for name, low in (("root_min_free_pct_system_fdb", ROOT_STOP_PCT),
+                      ("preflight_root_min_free_pct_system_fdb", ROOT_PREFLIGHT_PCT)):
+        if not (_real(sr.get(name)) and low <= sr[name] <= 100):
+            error(f"stop_rules.{name}: at least {low} (§9, T5)")
+    if sr["preflight_root_min_free_pct_system_fdb"] < sr["root_min_free_pct_system_fdb"]:
+        error("the preflight's root floor below the stop's")
     fcap = sr.get("fdb_dir_cap_bytes")
     if not (isinstance(fcap, int) and not isinstance(fcap, bool) and 0 < fcap <= FDB_DIR_CAP_MAX):
         error(f"stop_rules.fdb_dir_cap_bytes: the private FoundationDB's cap, at most {FDB_DIR_CAP_MAX}")

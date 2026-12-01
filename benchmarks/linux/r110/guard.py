@@ -55,6 +55,18 @@ def free_bytes(path):
     return s.f_bavail * (s.f_frsize or s.f_bsize)
 
 
+def total_bytes(path):
+    s = os.statvfs(path)
+    return s.f_blocks * (s.f_frsize or s.f_bsize)
+
+
+def low_on_space(args, free, total):
+    """The data file system below its floor: ``--min-free-gib``, or
+    ``--min-free-pct`` of its size if more (T4)."""
+    pct = getattr(args, "min_free_pct", 0)
+    return free(args.data_dir) < common.free_floor(total(args.data_dir) if pct else 0, args.min_free_gib, pct)
+
+
 def mem_available_bytes():
     """``MemAvailable`` of ``/proc/meminfo``; raises where it does not
     exist (a monitor failure, not a pass)."""
@@ -104,6 +116,7 @@ class Guard:
         self.hb = common.Heartbeat(args.heartbeat, args.heartbeat_id or self.run_id, args.heartbeat_timeout,
                                    self.clock)
         self.free = (checks or {}).get("free", free_bytes)
+        self.total = (checks or {}).get("total", total_bytes)
         self.mem = (checks or {}).get("mem", mem_available_bytes)
         self.deadline = self.clock.monotonic() + args.max_seconds
         self.result = {"run_id": self.run_id, "stopped": [], "services": {}}
@@ -118,7 +131,7 @@ class Guard:
         if r:
             return r, "guard"
         try:
-            if self.free(self.args.data_dir) < self.args.min_free_gib * GIB:
+            if low_on_space(self.args, self.free, self.total):
                 return "disk-free", "guard"
         except OSError:
             return "monitor-failed", "guard"
@@ -253,6 +266,7 @@ class Sentinel:
         self.clock = clock or common.Clock()
         self.hb = common.Heartbeat(args.heartbeat, args.heartbeat_id, args.heartbeat_timeout, self.clock)
         self.free = (checks or {}).get("free", free_bytes)
+        self.total = (checks or {}).get("total", total_bytes)
         self.mem = (checks or {}).get("mem", mem_available_bytes)
         self.deadline = self.clock.monotonic() + args.max_seconds
         self.terminated = False
@@ -293,7 +307,7 @@ class Sentinel:
         if r:
             return r, {"source": "sentinel"}
         try:
-            if self.free(self.args.data_dir) < self.args.min_free_gib * GIB:
+            if low_on_space(self.args, self.free, self.total):
                 return "disk-free", {"source": "sentinel"}
             if self.mem() < self.args.min_mem_mib * MIB:
                 return "memory", {"source": "sentinel"}
@@ -327,6 +341,8 @@ def _common_args(p):
     p.add_argument("--heartbeat", required=True)
     p.add_argument("--data-dir", required=True)
     p.add_argument("--min-free-gib", type=float, default=3.0)
+    p.add_argument("--min-free-pct", type=float, default=0.0,
+                   help="the data file system's floor in per cent of its size, if above --min-free-gib")
     p.add_argument("--min-mem-mib", type=float, default=1024.0)
     p.add_argument("--heartbeat-timeout", type=float, default=120.0)
     p.add_argument("--max-seconds", type=float, default=7.5 * 3600 + 600)
@@ -335,6 +351,11 @@ def _common_args(p):
     p.add_argument("--heartbeat-id", help="the run id the heartbeat names (default: this run's)")
     p.add_argument("--campaign", default="0.2.0", choices=sorted(budget.CEILINGS),
                    help="whose run time (budget.CEILINGS) bounds --max-seconds")
+
+
+# The data file system's floor per campaign, (GiB, per cent): the third's
+# max(10 GiB, 20 %) (r110-next-plan.md §9, T4).
+FREE_FLOORS = {"r110-c3-m": (10, 20), "r110-c3-s": (10, 20)}
 
 
 def _run_seconds(args):
@@ -349,6 +370,11 @@ def _check_limits(p, args, max_seconds):
         p.error("limits looser than the plan's (heartbeat 120 s, 3 GiB, 1 GiB)")
     if args.interval > 10 or args.max_seconds > max_seconds:
         p.error("check interval above 10 s or deadline above the plan's run time")
+    if not (math.isfinite(args.min_free_pct) and 0 <= args.min_free_pct <= 100):
+        p.error("--min-free-pct: 0 to 100")
+    floor = FREE_FLOORS.get(args.campaign)
+    if floor and (args.min_free_gib < floor[0] or args.min_free_pct < floor[1]):
+        p.error(f"the {args.campaign} floor is max({floor[0]} GiB, {floor[1]} %) (r110-next-plan.md §9)")
 
 
 # The sentinel outlives the run by the drain's observation and a margin

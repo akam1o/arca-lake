@@ -60,6 +60,13 @@ LIMITS = {
     "test_fdb_down_s": 60.0,
     "max_unreachable": 6,
     "max_test_dir_bytes": None,
+    # The third campaign (r110-next-plan.md §9; T4, T5), off when None: the
+    # load host's data mount and the operator's file systems the run writes
+    # (``local_paths``) keep max(GiB, per cent of their size); the root of a
+    # host with a system FoundationDB keeps its per cent.
+    "data_min_free_gib": None,
+    "data_min_free_pct": None,
+    "root_min_free_pct_system_fdb": None,
 }
 # Direction of "looser": a value past which a configuration is refused.
 _LOOSER = {"min_free_gib": "lower", "min_mem_mib": "lower", "max_load_per_cpu": "higher",
@@ -87,13 +94,18 @@ def mem():
 def free(p):
     s = os.statvfs(p)
     return s.f_bavail * (s.f_frsize or s.f_bsize)
+def total(p):
+    s = os.statvfs(p)
+    return s.f_blocks * (s.f_frsize or s.f_bsize)
 tryit("mem_available", mem)
+tryit("total_root", lambda: total("/"))
 tryit("cpus", os.cpu_count)
 tryit("load1", lambda: float(open("/proc/loadavg").read().split()[0]))
 tryit("free_root", lambda: free("/"))
 tryit("boot_id", lambda: open("/proc/sys/kernel/random/boot_id").read().strip())
 if a.get("data_mount"):
     tryit("free_data", lambda: free(a["data_mount"]))
+    tryit("total_data", lambda: total(a["data_mount"]))
 if a.get("detail"):
     def vm():
         d = {}
@@ -269,6 +281,9 @@ class Watchdog:
             if (how == "lower" and v < plan) or (how == "higher" and v > plan):
                 raise ValueError(f"watchdog limit {k}={v} is looser than the plan's {plan}")
         self.runner = runner or (lambda target, script, args: ssh_runner(target, script, args))
+        self.statvfs = os.statvfs
+        if cfg.get("local_paths") and self.limits["data_min_free_pct"] is None:
+            raise ValueError("local_paths need data_min_free_pct (their floor)")
         self.clock = clock or common.Clock()
         self.optional = set(cfg.get("optional_checks", []))
         self.unreachable = {h: 0 for h in cfg["hosts"]}
@@ -358,6 +373,17 @@ class Watchdog:
                     out.append(("disk-free", {"host": host, "path": "/", "bytes": r["free_root"]}))
                 if need("free_data") < lim["min_free_gib"] * (1 << 30):
                     out.append(("disk-free", {"host": host, "path": "data", "bytes": r["free_data"]}))
+                if host == c["load_host"] and lim["data_min_free_pct"] is not None:
+                    floor = common.free_floor(need("total_data"), lim["data_min_free_gib"] or 0,
+                                              lim["data_min_free_pct"])
+                    if r["free_data"] < floor:
+                        out.append(("disk-free", {"host": host, "path": "data", "bytes": r["free_data"],
+                                                  "floor": floor}))
+                if host in c.get("system_fdb_hosts", []) and lim["root_min_free_pct_system_fdb"] is not None:
+                    floor = common.free_floor(need("total_root"), 0, lim["root_min_free_pct_system_fdb"])
+                    if r["free_root"] < floor:
+                        out.append(("disk-free", {"host": host, "path": "/", "bytes": r["free_root"],
+                                                  "floor": floor}))
                 if need("load1") > lim["max_load_per_cpu"] * need("cpus"):
                     out.append(("load", {"host": host, "load1": r["load1"], "cpus": r["cpus"]}))
                 if host in c.get("system_fdb_hosts", []) and not need("system_fdb_available"):
@@ -366,8 +392,25 @@ class Watchdog:
                     out += self._detail(r, now)
             except KeyError as e:
                 out.append(("monitor-failed", {"host": host, "missing": str(e), "errors": r.get("errors")}))
+        out += self.local()
         if required_ok and not any(common.reason_class(b[0]) in ("resource", "monitor") for b in out):
             self.beat()
+        return out
+
+    def local(self):
+        """The operator's file systems the run writes (``local_paths``: this
+        watchdog's directory, the evidence root) against the data floor."""
+        lim, out = self.limits, []
+        for p in self.cfg.get("local_paths", []):
+            try:
+                s = self.statvfs(p)
+                fr, tot = s.f_bavail * (s.f_frsize or s.f_bsize), s.f_blocks * (s.f_frsize or s.f_bsize)
+            except OSError as e:
+                out.append(("monitor-failed", {"host": "operator", "path": p, "error": str(e)[:200]}))
+                continue
+            floor = common.free_floor(tot, lim["data_min_free_gib"] or 0, lim["data_min_free_pct"] or 0)
+            if fr < floor:
+                out.append(("disk-free", {"host": "operator", "path": p, "bytes": fr, "floor": floor}))
         return out
 
     def _detail(self, r, now):

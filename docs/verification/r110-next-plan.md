@@ -881,6 +881,70 @@ Tooling: `campaign.py` (new), `driver.validate`, `driver.main`,
 guard's `--campaign`, `SshCluster.copy_tools`; tests in `test_c3`;
 twenty-seven `tests/mutate.py` entries.
 
+### 2026-12-01, before approval: T3, T4, T5 in the tooling (no run)
+
+No run made; no value of this plan moved.
+
+1. **Per-process samples (T3, §10).** For the third campaign's runs the
+   sampler reads, every 15 s, each process of the run named by its service
+   record (`services/<name>.json`: the private FoundationDB, the four
+   nodes, the controller, the gateway, the load and the sampler itself):
+   `rss_bytes` (`VmRSS`), `cpu_seconds` (user and system time) and
+   `threads`, only after checking that the pid's start time is the
+   record's and that its command line holds the expected words in order
+   (the binary and subcommand with its port; the load's and the sampler's
+   own arguments). The first command line that matches is kept and every
+   later read must show the same one. A record not readable, a process
+   gone, another start time or another command line is an `error` with no
+   value, never 0. Also `host` (`mem_available_bytes`, `mem_total_bytes`)
+   and the private FoundationDB's `fdb-data` (`<fdb>/d`, its data and
+   transaction logs) and `fdb-trace` (`<fdb>/l`, its trace files)
+   directories (apparent and allocated bytes, as the node directories).
+   These are the targets M3 and M7 need (§6.1); the 0.2.0 configurations
+   sample as before.
+2. **Free space (T4, §9).** `common.free_floor` = max(GiB, ⌈per cent ×
+   size⌉). The configuration states `stop_rules.guard.min_free_gib` ≥ 10
+   and `min_free_pct` ≥ 20; the guard and the sentinel (`--min-free-pct`,
+   refused below 10 GiB or 20 % for the campaign) stop the run below it on
+   the load host's data mount, the watchdog does on the same mount and on
+   the operator's file systems the run writes (its own directory and the
+   evidence root). The preflight requires the load host's data mount to
+   hold `max_test_dir_bytes` above that floor, the operator's directory
+   the floor, and the evidence root also at least 20 GiB (§9).
+3. **The root with a system FoundationDB (T5, §9).** The configuration
+   states `root_min_free_pct_system_fdb` ≥ 7 (the watchdog stops below
+   it on every host in `system_fdb_hosts`) and
+   `preflight_root_min_free_pct_system_fdb` ≥ 10 and not below the stop's
+   (the preflight refuses below it). Every host's root keeps its 3 GiB as
+   before.
+4. **Host test (§13.1).** One smoke attempt on HOST_B in the tester's own
+   area, with no cluster, no load and no HTTP request: the proc target on
+   a process of its own (sampled; refused on another command line,
+   another start time and once killed), the host and directory targets,
+   the floors with the real file system, the watchdog's and the
+   preflight's size readings, and the tools' copy read back. Nothing from
+   it sets a value of this plan.
+
+5. **After the independent review of #102.** The configuration names the
+   hosts' roles (`host_roles`: HOST_A, HOST_B, HOST_C); the load host must
+   be HOST_B and `system_fdb_hosts` must hold HOST_A and HOST_B, so their
+   root floors cannot be dropped by leaving one out. The preflight also
+   detects a system FoundationDB on every host, read only (its
+   `/etc/foundationdb` files, an `fdbmonitor`, an `fdbserver` of
+   `/etc/foundationdb`, also as `--cluster-file=/etc/foundationdb/…`; a
+   test's private FoundationDB is not one) and refuses when the detection
+   disagrees with `system_fdb_hosts` either way or cannot be made (an
+   `/etc/foundationdb` that cannot be read is not taken as absent). The operator's free-space check walks up from the
+   absolute path of a directory not made yet (a relative evidence root
+   never ended the walk before).
+
+Tooling: `sampler.ProcReader`, `sampler.read_host`,
+`SshCluster.measurement_targets`, `common.free_floor`,
+`guard.low_on_space` and `--min-free-pct`, the watchdog's
+`data_min_free_*`, `root_min_free_pct_system_fdb` and `local_paths`,
+`SshCluster._space_c3`, `_local_space` and `_system_fdb_detected`;
+tests in `test_c3_hosts`; twenty-one `tests/mutate.py` entries.
+
 ### 2026-12-01, before approval: T1 after its independent review (no run)
 
 No run made; no value of this plan moved (item 3 restores one). Changes

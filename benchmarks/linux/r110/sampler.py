@@ -17,6 +17,19 @@ stops: it never grows without bound); ``targets``, each one of
   A file that disappears while it is listed (compaction deletes segments)
   restarts the walk, at most ``SCAN_ATTEMPTS`` walks, then ``partial``;
   any other error is ``error`` with its errno, never skipped.
+- ``{"name", "kind": "proc", "record", "expect"}``: one process of the
+  run (r110-next-plan.md §10, T3), named by its service record (``record``:
+  ``{"pid", "start", ...}`` as ``remote.START`` and the guard write it).
+  Each read checks its identity first: the pid's start token
+  (``/proc/<pid>/stat`` field 22) is the record's, and its command line
+  (``/proc/<pid>/cmdline``) holds the ``expect`` words in order; the
+  first command line that does is kept, and every later read must show
+  that same command line. Then ``rss_bytes`` (``VmRSS``), ``cpu_seconds``
+  (user and system time) and ``threads``. A record not readable, a
+  process gone, another process on the pid or another command line is an
+  ``error`` with its reason: no value, never 0.
+- ``{"name", "kind": "host"}``: ``mem_available_bytes`` and
+  ``mem_total_bytes`` of ``/proc/meminfo``.
 - ``{"name", "kind": "log", "path"}``: the controller's log, read from the
   last offset: the reconcile pass lines' ``deleted=`` and ``unreachable=``
   counts. A log shorter than the offset (rotated or replaced) is
@@ -147,6 +160,70 @@ def read_dir(t, stat=os.lstat):
     return "partial", {}, f"directories vanished during each of {SCAN_ATTEMPTS} walks"
 
 
+class ProcReader:
+    """A ``proc`` target's reads (``proc_root``: ``/proc``; tests give a
+    tree of their own)."""
+
+    def __init__(self, proc_root="/proc"):
+        self.root = proc_root
+        self.cmdline = None  # the identity's command line, once seen
+
+    def read(self, t):
+        try:
+            rec = common.read_json(t["record"])
+            pid, start = rec["pid"], rec["start"]
+            if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or not start:
+                raise ValueError(f"not an identity: {rec!r}")
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            return "error", {}, f"no record: {type(e).__name__}: {e}"
+        base = os.path.join(self.root, str(pid))
+        try:
+            with open(os.path.join(base, "stat")) as f:
+                stat = f.read()
+            with open(os.path.join(base, "cmdline"), "rb") as f:
+                cmd = [x.decode(errors="replace") for x in f.read().split(b"\0") if x]
+            with open(os.path.join(base, "status")) as f:
+                status = f.read()
+        except FileNotFoundError:
+            return "error", {}, "identity: the process is gone"
+        except OSError as e:  # unreadable: an error with its errno, never skipped
+            return "error", {}, "%s: %s" % (errno.errorcode.get(e.errno, e.errno), e)
+        rest = stat.rsplit(")", 1)[1].split()
+        if rest[19] != str(start):
+            return "error", {}, "identity: another process on the pid (start time differs)"
+        if self.cmdline is None:
+            if not _in_order(t.get("expect") or [], cmd):
+                return "error", {}, f"identity: command line {cmd[:6]!r} not the expected one"
+            self.cmdline = cmd
+        elif cmd != self.cmdline:
+            return "error", {}, "identity: the command line changed"
+        fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+        try:
+            rss = int(fields["VmRSS"].split()[0]) * 1024
+            threads = int(fields["Threads"].split()[0])
+            tick = os.sysconf("SC_CLK_TCK")
+            cpu = (int(rest[11]) + int(rest[12])) / tick
+        except (KeyError, ValueError, IndexError) as e:
+            return "error", {}, f"unreadable: {type(e).__name__}: {e}"
+        return "ok", {"rss_bytes": {"value": rss, "unit": "bytes"}, "cpu_seconds": {"value": cpu, "unit": "seconds"},
+                      "threads": {"value": threads, "unit": "count"}}, None
+
+
+def _in_order(words, cmd):
+    it = iter(cmd)
+    return bool(words) and all(any(w == c for c in it) for w in words)
+
+
+def read_host(t, proc_root="/proc"):
+    try:
+        with open(os.path.join(proc_root, "meminfo")) as f:
+            mem = {k: v for k, v in (line.split(":", 1) for line in f if ":" in line)}
+        return "ok", {"mem_available_bytes": {"value": int(mem["MemAvailable"].split()[0]) * 1024, "unit": "bytes"},
+                      "mem_total_bytes": {"value": int(mem["MemTotal"].split()[0]) * 1024, "unit": "bytes"}}, None
+    except (OSError, KeyError, ValueError, IndexError) as e:
+        return "error", {}, f"{type(e).__name__}: {e}"
+
+
 class LogReader:
     def __init__(self):
         self.offset = 0
@@ -184,11 +261,13 @@ class LogReader:
 
 
 class Sampler:
-    def __init__(self, cfg, out_path, clock=None):
+    def __init__(self, cfg, out_path, clock=None, proc_root="/proc"):
         self.cfg = dict(DEFAULTS, **cfg)
         self.clock = clock or common.Clock()
         self.out_path = out_path
+        self.proc_root = proc_root
         self.logs = {t["name"]: LogReader() for t in self.cfg["targets"] if t["kind"] == "log"}
+        self.procs = {t["name"]: ProcReader(proc_root) for t in self.cfg["targets"] if t["kind"] == "proc"}
         self.written = os.path.getsize(out_path) if os.path.exists(out_path) else 0
         self.lock = threading.Lock()
         self.stopped = None
@@ -202,6 +281,10 @@ class Sampler:
                 status, values, err = read_dir(t)
             elif t["kind"] == "log":
                 status, values, err = self.logs[t["name"]].read(t)
+            elif t["kind"] == "proc":
+                status, values, err = self.procs[t["name"]].read(t)
+            elif t["kind"] == "host":
+                status, values, err = read_host(t, self.proc_root)
             else:
                 status, values, err = "error", {}, f"unknown kind {t['kind']!r}"
         except Exception as e:  # noqa: BLE001 - recorded, never hidden

@@ -253,7 +253,8 @@ class HostTools(unittest.TestCase):
 
     def test_guard_and_sentinel_run_time_by_campaign(self):
         from r110 import guard
-        base = ["--run-dir", "/x", "--heartbeat", "/x/h", "--data-dir", "/x"]
+        base = ["--run-dir", "/x", "--heartbeat", "/x/h", "--data-dir", "/x", "--min-free-gib", "10",
+                "--min-free-pct", "20"]
         with mock.patch.object(guard.Guard, "__init__", lambda *a, **k: None), \
                 mock.patch.object(guard.Guard, "run", lambda self, cmd: 0):
             with self.assertRaises(SystemExit):
