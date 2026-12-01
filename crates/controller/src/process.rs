@@ -1403,6 +1403,58 @@ async fn reconcile_pass<S: KvStore>(
     Ok(())
 }
 
+/// One health pass's delete fence acknowledgments (ADR-0023, follow-up
+/// E1): when dropped, at the end of the pass or on an early return, only
+/// the nodes that acknowledged in this pass keep theirs.
+struct AckRound<'a> {
+    clients: &'a NodeClients,
+    ticket: u64,
+    acked: std::collections::HashSet<String>,
+}
+
+impl<'a> AckRound<'a> {
+    /// Open `generation` per node (`None`: closed at once).
+    fn open(clients: &'a NodeClients, generation: Option<u64>) -> Self {
+        Self {
+            ticket: clients.open_delete_fence_on_ack(generation),
+            clients,
+            acked: std::collections::HashSet::new(),
+        }
+    }
+
+    /// The node at `addr` answered this pass's push with `reported`.
+    fn note(&mut self, addr: &str, reported: (u64, bool)) {
+        if self
+            .clients
+            .note_delete_fence_ack(addr, self.ticket, reported)
+        {
+            self.acked.insert(addr.to_string());
+        } else {
+            self.acked.remove(addr);
+        }
+    }
+
+    /// The pass went through every node: deletes that remove metadata
+    /// first (eviction) may start (`NodeClients::delete_fence_settled`).
+    fn finish(self) {
+        self.clients.finish_delete_fence_round(self.ticket);
+    }
+
+    /// The node at `addr` takes no delete from now (its push failed, or it
+    /// is quarantined).
+    fn withdraw(&mut self, addr: &str) {
+        self.acked.remove(addr);
+        self.clients.withdraw_delete_fence_ack(addr, self.ticket);
+    }
+}
+
+impl Drop for AckRound<'_> {
+    fn drop(&mut self) {
+        self.clients
+            .retain_delete_fence_acks(self.ticket, &self.acked);
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn health_pass<S: KvStore>(
     meta: &S,
@@ -1534,8 +1586,7 @@ async fn health_pass<S: KvStore>(
     // a delete goes to a node only once it answered this pass's push (or
     // an earlier one of the same generation and ticket) holding the
     // generation open (follow-up E1). A close (`None`) applies at once.
-    let ack_ticket = clients.open_delete_fence_on_ack(ours.then_some(fence.record.generation));
-    let mut acked_now = std::collections::HashSet::new();
+    let mut acks = AckRound::open(clients, ours.then_some(fence.record.generation));
     // An open generation that is not ours is not pushed (it would renew
     // the nodes' rejoin lease on it): no fence change goes out, and the
     // nodes' leases on it lapse (Phase 3.10 review).
@@ -1744,7 +1795,7 @@ async fn health_pass<S: KvStore>(
         let pushed = clients.health_with(&n.address, node_req).await;
         if pushed.is_err() {
             // Whether it took the push is unknown.
-            clients.withdraw_delete_fence_ack(&n.address, ack_ticket);
+            acks.withdraw(&n.address);
         }
         match pushed {
             Ok(h) => {
@@ -1809,6 +1860,7 @@ async fn health_pass<S: KvStore>(
                         }
                     };
                     if let Some(reason) = verdict {
+                        acks.withdraw(&n.address);
                         if quarantine_unless_held(meta, n.id, &reason, now).await? {
                             tracing::error!(node = n.id, address = %n.address, %reason, "storage node quarantined");
                         }
@@ -1822,6 +1874,7 @@ async fn health_pass<S: KvStore>(
                 // Replaced by an earlier release between the probe above and
                 // this push (ADR-0039): quarantined at once.
                 if crate::upgrade::node_below_schema(&h, node_schema) {
+                    acks.withdraw(&n.address);
                     if quarantine_unless_held(
                         meta,
                         n.id,
@@ -1841,13 +1894,7 @@ async fn health_pass<S: KvStore>(
                 // Its answer to this push, from the disk this node
                 // acknowledged: deletes go to it from now if it holds this
                 // process's generation open.
-                if clients.note_delete_fence_ack(
-                    &n.address,
-                    ack_ticket,
-                    (h.delete_fence_generation, h.delete_fence_open),
-                ) {
-                    acked_now.insert(n.address.clone());
-                }
+                acks.note(&n.address, (h.delete_fence_generation, h.delete_fence_open));
                 // A node at this incarnation's sequence with another
                 // incarnation, or above it, refuses this cluster's opens
                 // and deletes until a `recovery begin` marks one above it
@@ -1898,8 +1945,10 @@ async fn health_pass<S: KvStore>(
         }
     }
     // Nodes not pushed to in this pass (skipped, quarantined, removed, not
-    // answering) keep no acknowledgment of an earlier pass.
-    clients.retain_delete_fence_acks(ack_ticket, &acked_now);
+    // answering) keep no acknowledgment of an earlier pass; also when the
+    // pass ends early on an error (the guard's drop, without marking the
+    // round done).
+    acks.finish();
     metrics.nodes_deferring.store(
         in_service.saturating_sub(not_deferring_seen),
         Ordering::Relaxed,
@@ -3569,9 +3618,10 @@ async fn evict_pass<S: KvStore>(
     if cfg.cache_tiers.is_empty() {
         return Ok(());
     }
-    if clients.delete_fence().is_none() {
+    if !clients.delete_fence_settled() {
         // This process deletes nothing now (a new leader before its first
-        // round of node reports, ADR-0023): no placement is removed, no
+        // round of node reports, ADR-0023, or before the first round of
+        // pushes of its generation, follow-up E1): no placement is removed, no
         // node is asked; only the usage gauges are read, so that a new
         // leader does not show 0 meanwhile.
         metrics
@@ -4088,6 +4138,61 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(r.applied_incarnation == [4u8; 16] && r.grace_from_ms >= grace);
+    }
+
+    /// A health pass's acknowledgments (follow-up E1): a node the pass
+    /// quarantines or whose push fails loses an earlier acknowledgment at
+    /// once; a pass that ends early (an error returned with `?`) still drops
+    /// the acknowledgments of the nodes it did not reach, as a full pass
+    /// drops those of nodes it did not push to.
+    #[test]
+    fn a_health_pass_keeps_only_the_acknowledgments_it_saw() {
+        let clients = NodeClients::new(Duration::from_secs(1));
+        let (a, b, c) = ("127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3");
+        let acked = |addr| clients.delete_fence_to(addr).is_some();
+        let mut round = AckRound::open(&clients, Some(4));
+        for addr in [a, b, c] {
+            round.note(addr, (4, true));
+        }
+        assert!(!clients.delete_fence_settled());
+        round.finish();
+        assert!(clients.delete_fence_settled());
+        assert!(acked(a) && acked(b) && acked(c));
+        // The next pass: `a` answers, `b` is quarantined after its push
+        // (withdrawn at once, before the pass ends), then the pass returns
+        // an error before reaching `c`.
+        let early = || -> Result<(), ()> {
+            let mut round = AckRound::open(&clients, Some(4));
+            round.note(a, (4, true));
+            round.withdraw(b);
+            assert!(acked(a) && !acked(b) && acked(c));
+            Err(())?;
+            round.note(c, (4, true));
+            Ok(())
+        };
+        assert!(early().is_err());
+        assert!(acked(a) && !acked(b) && !acked(c));
+        // Settled by the earlier whole round of the same generation.
+        assert!(clients.delete_fence_settled());
+        // A new generation's round that ends early is not settled.
+        let early = || -> Result<(), ()> {
+            let mut round = AckRound::open(&clients, Some(6));
+            round.note(a, (6, true));
+            Err(())?;
+            round.finish();
+            Ok(())
+        };
+        assert!(early().is_err());
+        assert!(!clients.delete_fence_settled() && acked(a));
+        // An answer that no longer holds the generation withdraws it too.
+        {
+            let mut round = AckRound::open(&clients, Some(6));
+            round.note(a, (7, false));
+            assert!(!acked(a));
+        }
+        // A closed pass: nothing.
+        drop(AckRound::open(&clients, None));
+        assert_eq!(clients.delete_fence(), None);
     }
 
     #[test]

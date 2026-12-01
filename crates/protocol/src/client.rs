@@ -400,6 +400,11 @@ pub struct RpcStats {
     /// timeout, a node out of capacity, an invalid argument, a node's
     /// internal error): the copies stay until reconciliation too.
     pub cleanup_failed: AtomicU64,
+    /// The same deletes not sent: the node has not acknowledged this
+    /// process's delete fence generation yet (opened per node, ADR-0023).
+    /// The copies stay until reconciliation too
+    /// ([`NodeClients::note_cleanup_unacknowledged`]).
+    pub cleanup_unacknowledged: AtomicU64,
 }
 
 /// What a node reported in `Health` (RFC-014 §5.1) and the protocol
@@ -493,6 +498,8 @@ pub struct RpcStatsSnapshot {
     pub cleanup_refused: u64,
     /// See [`RpcStats::cleanup_failed`].
     pub cleanup_failed: u64,
+    /// See [`RpcStats::cleanup_unacknowledged`].
+    pub cleanup_unacknowledged: u64,
 }
 
 /// How a fault hook shapes a shard stream (see [`FaultAction`]).
@@ -583,6 +590,10 @@ struct DeleteFence {
     /// Addresses whose node acknowledged `generation` open in a push
     /// answered under `ticket`.
     acked: std::collections::HashSet<String>,
+    /// A whole round of pushes under `ticket` ended: a node not in `acked`
+    /// did not acknowledge (it failed, or answered otherwise), rather than
+    /// not having been asked yet.
+    round_done: bool,
 }
 
 impl DeleteFence {
@@ -777,6 +788,7 @@ impl NodeClients {
         f.per_node = false;
         f.ticket += 1;
         f.acked.clear();
+        f.round_done = false;
         if let Some(v) = f.generation {
             self.last_delete_fence.fetch_max(v, Ordering::SeqCst);
         }
@@ -803,6 +815,7 @@ impl NodeClients {
         f.per_node = true;
         f.ticket += 1;
         f.acked.clear();
+        f.round_done = false;
         if let Some(v) = f.generation {
             self.last_delete_fence.fetch_max(v, Ordering::SeqCst);
         }
@@ -830,6 +843,33 @@ impl NodeClients {
             f.acked.remove(addr);
             false
         }
+    }
+
+    /// A whole round of pushes under `ticket` ended (see
+    /// [`Self::delete_fence_settled`]).
+    pub fn finish_delete_fence_round(&self, ticket: u64) {
+        let mut f = self
+            .delete_fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if f.ticket == ticket {
+            f.round_done = true;
+        }
+    }
+
+    /// Whether this process's fence is open and, if opened per node, a
+    /// whole round of pushes of it has ended: a node not acknowledged then
+    /// did not answer holding it, rather than not having been asked yet.
+    /// Work that removes metadata before its deletes (eviction) waits for
+    /// this, so that the first pass of a generation does not leave the
+    /// copies of nodes it has not reached yet.
+    #[must_use]
+    pub fn delete_fence_settled(&self) -> bool {
+        let f = self
+            .delete_fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f.generation.is_some() && (!f.per_node || f.round_done)
     }
 
     /// Withdraw the acknowledgment of the node at `addr` (its push failed,
@@ -870,6 +910,7 @@ impl NodeClients {
         }
         f.ticket += 1;
         f.acked.clear();
+        f.round_done = false;
         f.generation
             .take()
             .or_else(|| Some(self.last_delete_fence.load(Ordering::SeqCst)).filter(|v| *v > 0))
@@ -1040,6 +1081,7 @@ impl NodeClients {
             incompatible: self.stats.incompatible.load(Relaxed),
             cleanup_refused: self.stats.cleanup_refused.load(Relaxed),
             cleanup_failed: self.stats.cleanup_failed.load(Relaxed),
+            cleanup_unacknowledged: self.stats.cleanup_unacknowledged.load(Relaxed),
         }
     }
 
@@ -1065,6 +1107,15 @@ impl NodeClients {
             &self.stats.cleanup_failed
         };
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Count a delete of a cache copy not sent because the node there has
+    /// not acknowledged this process's delete fence generation
+    /// ([`Self::delete_fence_to`]): the copy is left to reconciliation.
+    pub fn note_cleanup_unacknowledged(&self) {
+        self.stats
+            .cleanup_unacknowledged
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Install (or remove) the fault hook. Shared by every clone.
@@ -2496,6 +2547,10 @@ mod tests {
         let (a, b) = ("127.0.0.1:1", "127.0.0.1:2");
         let t = pool.open_delete_fence_on_ack(Some(5));
         assert_eq!(pool.delete_fence(), Some(5));
+        // Not settled until a whole round of pushes ended under the ticket.
+        assert!(!pool.delete_fence_settled());
+        pool.finish_delete_fence_round(t + 1);
+        assert!(!pool.delete_fence_settled());
         assert_eq!(
             (pool.delete_fence_to(a), pool.delete_fence_to(b)),
             (None, None)
@@ -2522,8 +2577,11 @@ mod tests {
             r.as_ref().is_err_and(|e| !NodeClients::is_fenced(e)),
             "{r:?}"
         );
+        pool.finish_delete_fence_round(t);
+        assert!(pool.delete_fence_settled());
         // The same generation again (the next health pass): kept.
         assert_eq!(pool.open_delete_fence_on_ack(Some(5)), t);
+        assert!(pool.delete_fence_settled());
         assert_eq!(pool.delete_fence_to(a), Some(5));
         // A later answer that no longer holds it withdraws it.
         assert!(!pool.note_delete_fence_ack(a, t, (7, false)));
@@ -2543,11 +2601,15 @@ mod tests {
         // reopens nothing, not even after the same generation is set again.
         assert_eq!(pool.stop_deletes(false), Some(5));
         assert_eq!((pool.delete_fence(), pool.delete_fence_to(b)), (None, None));
+        assert!(!pool.delete_fence_settled());
         let r = pool.delete_shard(b, SHARD, 1).await;
         assert!(refused_locally(&r, "closed in this process"), "{r:?}");
         assert!(!pool.note_delete_fence_ack(b, t, (5, true)));
         let t2 = pool.open_delete_fence_on_ack(Some(5));
         assert_ne!(t2, t);
+        assert!(!pool.delete_fence_settled());
+        pool.finish_delete_fence_round(t);
+        assert!(!pool.delete_fence_settled());
         assert!(!pool.note_delete_fence_ack(b, t, (5, true)));
         pool.retain_delete_fence_acks(t, &std::collections::HashSet::new());
         assert_eq!(pool.delete_fence_to(b), None);
@@ -2580,6 +2642,7 @@ mod tests {
         // The plain setter (gateways, tools): every address, as before.
         let plain = NodeClients::new(Duration::from_secs(1));
         plain.set_delete_fence(Some(3));
+        assert!(plain.delete_fence_settled());
         assert_eq!(
             (plain.delete_fence_to(a), plain.delete_fence_to(b)),
             (Some(3), Some(3))

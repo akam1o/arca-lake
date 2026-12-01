@@ -1068,6 +1068,10 @@ impl Metrics {
             "arca_controller_cleanup_failed_total",
             self.node_rpc.cleanup_failed.load(Ordering::Relaxed),
         );
+        out += &c(
+            "arca_controller_cleanup_unacknowledged_total",
+            self.node_rpc.cleanup_unacknowledged.load(Ordering::Relaxed),
+        );
         out += &arca_lake_protocol::tls::render_metrics(
             "arca_controller",
             self.tls.get().map(|t| &**t),

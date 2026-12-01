@@ -92,9 +92,11 @@ change is acknowledged.
       `G` open, from the disk this node acknowledged (the identity checks
       of that pass passed), reporting `G` open. A probe, a push of
       another generation, an answer holding another generation or a
-      closed one, or a failed push acknowledges nothing; a failed push or
-      an answer that no longer holds `G` withdraws an earlier
-      acknowledgment, and a node the pass did not push to keeps none.
+      closed one, or a failed push acknowledges nothing. A failed push, an
+      answer that no longer holds `G`, or a node the pass quarantines after
+      its push withdraws an earlier acknowledgment at once; at the end of
+      the pass (also when it ends early on an error) a node the pass did
+      not acknowledge keeps none.
     - Every acknowledgment belongs to a ticket that changes whenever the
       process's generation changes or its deletes stop (a close by the
       pass, a trip, a lost lease). A reply to a push made under an earlier
@@ -103,14 +105,25 @@ change is acknowledged.
       each term has a new node client pool) never opens the fence. The
       same generation in the next pass keeps the ticket and the
       acknowledgments, so deletes do not pause at every pass.
-    - A close applies at once: the generation and every acknowledgment
-      are dropped under a lock held only for that change, never across
-      an RPC.
+    - A close applies at once to every delete not yet past this
+      process's check: the generation and every acknowledgment are
+      dropped under a lock held only for that change, never across an
+      RPC. A delete already past the check may still go out with `G`;
+      the node refuses it if it holds the close.
     - Progress: a node that does not answer blocks only the deletes to
       that node (GC defers the generation, reconciliation keeps the
-      shard, eviction keeps the placements of that node's groups and
-      evicts the others, the reclaim pass skips the node); every other
-      node is opened as soon as its own push is answered.
+      shard, the reclaim pass skips the node); every other node is opened
+      as soon as its own push is answered. Eviction removes a placement
+      before deleting its copies, so it waits until one whole round of
+      pushes of `G` has ended (a node not acknowledged then failed or
+      answered otherwise, rather than not having been asked yet; a round
+      that ends early on an error does not count). After that it removes
+      placements as before, sends no delete to a member that did not
+      acknowledge, and counts that copy in
+      `arca_controller_cleanup_unacknowledged_total`, left to cache
+      reconciliation; so one member down does not stop a single-group
+      tier from evicting. A held push holds the health pass, and so
+      eviction, until it answers or times out (the node RPC timeout).
     - Deletes still carry `G` and every node-side check is unchanged:
       the acknowledgment only avoids sending deletes a node would refuse.
       It does not replace the node's check (a node can close or restart

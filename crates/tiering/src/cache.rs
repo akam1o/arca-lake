@@ -231,8 +231,10 @@ fn tokens_of(written: &[(String, ShardRef, RecordToken)]) -> Vec<CacheShardToken
 /// member without one (a copy recorded before tokens, or an older node)
 /// is not deleted: an unconditional delete could remove a copy populated
 /// meanwhile, which its new placement then names; reconciliation removes
-/// it once no placement does (it lists fresh tokens). Returns the deletes
-/// that failed (orphans for reconciliation).
+/// it once no placement does (it lists fresh tokens). A member whose node
+/// has not acknowledged this process's delete fence generation is sent
+/// nothing (counted in `cleanup_unacknowledged`). Returns the deletes that
+/// failed or were not sent (orphans for reconciliation).
 pub async fn delete_copy(
     clients: &NodeClients,
     group: &GroupRecord,
@@ -264,6 +266,20 @@ pub async fn delete_copy(
         else {
             continue;
         };
+        // Opened per node and not acknowledged there (ADR-0023 follow-up E1):
+        // a delete would carry a generation the node may not hold yet. Not
+        // sent; the copy is left to reconciliation.
+        if clients.delete_fence().is_some() && clients.delete_fence_to(&addr).is_none() {
+            clients.note_cleanup_unacknowledged();
+            tracing::debug!(
+                node = %addr,
+                group = shard.group_id,
+                shard = shard.shard_index,
+                "cache copy not deleted: the node has not acknowledged the delete fence generation; left to reconciliation"
+            );
+            failed += 1;
+            continue;
+        }
         match clients.delete_shard_if(&addr, shard, epoch, token).await {
             Ok(()) => {}
             Err(s) if s.code() == tonic::Code::NotFound || NodeClients::is_changed(&s) => {}
@@ -447,9 +463,6 @@ pub struct EvictReport {
     /// Nothing was evicted because this process may not delete (its delete
     /// fence is not open, ADR-0023).
     pub fenced: bool,
-    /// Entries kept because a member of their group has not acknowledged
-    /// this process's delete fence generation yet (ADR-0023).
-    pub skipped_unacknowledged: usize,
 }
 
 /// LRU eviction of `tier` down to its low watermark when usage exceeds the
@@ -459,9 +472,11 @@ pub struct EvictReport {
 /// reconciliation). While this process's delete fence is not open (a new
 /// leader before its first round of node reports, ADR-0023) every delete
 /// would fail locally: nothing is evicted, and the pass reports `fenced`.
-/// An entry whose group has a member that may not take this process's
-/// deletes yet (opened per node, not acknowledged there) is kept and
-/// counted in `skipped_unacknowledged`; the pass goes on with the others.
+/// The same while a generation opened per node has not been pushed to
+/// every node once (follow-up E1). After that, a member that did not
+/// acknowledge the generation is sent no delete; its copy is counted
+/// (`cleanup_unacknowledged`) and left to reconciliation, as one whose
+/// delete failed, and eviction goes on.
 ///
 /// # Errors
 ///
@@ -483,7 +498,7 @@ pub async fn evict_tier<S: KvStore>(
         return Ok(report);
     }
     let target = cfg.low_bytes();
-    if clients.delete_fence().is_none() {
+    if !clients.delete_fence_settled() {
         report.fenced = true;
         report.over_watermark = report.usage_after > target;
         return Ok(report);
@@ -504,17 +519,6 @@ pub async fn evict_tier<S: KvStore>(
             }
             if p.pinned {
                 report.skipped_pinned += 1;
-                continue;
-            }
-            // A member that may not take this process's deletes yet (it has
-            // not acknowledged the leader's generation, ADR-0023 follow-up
-            // E1): the placement stays, so that its copy is not orphaned.
-            if groups.get(&p.group_id).is_some_and(|g| {
-                g.members.iter().any(|m| {
-                    addr_of(m.node_id).is_some_and(|a| clients.delete_fence_to(&a).is_none())
-                })
-            }) {
-                report.skipped_unacknowledged += 1;
                 continue;
             }
             if let Some((removed, tokens)) =

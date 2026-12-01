@@ -35,12 +35,17 @@ break compatibility).
   (milliseconds normally, longer with a slow or unreachable node) were
   refused there ("node holds generation g (open), request carries G"),
   and an eviction left those copies to reconciliation. Now such deletes
-  fail locally before any RPC (GC defers, reconciliation keeps, eviction
-  keeps the placements of that node's groups and evicts the others); a
-  node that does not answer blocks only its own deletes. A close still
-  applies at once, and an answer to a push made before a close or
-  another generation opens nothing. No node-side check, protocol or
-  metadata change. Gateways are unchanged.
+  are not sent (GC defers, reconciliation keeps); a node that does not
+  answer blocks only its own deletes. Eviction waits until the leader's
+  first round of pushes of a generation has ended; after that it evicts
+  as before but sends no delete to a member that did not acknowledge,
+  counting that copy in the new
+  `arca_controller_cleanup_unacknowledged_total` and leaving it to cache
+  reconciliation (one member down does not stop a tier from evicting). A
+  close still applies at once to every delete not yet sent, and an
+  answer to a push made before a close or under another generation opens
+  nothing. No node-side check, protocol or metadata change. Gateways are
+  unchanged.
 
 ## [0.2.1] - 2026-11-30
 

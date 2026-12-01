@@ -276,10 +276,14 @@ refused delete fails closed).
 **Addressed** (post-0.2.1 follow-up E1, [#99](https://github.com/akam1o/arca-lake/pull/99)): the leader opens a
 generation per node, a delete or reclaim going to a node only once it
 answered the leader's push holding the generation open under the current
-ticket (ADR-0023, "Opened per node"). Tests: `evict_fence` (a held push, a
-failed push, a push answered after a close; phase 2 without its
-`DeleteShard` hold) and the `NodeClients` unit tests (stale ticket,
-generation, close, latch). Remaining: gateways still take the recorded
+ticket (ADR-0023, "Opened per node"). Eviction waits for the first whole
+round of pushes of a generation, then sends no delete to a member that
+did not acknowledge (counted in
+`arca_controller_cleanup_unacknowledged_total`, left to reconciliation).
+Tests: `evict_fence` (a held push, a failed push on a single-group tier, a
+push answered after a close; phase 2 without its `DeleteShard` hold), the
+`NodeClients` unit tests (stale ticket, generation, close, latch, round)
+and the health pass's acknowledgment guard. Remaining: gateways still take the recorded
 generation for every node; a node that restarts after acknowledging
 refuses until the next push (E4).
 
