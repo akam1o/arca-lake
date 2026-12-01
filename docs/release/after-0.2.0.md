@@ -341,13 +341,37 @@ From the post-0.2.1 hardening runs (B1 attempt `b1-3`, an observation
 outside the judged cases; `docs/verification/post-0.2.1-hardening.md`
 § Results, B1). Low, docs and operations.
 
+**Status:** the message and the documentation are addressed by
+`fix/e4-restart-lease-refusal` (the refusal ends with `no rejoin lease
+since the node's start (awaiting the leader's fence push)`; metric help
+and the [operations guide](../guide/operations.md#delete-refusals-after-a-storage-node-restart);
+testkit test `delete_fence::a_restarted_node_refuses_deletes_until_the_leaders_first_push`).
+The window is about one health interval when the leader and network
+are healthy, not a guaranteed bound. **Not done:** an immediate fence
+push when a restarted node reports. Design cautions for whoever takes it
+up:
+
+- the push must stay the normal health-pass push (the leader's own open
+  generation, its opener and incarnation, only after its first full
+  round of reports); a shortcut that pushes on any report could renew a
+  lease for a generation that is not the leader's (a restored or former
+  leader's), which ADR-0024 forbids;
+- "a node reports" needs a trigger the leader sees: today the leader
+  only learns the node's state from its own `Health` call, so a push
+  "on report" is really an extra out-of-pass `Health` to that node,
+  which must not race the pass's close path (a close must never be
+  overtaken by a late open push);
+- it shortens the window, it does not bound it: an unreachable leader
+  or a partition keeps the node closed whatever the trigger.
+
 - **Evidence:** a storage node keeps its rejoin lease in memory only
   (`open_until` in `crates/storage-node/src/cluster.rs`, around line 89;
   `lease_live`). After a restart it holds its open generation from disk
   but no lease, so `check_delete_fence`
   (`crates/storage-node/src/service.rs`) refuses every delete, also one
   that carries that same generation, until the leader's next push of it
-  (at most one `--health-interval-secs`). In `b1-3`, 10 s after the cache
+  (about one `--health-interval-secs` when the leader and network are
+  healthy; not a guaranteed bound). In `b1-3`, 10 s after the cache
   node's restart, with a 60 s health interval, it refused four of the
   gateway's cache deletes with `delete fence: node holds generation 13
   (open), request carries 13`.

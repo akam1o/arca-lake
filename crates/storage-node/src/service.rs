@@ -542,8 +542,22 @@ impl StorageNodeService {
             return Ok(());
         }
         self.fence_refusals.fetch_add(1, Ordering::Relaxed);
+        // Why, after the fixed part (matched as a prefix by callers and
+        // tools): a started node refuses even its own open generation until
+        // the leader's next push (ADR-0024 § Rejoin fence).
+        let why = if protocol_version < min_version {
+            format!("protocol below {min_version}")
+        } else if !c.fence_open {
+            "fence closed".to_owned()
+        } else if !c.fence_admits(generation) {
+            "generation mismatch".to_owned()
+        } else if c.lease_started() {
+            "rejoin lease expired (no fence push from the leader within the lease)".to_owned()
+        } else {
+            "no rejoin lease since the node's start (awaiting the leader's fence push)".to_owned()
+        };
         Err(tonic::Status::failed_precondition(format!(
-            "delete fence: node holds generation {} ({}), request carries {generation} at protocol {protocol_version}",
+            "delete fence: node holds generation {} ({}), request carries {generation} at protocol {protocol_version}; {why}",
             c.fence_generation,
             if c.fence_open { "open" } else { "closed" }
         )))

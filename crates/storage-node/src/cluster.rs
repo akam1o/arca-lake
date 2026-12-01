@@ -89,6 +89,9 @@ pub(crate) struct ClusterFacts {
     /// End of the rejoin lease of the open fence (memory only: a start
     /// begins without one).
     open_until: Option<std::time::Instant>,
+    /// When this process first started a rejoin lease (memory only; it
+    /// only words a refusal, admits nothing).
+    first_lease: Option<std::time::Instant>,
 }
 
 /// Largest jump a node takes in one adoption, and the headroom kept below
@@ -150,6 +153,7 @@ impl ClusterFacts {
             unpersisted: false,
             unknown_token: 0,
             open_until: None,
+            first_lease: None,
         };
         let migrated = dir.join(MARKER).exists();
         let damaged = match std::fs::read_to_string(&facts.path) {
@@ -487,6 +491,7 @@ impl ClusterFacts {
             && (caller.is_some() || self.incarnation.is_none())
         {
             self.open_until = Some(until);
+            self.first_lease.get_or_insert_with(std::time::Instant::now);
         }
     }
 
@@ -522,6 +527,12 @@ impl ClusterFacts {
     /// Whether the rejoin lease is running at `now`.
     pub(crate) fn lease_live(&self, now: std::time::Instant) -> bool {
         self.open_until.is_some_and(|t| now < t)
+    }
+
+    /// Whether a rejoin lease was started since this process started: a
+    /// node that never had one awaits the leader's first fence push.
+    pub(crate) fn lease_started(&self) -> bool {
+        self.first_lease.is_some()
     }
 
     /// What is left of the rejoin lease at `now`.

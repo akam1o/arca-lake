@@ -780,6 +780,10 @@ async fn the_fence_survives_a_node_restart() {
     c.set_delete_fence(Some(7));
     let e = c.delete_shard(&addr, shard(1), 0).await.unwrap_err();
     assert!(NodeClients::is_fenced(&e), "closed before the restart: {e}");
+    assert!(
+        e.message().contains("(closed)") && e.message().ends_with("; fence closed"),
+        "{e}"
+    );
     assert_eq!(n.service().delete_fence(), (7, false));
     push_fence(&c, &addr, 8, true).await;
     n.shutdown().await;
@@ -790,6 +794,21 @@ async fn the_fence_survives_a_node_restart() {
     assert_eq!(n.service().delete_fence(), (8, true));
     let e = c.delete_shard(&addr, shard(1), 0).await.unwrap_err();
     assert!(NodeClients::is_fenced(&e), "before the rejoin push: {e}");
+    // The refusal says why (docs/release/after-0.2.0.md E4), after the
+    // part tools match.
+    assert!(
+        e.message().starts_with(
+            "delete fence: node holds generation 8 (open), request carries 8 at protocol"
+        ) && e.message().ends_with(
+            "; no rejoin lease since the node's start (awaiting the leader's fence push)"
+        ),
+        "{e}"
+    );
+    // A generation mismatch and a closed fence read differently.
+    c.set_delete_fence(Some(7));
+    let e = c.delete_shard(&addr, shard(1), 0).await.unwrap_err();
+    assert!(e.message().ends_with("; generation mismatch"), "{e}");
+    c.set_delete_fence(Some(8));
     push_fence(&c, &addr, 8, true).await;
     c.delete_shard(&addr, shard(1), 0).await.unwrap();
     n.shutdown().await;
@@ -855,6 +874,11 @@ async fn the_open_fence_lapses_without_the_leaders_pushes() {
     assert_eq!(c.health(&addr).await.unwrap().delete_fence_lease_ms, 0);
     let e = c.delete_shard(&addr, shard(2), 0).await.unwrap_err();
     assert!(NodeClients::is_fenced(&e), "{e}");
+    assert!(
+        e.message()
+            .ends_with("; rejoin lease expired (no fence push from the leader within the lease)"),
+        "{e}"
+    );
     // A push of another incarnation does not renew it.
     push(4, 9).await;
     let e = c.delete_shard(&addr, shard(2), 0).await.unwrap_err();

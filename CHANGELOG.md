@@ -31,6 +31,21 @@ break compatibility).
   delete sent in between is refused by the node (fails closed), and an
   eviction then leaves that copy to reconciliation.
 
+### Changed
+
+- A storage node's delete-fence refusal now says why, after the
+  unchanged `delete fence: node holds generation G (open|closed), request
+  carries G at protocol P` part (same `FAILED_PRECONDITION` status):
+  `no rejoin lease since the node's start (awaiting the leader's fence
+  push)`, `rejoin lease expired (...)`, `generation mismatch`, `fence
+  closed` or `protocol below V`. A restarted node refusing deletes that
+  carry the generation it holds open, until the leader's next fence push
+  (about one health interval when the leader and network are healthy;
+  ADR-0024), no longer reads like a fence fault. Behaviour is unchanged:
+  no lease is restored and nothing more is admitted. The help of the
+  cleanup-refused and node fence-refusal metrics and the operations
+  guide describe the window.
+
 ## [0.2.1] - 2026-11-30
 
 Maintenance release of the experimental 0.2 line, for evaluation and
