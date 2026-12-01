@@ -380,7 +380,7 @@ def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def read(path, evidence_root=None):
+def read(path, evidence_root=None, heads=True):
     """``(entries, shas)`` of the ledger at ``path`` (``shas[i]``: line
     i + 1's sha256); raises ``Refused`` when it is missing, cannot be read,
     its chain is broken or its last line torn, or (``evidence_root``) an
@@ -411,7 +411,8 @@ def read(path, evidence_root=None):
         entries.append(e)
         prev = _sha(raw)
         shas.append(prev)
-    _check_heads(path, shas)
+    if heads:
+        _check_heads(path, shas)
     if evidence_root is not None:
         known_ids = {e["run_id"] for e in entries if e["event"] == "contact"}
         try:
@@ -726,3 +727,36 @@ def known(cfg, run_id):
     those)."""
     entries, _ = read(cfg["attempt_ledger"])
     return run_id in runs(entries)
+
+
+def repair_orphan_sidecar(cfg):
+    """The one repair of the ledger (§15): a claim or verdict that ended
+    between creating a line's sidecar and appending the line leaves one
+    sidecar beyond the ledger's end, and every read refuses. Its sidecar
+    is removed only when the ledger itself reads whole (its chain, no torn
+    line), every line has its own sidecar with its sha256, and exactly one
+    more sidecar exists, numbered the line after the last, whose sha256 is
+    no line's. No line is changed. Such a claim never reached a host: no
+    slot was spent. Returns what was removed and the head (for the §15
+    record and the coordinator's)."""
+    path = cfg["attempt_ledger"]
+    with locked(path):
+        entries, shas = read(path, heads=False)
+        d = heads_dir(path)
+        names = sorted(os.listdir(d))
+        want = [f"{n:08d}" for n in range(1, len(shas) + 1)]
+        orphan = f"{len(shas) + 1:08d}"
+        if names != want + [orphan]:
+            raise Refused(f"not one orphan sidecar numbered {orphan} beside a sidecar per line: no repair "
+                          f"(found {len(names)} sidecars for {len(shas)} lines)")
+        for n, sha in enumerate(shas, 1):
+            rec = common.read_json(os.path.join(d, f"{n:08d}"))
+            if not isinstance(rec, dict) or rec.get("sha256") != sha:
+                raise Refused(f"line {n} differs from its sidecar: no repair")
+        rec = common.read_json(os.path.join(d, orphan))
+        if not isinstance(rec, dict) or rec.get("seq") != len(shas) + 1 or rec.get("sha256") in shas:
+            raise Refused(f"sidecar {orphan} names a line the ledger holds, or another number: no repair")
+        os.remove(os.path.join(d, orphan))
+        common.fsync_dir(d)
+        _check_heads(path, shas)
+        return {"removed": orphan, "orphan": rec, "ledger_head": anchor(shas)}

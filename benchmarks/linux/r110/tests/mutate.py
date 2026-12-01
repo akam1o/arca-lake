@@ -394,7 +394,7 @@ muts = [
  ('T1r: M deletes before the 2 x 10^4 point', 'r110/driver.py', '        self._point("4", "2", s["m_fill1"] + 1 + s["m_fill2"])', '        self._point("4", "2", s["m_fill1"] + 1 + s["m_fill2"] - s["m_delete"])', 'test_c3'),
  # Re-review of #101 (a line number is also never written twice: O_EXCL,
  # a second layer behind the sidecar check, not listed).
- ('T1r2: the sidecar not checked', 'r110/campaign.py', '    _check_heads(path, shas)\n', '\n', 'test_c3'),
+ ('T1r2: the sidecar not checked', 'r110/campaign.py', '    if heads:\n        _check_heads(path, shas)\n', '    if False:\n        _check_heads(path, shas)\n', 'test_c3'),
  ('T1r2: a first contact not at the head', 'r110/campaign.py', '        if a["seq"] != len(shas):', '        if False:', 'test_c3'),
  ("T1r2: the approval's slot not compared", 'r110/campaign.py', '        if approved_slot != slot:', '        if False:', 'test_c3'),
  ("T1r2: a later contact after other runs' lines", 'r110/campaign.py', '    if later:\n        raise Refused(f"the attempt ledger has {len(later)} line(s) of other runs after the approval\'s anchor: "\n                      "a new approval names the head")\n    if entries[-1].get("run_id") != run_id:', '    if False:', 'test_c3'),
@@ -402,6 +402,10 @@ muts = [
  ('T1r2: no campaign_slot in the approval', 'r110/campaign.py', '    if type(a.get("campaign_slot")) is not int or not 1 <= a["campaign_slot"] <= MAX_RUNS:', '    if False:', 'test_c3'),
  ('T1r2: the evidence root from the command line', 'r110/driver.py', '        if a.evidence and os.path.abspath(a.evidence) != cfg["evidence_root"]:', '        if False:', 'test_c3'),
  ('T1r2: no ledger head with the evidence', 'r110/driver.py', '        ev.save("ledger-head.json", claimed["ledger_head"])', '        pass', 'test_c3'),
+ # Third review of #101: the orphan sidecar's repair.
+ ('T1r3: an orphan of another number or a held line removed', 'r110/campaign.py', '        if not isinstance(rec, dict) or rec.get("seq") != len(shas) + 1 or rec.get("sha256") in shas:', '        if False:', 'test_c3'),
+ ('T1r3: a repair beside a line that differs from its sidecar', 'r110/campaign.py', '            if not isinstance(rec, dict) or rec.get("sha256") != sha:\n                raise Refused(f"line {n} differs from its sidecar: no repair")', '            if False:\n                raise Refused(f"line {n} differs from its sidecar: no repair")', 'test_c3'),
+ ('T1r3: more than the one orphan removed', 'r110/campaign.py', '        if names != want + [orphan]:', '        if orphan not in names:', 'test_c3'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

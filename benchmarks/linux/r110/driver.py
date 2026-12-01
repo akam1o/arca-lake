@@ -1424,7 +1424,8 @@ def seconds_arg(s):
 def main(argv=None, now=None, cluster_factory=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("command", nargs="?", default="check", choices=["check", "preflight", "run", "collect", "teardown",
-                                                                 "init-ledger", "close"])
+                                                                 "init-ledger", "close",
+                                                                 "repair-orphan-sidecar"])
     p.add_argument("config")
     p.add_argument("--approval")
     p.add_argument("--execute", action="store_true")
@@ -1459,7 +1460,7 @@ def main(argv=None, now=None, cluster_factory=None):
                               "steps": [st["kind"] for st in s["steps"]]} for s in stages(cfg)]}, indent=1))
         print("check only: nothing contacted. Connecting needs an approval and --execute.", file=sys.stderr)
         return 0
-    if a.command in ("init-ledger", "close"):
+    if a.command in ("init-ledger", "close", "repair-orphan-sidecar"):
         # The third campaign's attempt ledger (local only, no host): created
         # once; a run that left no verdict closed (never as Passed).
         if not third:
@@ -1470,6 +1471,8 @@ def main(argv=None, now=None, cluster_factory=None):
                 out = {"attempt_ledger": cfg["attempt_ledger"],
                        "ledger_anchor": c3.init(cfg["attempt_ledger"], (now or datetime.datetime.now(
                            datetime.timezone.utc)).isoformat())}
+            elif a.command == "repair-orphan-sidecar":
+                out = c3.repair_orphan_sidecar(cfg)
             else:
                 out = c3.close(cfg)
         except (OSError, c3.Refused) as e:
