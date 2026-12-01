@@ -39,7 +39,9 @@ use arca_lake_common::split_chunk_id;
 use arca_lake_ec::{CodeParams, ErasureCoder, SchemeId, StripeLayout};
 use arca_lake_metadata::KvStore;
 use arca_lake_metadata::ops::{cluster, epoch_intent, gc};
-use arca_lake_metadata::records::{GroupMember, GroupRecord, GroupState, NodeRecord, RepairCursor};
+use arca_lake_metadata::records::{
+    CachePlacement, GenId, GroupMember, GroupRecord, GroupState, NodeRecord, RepairCursor,
+};
 use arca_lake_protocol::client::{NodeClients, ShardRef};
 use bytes::Bytes;
 
@@ -283,6 +285,25 @@ pub enum RepairStep {
     },
     /// Reconstruction finished; completeness is about to be checked.
     Reconstructed,
+}
+
+/// The live generation and cache placement of chunk `cid` if that
+/// placement names `group_id`.
+async fn cache_copy_in_group<S: KvStore>(
+    meta: &S,
+    cid: &[u8; 16],
+    group_id: u64,
+) -> Result<Option<(GenId, CachePlacement)>, ControlError> {
+    let (prefix, index) = split_chunk_id(cid);
+    let Some(generation) = gc::live_generation_with_prefix(meta, &prefix).await? else {
+        return Ok(None);
+    };
+    Ok(
+        arca_lake_metadata::ops::cache::get(meta, &generation, index)
+            .await?
+            .filter(|p| p.group_id == group_id)
+            .map(|p| (generation, p)),
+    )
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1048,6 +1069,14 @@ async fn reconstruct_one<S: KvStore>(
             }
         }
     }
+    // A cached chunk's placement, read before its shards: if they turn out
+    // unreadable, only this copy is removed and deleted, never one
+    // populated since (E3).
+    let cached = if group.is_cache() {
+        cache_copy_in_group(meta, &cid, group.id).await?
+    } else {
+        None
+    };
     let mut shards: Vec<Option<Vec<u8>>> = vec![None; params.total()];
     let mut have = 0;
     // Prefer members that list the shard; try the others too (the listing
@@ -1085,8 +1114,33 @@ async fn reconstruct_one<S: KvStore>(
             return Ok(None);
         }
         if have < k {
-            if let Some(generation) = gc::live_generation_with_prefix(meta, &prefix).await? {
-                arca_lake_metadata::ops::cache::remove(meta, &generation, chunk_index).await?;
+            // The placement goes first (the copy is never served again),
+            // then the shards of that copy still there are deleted by its
+            // own tokens, taken with the removal: a copy written under the
+            // same key since is kept. What is not confirmed deleted is
+            // counted and left to reconciliation (E3).
+            if let Some((generation, read)) = &cached
+                && let Some((p, tokens)) = arca_lake_metadata::ops::cache::remove_copy_with_tokens(
+                    meta,
+                    generation,
+                    chunk_index,
+                    read,
+                )
+                .await?
+            {
+                let addr_of = |id: u64| nodes.get(&id).map(|n| n.address.clone());
+                // At the group's current epoch: a member replaced since the
+                // copy was written moved the nodes past `p.epoch`, and the
+                // tokens alone decide which record is deleted.
+                arca_lake_tiering::cache::delete_copy(
+                    clients,
+                    group,
+                    &addr_of,
+                    cid,
+                    p.epoch.max(group.epoch),
+                    &tokens,
+                )
+                .await;
             }
             return Ok(None);
         }

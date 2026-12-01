@@ -10,6 +10,7 @@
     clippy::many_single_char_names
 )]
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arca_lake_common::chunk_id;
@@ -18,7 +19,7 @@ use arca_lake_controller::repair::{self, RepairOptions};
 use arca_lake_metadata::KvStore;
 use arca_lake_metadata::ops::cache as meta_cache;
 use arca_lake_metadata::records::{GroupMember, GroupRecord};
-use arca_lake_protocol::client::ShardRef;
+use arca_lake_protocol::client::{FaultAction, Rpc, RpcContext, ShardRef};
 use arca_lake_tiering::cache::{CacheTierConfig, evict_tier};
 use bytes::Bytes;
 
@@ -528,6 +529,272 @@ pub async fn controller_cache_repair_rebuilds_a_lost_member_within_budget<S: KvS
     c.shutdown().await;
 }
 
+/// Case `controller_cache_repair_deletes_the_rest_of_an_unreadable_copy`
+/// (E3): a cached chunk with fewer than `k` readable shards loses its
+/// placement, and the shards of that copy still readable are deleted by
+/// its tokens instead of being left to reconciliation; what cannot be
+/// confirmed deleted is counted.
+pub async fn controller_cache_repair_deletes_the_rest_of_an_unreadable_copy<
+    S: KvStore + 'static,
+>(
+    start: impl Starter<S>,
+    protection: CacheProtection,
+) {
+    let mut c = cluster(&start, protection).await;
+    let g = cache_group(&c).await;
+    let nodes = member_nodes(&c, &g);
+    let data = put_and_cache(&c, "o", 2, 13).await;
+    let generation = c.manifest(BUCKET, "o").await.pointer.generation;
+    let lost = chunk_id(&generation, 0);
+    let spare = c.add_cache_node().await;
+    let replacement = GroupMember {
+        node_id: c.nodes[spare].id,
+        device_id: 0,
+    };
+    // Member 0 down, member 1's shard of chunk 0 corrupt: fewer than `k`
+    // readable shards of chunk 0 (none with two replicas, one of 2+1).
+    c.stop_node(nodes[0]).await;
+    assert_eq!(c.corrupt_chunk_on_node(nodes[1], g.id, lost), 1);
+    c.sync_delete_fence().await;
+    let before = c.clients.stats();
+    // The deletes repair sends for the lost chunk: (node address, shard).
+    let deletes = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&deletes);
+    c.clients
+        .set_fault_hook(Some(Arc::new(move |ctx: &RpcContext<'_>| {
+            if ctx.rpc == Rpc::DeleteShard
+                && let Some(shard) = ctx.shard.filter(|s| s.chunk_id == lost)
+            {
+                seen.lock()
+                    .unwrap()
+                    .push((ctx.addr.to_string(), shard.shard_index));
+            }
+            FaultAction::None
+        })));
+
+    let opts = RepairOptions {
+        page_size: 0,
+        verify_all_members: false,
+        ..RepairOptions::default()
+    };
+    let mut passes = 0;
+    loop {
+        passes += 1;
+        let report = repair::replace_member_with(
+            c.meta.as_ref(),
+            &c.clients,
+            g.id,
+            0,
+            replacement,
+            &opts,
+            async |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        if report.complete {
+            break;
+        }
+        assert!(passes < 10, "no progress: {report:?}");
+    }
+    let placements = c.cache_placements(BUCKET, "o").await;
+    assert_eq!(
+        placements.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        vec![1],
+        "the unreadable copy's placement is removed, the other kept"
+    );
+    for &n in &nodes[1..] {
+        assert!(
+            !c.shard_keys(n, g.id).iter().any(|k| k.chunk_id == lost),
+            "a shard of the removed copy was left on node {n}"
+        );
+    }
+    c.clients.set_fault_hook(None);
+    // One delete per member of the current group (the spare at index 0).
+    let mut sent = deletes.lock().unwrap().clone();
+    sent.sort_by_key(|(_, i)| *i);
+    let current = c.groups().await.into_iter().find(|x| x.id == g.id).unwrap();
+    let expected: Vec<(String, u16)> = current
+        .members
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let n = c.node_index(m).unwrap();
+            (c.nodes[n].addr.to_string(), u16::try_from(i).unwrap())
+        })
+        .collect();
+    assert_eq!(sent, expected);
+    assert_eq!(current.members[0], replacement);
+    // Exactly one copy left, for one cause: shard 0's token names the
+    // replaced member's store (down, no longer in the group), so the
+    // spare that now holds index 0 answers that it holds another record
+    // (none: a token of another store epoch) and that shard is not
+    // confirmed deleted. No delete was refused or failed: the readable
+    // members' shards went.
+    let after = c.clients.stats();
+    assert_eq!(
+        (
+            after.cleanup_left - before.cleanup_left,
+            after.cleanup_refused - before.cleanup_refused,
+            after.cleanup_failed - before.cleanup_failed,
+        ),
+        (1, 0, 0),
+        "{after:?}"
+    );
+    assert!(
+        !c.shard_keys(spare, g.id).iter().any(|k| k.chunk_id == lost),
+        "the spare never held the lost chunk"
+    );
+    assert_eq!(s3::get(&c.backend, BUCKET, "o").await.unwrap().0, data);
+    c.shutdown().await;
+}
+
+/// E3 review: cache repair's own race. The cached chunk's placement is
+/// removed and the chunk populated again (same key, same group) after the
+/// repair read the placement and while it reads the shards, which it
+/// finds too few. The newer placement survives and none of its shards is
+/// deleted. Erasure coding only: the held read returns a shard of the
+/// newer copy, which with one replica needed would let the repair rebuild
+/// instead.
+pub async fn controller_cache_repair_keeps_a_copy_populated_during_its_reads<
+    S: KvStore + 'static,
+>(
+    start: impl Starter<S>,
+) {
+    use arca_lake_tiering::cache::{PopulateOutcome, populate};
+    use arca_lake_tiering::durable::Coders;
+
+    let mut c = cluster(&start, erasure_coding()).await;
+    let g = cache_group(&c).await;
+    let data = put_and_cache(&c, "o", 2, 14).await;
+    let generation = c.manifest(BUCKET, "o").await.pointer.generation;
+    let lost = chunk_id(&generation, 0);
+    let old = meta_cache::get(c.meta.as_ref(), &generation, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let spare = c.add_cache_node().await;
+    let replacement = GroupMember {
+        node_id: c.nodes[spare].id,
+        device_id: 0,
+    };
+    c.sync_delete_fence().await;
+
+    // The repair's first read of the chunk is held until the race is run;
+    // its other reads fail, so that it finds fewer than `k` shards.
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deletes = Arc::new(Mutex::new(Vec::new()));
+    {
+        let (hold, reached, first, deletes) = (
+            Arc::clone(&hold),
+            Arc::clone(&reached),
+            Arc::clone(&first),
+            Arc::clone(&deletes),
+        );
+        c.clients
+            .set_fault_hook(Some(Arc::new(move |ctx: &RpcContext<'_>| {
+                let Some(shard) = ctx.shard.filter(|s| s.chunk_id == lost) else {
+                    return FaultAction::None;
+                };
+                match ctx.rpc {
+                    Rpc::DeleteShard => {
+                        deletes.lock().unwrap().push(shard.shard_index);
+                        FaultAction::None
+                    }
+                    Rpc::GetShard if !first.swap(true, std::sync::atomic::Ordering::SeqCst) => {
+                        reached.notify_one();
+                        FaultAction::Hold(Arc::clone(&hold))
+                    }
+                    Rpc::GetShard => {
+                        FaultAction::FailBefore(tonic::Code::Unavailable, "test: unreadable".into())
+                    }
+                    _ => FaultAction::None,
+                }
+            })));
+    }
+
+    let opts = RepairOptions {
+        page_size: 0,
+        verify_all_members: false,
+        ..RepairOptions::default()
+    };
+    let repair = async {
+        repair::replace_member_with(
+            c.meta.as_ref(),
+            &c.clients,
+            g.id,
+            0,
+            replacement,
+            &opts,
+            async |_| Ok(()),
+        )
+        .await
+        .unwrap()
+    };
+    let newer = old.created_ms + 1;
+    let race = async {
+        reached.notified().await;
+        // Another reader invalidates the copy; a third populates it again
+        // in the group as it is now (the spare at index 0).
+        meta_cache::remove(c.meta.as_ref(), &generation, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let now = c.groups().await.into_iter().find(|x| x.id == g.id).unwrap();
+        assert_eq!(now.members[0], replacement);
+        let addrs: std::collections::HashMap<u64, String> =
+            c.nodes.iter().map(|n| (n.id, n.addr.to_string())).collect();
+        let addr_of = |id: u64| addrs.get(&id).cloned();
+        let chunk = data.slice(0..usize::try_from(CHUNK).unwrap());
+        assert_eq!(
+            populate(
+                c.meta.as_ref(),
+                &c.clients,
+                &Coders::default(),
+                &ClusterOptions::default_cache(),
+                &now,
+                &addr_of,
+                &generation,
+                0,
+                chunk,
+                newer,
+            )
+            .await
+            .unwrap(),
+            PopulateOutcome::Inserted
+        );
+        hold.add_permits(1);
+    };
+    let (report, ()) = tokio::join!(repair, race);
+    c.clients.set_fault_hook(None);
+    assert!(report.complete, "{report:?}");
+
+    let p = meta_cache::get(c.meta.as_ref(), &generation, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        p.map(|p| p.created_ms),
+        Some(newer),
+        "the newer placement was removed"
+    );
+    assert!(
+        deletes.lock().unwrap().is_empty(),
+        "deletes sent for the newer copy: {:?}",
+        deletes.lock().unwrap()
+    );
+    let now = c.groups().await.into_iter().find(|x| x.id == g.id).unwrap();
+    for m in &now.members {
+        let n = c.node_index(m).unwrap();
+        assert!(
+            c.shard_keys(n, g.id).iter().any(|k| k.chunk_id == lost),
+            "a shard of the newer copy is missing on node {n}"
+        );
+    }
+    assert_eq!(s3::get(&c.backend, BUCKET, "o").await.unwrap().0, data);
+    c.shutdown().await;
+}
+
 /// Case `epoch_change_fences_stale_population_and_keeps_placements`.
 pub async fn epoch_change_fences_stale_population_and_keeps_placements<S: KvStore + 'static>(
     start: impl Starter<S>,
@@ -638,6 +905,7 @@ macro_rules! cache_ec_suite {
                 population_with_a_member_down_records_nothing,
                 eviction_with_a_member_down_leaves_orphans_for_reconciliation,
                 controller_cache_repair_rebuilds_a_lost_member_within_budget,
+                controller_cache_repair_deletes_the_rest_of_an_unreadable_copy,
                 epoch_change_fences_stale_population_and_keeps_placements,
                 durable_repair_and_gc_leave_the_coded_cache_alone,
             );

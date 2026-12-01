@@ -232,7 +232,12 @@ fn tokens_of(written: &[(String, ShardRef, RecordToken)]) -> Vec<CacheShardToken
 /// is not deleted: an unconditional delete could remove a copy populated
 /// meanwhile, which its new placement then names; reconciliation removes
 /// it once no placement does (it lists fresh tokens). Returns the deletes
-/// that failed (orphans for reconciliation).
+/// that failed (orphans for reconciliation). A copy of which any shard is
+/// not confirmed deleted (refused, failed, not sent, or found rewritten
+/// since) is counted once in [`NodeClients::note_cleanup_left`] and
+/// logged (E3). A member whose node has not acknowledged this process's
+/// delete fence generation (opened per node, ADR-0023) is sent nothing:
+/// not sent.
 pub async fn delete_copy(
     clients: &NodeClients,
     group: &GroupRecord,
@@ -242,9 +247,13 @@ pub async fn delete_copy(
     tokens: &CacheCopyTokens,
 ) -> usize {
     let mut failed = 0;
+    // Deletes refused or failed, shards not sent a delete, and shards
+    // holding a newer record.
+    let (mut errors, mut not_sent, mut changed) = (0usize, 0usize, 0usize);
     for (i, member) in group.members.iter().enumerate() {
         let Some(addr) = addr_of(member.node_id) else {
             failed += 1;
+            not_sent += 1;
             continue;
         };
         let index = u16::try_from(i).unwrap_or(0);
@@ -262,11 +271,27 @@ pub async fn delete_copy(
                 sequence: t.sequence,
             })
         else {
+            not_sent += 1;
             continue;
         };
+        // Opened per node and not acknowledged there (ADR-0023 follow-up E1):
+        // a delete would carry a generation the node may not hold yet. Not
+        // sent; the copy is left to reconciliation.
+        if clients.delete_fence().is_some() && clients.delete_fence_to(&addr).is_none() {
+            tracing::debug!(
+                node = %addr,
+                group = shard.group_id,
+                shard = shard.shard_index,
+                "cache copy shard not deleted: the node has not acknowledged the delete fence generation"
+            );
+            failed += 1;
+            not_sent += 1;
+            continue;
+        }
         match clients.delete_shard_if(&addr, shard, epoch, token).await {
             Ok(()) => {}
-            Err(s) if s.code() == tonic::Code::NotFound || NodeClients::is_changed(&s) => {}
+            Err(s) if s.code() == tonic::Code::NotFound => {}
+            Err(s) if NodeClients::is_changed(&s) => changed += 1,
             Err(s) => {
                 // Left to reconciliation (an eviction's, an invalidation's
                 // or a failed population's delete): counted and logged.
@@ -279,10 +304,43 @@ pub async fn delete_copy(
                     "cache copy not deleted: left to reconciliation"
                 );
                 failed += 1;
+                errors += 1;
             }
         }
     }
+    if errors + not_sent + changed > 0 {
+        clients.note_cleanup_left();
+        tracing::warn!(
+            group = group.id,
+            chunk = %hex(&chunk_id),
+            errors,
+            not_sent,
+            changed,
+            "cache copy not confirmed deleted: left to reconciliation"
+        );
+    }
     failed
+}
+
+/// A copy whose group this process does not know: nothing can be sent;
+/// counted and logged, left to reconciliation (E3).
+fn note_copy_left(clients: &NodeClients, group_id: u64, chunk_id: &[u8; 16]) {
+    clients.note_cleanup_left();
+    tracing::warn!(
+        group = group_id,
+        chunk = %hex(chunk_id),
+        "cache copy of a group unknown here not deleted: left to reconciliation"
+    );
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 /// A chunk served from the cache.
@@ -397,8 +455,17 @@ pub async fn repair_shards<S: KvStore>(
     Ok(written.len())
 }
 
-/// Remove a cache placement and (best effort) its shards on every member
-/// of `group`. Idempotent.
+/// Remove the cache placement `read` (the one a reader found bad), then
+/// (best effort) delete that copy's shards on every member of `group`.
+/// The placement goes first, so that the copy is never served again; the
+/// delete names the removed copy's own tokens, taken with the removal, so
+/// it never deletes a copy written under the same key since. A placement
+/// populated again since `read` is not removed (`false`). Shards not
+/// confirmed deleted are counted and left to reconciliation (E3).
+/// Idempotent. The gateway runs it in a spawned task: a task that ends
+/// (a process exit, a panic) after the removal and before the deletes
+/// leaves the copy unreferenced and uncounted; cache reconciliation
+/// removes it like any other orphan.
 ///
 /// # Errors
 ///
@@ -410,20 +477,23 @@ pub async fn invalidate<S: KvStore>(
     addr_of: AddrOf<'_>,
     generation: &GenId,
     index: u32,
+    read: &CachePlacement,
 ) -> Result<bool, TierError> {
-    let Some((p, tokens)) = meta_cache::remove_with_tokens(meta, generation, index).await? else {
+    let Some((p, tokens)) =
+        meta_cache::remove_copy_with_tokens(meta, generation, index, read).await?
+    else {
         return Ok(false);
     };
-    if let Some(g) = group.filter(|g| g.id == p.group_id) {
-        delete_copy(
-            clients,
-            g,
-            addr_of,
-            chunk_id(generation, index),
-            p.epoch,
-            &tokens,
-        )
-        .await;
+    let cid = chunk_id(generation, index);
+    match group.filter(|g| g.id == p.group_id) {
+        // At the group's current epoch, as cache repair does: a member
+        // replaced since the copy was written moved the nodes past
+        // `p.epoch` (a delete at it is refused as stale), and the tokens
+        // alone decide which record is deleted.
+        Some(g) => {
+            delete_copy(clients, g, addr_of, cid, p.epoch.max(g.epoch), &tokens).await;
+        }
+        None => note_copy_left(clients, p.group_id, &cid),
     }
     Ok(true)
 }
@@ -444,9 +514,14 @@ pub struct EvictReport {
     /// Usage is still above the low watermark (pinned entries or node
     /// errors prevented reaching it).
     pub over_watermark: bool,
-    /// Nothing was evicted because this process may not delete (its delete
-    /// fence is not open, ADR-0023).
+    /// The pass stopped because this process may not delete (its delete
+    /// fence is not open, ADR-0023): at its start (nothing evicted) or
+    /// before a later eviction (follow-up E2).
     pub fenced: bool,
+    /// The pass saw the fence close (or reopen under a generation not yet
+    /// pushed to every node) after it started and stopped there, before a
+    /// later eviction (follow-up E2).
+    pub stopped: bool,
 }
 
 /// LRU eviction of `tier` down to its low watermark when usage exceeds the
@@ -456,6 +531,22 @@ pub struct EvictReport {
 /// reconciliation). While this process's delete fence is not open (a new
 /// leader before its first round of node reports, ADR-0023) every delete
 /// would fail locally: nothing is evicted, and the pass reports `fenced`.
+/// The same while a generation opened per node has not been pushed to
+/// every node once (follow-up E1). After that, a member that did not
+/// acknowledge the generation is sent no delete; its copy is counted
+/// (`cleanup_left`) and left to reconciliation, as one whose
+/// delete failed, and eviction goes on.
+///
+/// The fence is checked again before each eviction (follow-up E2): once
+/// the pass sees it closed, or reopened under a generation not yet pushed
+/// to every node, it removes no further placement, ends, and
+/// reports `fenced` and `stopped`. An eviction starts with that check and
+/// commits with the removal transaction of its placement; the check is not
+/// atomic with the removal: a close that lands between them is not seen by
+/// that entry, so at most that one placement is removed after the close
+/// (its delete then fails locally or is refused, the copy left to cache
+/// reconciliation). Atomicity would need the fence in the removal
+/// transaction (a metadata change).
 ///
 /// # Errors
 ///
@@ -468,6 +559,51 @@ pub async fn evict_tier<S: KvStore>(
     groups: &HashMap<u64, GroupRecord>,
     addr_of: AddrOf<'_>,
 ) -> Result<EvictReport, TierError> {
+    evict_tier_observed(meta, clients, cfg, groups, addr_of, &|_| {}).await
+}
+
+/// A step of one eviction in [`evict_tier_observed`] (tests only).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictStep {
+    /// The entry passed the fence check; its removal transaction has not
+    /// started (the check-to-remove boundary).
+    Checked,
+    /// Its removal committed (the eviction's commit point); its copies'
+    /// deletes have not been sent.
+    Removed,
+}
+
+/// [`evict_tier`], calling `observe` at each [`EvictStep`] of each eviction
+/// (tests only: a close at a chosen point; not a stable interface).
+///
+/// An eviction starts with its fence check and commits with the removal
+/// transaction of its placement. The check reads this process's fence
+/// (closed, or not settled: the pass ends), never holding a lock across
+/// the removal or an RPC, so a close never waits for the pass. What this
+/// guarantees: after the pass has seen a close (or an unsettled reopen),
+/// no placement is removed. A close that lands after an
+/// entry's check and before its removal commits is not seen by that entry:
+/// at most that one placement is removed after the close, its deletes then
+/// fail locally (this process's fence is closed) or are refused by the
+/// nodes, and its copies are left to cache reconciliation, as for any
+/// failed eviction delete. The next check sees the close. Making the check
+/// and the removal atomic would need the fence in the removal transaction
+/// (a metadata change), which this does not do.
+///
+/// # Errors
+///
+/// Metadata errors.
+#[doc(hidden)]
+#[allow(clippy::implicit_hasher)]
+pub async fn evict_tier_observed<S: KvStore>(
+    meta: &S,
+    clients: &NodeClients,
+    cfg: &CacheTierConfig,
+    groups: &HashMap<u64, GroupRecord>,
+    addr_of: AddrOf<'_>,
+    observe: &(dyn Fn(EvictStep) + Sync),
+) -> Result<EvictReport, TierError> {
     let mut report = EvictReport {
         usage_before: meta_cache::usage(meta, &cfg.tier).await?,
         ..EvictReport::default()
@@ -477,13 +613,13 @@ pub async fn evict_tier<S: KvStore>(
         return Ok(report);
     }
     let target = cfg.low_bytes();
-    if clients.delete_fence().is_none() {
+    if !clients.delete_fence_settled() {
         report.fenced = true;
         report.over_watermark = report.usage_after > target;
         return Ok(report);
     }
     let mut after_ms = 0u64;
-    loop {
+    'pass: loop {
         if report.usage_after <= target {
             break;
         }
@@ -500,24 +636,28 @@ pub async fn evict_tier<S: KvStore>(
                 report.skipped_pinned += 1;
                 continue;
             }
+            // Closed since the pass started (a phase change, a trip, a lost
+            // lease), or reopened under a generation not yet pushed to every
+            // node: no further placement is removed (follow-up E2).
+            if !clients.delete_fence_settled() {
+                report.fenced = true;
+                report.stopped = true;
+                break 'pass;
+            }
+            observe(EvictStep::Checked);
             if let Some((removed, tokens)) =
                 meta_cache::remove_with_tokens(meta, generation, *index).await?
             {
+                observe(EvictStep::Removed);
                 report.evicted += 1;
                 report.usage_after = report.usage_after.saturating_sub(removed.bytes);
-                match groups.get(&removed.group_id) {
-                    Some(g) => {
-                        report.delete_failures += delete_copy(
-                            clients,
-                            g,
-                            addr_of,
-                            chunk_id(generation, *index),
-                            removed.epoch,
-                            &tokens,
-                        )
-                        .await;
-                    }
-                    None => report.delete_failures += 1,
+                let cid = chunk_id(generation, *index);
+                if let Some(g) = groups.get(&removed.group_id) {
+                    report.delete_failures +=
+                        delete_copy(clients, g, addr_of, cid, removed.epoch, &tokens).await;
+                } else {
+                    report.delete_failures += 1;
+                    note_copy_left(clients, removed.group_id, &cid);
                 }
             }
         }

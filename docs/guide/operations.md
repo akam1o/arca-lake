@@ -197,3 +197,42 @@ scrub group <id> verified <n> bytes <n> findings [<8 counts>] enqueued <n> error
 - Exit code 0 when the scrub ran, whatever it found; read the line.
 - Metrics: `arca_controller_integrity_findings_total{class}` as before;
   `arca_controller_scrub_shard_classes_total{class=retained_for_reclaim|retained_damaged|in_flight|unclassified}`.
+
+## Delete refusals after a storage node restart
+
+A storage node keeps its open delete fence generation on disk, but its
+rejoin lease only in memory ([ADR-0024](../adr/0024-rejoin-fence-and-downgrade-gate.md) §
+Rejoin fence). After a restart it refuses every delete, also one that
+carries the generation it holds open, until the leader's next fence push
+reaches it. That is about one controller `--health-interval-secs` when
+the leader and the network are healthy; it is not a guaranteed bound (a
+slow or unreachable leader, a leader change or a partition makes it
+longer, and the node then stays closed: it fails closed).
+
+What it looks like:
+
+- the warning of the refused delete reads `delete fence: node holds
+  generation G (open), request carries G at protocol P; no rejoin lease
+  since the node's start (awaiting the leader's fence push)`;
+- `arca_node_delete_fence_refusals_total` on that node, and
+  `arca_gateway_cache_cleanup_refused_total` or
+  `arca_controller_cleanup_refused_total` on the senders, rise for that
+  window only, while `arca_node_delete_fence_open` stays 1 and
+  `arca_node_delete_fence_generation` unchanged.
+
+Nothing is lost: the refused shards stay, GC retries its deletes, and
+reconciliation removes cache copies left behind. Other reasons the same
+message ends with:
+
+- `no rejoin lease since the fence was (re)opened (awaiting the leader's
+  fence push)`: the same wait, after the fence was closed and opened
+  again while the node ran;
+- `rejoin lease expired (no fence push from the leader within the
+  lease)`: the node has not heard the leader for `--fence-lease-secs`;
+- `generation mismatch`: a request decided under another generation;
+- `fence closed`; `no fence adopted yet` (a new node no leader has
+  reached); `protocol below V`.
+
+An expired lease, and an awaited one that persists past a few health
+passes, need a look at the leader and the fence (`admin delete-fence
+status`).
