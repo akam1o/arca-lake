@@ -937,7 +937,9 @@ with the same approval and another evidence root. Changes:
    The run's later contacts (its preflight again, its run) need the
    anchor's line unchanged, no other run's line after it, and the head to
    be the run's own last line, the head its own claim wrote; the claim's
-   head is also saved with the run's evidence (`ledger-head.json`).
+   head is also saved with the run's evidence (`ledger-head.json`). That
+   file is evidence only: the later-contact rule is enforced from the
+   ledger and its sidecars, never from it.
 2. **A sidecar per line, written once.** Before each line is appended,
    a file named by its sequence number is created exclusively next to the
    ledger (`<ledger>.heads/`), holding the line's sha256; `init` creates
@@ -981,3 +983,33 @@ with the same approval and another evidence root. Changes:
    `tests/mutate.py` entries (a sequence number written twice is refused
    by the exclusive create, a second layer behind the sidecar check, not
    listed).
+
+### 2026-12-01, before approval: T1 after its third review (no run)
+
+No run made; no value of this plan moved.
+
+1. **The one repair of the ledger: an orphan sidecar.** A claim or a
+   verdict that ends (a crash, a full disk) after creating its line's
+   sidecar and before appending the line leaves one sidecar beyond the
+   ledger's end; every read and claim then refuses (fail closed). Such a
+   claim never reached a host, so it spent no slot. The repair is
+   `driver.py repair-orphan-sidecar CONFIG` (local, no host), which
+   removes that sidecar only when all of these hold, and otherwise
+   refuses and changes nothing:
+   - the ledger reads whole (its chain intact, no torn line);
+   - every line has its own sidecar with its sha256;
+   - exactly one more sidecar exists, numbered the line after the last,
+     naming that number and a sha256 that is no line's.
+
+   No line of the ledger is changed. The command prints what it removed
+   and the ledger's head; both are recorded in a dated §15 section and in
+   the coordinator's record of the head before the next claim. Anything
+   else (a torn line, a line differing from its sidecar, several extra
+   sidecars, a missing one) has no tool repair: it stops the campaign for
+   the maintainer (§15).
+2. **`ledger-head.json` is evidence only** (the T1 re-review record above,
+   item 1, says so too).
+3. Tests: the wedge after a claim cut between its sidecar and its line,
+   its repair (the ledger's bytes unchanged, the run then claimed in the
+   same slot), and the repair refused for every other state; three more
+   `tests/mutate.py` entries.

@@ -558,6 +558,72 @@ class Ledger(unittest.TestCase):
         with self.assertRaisesRegex(c3.Refused, "other runs|own last line"):
             c3.claim(m1, "run", a, self.tools, ZERO, "t", self.root)
 
+    def crash_after_the_sidecar(self, cfg, command="preflight"):
+        """A claim that ends after its line's sidecar, before the line."""
+        real = c3.os.open
+
+        def fail(path, *a, **k):
+            if path == self.path and a and a[0] & os.O_APPEND:
+                raise OSError("crash")
+            return real(path, *a, **k)
+        with mock.patch.object(c3.os, "open", fail):
+            with self.assertRaisesRegex(OSError, "crash"):
+                self.claim(cfg, command)
+
+    def test_an_orphan_sidecar_wedges_and_its_repair_clears_it(self):
+        m1 = self.cfg("m1")
+        self.claim(m1, "preflight")
+        before = open(self.path, "rb").read()
+        self.crash_after_the_sidecar(m1, "run")
+        self.refused(m1, "run", text="sidecar")  # wedged, fail closed
+        rec = c3.repair_orphan_sidecar(m1)
+        self.assertEqual(rec["removed"], "00000003")
+        self.assertEqual(rec["ledger_head"], self.head())
+        self.assertEqual(open(self.path, "rb").read(), before)  # no line changed
+        # The failed claim spent nothing: the run is claimed as before.
+        self.assertEqual(self.claim(m1, "run")["slot"], 1)
+        with self.assertRaisesRegex(c3.Refused, "no repair"):
+            c3.repair_orphan_sidecar(m1)  # nothing to repair
+
+    def test_the_repair_refuses_anything_else(self):
+        m1 = self.cfg("m1")
+        self.claim(m1, "preflight")
+        d = c3.heads_dir(self.path)
+        two = common.read_json(os.path.join(d, "00000002"))
+        cases = (("00000004", dict(two, seq=4, sha256="1" * 64)),  # not the line after the last
+                 ("00000003", dict(two, seq=3)),  # a line the ledger holds
+                 ("00000003", dict(two, seq=9, sha256="1" * 64)))  # another number inside
+        for name, rec in cases:
+            with open(os.path.join(d, name), "w") as f:
+                json.dump(rec, f)
+            with self.assertRaisesRegex(c3.Refused, "no repair"):
+                c3.repair_orphan_sidecar(m1)
+            os.remove(os.path.join(d, name))
+        # Two sidecars beyond the end: no repair, none removed.
+        for n in (3, 4):
+            with open(os.path.join(d, f"{n:08d}"), "w") as f:
+                json.dump(dict(two, seq=n, sha256=str(n) * 64), f)
+        with self.assertRaisesRegex(c3.Refused, "no repair"):
+            c3.repair_orphan_sidecar(m1)
+        self.assertEqual(sorted(os.listdir(d))[-2:], ["00000003", "00000004"])
+        for n in (3, 4):
+            os.remove(os.path.join(d, f"{n:08d}"))
+        # A line whose sidecar differs: no repair, even with a true orphan.
+        with open(os.path.join(d, "00000003"), "w") as f:
+            json.dump(dict(two, seq=3, sha256="1" * 64), f)
+        with open(os.path.join(d, "00000002"), "w") as f:
+            json.dump(dict(two, sha256="2" * 64), f)
+        with self.assertRaisesRegex(c3.Refused, "no repair"):
+            c3.repair_orphan_sidecar(m1)
+        self.assertTrue(os.path.exists(os.path.join(d, "00000003")))
+        # A torn ledger: no repair.
+        with open(os.path.join(d, "00000002"), "w") as f:
+            json.dump(two, f)
+        with open(self.path, "ab") as f:
+            f.write(b'{"torn"')
+        with self.assertRaisesRegex(c3.Refused, "torn"):
+            c3.repair_orphan_sidecar(m1)
+
     def test_the_approvals_slot(self):
         m1 = self.cfg("m1")
         with self.assertRaisesRegex(c3.Refused, "campaign_slot"):
@@ -762,6 +828,19 @@ class Driver(td.Base):
              "ledger_anchor": c3.anchor(c3.read(self.cfg["attempt_ledger"])[1]), "campaign_slot": 1}
         a.update(extra)
         return super().approval(sha, scope, **a)
+
+    def test_the_repair_command(self):
+        self.init()
+        p, _ = self.write(self.cfg)
+        d = c3.heads_dir(self.cfg["attempt_ledger"])
+        with open(os.path.join(d, "00000002"), "w") as f:
+            json.dump({"seq": 2, "sha256": "1" * 64}, f)
+        out = io.StringIO()
+        with td.NoContact(), contextlib.redirect_stdout(out):
+            self.assertEqual(driver.main(["repair-orphan-sidecar", p], now=td.NOW), 0)
+        self.assertEqual(json.loads(out.getvalue())["removed"], "00000002")
+        with td.NoContact(), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(driver.main(["repair-orphan-sidecar", p], now=td.NOW), 2)
 
     def test_the_evidence_root_is_the_configurations(self):
         self.init()
