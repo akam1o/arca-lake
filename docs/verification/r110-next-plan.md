@@ -266,6 +266,11 @@ it before any S run.
 | M8 | node data directories (`du`, as run 3) | the test-directory cap |
 | M9 | evidence size: ledger bytes per attempt, samples per round | the evidence cap (§10) |
 
+How M's stages make these measurements, and two ways they differ from S
+that the feasibility report (§6.4) accounts for (M5's reclaim runs through
+the 600 s churn; M's churn writes again deleted keys), are recorded in
+§15 (T1).
+
 ### 6.2 M's limits (P, all inside S's)
 
 - At most 2 × 10⁴ objects of 1 KiB (live set ≤ 20,000), 10⁴ deletes,
@@ -954,14 +959,17 @@ to T1 (#101):
    written (`ledger_anchor`: sequence number and sha256 of that line);
    the claim refuses unless that line is in the ledger unchanged and only
    the same run's own lines follow it. A ledger deleted, re-created,
-   truncated or replaced, or a new evidence root, gives no slot back.
+   truncated or replaced, or a new evidence root, gives no slot back
+   *(as far as it can be detected locally: corrected by the re-review
+   record below)*.
 2. **One Passed S ends the S runs.** S2 and S3 are refused when the
    previous S run's verdict is Passed, and also when it is not recorded
    (fail closed). A run that left no verdict (the driver ended first) is
    recorded by `driver.py close`: the outcome of its `result.json` if
    there is one, else Inconclusive (S) or Incomplete (M) with no result —
    never Passed or Complete, and not valid any more if a result appears
-   later.
+   later. *(Changed by the re-review record below, item 5: `close`
+   refuses a run with a `result.json` the driver did not record.)*
 3. **M's third point restored to 2 × 10⁴.** The 17,000 of the first
    version is withdrawn: M's stages now make every PUT of a new key before
    any delete and the churn writes again keys already deleted, which keeps
@@ -977,3 +985,63 @@ to T1 (#101):
    a Passed S and an unrecorded S, `close`, no M after an S, the contact
    line synced (file and directory) under the exclusive lock before the
    claim returns; seventeen more `tests/mutate.py` entries.
+
+### 2026-12-01, before approval: T1 after its re-review (no run)
+
+No run made; no value of this plan moved. The re-review of #101 showed
+that a run approved at the ledger's `init` line, claimed, its verdict
+recorded, and the ledger cut back to that line, could be claimed again
+with the same approval and another evidence root. Changes:
+
+1. **A first contact only at the approved head.** Each approval names the
+   slot its run takes (`campaign_slot`) and the ledger's head when it was
+   written (`ledger_anchor`). A run's first contact (its first `contact`
+   line) needs the ledger's head to be exactly that anchor, with no line
+   after it (not even the same run's), and the slot to be the approval's.
+   The run's later contacts (its preflight again, its run) need the
+   anchor's line unchanged, no other run's line after it, and the head to
+   be the run's own last line, the head its own claim wrote; the claim's
+   head is also saved with the run's evidence (`ledger-head.json`).
+2. **A sidecar per line, written once.** Before each line is appended,
+   a file named by its sequence number is created exclusively next to the
+   ledger (`<ledger>.heads/`), holding the line's sha256; `init` creates
+   the directory and refuses if it or the ledger exists. Every read checks
+   that the sidecars name exactly the ledger's lines, each with its
+   sha256: a truncated ledger (a sidecar beyond its end), an edited line
+   or a lost sidecar refuses everything, and a line number is never
+   written twice. The review's probe is refused.
+3. **The evidence root is the approved configuration's** (`evidence_root`);
+   `--evidence` may only repeat it.
+4. **What this protects against, and what it does not.** The ledger, its
+   sidecars and the anchors protect against accidental loss, session
+   restarts, renamed or new evidence roots, a reused approval and an
+   agent's mistakes, and they fail closed. A deliberate rewrite of both the
+   ledger and its sidecars by whoever controls the operator's machine is
+   **not detectable locally**. The out-of-band record is the
+   coordinator's: its state record of the ledger's head (sequence number
+   and sha256) after each claim and verdict, which each approval's anchor
+   must match, and the public records PR that lists every run of the
+   campaign. The earlier text ("a ledger … truncated … gives no slot
+   back") holds only within that limit.
+5. **A result the driver did not record is not trusted.** The driver
+   writes `result.json`'s sha256 into the verdict line at the run's end.
+   `close` records Inconclusive (S) or Incomplete (M) only for a run with
+   no `result.json`; it refuses one with a `result.json` the driver did not
+   record, and a result that appears after such a close makes the run's
+   verdict unknown. Either way the next S run is refused until a §15
+   repair decides (fail closed).
+6. **M's measurements and S (§6.1, §6.4).** In M, the reclaim M5 measures
+   runs from the bulk deletes' end (stage 5) through the 600 s churn
+   (stage 6) to the quiet point, so it is mixed with the churn's traffic
+   and covers its 3,000 deletes too; and M's churn PUTs write again keys
+   the bulk deletes removed, where S's churn writes new keys. The
+   feasibility report after M states both when it extrapolates M5's
+   reclaim rate and M4's churn rate to S.
+7. Tests: the review's probe; an edited line, a lost sidecar and a sidecar
+   beyond the ledger's end; a re-created ledger grown to the anchor's
+   length; a later contact after another run's line; the approval's slot;
+   the evidence root from the configuration; the run's saved head;
+   `close` with a result the driver did not record. Eight more
+   `tests/mutate.py` entries (a sequence number written twice is refused
+   by the exclusive create, a second layer behind the sidecar check, not
+   listed).

@@ -274,6 +274,10 @@ def validate(cfg, error):
     # floor depends on being listed (the preflight also detects them).
     if not {roles["HOST_A"], roles["HOST_B"]} <= set(cfg.get("system_fdb_hosts") or []):
         error("system_fdb_hosts: HOST_A and HOST_B at least (§4.1, §9, T5)")
+    er = cfg.get("evidence_root")
+    if not (isinstance(er, str) and os.path.isabs(er) and os.path.normpath(er) == er and er.count("/") >= 2
+            and re.fullmatch(r"[A-Za-z0-9/._-]+", er)):
+        error("evidence_root: the campaign's evidence root, an absolute path (§7)")
     lp = cfg.get("attempt_ledger")
     if not (isinstance(lp, str) and os.path.isabs(lp) and os.path.normpath(lp) == lp and lp.count("/") >= 2
             and re.fullmatch(r"[A-Za-z0-9/._-]+", lp)):
@@ -343,6 +347,8 @@ def check_approval(a, cfg, tools_tree):
         raise Refused("archive_sha256: the approval names another archive")
     if a.get("candidate") != "final":
         raise Refused("candidate: \"final\" (the published archive, §3)")
+    if type(a.get("campaign_slot")) is not int or not 1 <= a["campaign_slot"] <= MAX_RUNS:
+        raise Refused(f"campaign_slot: the slot (1 to {MAX_RUNS}) the run takes in the attempt ledger (§7)")
     la = a.get("ledger_anchor")
     if not (isinstance(la, dict) and type(la.get("seq")) is int and la["seq"] >= 1
             and re.fullmatch(r"[0-9a-f]{64}", str(la.get("sha256", "")))):
@@ -405,6 +411,7 @@ def read(path, evidence_root=None):
         entries.append(e)
         prev = _sha(raw)
         shas.append(prev)
+    _check_heads(path, shas)
     if evidence_root is not None:
         known_ids = {e["run_id"] for e in entries if e["event"] == "contact"}
         try:
@@ -416,6 +423,52 @@ def read(path, evidence_root=None):
             if label(rid) is not None and rid not in known_ids:
                 raise Refused(f"{name} is in the evidence root but not in the attempt ledger: refused")
     return entries, shas
+
+
+def heads_dir(path):
+    """The ledger's sidecar: one file per line, created exclusively before
+    the line is appended, naming its sha256."""
+    return path + ".heads"
+
+
+def _check_heads(path, shas):
+    """Every line has its sidecar with its sha256, and no sidecar names a
+    line the ledger does not have (a truncation, a lost line)."""
+    d = heads_dir(path)
+    try:
+        names = sorted(os.listdir(d))
+    except OSError as e:
+        raise Refused(f"the attempt ledger's sidecar {d} cannot be read: {e}") from None
+    want = [f"{n:08d}" for n in range(1, len(shas) + 1)]
+    if names != want:
+        extra = sorted(set(names) - set(want))
+        raise Refused(f"the attempt ledger's sidecar names lines {extra[:3] or 'missing'} the ledger does not hold "
+                      f"as written: truncated, re-created or edited")
+    for n, sha in enumerate(shas, 1):
+        try:
+            rec = common.read_json(os.path.join(d, f"{n:08d}"))
+        except (OSError, ValueError) as e:
+            raise Refused(f"the attempt ledger's sidecar of line {n} cannot be read: {e}") from None
+        if not isinstance(rec, dict) or rec.get("sha256") != sha:
+            raise Refused(f"the attempt ledger's line {n} differs from its sidecar: edited")
+
+
+def _sidecar(path, seq, line, rec):
+    """The line's sidecar, created exclusively (a sequence number is
+    written once, ever) and synced, before the line itself."""
+    p = os.path.join(heads_dir(path), f"{seq:08d}")
+    try:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        raise Refused(f"line {seq} of the attempt ledger was written before: a truncated ledger is never "
+                      "written again") from None
+    try:
+        os.write(fd, json.dumps({"seq": seq, "sha256": _sha(line), "event": rec.get("event"),
+                                 "run_id": rec.get("run_id")}, sort_keys=True).encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    common.fsync_dir(heads_dir(path))
 
 
 def anchor(shas):
@@ -430,13 +483,21 @@ def init(path, now_iso):
     d = os.path.dirname(path)
     if not os.path.isdir(d):
         raise Refused(f"{d}: not a directory")
+    if os.path.lexists(heads_dir(path)):
+        raise Refused(f"{heads_dir(path)} exists: the attempt ledger is created once")
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     except FileExistsError:
         raise Refused(f"{path} exists: the attempt ledger is created once") from None
-    line = (json.dumps({"event": "init", "campaign": CAMPAIGN, "at": now_iso, "nonce": os.urandom(16).hex(),
-                        "seq": 1, "prev": GENESIS}, sort_keys=True) + "\n").encode()
+    rec = {"event": "init", "campaign": CAMPAIGN, "at": now_iso, "nonce": os.urandom(16).hex(), "seq": 1,
+           "prev": GENESIS}
+    line = (json.dumps(rec, sort_keys=True) + "\n").encode()
     try:
+        try:
+            os.mkdir(heads_dir(path))
+        except FileExistsError:
+            raise Refused(f"{heads_dir(path)} exists: the attempt ledger is created once") from None
+        _sidecar(path, 1, line, rec)
         os.write(fd, line)
         os.fsync(fd)
     finally:
@@ -460,6 +521,7 @@ def _append(path, entries, shas, rec):
     """Append ``rec``, durable (the file and its directory synced) before
     this returns: the caller contacts a host only after."""
     line = (json.dumps(dict(rec, seq=len(entries) + 1, prev=shas[-1]), sort_keys=True) + "\n").encode()
+    _sidecar(path, len(entries) + 1, line, rec)
     fd = os.open(path, os.O_WRONLY | os.O_APPEND)
     try:
         if os.write(fd, line) != len(line):
@@ -470,19 +532,32 @@ def _append(path, entries, shas, rec):
     common.fsync_dir(os.path.dirname(path))
 
 
-def check_anchor(entries, shas, a, run_id):
-    """The approval's anchor is a line of this ledger, unchanged, and only
-    ``run_id``'s own lines follow it."""
+def check_anchor(entries, shas, a, run_id, slot, approved_slot):
+    """The approval's anchor against the ledger. A run's first contact:
+    the ledger's head is exactly the anchor (no line after it) and the
+    slot it takes is the approval's. A later contact of the same run (its
+    preflight again, then its run): the anchor's line is there unchanged,
+    only this run's lines follow it, and the head is this run's own last
+    line (the head its own claim wrote)."""
     if not (isinstance(a, dict) and type(a.get("seq")) is int and 1 <= a["seq"]
             and re.fullmatch(r"[0-9a-f]{64}", str(a.get("sha256", "")))):
         raise Refused("ledger_anchor: {seq, sha256} of the attempt ledger's head when approved")
     if a["seq"] > len(shas) or shas[a["seq"] - 1] != a["sha256"]:
         raise Refused(f"the attempt ledger does not hold the approval's anchor (line {a['seq']}): truncated, "
                       "re-created or another ledger")
+    if run_id not in runs(entries):
+        if a["seq"] != len(shas):
+            raise Refused(f"the attempt ledger's head is line {len(shas)}, not the approval's anchor (line "
+                          f"{a['seq']}): a run's first contact needs a new approval naming the head")
+        if approved_slot != slot:
+            raise Refused(f"campaign_slot: the run takes slot {slot}, the approval names {approved_slot!r}")
+        return
     later = [e for e in entries[a["seq"]:] if e.get("run_id") != run_id]
     if later:
         raise Refused(f"the attempt ledger has {len(later)} line(s) of other runs after the approval's anchor: "
                       "a new approval names the head")
+    if entries[-1].get("run_id") != run_id:
+        raise Refused("the attempt ledger's head is not this run's own last line")
 
 
 def runs(entries):
@@ -586,8 +661,8 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
     evidence_root = os.path.abspath(evidence_root)
     with locked(path):
         entries, shas = read(path, evidence_root)
-        check_anchor(entries, shas, approval.get("ledger_anchor"), rid)
         slot = check_slot(entries, rid, command)
+        check_anchor(entries, shas, approval.get("ledger_anchor"), rid, slot, approval.get("campaign_slot"))
         rs = runs(entries)
         _pins({k: v for k, v in rs.items() if k != rid}, approval, cfg["binary"]["archive_sha256"], tools_tree)
         lb = label(rid)
@@ -607,7 +682,7 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
              "archive_sha256": cfg["binary"]["archive_sha256"], "tools_sha256": tools_tree,
              "approval_sha256": approval_sha256, "evidence_dir": os.path.join(evidence_root, rid)}
         _append(path, entries, shas, e)
-        return e
+        return dict(e, ledger_head={"seq": len(entries) + 1, "sha256": read(path)[1][-1]})
 
 
 def record_verdict(cfg, outcome, result_path):
@@ -624,10 +699,11 @@ def record_verdict(cfg, outcome, result_path):
 
 
 def close(cfg):
-    """A run whose verdict was not recorded (the driver ended first): its
-    result's outcome if ``result.json`` is there, else Inconclusive (S) or
-    Incomplete (M) with no result (§12: a run without result.json); refused
-    when a verdict is already recorded."""
+    """A run whose verdict was not recorded (the driver ended first):
+    Inconclusive (S) or Incomplete (M) with no result (§12: a run without
+    result.json). Refused when a verdict is already recorded, and when a
+    ``result.json`` is there: the driver records its digest at the run's
+    end, and one it did not record is not trusted (a §15 repair)."""
     path, run_id = cfg["attempt_ledger"], cfg["run_id"]
     with locked(path):
         entries, shas = read(path)
@@ -637,12 +713,9 @@ def close(cfg):
         if any(e["event"] == "verdict" and e["run_id"] == run_id for e in entries):
             raise Refused(f"{run_id}'s verdict is recorded already")
         p = os.path.join(r["evidence_dir"], "result.json")
-        if os.path.exists(p):
-            with open(p, "rb") as f:
-                raw = f.read()
-            outcome, sha = json.loads(raw).get("outcome"), _sha(raw)
-        else:
-            outcome, sha = (INCOMPLETE if kind(run_id) == "m" else judge.INCONCLUSIVE), None
+        if os.path.lexists(p):
+            raise Refused(f"{p} exists without the driver's recorded digest: not trusted; a §15 repair decides")
+        outcome, sha = (INCOMPLETE if kind(run_id) == "m" else judge.INCONCLUSIVE), None
         rec = {"event": "verdict", "run_id": run_id, "outcome": outcome, "result_sha256": sha, "closed": True}
         _append(path, entries, shas, rec)
         return rec

@@ -1480,6 +1480,14 @@ def main(argv=None, now=None, cluster_factory=None):
     if not a.execute:
         print(f"{a.command} contacts the hosts: --execute and an approval are required", file=sys.stderr)
         return 2
+    if third:
+        # The third campaign's evidence root is the approved configuration's
+        # (§7): the command line may only repeat it.
+        if a.evidence and os.path.abspath(a.evidence) != cfg["evidence_root"]:
+            print(f"--evidence {a.evidence} is not the configuration's evidence_root {cfg['evidence_root']}",
+                  file=sys.stderr)
+            return 2
+        a.evidence = cfg["evidence_root"]
     if not a.evidence:
         print(f"{a.command} needs --evidence (the evidence root: the campaign's runs and preflights are read and "
               f"saved there; the host's evidence under <root>/{cfg['run_id']} before anything on the host is "
@@ -1502,7 +1510,7 @@ def main(argv=None, now=None, cluster_factory=None):
             # its first contact with a host.
             with open(a.approval, "rb") as f:
                 approval_sha = hashlib.sha256(f.read()).hexdigest()
-            c3.claim(cfg, a.command, approval, tools["tree"], approval_sha, now.isoformat(), a.evidence)
+            claimed = c3.claim(cfg, a.command, approval, tools["tree"], approval_sha, now.isoformat(), a.evidence)
     except (NotApproved, c3.Refused) as e:
         print(f"not approved: {e}", file=sys.stderr)
         return 2
@@ -1534,6 +1542,9 @@ def main(argv=None, now=None, cluster_factory=None):
                          {k: res[k] for k in ("complete", "attempt", "incomplete", "errors")}, indent=1))
         return 0 if (res.get("complete") if a.command == "collect" else "kept" not in res) else 1
     ev = Evidence(a.evidence, cfg["run_id"])
+    if third:
+        # The ledger's head the run's own claim wrote (§7), with its evidence.
+        ev.save("ledger-head.json", claimed["ledger_head"])
     ev.save("config.json", {"config": cfg, "config_sha256": sha})
     # The campaign's ledger reads the candidate and the archive from here.
     ev.save("approval.json", approval)
