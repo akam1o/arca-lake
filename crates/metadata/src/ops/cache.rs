@@ -160,14 +160,46 @@ pub async fn remove_with_tokens<S: KvStore>(
     generation: &GenId,
     index: u32,
 ) -> Result<Option<(CachePlacement, CacheCopyTokens)>> {
-    transact(store, (*generation, index), |tx, env| {
+    remove_where(store, generation, index, None).await
+}
+
+/// [`remove_with_tokens`], only while the placement still names the copy
+/// `expected` was read from: same group, group epoch and population time
+/// (E3). A placement removed and populated again since (another copy, in
+/// the same group or another one) is kept and `None` returned, so that the
+/// removal of a copy found bad never removes, nor lets its caller delete,
+/// a copy populated after it was read.
+///
+/// # Errors
+///
+/// Backend errors.
+pub async fn remove_copy_with_tokens<S: KvStore>(
+    store: &S,
+    generation: &GenId,
+    index: u32,
+    expected: &CachePlacement,
+) -> Result<Option<(CachePlacement, CacheCopyTokens)>> {
+    let copy = (expected.group_id, expected.epoch, expected.created_ms);
+    remove_where(store, generation, index, Some(copy)).await
+}
+
+async fn remove_where<S: KvStore>(
+    store: &S,
+    generation: &GenId,
+    index: u32,
+    copy: Option<(u64, u64, u64)>,
+) -> Result<Option<(CachePlacement, CacheCopyTokens)>> {
+    transact(store, (*generation, index, copy), |tx, env| {
         Box::pin(async move {
-            let (generation, index) = *env;
+            let (generation, index, copy) = *env;
             let Some(p) =
                 read::<CachePlacement, _>(tx, &keys::cache_placement(&generation, index)).await?
             else {
                 return Ok(None);
             };
+            if copy.is_some_and(|c| c != (p.group_id, p.epoch, p.created_ms)) {
+                return Ok(None);
+            }
             let tokens: CacheCopyTokens = read(tx, &keys::cache_tokens(&generation, index))
                 .await?
                 .filter(|t: &CacheCopyTokens| t.group_id == p.group_id)

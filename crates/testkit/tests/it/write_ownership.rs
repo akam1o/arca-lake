@@ -568,6 +568,10 @@ async fn the_gateways_invalidations_and_evictions_delete_on_identity_holding_nod
     // Invalidate `a`.
     let generation = c.manifest(BUCKET, "a").await.pointer.generation;
     let group = c.groups().await.into_iter().find(|g| g.id == cache_group);
+    let read = arca_lake_metadata::ops::cache::get(c.meta.as_ref(), &generation, 0)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         invalidate(
             c.meta.as_ref(),
@@ -575,7 +579,8 @@ async fn the_gateways_invalidations_and_evictions_delete_on_identity_holding_nod
             group.as_ref(),
             &addr_of,
             &generation,
-            0
+            0,
+            &read,
         )
         .await
         .unwrap()

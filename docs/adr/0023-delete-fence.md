@@ -120,7 +120,8 @@ change is acknowledged.
       that ends early on an error does not count). After that it removes
       placements as before, sends no delete to a member that did not
       acknowledge, and counts that copy in
-      `arca_controller_cleanup_unacknowledged_total`, left to cache
+      `arca_controller_cleanup_left_total` (once per copy, with every
+      other copy not confirmed deleted), left to cache
       reconciliation; so one member down does not stop a single-group
       tier from evicting. A held push holds the health pass, and so
       eviction, until it answers or times out (the node RPC timeout).

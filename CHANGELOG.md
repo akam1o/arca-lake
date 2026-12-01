@@ -39,13 +39,28 @@ break compatibility).
   answer blocks only its own deletes. Eviction waits until the leader's
   first round of pushes of a generation has ended; after that it evicts
   as before but sends no delete to a member that did not acknowledge,
-  counting that copy in the new
-  `arca_controller_cleanup_unacknowledged_total` and leaving it to cache
-  reconciliation (one member down does not stop a tier from evicting). A
+  counting that copy in `arca_controller_cleanup_left_total` (E3) and
+  leaving it to cache reconciliation (one member down does not stop a tier from evicting). A
   close still applies at once to every delete not yet sent, and an
   answer to a push made before a close or under another generation opens
   nothing. No node-side check, protocol or metadata change. Gateways are
   unchanged.
+- Cache copies whose placement was removed are deleted where that is
+  provably the removed copy, and what is left is counted (E3). Cache
+  repair of a cached chunk with fewer than `k` readable shards removed
+  its placement and left every remaining shard to cache reconciliation;
+  it now deletes them by the removed copy's own delete tokens. Cache
+  repair and a gateway's invalidation of a copy found bad remove the
+  placement only while it still names the copy that was read, so a
+  copy populated since keeps its placement and shards. Both delete at
+  the group's current epoch, so a member replacement since the copy was
+  written no longer gets the delete refused as stale. The placement
+  is still removed before any delete, so a bad copy is never served
+  again. New counters `arca_gateway_cache_cleanup_left_total` and
+  `arca_controller_cleanup_left_total` count, once per copy, cache
+  copies of which a shard was not confirmed deleted (refused, failed,
+  not sent, or rewritten since); those stay for reconciliation. No
+  format, protocol or schema change.
 - A cache eviction pass checks the delete fence before each eviction
   (ADR-0023, follow-up E2): once it sees this process's fence closed
   during the pass (a phase change, a trip, a lost lease), it removes no
@@ -57,6 +72,22 @@ break compatibility).
   `arca_controller_evict_stopped_passes_total` (and logged);
   `arca_controller_evict_fenced_passes_total` counts the passes fenced at
   their start.
+
+### Changed
+
+- A storage node's delete-fence refusal now says why, after the
+  unchanged `delete fence: node holds generation G (open|closed), request
+  carries G at protocol P` part (same `FAILED_PRECONDITION` status):
+  `no rejoin lease since the node's start (awaiting the leader's fence
+  push)`, `no rejoin lease since the fence was (re)opened (...)`,
+  `rejoin lease expired (...)`, `generation mismatch`, `fence closed`,
+  `no fence adopted yet` or `protocol below V`. A restarted node refusing deletes that
+  carry the generation it holds open, until the leader's next fence push
+  (about one health interval when the leader and network are healthy;
+  ADR-0024), no longer reads like a fence fault. Behaviour is unchanged:
+  no lease is restored and nothing more is admitted. The help of the
+  cleanup-refused and node fence-refusal metrics and the operations
+  guide describe the window.
 
 ## [0.2.1] - 2026-11-30
 
