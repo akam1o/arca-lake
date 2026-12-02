@@ -329,7 +329,9 @@ class Preflight(td.Base):
         c, cfg = self.cluster(20 * GIB, 30 * GIB, 32 * GIB)
         self.assertEqual(c._watchdog_floors(), {"data_min_free_gib": 10.0, "data_min_free_pct": 20.0,
                                                 "root_min_free_pct_system_fdb": 7})
-        self.assertIn("--min-free-pct", [str(x) for x in c._campaign_args()])
+        self.assertIn("--min-free-pct", [str(x) for x in c._campaign_args("guard")])
+        self.assertIn("--min-free-pct", [str(x) for x in c._campaign_args("sentinel")])
+        self.assertNotIn("--min-free-pct", [str(x) for x in c._campaign_args("load")])
 
 
 class Configuration(unittest.TestCase):

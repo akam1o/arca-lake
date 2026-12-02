@@ -496,6 +496,12 @@ muts = [
  ('R_b: band and ceilings skipped', 'r110/campaign.py', '    out["s_values"] = s_values(pick["r_b"])', '    out["s_values"] = None', 'test_c3_rb'),
  ('R_b: the allotment not checked', 'r110/campaign.py', '            if total != allot:', '            if False:', 'test_c3_rb'),
  ("R_b: point 0 not quiet (the smoke's records may leave between the points)", 'r110/driver.py', '        if not self.wait("3", deadline, lambda s: self._quiet(s) and self._complete(s) and self._settled(s)):', '        if not self.wait("3", deadline, lambda s: self._complete(s) and self._settled(s)):', 'test_c3'),
+ # Every command line the run starts, parsed by its program (M1's stop).
+ ("argv: the load gets the guard's floor option (M1's stop)", 'r110/remote.py', '        if role == "load":\n            return ["--campaign", name]', '        if role == "load":\n            return ["--campaign", name, "--min-free-pct", self.cfg["stop_rules"]["guard"]["min_free_pct"]]', 'test_argv'),
+ ('argv: the guard loses the per-cent floor', 'r110/remote.py', '        if role == "guard":\n            return ["--campaign", name, *pct]', '        if role == "guard":\n            return ["--campaign", name]', 'test_argv'),
+ ('argv: a node flag renamed', 'r110/remote.py', '"--segment-max-bytes", str(s["segment_max_bytes"]),', '"--segment-max", str(s["segment_max_bytes"]),', 'test_argv'),
+ ('argv: the sampler looks for another gateway command line', 'r110/remote.py', '"gateway0": [self.bin, "gateway", "--listen", f"{addr}:{p[\'gateway\']}"],', '"gateway0": [self.bin, "gateway", "--listen-addr", f"{addr}:{p[\'gateway\']}"],', 'test_argv'),
+ ('argv: a sentinel option the guard lacks', 'r110/remote.py', '        return ["--campaign", name, *pct, "--max-seconds", c3.run_max_s(self.cfg) + 1800 + 1800]', '        return ["--campaign", name, *pct, "--max-seconds", c3.run_max_s(self.cfg) + 1800 + 1800, "--drain-s", 1800]', 'test_argv'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]
