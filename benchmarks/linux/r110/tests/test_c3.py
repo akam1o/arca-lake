@@ -1153,6 +1153,63 @@ class MRun(td.EngineBase):
         res, ev = self.go(c)
         return res, ev, c
 
+    def test_a_wait_that_runs_out_names_what_blocked_it(self):
+        # §15 "Rehearsal of M's stages": a sampler target that never reads
+        # ok kept M's point 0 from coming; the stop now says which.
+        res, ev, c = self.run_m(drop=("fdb-trace",))
+        tl = common.read_json(os.path.join(ev.dir, "timeline.json"))
+        w = tl["3"]["wait_timeouts"]
+        self.assertEqual(len(w), 1)
+        self.assertIn("target fdb-trace: never sampled", w[0]["blocking"])
+        self.assertEqual(res["stop"]["reason"], "stage-exit")
+        self.assertIn("target fdb-trace: never sampled", res["stop"]["blocking"])
+        with open(os.path.join(ev.dir, "events.jsonl")) as f:
+            events = [json.loads(x) for x in f]
+        self.assertTrue(any(e["event"] == "wait timeout" and e["stage"] == "3"
+                            and "target fdb-trace: never sampled" in e["blocking"] for e in events))
+
+    def test_a_load_step_without_a_result_names_what_the_load_was_on(self):
+        c = MFake(self.cfg, self.clock)
+        c.tools_transferred = {"verified": True}
+        put = c.run_step
+
+        def stuck(step, deadline, check=None):
+            if step.get("kind") == "put" and step.get("stage") == "4":
+                c.steps.append(step)
+                return None
+            return put(step, deadline, check)
+        c.run_step = stuck
+        c.load_status = lambda: {"steps": [{"n": 1}, {"n": 2}], "exit": None}
+        res, ev = self.go(c)
+        tl = common.read_json(os.path.join(ev.dir, "timeline.json"))
+        self.assertEqual(tl["4"]["wait_timeouts"][0]["blocking"],
+                         ["load step put: no result; the load still running (steps ended: [1, 2])"])
+        self.assertEqual(res["stop"]["blocking"], tl["4"]["wait_timeouts"][0]["blocking"])
+
+    def test_each_condition_names_its_blocking_values(self):
+        c = MFake(self.cfg, self.clock)
+        ev = driver.Evidence(os.path.join(self.dir, "evidence-x"), self.cfg["run_id"])
+        r = driver.Run(self.cfg, c, ev, self.clock, poll_s=15)
+        c.backlog, c.pending, c.admission = 3, 0, 0
+        s = c.samples()
+        self.assertFalse(r._quiet(s))
+        self.assertIn("controller arca_controller_gc_backlog: 3", r._why)
+        r._why = []
+        c.backlog, c.pending = 0, 2
+        s = c.samples()
+        self.assertFalse(r._quiet(s))
+        self.assertIn("node0 arca_node_reclaim_pending_records: 2", r._why)
+        r._why = []
+        c.pending, c.admission = 0, 2
+        self.assertFalse(r._admission(c.samples(), 0))
+        self.assertTrue(any(w.startswith("gateway admission state [2]") for w in r._why), r._why)
+        r._why = []
+        self.assertFalse(r._settled([]))
+        self.assertIn("node0: compaction counters moving or not sampled twice", r._why)
+        r._why = []
+        self.assertFalse(r._all_nodes([], "arca_node_write_ownership_strict", lambda v: v == 1))
+        self.assertIn("node1 arca_node_write_ownership_strict: not sampled fresh", r._why)
+
     def test_point_0_waits_for_the_smokes_reclaim(self):
         # §15 "R_b derivation fixed": the empty point is quiet, so no record
         # of the smoke leaves a node between M's points.
