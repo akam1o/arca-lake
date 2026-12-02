@@ -1065,6 +1065,18 @@ class MFake(td.FakeCluster):
         self.objects = 0
         self.records = []
         self.op = 0
+        # Service records written so far, as on a host: every service the
+        # cluster starts; the main load's (``load``) once it starts (stage
+        # 3, its guard writes it). A process target without its record
+        # reads as an error, as the sampler's does.
+        self.service_records = {"fdb", "controller", "gateway0", "sampler"} | set(self.nodes())
+
+    def start_load(self, sub=None, **kw):
+        if sub is None:
+            self.service_records.add("load")
+
+    def ready_targets(self):
+        return [t for t in self.targets() if not t.startswith("proc-") or t[len("proc-"):] in self.service_records]
 
     def targets(self):
         n = self.nodes()
@@ -1087,7 +1099,10 @@ class MFake(td.FakeCluster):
         for tg in self.targets():
             if tg in self.drop and not late:
                 continue
-            if tg.startswith("proc-"):
+            if tg.startswith("proc-") and tg[len("proc-"):] not in self.service_records:
+                self._samples.append(dict(mk(tg, {}), status="error", values={},
+                                          error=f"no record: services/{tg[len('proc-'):]}.json"))
+            elif tg.startswith("proc-"):
                 self._samples.append(mk(tg, {"rss_bytes": 1 << 20, "cpu_seconds": 1.0}))
             elif tg in ("host",):
                 self._samples.append(mk(tg, {"mem_available_bytes": 4 << 30}))

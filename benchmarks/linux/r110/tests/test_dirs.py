@@ -13,8 +13,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-from r110 import remote
+from r110 import common, driver, remote
 from r110.tests import test_argv as ta
+from r110.tests import test_driver as td
 
 DIR_OPTS = {"--run-dir", "--services", "--alarms", "--record-dir", "--data-dir", "--dir", "-d", "-L"}
 PARENT_OPTS = {"--heartbeat", "--stop-file", "--out", "--config", "-C", "--cluster-file"}
@@ -148,7 +149,86 @@ class Directories(unittest.TestCase):
         self.assertIn(f"{c.fdb_data}/l", c.run_dirs())
 
 
-# Not replayed here (recorded in §15 "Rehearsal of M's stages"): the
+class RealNames(td.FakeCluster):
+    """The real cluster's sampler targets and started services (an
+    ``SshCluster`` set up against no host), read as a host would: a process
+    target whose service record no process has written yet, or a target
+    named ``missing``, reads as an error."""
+
+    def __init__(self, cfg, clock, missing=()):
+        cfg = dict(cfg, local_dir=tempfile.mkdtemp() + "/operator")  # its watchdog's own
+        super().__init__(cfg, clock)
+        self.real = remote.SshCluster(cfg, runner=lambda *a, **k: (0, "", ""))
+        with mock.patch.object(remote.subprocess, "Popen"):
+            self.real.setup()
+        self.missing = set(missing)
+        self.tools_transferred = {"verified": True}
+
+    def nodes(self):
+        return self.real.nodes()
+
+    def targets(self):
+        return self.real.targets()
+
+    def ready_targets(self):
+        return self.real.ready_targets()
+
+    def samples(self):
+        super().samples()
+        t = self.clock.wall_ms()
+        written = set(self.real.started_names)
+        for x in self.real.sampler_config()["targets"]:
+            rec = os.path.basename(x.get("record", ""))[:-len(".json")]
+            bad = x["name"] in self.missing or (x["kind"] == "proc" and rec not in written)
+            self._samples.append({"target": x["name"], "status": "error" if bad else "ok", "ended_wall_ms": t,
+                                  "started_wall_ms": t, "values": {} if bad else {"v": {"value": 1}},
+                                  **({"error": "not readable"} if bad else {})})
+        return list(self._samples)
+
+
+class StageTwo(unittest.TestCase):
+    """The stage-2 check with the real target names: it passes before the
+    main load exists (its process target has no record yet) and fails for a
+    target that is genuinely unreadable."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.clock = common.FakeClock()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_stage2(self, cfg, **kw):
+        c = RealNames(cfg, self.clock, **kw)
+        ev = driver.Evidence(os.path.join(self.tmp.name, f"ev-{len(os.listdir(self.tmp.name))}"), cfg["run_id"])
+        engine = driver.Run(cfg, c, ev, self.clock, poll_s=15)
+        ok = engine.stage(driver.stages(cfg)[1], engine.s2)
+        return ok, engine, c
+
+    def test_the_real_targets_before_and_after_the_main_load(self):
+        for name, cfg in ta.configs(self.tmp.name).items():
+            if name == "0.2.0":
+                continue
+            c = RealNames(cfg, self.clock)
+            ready, every = c.ready_targets(), c.targets()
+            self.assertEqual(sorted(set(every) - set(ready)), ["proc-load"], name)
+            c.real.start_load(remaining_s=600)
+            self.assertEqual(c.ready_targets(), every, name)
+
+    def test_stage_two_passes_before_the_load_and_stops_on_a_missing_target(self):
+        cfg = ta.configs(self.tmp.name)["m"]
+        ok, engine, c = self.run_stage2(cfg)
+        self.assertTrue(ok, engine.stop)
+        self.assertNotIn("proc-load", engine.tl["2"]["targets_checked"])
+        self.assertIn("proc-fdb", engine.tl["2"]["targets_checked"])
+        for missing in ("fdb-trace", "proc-sampler", "node2-dir"):
+            ok, engine, c = self.run_stage2(cfg, missing=(missing,))
+            self.assertFalse(ok, missing)
+            self.assertEqual(engine.stop["reason"], "sampler-targets")
+            self.assertIn(f"target {missing}: error not readable", engine.stop["blocking"])
+
+
+# Not replayed here (recorded in §15 "Rehearsal attempt 1 and the setup and waits it led to"): the
 # watchdog's files on the operator's machine (its directory made by
 # start_watchdog with os.makedirs) and the evidence's staging (made by the
 # driver and evidence.collect before they write), both local.

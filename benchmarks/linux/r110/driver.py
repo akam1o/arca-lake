@@ -860,15 +860,16 @@ class Run:
                 self._block(f"{n} {key}: {'not sampled fresh' if v is None else v}")
         return all(v is not None and pred(v) for v in vals)
 
-    def _complete(self, samples):
+    def _complete(self, samples, targets=None):
         """Every sampler target's latest sample fresh and read (plan §7
-        stage 3: samples complete)."""
+        stage 3: samples complete); ``targets``: those of them only (stage
+        2's: the ones whose process exists by then)."""
         now = self.host_ms()
         last = {}
         for x in samples:
             last[x.get("target")] = x
         ok = True
-        for t in self.c.targets():
+        for t in self.c.targets() if targets is None else targets:
             x = last.get(t)
             if x is None:
                 self._block(f"target {t}: never sampled")
@@ -932,7 +933,12 @@ class Run:
             # started: M's outcome is Not run, S's criteria are not run.
             if hasattr(self.c, "setup"):
                 self.c.setup()
-            if not self.wait("2", min(deadline, self.clock.monotonic() + TARGETS_WAIT_S), self._complete):
+            # The targets whose process exists before any load (not the main
+            # load's, started in stage 3); M's points require every target.
+            ready = self.c.ready_targets() if hasattr(self.c, "ready_targets") else self.c.targets()
+            self.tl["2"]["targets_checked"] = list(ready)
+            if not self.wait("2", min(deadline, self.clock.monotonic() + TARGETS_WAIT_S),
+                             lambda s: self._complete(s, ready)):
                 if not self.stop:
                     lb = self._last_blocking
                     self._stop("2", "sampler-targets", **({"blocking": lb[1]} if lb and lb[0] == "2" else {}))

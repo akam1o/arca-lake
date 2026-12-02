@@ -668,7 +668,20 @@ class SshCluster:
         return self._stop("sampler.json", 30)
 
     def start(self, name, command):
-        return self.py(START, self.tools, name, self.run_dir, *command)
+        out = self.py(START, self.tools, name, self.run_dir, *command)
+        # Each service started (START writes its record services/<name>.json).
+        self.started_names = getattr(self, "started_names", []) + [name]
+        return out
+
+    def ready_targets(self):
+        """The sampler's targets that can be read now: every one but a
+        process target whose service record no process of the run has
+        written yet (the main load's, ``proc-load``: its guard writes it in
+        stage 3). Derived from ``sampler_config`` and the services started
+        so far, never a list of names (the third campaign's stage 2)."""
+        names = set(getattr(self, "started_names", []))
+        return [t["name"] for t in self.sampler_config()["targets"]
+                if t["kind"] != "proc" or os.path.basename(t["record"])[:-len(".json")] in names]
 
     def cluster_services(self):
         """FoundationDB, four nodes with their allotments, controller,
@@ -826,6 +839,8 @@ class SshCluster:
                           *([] if sub else ["--services", f"{self.run_dir}/services"]),
                           "--", "sh", "-c", "exec " + load)
         self.start("guard" + (f"-{sub}" if sub else ""), ["sh", "-c", "exec " + guard])
+        # The guard writes its load's record (--record-name) as it starts it.
+        self.started_names = getattr(self, "started_names", []) + ["load-" + sub if sub else "load"]
         self.step_n = 0
         return d
 

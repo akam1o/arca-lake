@@ -1808,3 +1808,32 @@ No run made; no slot claimed; no value of this plan moved.
      ledger ever holds, stricter than §13.1's per tool PR; the attempt
      number k/3 is written by the operator and read as written.
 
+### 2026-12-03, before M2: Rehearsal attempt 1 and the setup and waits it led to (#110) (no run)
+
+No campaign run; no slot claimed; no value of this plan moved.
+
+1. **Attempt 1** (`r110-rh-m-20261202T132229Z`, host-smoke ledger row 7,
+   tools `75d7b744`): the preflight passed (23 checks), stage 2 (smoke)
+   passed (its loads ran: M1's stop fixed), stage 3 stopped at its
+   600 s maximum: M's point 0 waits for every sampler target fresh and
+   read, and the private FoundationDB's trace directory (`fdbserver -L`)
+   was never made, so the `fdb-trace` target failed every round. Not
+   the product. In M it would have held stage 3 for up to 9,000 s. Its
+   evidence was collected complete; its directories were removed by
+   `teardown`.
+2. **The change (#110, tools only).** `setup` makes every directory the
+   run's processes write to or the sampler reads before any starts;
+   stage 2 of every run of the third campaign (M, S, a rehearsal) waits
+   at most three sampling intervals, before any load, for every sampler
+   target whose process exists by then (all but the main load's process
+   target, whose record its guard writes in stage 3) and stops with
+   `sampler-targets` naming the target otherwise (no load stage started:
+   M's outcome Not run); M's points still require every target; every
+   wait that runs out names what blocked it (timeline, events, the
+   stage's stop).
+3. **Not covered by its directory test** (`tests/test_dirs.py`, which
+   replays the host commands of the real builders): the watchdog's files
+   on the operator's machine (its directory made by `start_watchdog`) and
+   the evidence's staging (made by the driver and `evidence.collect`
+   before they write); both are local, not on the hosts.
+
