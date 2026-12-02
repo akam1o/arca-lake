@@ -1873,3 +1873,134 @@ No campaign run; no slot claimed; no value of this plan moved.
    or relabels a metric needs a new fixture from a run of that binary;
    until then the test speaks for H only.
 
+### 2026-12-03, before M2: M1 Not run, the user's decisions and the tools pin for M2 (no run)
+
+No run made by this record; no value of this plan moved. M2's approval
+cites this record (`pin_changes[].record`).
+
+1. **M1, `r110-c3-m1-20261202T015842Z`: Not run.** Configuration sha256
+   `16eca1497edbf5ab95b55ca1ed62976ce9dfcae1b652235bf84ac3c69eaa554b`,
+   approval sha256
+   `2bbdb51f74fbcbed97b927656c7e13d2daf0f2a33e57752ca8043e19d86f34f0`,
+   binary candidate H, tools T `7c107403` (`tools_sha256`
+   `672369fdbf863c0e155d122aedd8e31712570823aaa87581ca221b41e564bad2`),
+   plan P `7f1b9332`.
+   - **What happened.** The preflight passed (23 checks). Stage 1 passed;
+     stage 2 (smoke) started the cluster, and each of its three sub-run
+     loads exited at once: `error: unrecognized arguments: --min-free-pct
+     20.0`. The stage ended not ok after 917 s; the driver stopped the run
+     (`stage-exit`); every service it started was stopped and confirmed.
+     No load passed its argument parser: no data-plane request was sent.
+     No integrity violation, unexpected delete or protection breach; the
+     system FoundationDB answered `status minimal` before and after.
+   - **Cause: a tool bug.** T4 (#102) added the guard's and the
+     sentinel's per-cent floor (`--min-free-pct`) and passed it to the
+     load too, whose parser has no such option; the tests compared
+     substrings of the command lines and never parsed them.
+   - **Evidence**: collected complete (71 files); `result.json` sha256
+     `61d8b97508d5cbee357c1225f7c98432917fb3197f7f980c8040655972132b8c`.
+     The run's directory on HOST_B is kept.
+   - **Attempt ledger** (seq: sha256 of the line):
+     1 `init`: `088c52a5894b611835bae8fc441d1c44debd82afffa75b003533c71682dce7ac`;
+     2 `contact` preflight, slot 1:
+     `54e1a5f9b213b5980a83a434e205ce202300b2bca551c6ec8856d3b460a2fbf5`;
+     3 `contact` run, slot 1:
+     `d305c72dfa1cb988d9e9a787ddc51fc63a5102188a3b3e535525db3c7f34f773`;
+     4 `verdict` Not run:
+     `2a9f24a6b6ae127cb6ee851c9c8e2bb3df35c0ae2b3815dfbf633cfacc223635`
+     (the head). **Slot 1 is consumed**; M1's run ID is never run again.
+2. **The user's decisions of 2026-12-02** (relayed by the coordinator):
+   - **the tools pin may change** from T, including later reviewed,
+     CI-green, tools-only fixes found by rehearsals before M2 (the binary
+     stays H);
+   - **M2 is allowed after a Not run M1** (the earlier rule allowed a
+     second M only after an Incomplete one): it takes slot 2 and S3's
+     slot (§7), so S has at most S1 and S2;
+   - **the §6.3 amendment and the host-smoke rehearsals of M's stages**
+     (§15 "Rehearsal of M's stages at the host-smoke scale (§13.1)") are
+     approved.
+3. **Tools changes since T** (each reviewed, CI green, squash-merged):
+   - #107 (`a63b205f`): the load gets no guard option (M1's cause); every
+     command line the run starts is parsed by its program's own parser in
+     CI (the tools' by their `main`, the binary's by its command-line
+     parser).
+   - #109 (`75d7b744`): the rehearsal mode (its own ID prefix, never the
+     attempt ledger, never judged as M) and its §15 record.
+   - #110 (`fa9faf13`): `setup` makes every directory the processes need
+     (the FoundationDB trace directory was missing: rehearsal 1); stage 2
+     checks the sampler's targets before any load; every wait that runs
+     out names what blocked it.
+   - #111 (`ceb948e3`): M2 reads `arca_node_index_entries{kind="live"}`
+     (the unlabelled name is never exported: rehearsal 2); each M point
+     reads a sample started after its writes (found by rehearsal 2's
+     audit); the real-output name checks.
+   - #112 (`b0c02f32`): `Cargo.lock` only (`pin-project-lite` 0.2.17 to
+     0.2.19, yanked upstream); not part of the tools, the binary H
+     unchanged.
+4. **Rehearsals** (host-smoke ledger rows 7 to 9; never campaign runs;
+   §15 "Rehearsal of M's stages at the host-smoke scale (§13.1)"):
+   - row 7 (`r110-rh-m-20261202T132229Z`, tools `75d7b744`): M1's bug
+     fixed (smoke loads ran); stopped in stage 3: the FoundationDB trace
+     directory was never made, so M's point 0 never came (#110).
+   - row 8 (`r110-rh-m-20261202T161703Z`, tools `fa9faf13`): M's stages
+     ran through; its audit found M2's key never sampled and a point read
+     on a sample from before its writes (#111).
+   - row 9 (`r110-rh-m-20261202T192950Z`, tools `ceb948e3`): M's stages
+     ran through with no stop and no wait run out; its audit: M1 to M9
+     all obtained, every metric name the tools read found in the real
+     samples, the product's admission rule exact on every node sample,
+     and a would-be `R_b` derived at the recorded points. **Figures from
+     a rehearsal or its audit are not measurements and set nothing**
+     (§6.3, §13.1).
+5. **The pin for M2.**
+   - **Binary: candidate H, unchanged:** commit
+     `6fa65b39c304d3590b50c98665cd78bb2b4060b5`, sha256
+     `89b4566364a233433e7a586a6f4dc130b930bf829b43d2a12b62e1453b6cf995`,
+     build record sha256
+     `63d37df4fbd8fcf630105d1508e264e61a3772df79c756e8606f82495bafc46d`,
+     at its own path on HOST_B.
+   - **Tools: commit `ceb948e313950e92ff0be5b79991aaa3e819ca00`**,
+     `tools_sha256` =
+     **`ad5fe9c61c1e0dadac84bef8794fa8893f22459b948b7778332206000b298389`**,
+     computed from a clean worktree of it as the driver does; each file's
+     digest below checked against its git object, the tree recomputed:
+
+   | File | sha256 at `ceb948e3` |
+   | --- | --- |
+   | `__init__.py` | `cb992947532206865a02a2469ca06ab860d4b63f15bea7adc0b97efdda292564` |
+   | `budget.py` | `8f13c6e4b957d6f256887302be71a10affe5957c3d2cd630c53e9edb337685ef` |
+   | `campaign.py` | `985141b5102cc3f7ff0de692df61c0a7f7e3e43bcff2cb87c85bb40a5c517f2b` |
+   | `candidate.py` | `fc471432c596ce0f730af7ab31c890f09ab98ec582be7187f9f297b9aeb1ee10` |
+   | `common.py` | `735d1458b230913cefaf35a299326ff51664899cfc2c498899e4407d25cea1e9` |
+   | `driver.py` | `0e0ea0d94f97f3ab3fefab6e8a8ce8c7acdf221851d926ac1c6c0d45e3bb5749` |
+   | `evidence.py` | `cbc6f37f0c356f0eb2d827dff92f2ab47ffc86501d935709a5b43c053e3119ac` |
+   | `guard.py` | `8fdb6e3a4ca6d5011d59813e3350979ef67e611591834ec56780470cad4c6c6e` |
+   | `judge.py` | `3948f40bcd857a22ef544b89ec2768342108b5abf9ddb792360c296590e0ba74` |
+   | `ledger.py` | `506d0bfe19aebc442800736d07db7fe88064e238157d69406655fa90a05f78ef` |
+   | `load.py` | `227a690dec32b376173fda60cf510d2b896518c52d65412b7b0e454620976d6b` |
+   | `proc.py` | `e99b83c44b14dbe0c93a6457385c2fddbee19b844e965cf22d264a02222981a4` |
+   | `remote.py` | `d62af31ddba7600a9be393b18e96d210bde4ca38bf4abbc8ca46625b0e5ba365` |
+   | `s3.py` | `6c5dfbfa736c76ff9ee1d6bb03587bcd65fcd4705e6ec91f434172a06e9b8a34` |
+   | `sampler.py` | `d91f395355883748bc1b653527570cf7236fe0cd1e4d7fbed85697674574db52` |
+   | `watchdog.py` | `f43bb731ae583ac6d6abb2cd309b7b853e1e5791c6501c74cd5ad0f69d008b9f` |
+6. **Rerun record for M2** (the approval's `rerun` and M1's evidence
+   directory's `rerun-record.json`, the same):
+   - `previous_run_id`: `r110-c3-m1-20261202T015842Z`;
+   - `cause`: "The smoke stage's loads refused a guard option
+     (`--min-free-pct`) the tools passed them; no load ran, no data-plane
+     request was sent; a tool bug, not the product.";
+   - `change`: "Tools only, binary H unchanged: tools ceb948e3
+     (#107, #109, #110, #111): every command line parsed in CI; every
+     directory made before its process; the sampler's targets checked
+     before any load; waits name their blocker; M2's labelled key; points
+     read after their writes. Rehearsed on HOST_B (smoke ledger rows 7 to
+     9).";
+   - `hypothesis`: "With the tools' path exercised end to end at the
+     host-smoke scale, M2 runs its stages as planned and its outcome is
+     decided by its measurements, not by the tools."
+7. **`pin_changes` for M2's approval:** `[{"item": "tools", "from":
+   "672369fdbf863c0e155d122aedd8e31712570823aaa87581ca221b41e564bad2",
+   "record": "2026-12-03, before M2: M1 Not run, the user's decisions and the tools pin for M2 (no run)"}]`
+   (the record's heading as written above).
+8. **Budget after M2:** slots 1 (M1) and 2 (M2) used; S1 and S2 remain;
+   S3's slot is gone (§7, item 2).
