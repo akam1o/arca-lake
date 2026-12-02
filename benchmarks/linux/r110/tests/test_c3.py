@@ -1172,6 +1172,28 @@ class MRun(td.EngineBase):
         tl = common.read_json(os.path.join(ev.dir, "timeline.json"))
         self.assertGreaterEqual(tl["m_points"][0]["ms"], seen["cleared"])
 
+    def test_point_2_waits_for_a_compaction_to_be_counted(self):
+        # §15 "R_b derivation fixed": no point is read in the middle of a
+        # compaction (its counters still moving between two samples).
+        c = MFake(self.cfg, self.clock)
+        c.tools_transferred = {"verified": True}
+        seen, sample = {"copied": 0, "polls": 0}, c.sample
+
+        def compacting():
+            sample()
+            if any(s.get("stage") == "4" for s in c.steps):
+                seen["polls"] += 1
+                if seen["polls"] <= 4:
+                    seen["copied"] += 512
+                    seen["last"] = c.clock.wall_ms()
+                x = [x for x in c._samples if x["target"] == "node0"][-1]
+                x["values"]["arca_node_compaction_copied_bytes_total"] = {"value": seen["copied"], "unit": "bytes"}
+        c.sample = compacting
+        res, ev = self.go(c)
+        self.assertEqual(res["outcome"], judge.M_COMPLETE, (res["missing"], res["findings"]))
+        tl = common.read_json(os.path.join(ev.dir, "timeline.json"))
+        self.assertGreater(tl["m_points"][2]["ms"], seen["last"])
+
     def test_every_measurement_made_is_complete_never_passed(self):
         res, ev, c = self.run_m()
         self.assertEqual(res["outcome"], judge.M_COMPLETE, (res["missing"], res["findings"]))

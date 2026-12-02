@@ -32,36 +32,93 @@ class Node:
     allotment caps the store's files (service.rs:385-387); a write of a
     ``payload``-byte shard needs payload + tombstone + 8 KiB and is refused
     when it would leave less than the reserve and the delete reserve
-    (capacity.rs:223-228); every record stored takes one 4 KiB-aligned
-    record on the device (``record_bytes``)."""
+    (capacity.rs:223-228); every record takes one ``record_bytes`` slot in
+    the active segment, which rolls over (a new 4 KiB header) once it
+    reaches ``seg_max`` (store.rs:956-962; ``None``: never). A compaction
+    writes the source's live records and a header to a new segment, rolls
+    the active one over, removes the source (store.rs:1975-2045) and
+    counts reclaimed = source - payload copied (compactor.rs:153-159)."""
 
-    def __init__(self, allot=GIB, side=0, record_bytes=4096, fs_free=28 * GIB):
+    def __init__(self, allot=GIB, side=0, record_bytes=4096, fs_free=28 * GIB, seg_max=None):
         self.allot, self.side, self.record_bytes, self.fs_free = allot, side, record_bytes, fs_free
-        self.seg = 4096  # the first segment's padded header
+        self.seg_max = seg_max
+        self.segs = {0: {"file": 4096, "live": 0, "dead": 0}}
+        self.active = 0
         self.records = 0
         self.reserve = min(max(2 * SEG + 64 * MIB, allot // 50), allot // 4)
+        self.written = {"data_records": 0, "tombstone": 0, "rollover": 0, "compaction": 0}
+        self.reclaimed = self.copied = self.compactions = 0
+
+    def segments(self):
+        return sum(x["file"] for x in self.segs.values())
 
     def available(self):
-        return min(self.fs_free, max(self.allot - (self.seg + self.side), 0))
+        return min(self.fs_free, max(self.allot - (self.segments() + self.side), 0))
 
     def reserved(self):
         return self.reserve + (self.records + 1024) * 4096
+
+    def rollover(self):
+        self.active = max(self.segs) + 1
+        self.segs[self.active] = {"file": 4096, "live": 0, "dead": 0}
+        self.written["rollover"] += 4096
+
+    def append(self, kind, nbytes):
+        if self.seg_max is not None and self.segs[self.active]["file"] >= self.seg_max:
+            self.rollover()
+        self.segs[self.active]["file"] += nbytes
+        self.written[kind] += nbytes
 
     def write(self, payload=PAYLOAD):
         needed = payload + 4096 + (8 << 10)
         available, floor = self.available(), self.reserved()
         if max(available - needed, 0) < floor or available < needed:
             return False
-        self.seg += self.record_bytes
+        self.append("data_records", self.record_bytes)
+        self.segs[self.active]["live"] += 1
         self.records += 1
         return True
 
+    def reclaim(self, n):
+        """``n`` retired records reclaimed (the oldest): no longer in the
+        index, a tombstone written for each."""
+        for x in sorted(self.segs):
+            k = min(n, self.segs[x]["live"])
+            self.segs[x]["live"] -= k
+            self.segs[x]["dead"] += k
+            n -= k
+            self.records -= k
+        assert n == 0
+
+    def tombstones(self, n):
+        for _ in range(n):
+            self.append("tombstone", 4096)
+
+    def compact(self):
+        """The oldest sealed segment holding dead records (its tombstones'
+        records are in it: none kept)."""
+        sid = min(x for x in self.segs if x != self.active and self.segs[x]["dead"])
+        src = self.segs.pop(sid)
+        out = 4096 + src["live"] * self.record_bytes
+        self.written["compaction"] += out
+        self.copied += src["live"] * PAYLOAD
+        self.reclaimed += src["file"] - src["live"] * PAYLOAD
+        self.compactions += 1
+        new = max(self.segs) + 1
+        self.segs[new] = {"file": out, "live": src["live"], "dead": 0}
+        self.rollover()
+        return src["file"] - out
+
     def metrics(self):
         k = lambda kind: f'arca_node_capacity_bytes{{kind="{kind}"}}'  # noqa: E731
-        return {k("total"): {"value": self.allot}, k("available"): {"value": self.available()},
-                k("reserved"): {"value": self.reserved()}, k("live"): {"value": self.records * PAYLOAD},
-                k("inflight"): {"value": 0}, k("quarantined"): {"value": 0},
-                "arca_node_reclaim_pending_records": {"value": 0}, "arca_node_compactions_total": {"value": 0}}
+        m = {k("total"): self.allot, k("available"): self.available(), k("reserved"): self.reserved(),
+             k("live"): self.records * PAYLOAD, k("inflight"): 0, k("quarantined"): 0,
+             "arca_node_reclaim_pending_records": 0, "arca_node_compactions_total": self.compactions,
+             'arca_node_device_usage_bytes{kind="segments"}': self.segments(),
+             "arca_node_compaction_reclaimed_bytes_total": self.reclaimed,
+             "arca_node_compaction_copied_bytes_total": self.copied}
+        m.update({f'arca_node_written_bytes_total{{kind="{x}"}}': v for x, v in self.written.items()})
+        return {key: {"value": v} for key, v in m.items()}
 
 
 def share(n, objects):
@@ -71,15 +128,21 @@ def share(n, objects):
 
 
 def evidence_for(smoke=300, side=0, record_bytes=None, skip=(), live=None, extra=None, objects=None, edit=None,
-                 allot=GIB):
+                 allot=GIB, seg_max=None, deleted=0, compact_before=None):
     """M's timeline, samples and result from four simulated nodes: ``smoke``
-    objects left before point 0, then the fills; ``extra[(node, point)]``
+    objects left before point 0 and ``deleted`` more written, deleted and
+    reclaimed, then the fills; a compaction on each node holding dead
+    records just before point ``compact_before``; ``extra[(node, point)]``
     bytes taken from that node's available, ``edit(node, point, metrics)``
-    changes a sample, ``skip`` leaves samples out."""
-    nodes = {n: Node(allot=allot, side=side, record_bytes=(record_bytes or {}).get(n, 4096)) for n in NODES}
+    changes a point's sample, ``skip`` leaves a point's samples out. Each
+    point has two samples per node, 15 s apart."""
+    nodes = {n: Node(allot=allot, side=side, record_bytes=(record_bytes or {}).get(n, 4096), seg_max=seg_max)
+             for n in NODES}
     for n, node in nodes.items():
-        for _ in range(share(n, smoke)):
+        for _ in range(share(n, smoke) + share(n, deleted)):
             assert node.write()
+        node.reclaim(share(n, deleted))
+        node.tombstones(share(n, deleted))
     objects = dict(LIVE, **(objects or {}))
     tl = {"m_points": [{"label": p, "ms": MS[p], "live": (live or LIVE)[p]} for p in ("0", "1", "2")]}
     samples = []
@@ -87,10 +150,14 @@ def evidence_for(smoke=300, side=0, record_bytes=None, skip=(), live=None, extra
         for n, node in nodes.items():
             while node.records < share(n, smoke) + share(n, objects[p]):
                 assert node.write()
+            if compact_before == p and any(x != node.active and node.segs[x]["dead"] for x in node.segs):
+                node.compact()
             if (n, p) in skip:
                 continue
             m = node.metrics()
             m['arca_node_capacity_bytes{kind="available"}']["value"] -= (extra or {}).get((n, p), 0)
+            samples.append({"target": n, "status": "ok", "ended_wall_ms": MS[p] - 15_500,
+                            "values": json.loads(json.dumps(m))})
             if edit:
                 edit(n, p, m)
             samples.append({"target": n, "status": "ok", "ended_wall_ms": MS[p] - 500, "values": m})
@@ -186,7 +253,9 @@ class Derivation(unittest.TestCase):
                          ({"edit": setv(cap("inflight"), 12_800)}, "inflight"),
                          ({"edit": setv(cap("quarantined"), 4096, "node2", "0")}, "quarantined"),
                          ({"edit": setv("arca_node_reclaim_pending_records", 1, "node3", "0")}, "awaiting reclaim"),
-                         ({"edit": setv("arca_node_compactions_total", 1, "node0", "2")}, "compaction"),
+                         ({"edit": setv("arca_node_compaction_copied_bytes_total", 512, "node0", "2")}, "under way"),
+                         ({"edit": setv('arca_node_written_bytes_total{kind="compaction"}', 1, "node3", "0")},
+                          "under way"),
                          ({"edit": setv(cap("live"), 513, "node0", "0")}, "whole records")):
             with self.assertRaisesRegex(c3.Underived, text, msg=text):
                 self.derive(**kw)
@@ -233,6 +302,80 @@ class Derivation(unittest.TestCase):
             self.derive(record_bytes={"node0": 3560, "node1": 3560})
 
 
+class Compaction(unittest.TestCase):
+    """A compaction between M's points (the busiest node's first segment,
+    holding the smoke's reclaimed records and their tombstones, sealed
+    between 10^4 and 2 x 10^4): what it freed is added back exactly."""
+
+    def setUp(self):
+        self.cfg = driver.validate(t3.m_cfg())
+
+    def test_what_it_freed_is_added_back_exactly(self):
+        tl, samples, res, nodes = evidence_for(seg_max=SEG, deleted=100, compact_before="2")
+        self.assertEqual(nodes["node0"].compactions, 1)
+        r = c3.derive_r_b(self.cfg, tl, samples, res)
+        twin = c3.derive_r_b(self.cfg, *evidence_for(seg_max=SEG, deleted=100)[:3])
+        # The headroom as if nothing had been compacted, less the rollover the
+        # compaction made (a header that stays: a real cost).
+        self.assertEqual(r["headroom"], [twin["headroom"][0], twin["headroom"][1], twin["headroom"][2] - 4096])
+        n0 = r["nodes"]["node0"]
+        freed = n0["2"]["compaction_freed"]
+        # 100 dead data records and 100 tombstones (4 KiB each) and the
+        # source's header: what the source held beyond its live records.
+        self.assertEqual(freed, 200 * 4096)
+        self.assertEqual(r["compaction_freed"], [0, 0, freed])
+        # The reclaimed counter alone is not it (it is the source less the
+        # payload copied, not less the output's padded records).
+        d = [b - a for a, b in zip(n0["0"]["compacted"], n0["2"]["compacted"])]
+        self.assertNotEqual(d[1], freed)
+        self.assertEqual(d[1] + d[2] - d[0], freed)
+        # Not added back: a smaller c_r and a larger R_b (the unsafe side).
+        h0, h2 = n0["0"]["headroom"], n0["2"]["headroom"]
+        raw = fractions.Fraction(h0 - h2, r["records"][2] - r["records"][0])
+        q = fractions.Fraction(h0 - 12_800) / raw
+        self.assertGreater(r["records"][0] + q.numerator // q.denominator + 1, r["r_b"] + 500)
+        self.assertLessEqual(twin["r_b"] - r["r_b"], 5)
+
+    def test_with_rollovers_and_a_compaction_close_to_the_first_refusal(self):
+        tl, samples, res, nodes = evidence_for(seg_max=SEG, deleted=100, compact_before="2")
+        r = c3.derive_r_b(self.cfg, tl, samples, res)
+        # What the compaction freed is not credited (the derivation stays at
+        # the empty point's dead bytes): R_b below the first refusal by
+        # about those bytes' records, never above it.
+        gap = refused_at(nodes["node0"]) - r["r_b"]
+        self.assertGreaterEqual(gap, 0)
+        self.assertLessEqual(gap, r["compaction_freed"][2] // 8192 + 5)
+        # Without a compaction, the later rollovers' headers (one per
+        # 64 MiB) are a few records' worth: within 5 records of 10^5.
+        for kw in ({"seg_max": SEG}, {"seg_max": SEG, "deleted": 100}):
+            tl, samples, res, nodes = evidence_for(**kw)
+            r = c3.derive_r_b(self.cfg, tl, samples, res)
+            self.assertLessEqual(abs(r["r_b"] - refused_at(nodes["node0"])), 5, kw)
+
+    def test_an_inconsistent_compaction_is_never_derived(self):
+        def setv(key, v, node="node0", point="2"):
+            def edit(n, p, m):
+                if (n, p) == (node, point):
+                    m[key]["value"] = v
+            return edit
+        seg = 'arca_node_device_usage_bytes{kind="segments"}'
+        tl, samples, res, nodes = evidence_for(seg_max=SEG, deleted=100, compact_before="2")
+        at2 = [x for x in samples if x["target"] == "node0" and x["ended_wall_ms"] == MS["2"] - 500][0]["values"]
+        for edit, text in ((setv(seg, at2[seg]["value"] + 4096), "segments changed"),
+                           (setv('arca_node_written_bytes_total{kind="data_records"}', 0), "went back")):
+            with self.assertRaisesRegex(c3.Underived, text):
+                c3.derive_r_b(self.cfg, *evidence_for(seg_max=SEG, deleted=100, compact_before="2", edit=edit)[:3])
+        # A compaction between the two samples of a point: under way.
+        for key in c3.COMPACTION_KEYS:
+            with self.assertRaisesRegex(c3.Underived, "under way"):
+                c3.derive_r_b(self.cfg, *evidence_for(edit=setv(key, 1))[:3])
+        # Only one sample at a point: not known to be settled.
+        tl, samples, res, _ = evidence_for()
+        samples = [x for x in samples if not (x["target"] == "node1" and x["ended_wall_ms"] == MS["1"] - 15_500)]
+        with self.assertRaisesRegex(c3.Underived, "under way"):
+            c3.derive_r_b(self.cfg, tl, samples, res)
+
+
 class ProductConstants(unittest.TestCase):
     """The admission the derivation follows, read from the product's
     source: a change there fails here until the derivation follows it."""
@@ -269,6 +412,27 @@ class ProductConstants(unittest.TestCase):
         self.assertIn("crate::capacity::delete_reserve(s.live + s.quarantined, self.store.tombstone_bytes())", s)
         self.assertRegex(s, r"\.payload_len\s*\.saturating_add\(self\.store\.tombstone_bytes\(\)\),")
         self.assertIn("crate::capacity::Reserve::default_for(total, cfg.store.segment_max_bytes)", s)
+
+    def test_compaction_counters(self):
+        c = self.src("crates/storage-node/src/compactor.rs")
+        st = self.src("crates/storage/src/store.rs")
+        main = self.src("crates/cli/src/main.rs")
+        self.assertRegex(c, r"stats\.reclaimed_bytes\.fetch_add\(\s*s\.file_bytes\.saturating_sub\(r\.copied_bytes\),")
+        self.assertRegex(c, r"stats\s*\.copied_bytes\s*\.fetch_add\(r\.copied_bytes,")
+        self.assertIn("report.copied_bytes += u64::from(p.payload_len);", st)
+        self.assertRegex(st, r"self\.written\s*\.compaction\s*\.fetch_add\(o\.end\(\),")
+        self.assertRegex(st, r"self\.written\s*\.compaction\s*\.fetch_add\(out\.end\(\) - before,")
+        self.assertRegex(st, r"kind\.fetch_add\(end - before,")
+        self.assertRegex(st, r"self\.written\s*\.rollover\s*\.fetch_add\(new\.end\(\),")
+        for k in ("data_records", "tombstone", "rollover", "compaction"):
+            self.assertIn(f'("{k}", b.written.', main)
+        self.assertIn('("segments", b.segment_bytes),', main)
+        self.assertIn('"arca_node_compaction_copied_bytes_total",', main)
+        self.assertIn('"arca_node_compaction_reclaimed_bytes_total",', main)
+        remote = self.src("benchmarks/linux/r110/remote.py")
+        for fam in ("arca_node_written_bytes_total", "arca_node_compaction_copied_bytes_total",
+                    "arca_node_compaction_reclaimed_bytes_total", "arca_node_device_usage_bytes"):
+            self.assertIn(f'"{fam}"', remote)
 
     def test_tombstone_bytes(self):
         store = self.src("crates/storage/src/store.rs")

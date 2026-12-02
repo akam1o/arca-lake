@@ -708,6 +708,9 @@ class SshCluster:
                      "arca_node_dead_records", "arca_node_index_entries", "arca_node_device_free_bytes",
                      "arca_node_reclaim_retention_seconds", "arca_node_admission_refused_total",
                      "arca_node_live_bytes", "arca_node_segment_bytes",
+                     # R_b's derivation (§15 "R_b derivation fixed"): what a
+                     # compaction between M's points freed.
+                     "arca_node_written_bytes_total", "arca_node_compaction_copied_bytes_total",
                      # 0.2.0 (ADR-0037): strict write ownership, unproven writes.
                      "arca_node_write_ownership_strict", "arca_node_writes_unproven_total"]
         ctl_fams = ["arca_controller_gc_backlog", "arca_controller_gc_backlog_bytes", "arca_controller_gc_collected_total",

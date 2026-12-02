@@ -1404,13 +1404,30 @@ values for the feasibility report).
    the points. The smoke's objects that are not deleted stay: they are a
    node's records at point 0 (`r₀`), held by its reserve, and not the main
    ledger's objects.
+   - **The wait at point 0** is the smoke's deletes' chain: the
+     controller's GC grace (600 s, the default; not set by the tools) and
+     a GC interval (30 s), the nodes' retention (600 s) and a reclaim
+     interval (60 s), about **1,290 s (≈ 22 min)** after the smoke's last
+     delete; inside stage 3's 9,000 s.
+   - **M's time, projected** (before M measures it): preflight and smoke
+     about 15 min; stage 3 about 32 min (the 22 min wait, 10,000 PUTs at
+     20/s); stage 4 about 9 min; stage 5 about 6 min (7,000 deletes);
+     stage 6 about 35 min (the 600 s churn and the deletes' 1,500 s chain);
+     stage 7 about 45 min (about 20,000 GETs at 20/s, the 25 min settle,
+     the manifests and the scrub at 2 × 10⁴ objects): **about 2.4 h of
+     the 4 h cap**, about 1.6 h to spare. The run's own limit still stops
+     it at 4 h.
+   - Each point also waits until **no compaction is under way** (item 5).
 3. **Inputs**, from a **Complete** M run's evidence only: at each point,
    every node's last sample at or before it, at most one sampling interval
    (15 s) old, of `arca_node_capacity_bytes` `total`, `available`,
    `reserved`, `live`, `inflight` and `quarantined`,
-   `arca_node_reclaim_pending_records` and `arca_node_compactions_total`,
-   and the controller's `arca_controller_gc_backlog` (all sampled by the
-   tools at H).
+   `arca_node_reclaim_pending_records`, `arca_node_device_usage_bytes`
+   `segments`, `arca_node_written_bytes_total` `data_records`,
+   `tombstone`, `rollover` and `compaction`, and
+   `arca_node_compaction_reclaimed_bytes_total` and
+   `…_copied_bytes_total`, and the controller's `arca_controller_gc_backlog`
+   (the written and copied counters are sampled from this change on).
 4. **Checks, each failing = `R_b` unknown:** `total` = the allotment;
    `inflight`, `quarantined`, records awaiting reclaim and the GC backlog
    0; records per node = `live` ÷ 512 (one shard's payload,
@@ -1419,15 +1436,43 @@ values for the feasibility report).
    objects' increase, exactly (the smoke's `r₀` not compared with the main
    ledger); `reserved` = 192 MiB + (records + 1,024) × 4,096 exactly (the
    product's rule, checked on the evidence).
-5. **The busiest node**: the most records at the 2 × 10⁴ point (run 3's
+5. **Compaction between the points is allowed and added back
+   exactly.** It is expected in a healthy M: `live` counts payload only
+   (`storage/src/index.rs:466`), so a sealed segment of 512-byte shards in
+   4 KiB records looks 87.5 % dead, above the compactor's 0.5
+   (`compactor.rs:36`, `:122`). A segment whose records are all live is
+   left (no progress, `store.rs:1906-1917`), but the busiest node's first
+   segment holds the smoke's reclaimed records and their tombstones and
+   seals between the 10⁴ and 2 × 10⁴ points (about 79 MiB of records on
+   it then, segments of 64 MiB), so it is compacted, and `available` gains
+   what it frees. That gain is **not** the reclaimed counter: the counter
+   adds the source's file bytes less the *payload* bytes copied
+   (`compactor.rs:157`, `store.rs:2013`), while the output holds the
+   copied records padded to 4 KiB and a header
+   (`written_bytes_total{kind="compaction"}`, `store.rs:1985-1997`). The
+   source's size is reclaimed + copied, so what a compaction frees is
+   exactly **Δreclaimed + Δcopied − Δwritten{compaction}**, from point 0
+   to each later point; it is subtracted from that point's headroom (the
+   headroom as if nothing had been compacted). Checked on the evidence:
+   the segments' change from point 0 equals the bytes written (data
+   records, tombstones, rollovers, compaction output) less the sources
+   freed (Δreclaimed + Δcopied), exactly; no counter goes back (a
+   restart); and at each point the sample read and the one before it (at
+   most 30 s apart) carry the same compaction counters, so no compaction
+   was half done (output published, counters not yet counted) when it was
+   read; the driver waits for that at each point. Any of these failing:
+   `R_b` unknown. The rollover a compaction forces (one 4 KiB header) is
+   not added back: it is a real cost. Neither is the freed space credited
+   to the empty point: `R_b` stays at what the node would admit with the
+   smoke's dead bytes still on it (in the tests' simulation, about 100
+   records below the first refusal after the compaction, never above it).
+   **The busiest node**: the most records at the 2 × 10⁴ point (run 3's
    layout makes node0 and node1 tie); on a tie, the node giving the
-   smaller `R_b`. No compaction on it between points 0 and 2 (its
-   `arca_node_compactions_total` unchanged; with no delete between the
-   points no sealed segment reaches the compactor's 50 % dead share, so
-   none is expected).
-6. **`c_r`** = (h₀ − h₂) ÷ (r₂ − r₀) on that node, an exact fraction
-   (8,192 bytes when every record takes 4 KiB on the device and 4 KiB of
-   delete reserve).
+   smaller `R_b`.
+6. **`c_r`** = (h₀ − h₂) ÷ (r₂ − r₀) on that node, h after the add-back,
+   an exact fraction (8,192 bytes when every record takes 4 KiB on the
+   device and 4 KiB of delete reserve, plus a segment header per
+   64 MiB).
 7. **Linearity**: |h₁ − (h₀ − `c_r` × (r₁ − r₀))| ≤ 1/20 × `c_r` × (r₁ −
    r₀), ±5 % of the headroom's fall at the 10⁴ point. Off the line is not
    adjusted: the gate after M fails (§6.4).
@@ -1436,7 +1481,13 @@ values for the feasibility report).
    h₀ − `c_r` × n ≥ `needed`, so the last one admitted is at n =
    ⌊(h₀ − `needed`) ÷ `c_r`⌋ and **`R_b` = r₀ + ⌊(h₀ − needed) ÷ `c_r`⌋
    + 1**, exact arithmetic, **rounded down** (the maintainer's decision:
-   fewer objects); h₀ < `needed` is not derived. Then the existing rules:
+   fewer objects); h₀ < `needed` is not derived. `available` is the
+   smaller of the file system's free space and the allotment less the
+   store's files (`service.rs:387`), so the file system could bind
+   instead; on HOST_B it cannot: the data mount keeps at least the
+   guard's 10 GiB (and 20 %) free, far above any node's 1 GiB, and the
+   derivation reads the minimum as the product does either way. Then the
+   existing rules:
    the band [74,000, 115,000] and the ceilings, refused and never clamped
    (`campaign.s_values`; §15 T1, T2, T6, T7, item 4).
 9. **Worked example** (the tests' simulated node, the product's rule at
@@ -1448,15 +1499,25 @@ values for the feasibility report).
    (L0 63,589). The simulated node written to its first refusal holds
    exactly 105,982 records; one byte less headroom at an exact multiple
    gives one record fewer.
-10. Tests (`test_c3_rb`, 13): the value equal to the simulated product's
-    first refusal (and the earlier formula's 2.6 × 10⁵ shown wrong); the
-    boundary (h₀ − needed an exact multiple of `c_r`, one byte more, one
-    less); the busiest node (a cheaper node never chosen) and the tie;
-    linearity at and beyond 5 % both ways; every check of item 4 and 5 and
+10. Tests (`test_c3_rb`, 17), on a simulated node that follows the
+    product's admission, rollovers (a 4 KiB header per 64 MiB) and
+    compaction (output, forced rollover, counters as `compactor.rs`): the
+    value equal to the first refusal (and the earlier formula's 2.6 × 10⁵
+    shown wrong); the boundary (h₀ − needed an exact multiple of `c_r`,
+    one byte more, one less); with rollovers, within 5 records of the
+    first refusal; with a compaction between the points, the headroom
+    after the add-back equal to an uncompacted twin's (less the forced
+    rollover), the reclaimed counter alone shown not to be the gain, no
+    add-back shown to give a larger `R_b` (about 500 more), and `R_b` at
+    or below the first refusal; the busiest node (a cheaper node never
+    chosen) and the tie; linearity at and beyond 5 % both ways; every
+    check of items 4 and 5 (a compaction under way at a point, a segments
+    change that does not add up, a counter going back, a single sample);
     a stale sample; the smoke's records before point 0; M not Complete;
-    the band and a ceiling; the product's constants read from its source;
-    `derive-s`; the binary's commit and `tools_sha256` pinned apart. In
-    `test_c3`: point 0 waits for the smoke's reclaim. 24 `tests/mutate.py`
+    the band and a ceiling; the product's constants and counters read
+    from its source; `derive-s`; the binary's commit and `tools_sha256`
+    pinned apart. In `test_c3`: point 0 waits for the smoke's reclaim, and
+    point 2 for a compaction's counters to settle. 33 `tests/mutate.py`
     entries, all killed.
 11. **The tools change** with this record: the binary stays candidate H
     (`6fa65b39…`, not rebuilt); the tools commit becomes the merge commit

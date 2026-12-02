@@ -483,11 +483,19 @@ muts = [
  ('R_b: records awaiting reclaim not checked', 'r110/campaign.py', '            if value(n, "arca_node_reclaim_pending_records", p) != 0:', '            if False:', 'test_c3_rb'),
  ('R_b: the GC backlog not checked', 'r110/campaign.py', '        if value("controller", "arca_controller_gc_backlog", p) != 0:', '        if False:', 'test_c3_rb'),
  ('R_b: in-flight and quarantined bytes not checked', 'r110/campaign.py', '                if cap(n, kind, p) != 0:', '                if False:', 'test_c3_rb'),
- ('R_b: a compaction between the points not checked', 'r110/campaign.py', '        if per[n]["2"]["compactions"] != per[n]["0"]["compactions"]:', '        if False:', 'test_c3_rb'),
+ ("R_b: a compaction's freed bytes not added back", 'r110/campaign.py', '        h0, h1, h2 = (per[n][p]["headroom"] - freed[p] for p in M_POINT_LABELS)', '        h0, h1, h2 = (per[n][p]["headroom"] for p in M_POINT_LABELS)', 'test_c3_rb'),
+ ('R_b: the reclaimed counter taken as what a compaction freed', 'r110/campaign.py', '            freed[p] = dc[1] + dc[2] - dc[0]', '            freed[p] = dc[1]', 'test_c3_rb'),
+ ("R_b: the segments' change not checked", 'r110/campaign.py', '            if b["segments"] - a["segments"] != sum(dw) - (dc[1] + dc[2]):', '            if False:', 'test_c3_rb'),
+ ('R_b: a counter going back not checked', 'r110/campaign.py', '            if min(dw + dc) < 0:', '            if False:', 'test_c3_rb'),
+ ('R_b: a compaction under way at a point not checked', 'r110/campaign.py', '            if not compaction_settled(samples, n, pts[p]["ms"], iv):', '            if False:', 'test_c3_rb'),
+ ('R_b: settled compares no counter', 'r110/campaign.py', '    return all(rows[-1][1][k]["value"] == rows[-2][1][k]["value"] for k in COMPACTION_KEYS)', '    return True', 'test_c3_rb'),
+ ('R_b: settled against a previous sample of any age', 'r110/campaign.py', '    if len(rows) < 2 or t - rows[-1][0] > interval_ms or rows[-1][0] - rows[-2][0] > 2 * interval_ms:', '    if len(rows) < 2 or t - rows[-1][0] > interval_ms:', 'test_c3_rb'),
+ ('R_b: the compaction counters not sampled', 'r110/remote.py', '                     "arca_node_written_bytes_total", "arca_node_compaction_copied_bytes_total",', '', 'test_c3_rb'),
+ ('R_b: point 2 read during a compaction', 'r110/driver.py', '        if not self.wait("4", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)\n                         and self._settled(s)):', '        if not self.wait("4", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)):', 'test_c3'),
  ('R_b: from an M not Complete', 'r110/campaign.py', '    if not isinstance(result, dict) or result.get("outcome") != COMPLETE or result.get("kind") != "m":', '    if not isinstance(result, dict):', 'test_c3_rb'),
  ('R_b: band and ceilings skipped', 'r110/campaign.py', '    out["s_values"] = s_values(pick["r_b"])', '    out["s_values"] = None', 'test_c3_rb'),
  ('R_b: the allotment not checked', 'r110/campaign.py', '            if total != allot:', '            if False:', 'test_c3_rb'),
- ("R_b: point 0 not quiet (the smoke's records may leave between the points)", 'r110/driver.py', '        if not self.wait("3", deadline, lambda s: self._quiet(s) and self._complete(s)):', '        if not self.wait("3", deadline, self._complete):', 'test_c3'),
+ ("R_b: point 0 not quiet (the smoke's records may leave between the points)", 'r110/driver.py', '        if not self.wait("3", deadline, lambda s: self._quiet(s) and self._complete(s) and self._settled(s)):', '        if not self.wait("3", deadline, lambda s: self._complete(s) and self._settled(s)):', 'test_c3'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]
