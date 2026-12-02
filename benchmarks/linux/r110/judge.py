@@ -32,7 +32,7 @@ PLAN_VERSION = 3
 CAMPAIGN = "0.2.0"
 # The campaigns judged with those amendments: the 0.2.0 one and the third
 # (docs/verification/r110-next-plan.md §12: plan v3 as amended for 0.2.0).
-AMENDED = (CAMPAIGN, "r110-c3")
+AMENDED = (CAMPAIGN, "r110-c3", "r110-rh")
 
 VALUES = {
     "interval_s": 15,
@@ -1048,6 +1048,9 @@ def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1",
 # -- the pre-measurement M (r110-next-plan.md §6) ------------------------------
 
 M_COMPLETE, M_INCOMPLETE = "Complete", "Incomplete"
+# A rehearsal of M's stages (r110-next-plan.md §15 "Rehearsal of M's stages"):
+# measured as M is, never judged: its outcome is never Complete.
+REHEARSAL = "Rehearsal (not judged)"
 # M3's processes (their per-process samples, ``proc-<name>``), the host's
 # memory (``host``), M7's FoundationDB directories, M1's and M2's node
 # gauges.
@@ -1055,7 +1058,13 @@ M_PROCESSES = ("fdb", "controller", "gateway0", "load", "sampler")
 M_FDB_TARGETS = ("fdb-data", "fdb-trace")
 M1_KEYS = ('arca_node_capacity_bytes{kind="live"}', 'arca_node_capacity_bytes{kind="available"}',
            'arca_node_capacity_bytes{kind="allocated"}', "arca_node_live_bytes")
-M2_KEYS = ("arca_node_index_entries",)
+# M2: the records each node holds (§6.1: node0/node1 against node2/node3),
+# the index's live entries. The product exports the gauge only with its
+# kind (crates/cli/src/main.rs: live, dead_tracked, tombstone_history,
+# quarantined); the family is sampled whole, so the other kinds are in the
+# evidence too. The rehearsal r110-rh-m-20261202T161703Z found the
+# unlabelled name never sampled (M2 missing at every point).
+M2_KEYS = ('arca_node_index_entries{kind="live"}',)
 M_POINTS = ("0", "1", "2")
 # §12.1: M1's check of C2's unit, within 1 %.
 SHARD_CHECK_TOLERANCE = fractions.Fraction(1, 100)
@@ -1204,12 +1213,21 @@ def judge_m(samples, records, tl, stop=None, values=None, nodes=("node0", "node1
     missing = [f"{k}: {'; '.join(x['missing'][:5])}" for k, x in m.items() if not x["measured"]]
     if binary_unverified(tl):
         missing.append(f"binary: {binary_unverified(tl)}")
-    if span is None:
+    if span is None and not findings:
+        # No stage with load started (a stop before any load, the sampler's
+        # targets unread among them). A finding (an integrity stop, a
+        # protection counter seen before any load) is never Not run.
         outcome = NOT_RUN
     elif stop or missing or findings:
         outcome = M_INCOMPLETE
     else:
         outcome = M_COMPLETE
-    return {"outcome": outcome, "kind": "m", "campaign": tl.get("campaign"), "measurements": m,
+    rehearsal = tl.get("kind") == "rehearsal" or bool(tl.get("rehearsal"))
+    if rehearsal:
+        # What M's judgement would say stays in the measurements, missing
+        # and findings; the outcome never reads as an M's.
+        outcome = REHEARSAL
+    return {"outcome": outcome, "kind": "rehearsal" if rehearsal else "m", "campaign": tl.get("campaign"),
+            "measurements": m,
             "missing": missing + ([f"stopped: {stop.get('reason')}"] if stop else []), "findings": findings,
             "stop": stop, "values": v, "never_passed": "M is not judged against C1 to C5 (§6.3)"}

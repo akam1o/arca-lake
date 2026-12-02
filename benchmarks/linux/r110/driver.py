@@ -104,17 +104,18 @@ def campaign_run(run_id):
 
 def run_max_s(cfg):
     """The plan's run time of ``cfg``'s campaign (the third: M's or S's)."""
-    return c3.run_max_s(cfg) if c3.label(cfg["run_id"]) else RUN_MAX_S
+    return c3.run_max_s(cfg) if c3.third(cfg["run_id"]) else RUN_MAX_S
 
 
 def stage_max(cfg, stage):
-    plan = c3.STAGE_MAX_S if c3.label(cfg["run_id"]) else STAGE_MAX_S
+    plan = (c3.REHEARSAL_STAGE_MAX_S if c3.rehearsal(cfg["run_id"]) else c3.STAGE_MAX_S) \
+        if c3.third(cfg["run_id"]) else STAGE_MAX_S
     return cfg["stage_max_s"].get(stage, plan[stage])
 
 
 def limit_ceilings(cfg):
     """``budget.CEILINGS``' entry of ``cfg``'s campaign."""
-    return budget.CEILINGS[c3.ceilings_name(cfg["run_id"])] if c3.label(cfg["run_id"]) else budget.DEFAULTS
+    return budget.CEILINGS[c3.ceilings_name(cfg["run_id"])] if c3.third(cfg["run_id"]) else budget.DEFAULTS
 
 
 allocation = c3.allocation
@@ -147,10 +148,11 @@ def validate(cfg, execute=False, legacy=False):
         if k not in cfg:
             raise ConfigError(f"{k} missing")
     n = campaign_run(cfg["run_id"])
-    third = c3.label(cfg["run_id"])
+    third = c3.third(cfg["run_id"])
     if n is None and third is None and not (
             legacy and isinstance(cfg["run_id"], str) and LEGACY_RUN_ID.fullmatch(cfg["run_id"])):
-        raise ConfigError("run_id: r110-c3-<m1|m2|s1|s2|s3>-YYYYMMDDTHHMMSSZ (the third campaign), or "
+        raise ConfigError("run_id: r110-c3-<m1|m2|s1|s2|s3>-YYYYMMDDTHHMMSSZ (the third campaign), "
+                          "r110-rh-m-YYYYMMDDTHHMMSSZ (a rehearsal of its M), or "
                           "r110-020-<n>-YYYYMMDDTHHMMSSZ (the 0.2.0 campaign's main run n)")
     if n is not None:
         if not 1 <= n <= CAMPAIGN_RUNS:
@@ -412,6 +414,11 @@ def check_approval(path, config_sha, scope, now, duration_s=0, campaign=None, to
             c3.check_approval(a, campaign[0], tools_tree)
         except c3.Refused as e:
             raise NotApproved(str(e)) from None
+    elif campaign is not None and c3.rehearsal(campaign[0]["run_id"]):
+        try:
+            c3.check_rehearsal_approval(a, campaign[0], tools_tree)
+        except c3.Refused as e:
+            raise NotApproved(str(e)) from None
     elif campaign is not None:
         check_campaign_approval(a, campaign[0], campaign_ledger(campaign[1]), campaign[1])
     try:
@@ -622,6 +629,9 @@ SETTLE7_S = 1500
 SCRUB_RESERVE_S = 900
 DRAIN_OBSERVE_S = 1800  # §6.2: observe the drain after a stop that is not a resource danger
 STRICT_WAIT_S = 120  # 0.2.0 plan §4.2: the nodes strict before stage 3's first write
+# Stage 2 of the third campaign: every sampler target read fresh within
+# three sampling intervals of the cluster's start, before any load.
+TARGETS_WAIT_S = 3 * judge.VALUES["interval_s"]
 COLLECT_S = 1800  # the host's evidence at the run's end (after the stops); a teardown collects again
 
 
@@ -656,6 +666,12 @@ class Run:
             # by the criteria, an M run by its measurements only.
             self.tl["campaign"] = c3.CAMPAIGN
             self.tl["kind"] = self.kind
+            if c3.rehearsal(cfg["run_id"]):
+                # Never a run of the campaign (§15 "Rehearsal of M's stages"): its
+                # evidence never reads as an M's (judge.judge_m: never
+                # Complete; campaign.derive_r_b refuses it). The engine is
+                # M's all the same (self.kind).
+                self.tl.update(campaign=c3.REHEARSAL, kind="rehearsal", rehearsal=True)
             # The binary under test as evidence and results name it (§3): the
             # unpublished candidate H is never called a published release.
             self.tl["binary"] = {k: cfg["binary"].get(k) for k in ("kind", "commit", "sha256", "record_sha256",
@@ -670,11 +686,14 @@ class Run:
         self.current = None
         self.offset_ms = 0
         self.iv_ms = judge.VALUES["interval_s"] * 1000
+        # The chains' waits: the plan's, or a rehearsal's shorter ones.
+        self.times = c3.times(cfg) or {"chain_s": CHAIN_S, "settle7_s": SETTLE7_S, "scrub_reserve_s": SCRUB_RESERVE_S}
         self.start = self.clock.monotonic()
         # The run's time: the approved limit (never above the plan's 7.5 h),
         # counted once from the run's start, never reset by a stage.
         self.run_max = min(run_max_s(cfg), cfg["limits"].get("run_seconds", run_max_s(cfg)))
         self._prot_n, self._prot_seen = 0, None
+        self._why, self._last_blocking = [], None
 
     def remaining(self):
         return max(0.0, self.run_max - (self.clock.monotonic() - self.start))
@@ -726,7 +745,26 @@ class Run:
                 self._stop(self.current, "protection-violation", **bad)
                 return True
             return False
-        return self.c.run_step(step, deadline, check=check)
+        r = self.c.run_step(step, deadline, check=check)
+        if r is None and not self.stop:
+            # No result by the deadline or the load ended: what it was on
+            # (a wait that ran out names what blocked it).
+            try:
+                st = self.c.load_status() if hasattr(self.c, "load_status") else None
+            except Exception as e:  # noqa: BLE001 - the reason is recorded, the run goes on to its stop
+                st = {"error": str(e)[:160]}
+            st = st if isinstance(st, dict) else {}
+            done = [x.get("n") for x in st.get("steps", []) if isinstance(x, dict)]
+            why = (f"load step {step.get('kind')}: no result; the load "
+                   + (f"ended ({st.get('exit')})" if st.get("exit") else
+                      f"status unreadable ({st['error']})" if st.get("error") else
+                      f"still running (steps ended: {done[-3:]})"))
+            stage = step.get("stage") or self.current
+            self.tl.setdefault(stage, {}).setdefault("wait_timeouts", []).append(
+                {"at_ms": self.host_ms(), "blocking": [why]})
+            self.ev.event(self.clock.wall_ms(), "wait timeout", stage=stage, blocking=[why])
+            self._last_blocking = (stage, [why])
+        return r
 
     def protection(self, samples):
         """A protection counter above 0 in any sample (plan §6.2): the run
@@ -750,8 +788,15 @@ class Run:
         self._prot_n = len(samples)
         return self._prot_seen
 
+    def _block(self, why):
+        """A reason the condition being waited for is false now (what a
+        wait that runs out names, §15 "Rehearsal of M's stages")."""
+        self._why.append(why)
+
     def wait(self, stage, deadline, cond):
-        """Poll ``cond(samples)`` until true, a stop, or the deadline."""
+        """Poll ``cond(samples)`` until true, a stop, or the deadline. A wait
+        that runs out records what blocked it at its last poll (the
+        conditions' ``_block`` reasons) in the timeline and the events."""
         while True:
             if self._stopped(stage):
                 return False
@@ -760,10 +805,16 @@ class Run:
             if bad:
                 self._stop(stage, "protection-violation", **bad)
                 return False
+            self._why = []
             v = cond(samples)
             if v:
                 return v
             if self.clock.monotonic() >= deadline:
+                blocking = list(dict.fromkeys(self._why))[:20] or ["a time condition (no value named)"]
+                self.tl.setdefault(stage, {}).setdefault("wait_timeouts", []).append(
+                    {"at_ms": self.host_ms(), "blocking": blocking})
+                self.ev.event(self.clock.wall_ms(), "wait timeout", stage=stage, blocking=blocking)
+                self._last_blocking = (stage, blocking)
                 return False
             self.clock.sleep(self.poll_s)
 
@@ -781,7 +832,9 @@ class Run:
         if not ok and not self.stop:
             # Its exit condition not met by its maximum (or a precondition
             # not formed): the run ends here.
-            self._stop(st["stage"], "stage-exit", stage_name=st["name"])
+            lb = getattr(self, "_last_blocking", None)
+            self._stop(st["stage"], "stage-exit", stage_name=st["name"],
+                       **({"blocking": lb[1]} if lb and lb[0] == st["stage"] else {}))
         return ok
 
     # -- samples: fresh values only ---------------------------------------------
@@ -802,24 +855,39 @@ class Run:
 
     def _all_nodes(self, samples, key, pred):
         vals = [self._fresh(samples, n, key) for n in self.c.nodes()]
+        for n, v in zip(self.c.nodes(), vals):
+            if v is None or not pred(v):
+                self._block(f"{n} {key}: {'not sampled fresh' if v is None else v}")
         return all(v is not None and pred(v) for v in vals)
 
-    def _complete(self, samples):
+    def _complete(self, samples, targets=None):
         """Every sampler target's latest sample fresh and read (plan §7
-        stage 3: samples complete)."""
+        stage 3: samples complete); ``targets``: those of them only (stage
+        2's: the ones whose process exists by then)."""
         now = self.host_ms()
         last = {}
         for x in samples:
             last[x.get("target")] = x
-        for t in self.c.targets():
+        ok = True
+        for t in self.c.targets() if targets is None else targets:
             x = last.get(t)
-            if x is None or x.get("status") not in ("ok", "partial") or now - x["ended_wall_ms"] > 2 * self.iv_ms:
-                return False
-        return True
+            if x is None:
+                self._block(f"target {t}: never sampled")
+            elif x.get("status") not in ("ok", "partial"):
+                self._block(f"target {t}: {x.get('status')} {str(x.get('error') or '')[:160]}".rstrip())
+            elif now - x["ended_wall_ms"] > 2 * self.iv_ms:
+                self._block(f"target {t}: stale ({(now - x['ended_wall_ms']) // 1000} s)")
+            else:
+                continue
+            ok = False
+        return ok
 
     def _quiet(self, s):
-        return self._fresh(s, "controller", "arca_controller_gc_backlog") == 0 and \
-            self._all_nodes(s, "arca_node_reclaim_pending_records", lambda v: v == 0)
+        g = self._fresh(s, "controller", "arca_controller_gc_backlog")
+        if g != 0:
+            self._block(f"controller arca_controller_gc_backlog: {'not sampled fresh' if g is None else g}")
+            return False
+        return self._all_nodes(s, "arca_node_reclaim_pending_records", lambda v: v == 0)
 
     def _rejecting(self, v):
         # 3 write rejected, 4 recovery only (stricter): client writes refused.
@@ -836,9 +904,15 @@ class Run:
     def _admission(self, s, state):
         vals = [self._fresh(s, g, "arca_gateway_admission_state") for g in self.c.gateways()]
         if state == 3:
-            return all(self._rejecting(v) for v in vals)
-        return all(v == state for v in vals) and \
-            (state != 0 or self._fresh(s, "controller", "arca_controller_backpressure_state") == 0)
+            ok = all(self._rejecting(v) for v in vals)
+        else:
+            bp = self._fresh(s, "controller", "arca_controller_backpressure_state") if state == 0 else 0
+            ok = all(v == state for v in vals) and bp == 0
+            if bp != 0:
+                self._block(f"controller arca_controller_backpressure_state: {bp}")
+        if not ok:
+            self._block(f"gateway admission state {vals}, waiting for {'>= 3' if state == 3 else state}")
+        return ok
 
     # -- stage bodies ---------------------------------------------------------
 
@@ -850,6 +924,25 @@ class Run:
         return bool(checks) and not missing and all(c.get("ok") for c in checks.values())
 
     def s2(self, st, deadline):
+        if self.kind:
+            # The cluster first, then every sampler target fresh and read
+            # (the same condition as M's points, ``_complete``) before any
+            # load: a target that cannot be read stops the run here, in
+            # TARGETS_WAIT_S, as a tooling stop, never after a stage's
+            # maximum (§15 "Rehearsal of M's stages"). No load stage has
+            # started: M's outcome is Not run, S's criteria are not run.
+            if hasattr(self.c, "setup"):
+                self.c.setup()
+            # The targets whose process exists before any load (not the main
+            # load's, started in stage 3); M's points require every target.
+            ready = self.c.ready_targets() if hasattr(self.c, "ready_targets") else self.c.targets()
+            self.tl["2"]["targets_checked"] = list(ready)
+            if not self.wait("2", min(deadline, self.clock.monotonic() + TARGETS_WAIT_S),
+                             lambda s: self._complete(s, ready)):
+                if not self.stop:
+                    lb = self._last_blocking
+                    self._stop("2", "sampler-targets", **({"blocking": lb[1]} if lb and lb[0] == "2" else {}))
+                return False
         r = self.c.smoke(remaining_s=self.remaining())  # its own sub-runs: their stops are not this run's
         self.tl["2"]["smoke"] = r
         if self.kind:
@@ -895,7 +988,26 @@ class Run:
     def _settled(self, samples):
         """No compaction between any node's last two samples (M's points,
         §15 "R_b derivation fixed": none half done at the point)."""
-        return all(c3.compaction_settled(samples, n, self.host_ms(), 2 * self.iv_ms) for n in self.c.nodes())
+        moving = [n for n in self.c.nodes() if not c3.compaction_settled(samples, n, self.host_ms(), 2 * self.iv_ms)]
+        for n in moving:
+            self._block(f"{n}: compaction counters moving or not sampled twice")
+        return not moving
+
+    def _sampled_after(self, samples, t):
+        """Every node and the controller read in a sample started after
+        ``t`` (the host's time when the point's wait began, after its
+        writes ended): the point's values are then the writes' (the audit
+        of rehearsal r110-rh-m-20261202T161703Z: point 1 was taken on a
+        sample from before the fill's end, and the nodes' records did not
+        match the ledger)."""
+        late = set()
+        for x in samples:
+            if x.get("status") in ("ok", "partial") and x.get("started_wall_ms", x.get("ended_wall_ms", 0)) > t:
+                late.add(x.get("target"))
+        missing = [n for n in list(self.c.nodes()) + ["controller"] if n not in late]
+        for n in missing:
+            self._block(f"target {n}: no sample started after the point's writes ended")
+        return not missing
 
     def _point(self, stage, label, live):
         """M1's and M2's measuring point (r110-next-plan.md §6.1): the
@@ -914,7 +1026,9 @@ class Run:
         # The empty cluster's point: every target sampled fresh, and quiet
         # (the smoke's deletes collected and reclaimed), so that no record
         # leaves a node between the points (§15 "R_b derivation fixed").
-        if not self.wait("3", deadline, lambda s: self._quiet(s) and self._complete(s) and self._settled(s)):
+        t0 = self.host_ms()
+        if not self.wait("3", deadline, lambda s: self._quiet(s) and self._complete(s) and self._settled(s)
+                         and self._sampled_after(s, t0)):
             return False
         self._point("3", "0", 0)
         for step, name in ((fill, "fill_acknowledged"), (base, "base_acknowledged")):
@@ -923,8 +1037,9 @@ class Run:
         if not self.run_step({"kind": "start-probe", "key": BASE_KEY, "interval": 5.0, "stage": "3"}, deadline):
             return False
         self.tl["3"].update(baseline_probe_started=True)
+        t1 = self.host_ms()
         if not self.wait("3", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)
-                         and self._settled(s)):
+                         and self._settled(s) and self._sampled_after(s, t1)):
             return False
         self._point("3", "1", len(fill["keys"]) + 1)
         return True
@@ -933,8 +1048,9 @@ class Run:
         (fill,) = st["steps"]
         if not self._put_all(fill, "4", deadline, "fill_acknowledged"):
             return False
+        t2 = self.host_ms()
         if not self.wait("4", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)
-                         and self._settled(s)):
+                         and self._settled(s) and self._sampled_after(s, t2)):
             return False
         s = self.cfg["settings"]
         self._point("4", "2", s["m_fill1"] + 1 + s["m_fill2"])
@@ -965,7 +1081,8 @@ class Run:
         dels_done = self.clock.monotonic()
         tl["deletes_done_ms"] = self.host_ms()
         # M5: the 10^4 deletes' chain (GC grace, retention, reclaim) to its end.
-        if not self.wait("6", deadline, lambda x: self.clock.monotonic() >= dels_done + CHAIN_S and self._quiet(x)):
+        if not self.wait("6", deadline, lambda x: self.clock.monotonic() >= dels_done + self.times["chain_s"]
+                         and self._quiet(x)):
             return False
         tl["quiet_ms"] = self.host_ms()
         return True
@@ -1117,6 +1234,17 @@ class Run:
                     break
                 self.clock.sleep(self.poll_s)
             if win is None or self.clock.monotonic() - win < hold:
+                # C3a's window not completed: what blocked it at the end (the
+                # admission's reasons), as a wait that ran out records it.
+                self._why = []
+                if not self._admission(self.c.samples(), 0):
+                    blocking = list(dict.fromkeys(self._why))[:20]
+                else:
+                    blocking = [f"C3a: an uninterrupted {hold} s window not completed by the deadline"]
+                self.tl.setdefault("5", {}).setdefault("wait_timeouts", []).append(
+                    {"at_ms": self.host_ms(), "blocking": blocking})
+                self.ev.event(self.clock.wall_ms(), "wait timeout", stage="5", blocking=blocking)
+                self._last_blocking = ("5", blocking)
                 return False
             if "c2_judge_ms" in tl and not self.wait("5", deadline, lambda x: self.clock.monotonic() >= c2_end):
                 return False
@@ -1211,8 +1339,8 @@ class Run:
         # r110-20261122T030322Z). Bounded: the scrub keeps a reserve.
         tl7 = self.tl["7"]
         settle_from = (self.tl.get("6") or {}).get("end_ms") or tl7["start_ms"]
-        tl7["settle_after_ms"] = settle_from + SETTLE7_S * 1000
-        wait_end = deadline - SCRUB_RESERVE_S
+        tl7["settle_after_ms"] = settle_from + self.times["settle7_s"] * 1000
+        wait_end = deadline - self.times["scrub_reserve_s"]
         settled = self.wait("7", wait_end, lambda s: self.host_ms() >= tl7["settle_after_ms"] and self._quiet(s)) \
             if self.clock.monotonic() < wait_end else False
         if self._stopped("7"):
@@ -1537,7 +1665,9 @@ def main(argv=None, now=None, cluster_factory=None):
     except (ConfigError, OSError, ValueError) as e:
         print(f"configuration refused: {e}", file=sys.stderr)
         return 2
-    third = c3.label(cfg["run_id"]) is not None
+    third = c3.third(cfg["run_id"]) is not None
+    # A run of the campaign (the attempt ledger's), never a rehearsal.
+    ledgered = c3.label(cfg["run_id"]) is not None
     # T6: the tools as they are now (every r110/*.py), named by the approval
     # of the third campaign's preflights and runs; the files the run copies
     # to the host are checked against the same digests.
@@ -1553,8 +1683,8 @@ def main(argv=None, now=None, cluster_factory=None):
     if a.command in ("init-ledger", "close", "repair-orphan-sidecar"):
         # The third campaign's attempt ledger (local only, no host): created
         # once; a run that left no verdict closed (never as Passed).
-        if not third:
-            print(f"{a.command}: the third campaign's configurations only", file=sys.stderr)
+        if not ledgered:
+            print(f"{a.command}: the third campaign's runs only (never a rehearsal)", file=sys.stderr)
             return 2
         try:
             if a.command == "init-ledger":
@@ -1577,7 +1707,7 @@ def main(argv=None, now=None, cluster_factory=None):
         # Candidate H (§3, §15): built on the load host from the
         # configuration's commit; not a run (no ledger line, no load). It
         # prints the record and its sha256 for the configuration.
-        if not third or cfg["binary"].get("kind") != candidate.KIND:
+        if not ledgered or cfg["binary"].get("kind") != candidate.KIND:
             print("build-candidate: a third-campaign configuration of an unpublished candidate", file=sys.stderr)
             return 2
         from . import remote
@@ -1615,10 +1745,10 @@ def main(argv=None, now=None, cluster_factory=None):
                                   campaign=(cfg, a.evidence) if campaign else None,
                                   tools_tree=tools["tree"] if tools else None)
         seed = preflight_boot_ids(a.evidence, cfg) if campaign and a.command == "run" else None
-        if third and not campaign and not c3.known(cfg, cfg["run_id"]):
+        if ledgered and not campaign and not c3.known(cfg, cfg["run_id"]):
             # Collect and teardown only for a run the ledger knows.
             raise NotApproved(f"{cfg['run_id']} made no contact in the campaign's attempt ledger")
-        if third and campaign:
+        if ledgered and campaign:
             # The run's slot (r110-next-plan.md §7), consumed here, before
             # its first contact with a host.
             with open(a.approval, "rb") as f:
@@ -1655,20 +1785,22 @@ def main(argv=None, now=None, cluster_factory=None):
                          {k: res[k] for k in ("complete", "attempt", "incomplete", "errors")}, indent=1))
         return 0 if (res.get("complete") if a.command == "collect" else "kept" not in res) else 1
     ev = Evidence(a.evidence, cfg["run_id"])
-    if third:
+    if ledgered:
         # The ledger's head the run's own claim wrote (§7), with its evidence.
         ev.save("ledger-head.json", claimed["ledger_head"])
     ev.save("config.json", {"config": cfg, "config_sha256": sha})
     # The campaign's ledger reads the candidate and the archive from here.
     ev.save("approval.json", approval)
     res = Run(cfg, cluster, ev, collect=collect_kw).execute()
-    if third:
+    if ledgered:
         try:
             c3.record_verdict(cfg, res["outcome"], os.path.join(ev.dir, "result.json"))
         except (OSError, c3.Refused) as e:
             # Not recorded: the slot rules take the run as not Complete.
             print(f"verdict not recorded in the attempt ledger: {e}", file=sys.stderr)
     print(json.dumps({"outcome": res["outcome"], "evidence": ev.dir}))
+    if c3.rehearsal(cfg["run_id"]):
+        return 0 if res["outcome"] == judge.REHEARSAL and not res.get("stop") else 1
     return 0 if res["outcome"] in (judge.PASSED, c3.COMPLETE) else 1
 
 

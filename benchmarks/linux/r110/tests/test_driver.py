@@ -1255,6 +1255,17 @@ class ReviewFindingsEngine(EngineBase):
         self.assertTrue(engine.stage(driver.stages(self.cfg)[4], engine.s5))
         self.assertEqual(engine.tl["5"]["c3a"], judge.PASSED)
 
+    def test_a_c3a_window_never_completed_names_what_blocked_it(self):
+        # The C3a hold loop runs out like a wait: its blocker is recorded.
+        c = FakeCluster(self.cfg, self.clock)
+        c.admission = 3  # never back to accepting
+        engine = driver.Run(self.cfg, c, driver.Evidence(os.path.join(self.dir, "e"), self.cfg["run_id"]), self.clock)
+        self.assertFalse(engine.stage(driver.stages(self.cfg)[4], engine.s5))
+        w = engine.tl["5"]["wait_timeouts"][-1]["blocking"]
+        self.assertTrue(any(x.startswith("gateway admission state [3]") for x in w), w)
+        self.assertEqual(engine.stop["reason"], "stage-exit")
+        self.assertEqual(engine.stop["blocking"], w)
+
     def test_the_skipped_hold_and_probe_ticks_are_recorded_and_c3a_not_passed(self):
         """Review of #78: the driver reads the hold's and the probes'
         live-limit counts from their step results into the timeline; with a

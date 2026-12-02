@@ -337,7 +337,7 @@ class SshCluster:
                 + [f"system_fdb {h}" for h in self.cfg.get("system_fdb_hosts", [])]
                 + (["archive"] if self.cfg["binary"].get("archive_sha256") else [])
                 + (["local_space"] + [f"system_fdb_detected {h}" for h in hosts]
-                   if c3.label(self.cfg["run_id"]) else [])
+                   if c3.third(self.cfg["run_id"]) else [])
                 + (["build_record"] if self.cfg["binary"].get("kind") == candidate.KIND else []))
 
     def clock_offset_ms(self, host=None):
@@ -361,7 +361,7 @@ class SshCluster:
         need = self.cfg["stop_rules"].get("preflight_free_gib", 12.2) - (1.0 if s["allotment_bytes"] < (1 << 30) else 0)
         c["space"] = {"ok": data >= need * (1 << 30) and root >= 3 * (1 << 30), "data": data, "root": root,
                       "need_gib": need}
-        if c3.label(self.cfg["run_id"]):
+        if c3.third(self.cfg["run_id"]):
             for h in self.cfg["hosts"]:
                 c[f"system_fdb_detected {h}"] = self._system_fdb_detected(h)
             c["space"] = self._space_c3(data, root)
@@ -402,7 +402,7 @@ class SshCluster:
                     and (r["free_data"] is None or r["free_data"] >= 3 << 30)
             except (ValueError, IndexError, KeyError, TypeError):
                 r, ok = {"raw": raw[-200:]}, False
-            if ok and c3.label(self.cfg["run_id"]) and h in self.cfg.get("system_fdb_hosts", []):
+            if ok and c3.third(self.cfg["run_id"]) and h in self.cfg.get("system_fdb_hosts", []):
                 # T5: a host whose system FoundationDB is on / keeps 10 % of it
                 # free at the preflight (the run stops below 7 %).
                 floor = common.free_floor(r["total_root"], 0, self.cfg["stop_rules"]
@@ -570,12 +570,23 @@ class SshCluster:
 
     # -- setup, smoke ----------------------------------------------------------
 
+    def run_dirs(self):
+        """Every directory the run's processes write to or the sampler
+        reads, made by ``setup`` before any starts (§15 "Rehearsal of M's
+        stages": the private FoundationDB's trace directory was not, and
+        point 0 never came): the run's logs, records, alarms, tools and
+        main load; FoundationDB's data and trace directories (``-d``,
+        ``-L``); each node's data directory (``--dir``). A smoke sub-run's
+        directory is made when it starts (``start_load``)."""
+        return [f"{self.run_dir}/logs", f"{self.run_dir}/services", f"{self.run_dir}/alarms", f"{self.tools}/r110",
+                self.load_dir, self.fdb_data, f"{self.fdb_data}/d", f"{self.fdb_data}/l"] + [
+                    f"{self.run_dir}/d{i}" for i in range(self.cfg["settings"]["nodes"])]
+
     def setup(self):
         rid = self.cfg["run_id"]
         self.ssh(f"[ ! -e {Q(self.run_dir)} ] && [ ! -e {Q(self.fdb_data)} ] || "
                  f"{{ echo 'run directories exist' >&2; exit 1; }}; "
-                 f"mkdir -p {Q(self.run_dir)}/logs {Q(self.run_dir)}/services {Q(self.run_dir)}/alarms "
-                 f"{Q(self.tools)}/r110 {Q(self.fdb_data)} && "
+                 f"mkdir -p {' '.join(Q(d) for d in self.run_dirs())} && "
                  f"echo {Q(rid)} > {Q(self.run_dir)}/{MARK} && echo {Q(rid)} > {Q(self.fdb_data)}/{MARK} && "
                  f": > {Q(self.run_dir)}/services/started.list")
         # From here on (this run's directories made, no process started yet)
@@ -628,20 +639,26 @@ class SshCluster:
                         "--services", f"{self.run_dir}/services", "--alarms", f"{self.run_dir}/alarms",
                         "--stop-file", f"{self.load_dir}/stop.json",
                         "--min-free-gib", g["min_free_gib"], "--min-mem-mib", g["min_mem_mib"],
-                        "--heartbeat-timeout", g["heartbeat_timeout_s"], *self._campaign_args(sentinel=True))
+                        "--heartbeat-timeout", g["heartbeat_timeout_s"], *self._campaign_args("sentinel"))
         self.ssh(f"mkdir -p {Q(self.load_dir)}")
         self.start("sentinel", ["sh", "-c", "exec " + cmd])
 
-    def _campaign_args(self, sentinel=False):
+    def _campaign_args(self, role):
         """The third campaign's limits for a host-side tool (none for the
-        0.2.0 one: its commands are as before)."""
-        if not c3.label(self.cfg["run_id"]):
+        0.2.0 one: its commands are as before). ``role``: ``load``, ``guard``
+        or ``sentinel``. The data file system's floor in per cent (T4) is
+        the guard's and the sentinel's to enforce (and the watchdog's and
+        the preflight's); the load has no free-space check of its own and
+        no such option."""
+        if not c3.third(self.cfg["run_id"]):
             return []
         name = c3.ceilings_name(self.cfg["run_id"])
-        # T4: the data file system's floor in per cent too.
+        if role == "load":
+            return ["--campaign", name]
         pct = ["--min-free-pct", self.cfg["stop_rules"]["guard"]["min_free_pct"]]
-        if not sentinel:
+        if role == "guard":
             return ["--campaign", name, *pct]
+        assert role == "sentinel", role
         return ["--campaign", name, *pct, "--max-seconds", c3.run_max_s(self.cfg) + 1800 + 1800]
 
     def stop_sentinel(self):
@@ -651,7 +668,20 @@ class SshCluster:
         return self._stop("sampler.json", 30)
 
     def start(self, name, command):
-        return self.py(START, self.tools, name, self.run_dir, *command)
+        out = self.py(START, self.tools, name, self.run_dir, *command)
+        # Each service started (START writes its record services/<name>.json).
+        self.started_names = getattr(self, "started_names", []) + [name]
+        return out
+
+    def ready_targets(self):
+        """The sampler's targets that can be read now: every one but a
+        process target whose service record no process of the run has
+        written yet (the main load's, ``proc-load``: its guard writes it in
+        stage 3). Derived from ``sampler_config`` and the services started
+        so far, never a list of names (the third campaign's stage 2)."""
+        names = set(getattr(self, "started_names", []))
+        return [t["name"] for t in self.sampler_config()["targets"]
+                if t["kind"] != "proc" or os.path.basename(t["record"])[:-len(".json")] in names]
 
     def cluster_services(self):
         """FoundationDB, four nodes with their allotments, controller,
@@ -687,9 +717,15 @@ class SshCluster:
         k, m, small = s.get("k", 2), s.get("m", 1), s.get("small_threshold", 0)
         self.ssh(f"{admin} create-groups --tier default --device-class hdd --failure-domain node --count 2 "
                  f"--k {k} --m {m} --chunk-bytes {s['chunk_bytes']} --small-threshold {small}")
+        # A rehearsal's background chains, shortened (§15 "Rehearsal of M's
+        # stages"); a run of the campaign keeps the controller's defaults.
+        rh = c3.times(self.cfg)
+        fast = ["--gc-grace-secs", str(rh["gc_grace_secs"]), "--gc-interval-secs", str(rh["gc_interval_secs"]),
+                "--reclaim-interval-secs", str(rh["reclaim_interval_secs"])] if rh else []
         self.start("controller", env + [self.bin, "controller", "--cluster-file", cf, "--id", "ctl",
                                         "--http", f"{addr}:{p['controller_metrics']}", "--failure-domain", "node",
-                                        "--admission-max-chunk-bytes", str(s["admission_max_chunk_bytes"])])
+                                        "--admission-max-chunk-bytes", str(s["admission_max_chunk_bytes"]),
+                                        *fast])
         self.start("gateway0", env + [self.bin, "gateway", "--backend", "cluster", "--cluster-file", cf,
                                       "--allow-anonymous", "--listen", f"{addr}:{p['gateway']}",
                                       "--metrics-listen", f"{addr}:{p['gateway_metrics']}", "--k", str(k),
@@ -727,7 +763,7 @@ class SshCluster:
                    "arca_gateway_node_capacity_refusals_total", "arca_gateway_placement_capacity_failures_total",
                    # 0.2.0 (ADR-0041): SlowDown from the commit queue, before any commit.
                    "arca_gateway_commit_queue_refused_full_total", "arca_gateway_commit_queue_refused_wait_total"]
-        if c3.label(self.cfg["run_id"]):
+        if c3.third(self.cfg["run_id"]):
             # The delete fence and cache clean-up of E1-E4 (after 0.2.1), as
             # evidence only (no criterion reads them): a C1b or M5 shortfall
             # can then be told apart from a fence that refused or held
@@ -743,7 +779,7 @@ class SshCluster:
               {"name": "gateway0", "kind": "metrics", "url": f"http://127.0.0.1:{p['gateway_metrics']}/metrics",
                "families": gw_fams},
               {"name": "controller-log", "kind": "log", "path": f"{self.run_dir}/logs/controller.log"}]
-        if c3.label(self.cfg["run_id"]):
+        if c3.third(self.cfg["run_id"]):
             t += self.measurement_targets()
         return {"run_id": self.cfg["run_id"], "interval": judge.VALUES["interval_s"], "targets": t}
 
@@ -792,24 +828,29 @@ class SshCluster:
                          "--object-size", self.cfg["settings"]["object_size"],
                          "--bucket", f"r110-{sub}" if sub else "r110",
                          *(["--heartbeat", hb, "--heartbeat-id", self.cfg["run_id"]] if heartbeat else []),
-                         "--limits", json.dumps(lim), *self._campaign_args())
+                         "--limits", json.dumps(lim), *self._campaign_args("load"))
         guard = self.tool("guard", "run", "--run-dir", d, "--heartbeat", hb, "--data-dir", self.mount,
                           "--min-free-gib", g["min_free_gib"], "--min-mem-mib", g["min_mem_mib"],
                           "--heartbeat-timeout", g["heartbeat_timeout_s"], "--heartbeat-id", self.cfg["run_id"],
-                          "--max-seconds", lim["run_seconds"] + 600, *self._campaign_args(),
+                          "--max-seconds", lim["run_seconds"] + 600, *self._campaign_args("guard"),
                           "--record-dir", f"{self.run_dir}/services", "--record-name", "load-" + sub if sub else "load",
                           # A smoke sub-run's exercised stop must not reach the
                           # main run's services: only the main guard gets them.
                           *([] if sub else ["--services", f"{self.run_dir}/services"]),
                           "--", "sh", "-c", "exec " + load)
         self.start("guard" + (f"-{sub}" if sub else ""), ["sh", "-c", "exec " + guard])
+        # The guard writes its load's record (--record-name) as it starts it.
+        self.started_names = getattr(self, "started_names", []) + ["load-" + sub if sub else "load"]
         self.step_n = 0
         return d
 
     def smoke(self, remaining_s=None):
         """Stage 2 in sub-runs of their own: a withheld heartbeat stops a
-        load; an attempt limit ends one; 100 PUT, GET, DELETE and a verify."""
-        self.setup()
+        load; an attempt limit ends one; 100 PUT, GET, DELETE and a verify.
+        The cluster is set up here unless the driver did it first (the
+        third campaign checks the sampler's targets before any load)."""
+        if not getattr(self, "setup_started", False):
+            self.setup()
         res = {"errors": 0}
         t0 = time.monotonic()
 
@@ -845,6 +886,8 @@ class SshCluster:
         if not verify or verify.get("violations") or not verify.get("complete") or gets != len(keys):
             res["errors"] += 1
         res["ops"] = {"verify": verify, "gets_found": gets}
+        if getattr(self, "smoke_waits", None):
+            res["blocking"] = list(self.smoke_waits)
         return res
 
     def _send(self, d, n, step):
@@ -886,12 +929,19 @@ class SshCluster:
         return st
 
     def _wait_exit(self, d, seconds):
+        """The sub-run's final status once its load exited; None after
+        ``seconds``, with what it was on recorded (``smoke_waits``)."""
         end = time.monotonic() + seconds
+        st = None
         while time.monotonic() < end:
             st = self._status(d)
             if st and st.get("exit"):
                 return st
             time.sleep(2)
+        done = [x.get("n") for x in (st or {}).get("steps", []) if isinstance(x, dict)]
+        self.smoke_waits = getattr(self, "smoke_waits", []) + [
+            f"{os.path.basename(d)}: its load did not exit in {seconds} s "
+            + (f"(steps ended: {done[-3:]})" if st else "(no status read)")]
         return None
 
     # -- the main run's load ----------------------------------------------------
@@ -946,7 +996,7 @@ class SshCluster:
                "boot_ids": getattr(self, "boot_seed", None) or {},
                "limits": {"max_test_dir_bytes": self.cfg["stop_rules"]["max_test_dir_bytes"],
                           **self._watchdog_floors()}}
-        if c3.label(self.cfg["run_id"]):
+        if c3.third(self.cfg["run_id"]):
             # The operator's file systems the run writes (T4).
             cfg["local_paths"] = [self.cfg["local_dir"]] + (
                 [self.evidence_root] if getattr(self, "evidence_root", None) else [])
@@ -960,7 +1010,7 @@ class SshCluster:
 
     def _watchdog_floors(self):
         """The third campaign's free-space floors for the watchdog (T4, T5)."""
-        if not c3.label(self.cfg["run_id"]):
+        if not c3.third(self.cfg["run_id"]):
             return {}
         sr = self.cfg["stop_rules"]
         return {"data_min_free_gib": sr["guard"]["min_free_gib"], "data_min_free_pct": sr["guard"]["min_free_pct"],
@@ -1141,7 +1191,7 @@ class SshCluster:
         from . import evidence
         meta = dict(meta or {}, binary_sha256=self.cfg["binary"]["sha256"],
                     binary_commit=self.cfg["binary"]["commit"])
-        if c3.label(self.cfg["run_id"]):
+        if c3.third(self.cfg["run_id"]):
             meta.update(binary_kind=self.cfg["binary"]["kind"], binary_label=candidate.label(self.cfg["binary"]),
                         binary_record_sha256=self.cfg["binary"].get("record_sha256"))
         return evidence.collect(self._evidence_call, self.evidence_roots(), dest, self.cfg["run_id"], meta=meta, **kw)

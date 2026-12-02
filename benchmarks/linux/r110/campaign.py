@@ -71,15 +71,45 @@ def label(run_id):
     return m.group(1)
 
 
+# A rehearsal of M's stages at the host-smoke scale (r110-next-plan.md
+# §13.1, §15 "Rehearsal of M's stages"): never a run of the campaign. Its
+# ID never matches ``RUN_ID``, so ``label`` is None for it and the attempt
+# ledger (``read``, ``runs``, ``check_slot``, ``claim``, ``known``) never
+# takes it; it runs M's stages, sampling, floors and pins (``third``).
+REHEARSAL = "r110-rh"
+REHEARSAL_ID = re.compile(r"r110-rh-(m)-([0-9]{8}T[0-9]{6}Z)")
+
+
+def rehearsal(run_id):
+    """Whether ``run_id`` is a rehearsal's (``r110-rh-m-<UTC>``)."""
+    m = REHEARSAL_ID.fullmatch(run_id) if isinstance(run_id, str) else None
+    if not m:
+        return False
+    try:
+        datetime.datetime.strptime(m.group(2), "%Y%m%dT%H%M%SZ")
+    except ValueError:
+        return False
+    return True
+
+
+def third(run_id):
+    """The run's label (``m1`` … ``s3``), ``rh-m`` for a rehearsal, else
+    None: whether the third campaign's stages and rules apply. The attempt
+    ledger's rules use ``label`` only."""
+    return label(run_id) or ("rh-m" if rehearsal(run_id) else None)
+
+
 def kind(run_id):
-    """``m`` or ``s`` (None: not this campaign's)."""
+    """``m`` or ``s`` (None: not this campaign's); a rehearsal is M's."""
     lb = label(run_id)
-    return lb[0] if lb else None
+    if lb:
+        return lb[0]
+    return "m" if rehearsal(run_id) else None
 
 
 def ceilings_name(run_id):
     """The name of this run's limits in ``budget.CEILINGS``."""
-    return f"{CAMPAIGN}-{kind(run_id)}"
+    return f"{REHEARSAL}-m" if rehearsal(run_id) else f"{CAMPAIGN}-{kind(run_id)}"
 
 
 # -- values (§4.2, §5, §6.2, §12.1; T2, T7) ----------------------------------
@@ -128,6 +158,19 @@ M_MAX_OBJECTS, M_MAX_DELETES, M_MAX_LIVE = 20_000, 10_000, 20_000
 
 STAGE_MAX_S = {"1": 1800, "2": 1800, "3": 9000, "4": 12000, "5": 9000, "6": 6000, "7": 14400}
 RUN_MAX_S = {"m": 4 * 3600, "s": 15 * 3600}
+
+# A rehearsal's values (§15 "Rehearsal of M's stages"), fixed: the host-smoke
+# envelope (budget.CEILINGS["r110-rh-m"]: 2,000 attempts, 128 MiB, 500 live,
+# 30 min) with M's stages at about 1 % of M's counts, and the background
+# chains shortened so that they fit (the controller's GC grace and
+# intervals, the nodes' retention, the driver's waits). Only a rehearsal
+# may carry them; a run of the campaign refuses every one.
+REHEARSAL_SETTINGS = dict(SETTINGS, reclaim_retention_secs=60, reclaim_skew_secs=10, churn_rate=1)
+REHEARSAL_M = {"m_fill1": 99, "m_fill2": 100, "m_delete": 60, "churn_seconds": 60}
+REHEARSAL_TIMES = {"gc_grace_secs": 60, "gc_interval_secs": 10, "reclaim_interval_secs": 10, "chain_s": 180,
+                   "settle7_s": 60, "scrub_reserve_s": 120}
+REHEARSAL_STAGE_MAX_S = {"1": 300, "2": 900, "3": 600, "4": 300, "5": 300, "6": 600, "7": 600}
+REHEARSAL_RUN_S = 1800
 # The test directories (§9): the four allotments, the private
 # FoundationDB's cap (at most 6 GiB) and 2 GiB of logs, samples and ledger.
 FDB_DIR_CAP_MAX = 6 * GIB
@@ -272,6 +315,10 @@ def derive_r_b(cfg, tl, samples, result, nodes=("node0", "node1", "node2", "node
     non-linear one) or ``ValueError`` from ``s_values`` (R_b outside its
     band, a value above its ceiling)."""
     F = fractions.Fraction
+    if label(cfg.get("run_id")) is None or tl.get("rehearsal") or tl.get("kind") == "rehearsal" \
+            or tl.get("campaign") == REHEARSAL:
+        raise Underived(f"{cfg.get('run_id')}: not a run of the {CAMPAIGN} campaign (a rehearsal is never measured "
+                        "for S)")
     if not isinstance(result, dict) or result.get("outcome") != COMPLETE or result.get("kind") != "m":
         raise Underived(f"M's outcome {(result or {}).get('outcome')!r}: R_b only from a Complete M")
     s = cfg["settings"]
@@ -395,21 +442,170 @@ def _real(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+def rehearsal_root_problem(root):
+    """Why ``root`` cannot be a rehearsal's evidence root, or None: its last
+    part ``r110-rh…`` and no part ``r110-c3…``; on this machine, no
+    directory above it holding an attempt ledger (``attempts.jsonl`` or its
+    ``.heads``; a sibling ``r110-c3…`` is not one) and nothing of the
+    campaign's below it (an ``r110-c3…``
+    entry, an attempt ledger) within three levels."""
+    if not isinstance(root, str) or not os.path.isabs(root):
+        return "an absolute path"
+    parts = [p for p in root.split("/") if p]
+    if not parts or not parts[-1].startswith(REHEARSAL):
+        return f"its own directory, named {REHEARSAL}-…"
+    if any(p.startswith(CAMPAIGN) for p in parts):
+        return f"never inside the campaign's ({CAMPAIGN}-…)"
+
+    def ledger(name):
+        return name == "attempts.jsonl" or name.endswith(".jsonl.heads")
+
+    def ledgerish(name):
+        return name.startswith(CAMPAIGN) or ledger(name)
+    d = os.path.dirname(root)
+    while True:
+        try:
+            if any(ledger(n) for n in os.listdir(d)):
+                return f"{d} holds the campaign's attempt ledger or evidence"
+        except OSError:
+            pass
+        if d == os.path.dirname(d):
+            break
+        d = os.path.dirname(d)
+    for top, dirs, files in os.walk(root):
+        if top[len(root):].count(os.sep) >= 3:
+            dirs[:] = []
+        if any(ledgerish(n) for n in dirs + files if not n.startswith(REHEARSAL)):
+            return f"{top} holds the campaign's attempt ledger or evidence"
+    return None
+
+
+def _within(a, b):
+    """Whether path ``a`` is ``b`` or below it."""
+    a, b = os.path.normpath(a), os.path.normpath(b)
+    return a == b or a.startswith(b.rstrip("/") + "/")
+
+
+def rehearsal_paths_problem(cfg):
+    """Why a rehearsal's paths are not disjoint from the campaign
+    configuration it names (``campaign_config``), or None. Its evidence
+    root, operator directory and smoke ledger against the campaign's
+    evidence root, attempt ledger (and its ``.heads``) and operator
+    directory, and its run's directories on the load host against the
+    campaign run's and its binary's directory: none equal to, inside or
+    around another."""
+    p = cfg.get("campaign_config")
+    if not (isinstance(p, str) and os.path.isabs(p)):
+        return "campaign_config: the campaign configuration's absolute path (the rehearsal stays apart from it)"
+    try:
+        with open(p) as f:
+            camp = json.load(f)
+    except (OSError, ValueError) as e:
+        return f"campaign_config: unreadable ({e})"
+    if not isinstance(camp, dict) or label(camp.get("run_id")) is None:
+        return "campaign_config: a configuration of a run of the campaign"
+    sl = cfg.get("smoke_ledger")
+    if not (isinstance(sl, str) and os.path.isabs(sl)):
+        return "smoke_ledger: the host-smoke ledger's absolute path"
+    mine = {"evidence_root": cfg.get("evidence_root"), "local_dir": cfg.get("local_dir"), "smoke_ledger": sl}
+    al = camp.get("attempt_ledger") or ""
+    theirs = {"evidence_root": camp.get("evidence_root"), "attempt_ledger": al,
+              "attempt_ledger's directory": os.path.dirname(al) if al else None,
+              "local_dir": camp.get("local_dir")}
+    for a, pa in mine.items():
+        for b, pb in theirs.items():
+            if isinstance(pa, str) and isinstance(pb, str) and pb and (_within(pa, pb) or _within(pb, pa)):
+                return f"{a} {pa} and the campaign's {b} {pb} overlap"
+    r, cr = cfg["remote"], camp.get("remote") or {}
+    mine = {k: r.get(k) for k in ("run_dir", "fdb_data")}
+    mine["binary's directory"] = os.path.dirname(r.get("binary_path", ""))
+    theirs = {k: cr.get(k) for k in ("run_dir", "fdb_data")}
+    theirs["binary's directory"] = os.path.dirname(cr.get("binary_path", "")) if cr.get("binary_path") else None
+    for a, pa in mine.items():
+        for b, pb in theirs.items():
+            if isinstance(pa, str) and isinstance(pb, str) and pa and pb and (_within(pa, pb) or _within(pb, pa)):
+                return f"remote {a} {pa} and the campaign's {b} {pb} overlap"
+    return None
+
+
+SMOKE_ROW = re.compile(r"\|\s*(\d+)\s*\|")
+
+
+def check_smoke_ledger(path, entry, run_id):
+    """The host-smoke ledger's entry for this rehearsal (§13.1: at most 3
+    load-starting attempts, each recorded before it starts): the row
+    ``entry`` exists, names this run ID as a rehearsal, is attempt k/3 with
+    k at most 3, has no result yet (it is read before the first contact),
+    and at most 3 rows name a rehearsal of M's stages. Raises ``Refused``."""
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        raise Refused(f"smoke_ledger: unreadable ({e})") from None
+    rows = {}
+    for line in lines:
+        m = SMOKE_ROW.match(line)
+        if m:
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            rows[int(m.group(1))] = cells
+    row = rows.get(entry)
+    if row is None or len(row) < 8:
+        raise Refused(f"smoke_ledger_entry {entry}: no such row in the host-smoke ledger (recorded before start)")
+    scenario, attempt, result = row[2], row[3], row[-1]
+    if run_id not in scenario or "rehearsal of M's stages" not in scenario:
+        raise Refused(f"smoke_ledger_entry {entry}: its scenario does not name this rehearsal ({run_id})")
+    if not re.fullmatch(r"[123]/3", attempt):
+        raise Refused(f"smoke_ledger_entry {entry}: attempt {attempt!r}, at most 3/3 (§13.1)")
+    if result and not result.lower().startswith("pending"):
+        raise Refused(f"smoke_ledger_entry {entry}: it has a result already (an entry is recorded before start)")
+    if sum("rehearsal of M's stages" in r[2] for r in rows.values() if len(r) > 2) > 3:
+        raise Refused("the host-smoke ledger names more than 3 rehearsals of M's stages (§13.1)")
+
+
+def times(cfg):
+    """A rehearsal's waits and the controller's background intervals
+    (``REHEARSAL_TIMES``); None for a run of the campaign (the plan's)."""
+    return dict(REHEARSAL_TIMES) if rehearsal(cfg["run_id"]) else None
+
+
 def validate(cfg, error):
     """The campaign's values in ``cfg`` (settings, limits, stage maxima,
     stop rules, judgement), never looser than the plan and only by its
     formulas; ``error(text)`` raises. Fills the limits left out with the
-    plan's."""
+    plan's. A rehearsal's are its own fixed values (``REHEARSAL_*``)."""
     rid = cfg["run_id"]
     k = kind(rid)
-    if cfg.get("campaign") != CAMPAIGN:
-        error(f"campaign: {CAMPAIGN!r} for a run ID of the third campaign")
+    rh = rehearsal(rid)
+    if rh:
+        # Never the campaign's: no attempt ledger to write, its own
+        # campaign name, its run's directories outside the campaign's.
+        if cfg.get("campaign") != REHEARSAL:
+            error(f"campaign: {REHEARSAL!r} for a rehearsal's run ID")
+        if "attempt_ledger" in cfg:
+            error("attempt_ledger: a rehearsal has none (it is never a run of the campaign)")
+        if cfg.get("rehearsal_times") != REHEARSAL_TIMES:
+            error(f"rehearsal_times: {REHEARSAL_TIMES}")
+        for name in ("run_dir", "fdb_data", "binary_path"):
+            if "/r110-c3-" in cfg["remote"].get(name, "") or "/r110-c3-" in cfg.get("local_dir", ""):
+                error(f"remote.{name}: a rehearsal's own area, never the campaign's (r110-c3-*)")
+        why = rehearsal_root_problem(cfg.get("evidence_root")) or rehearsal_paths_problem(cfg)
+        if why:
+            error(why if why.startswith(("campaign_config", "smoke_ledger")) else f"evidence_root: {why}")
+    else:
+        if cfg.get("campaign") != CAMPAIGN:
+            error(f"campaign: {CAMPAIGN!r} for a run ID of the third campaign")
+        for name in ("rehearsal_times", "campaign_config", "smoke_ledger"):
+            if name in cfg:
+                error(f"{name}: a rehearsal's only, never a run of the campaign")
+        for name in ("evidence_root", "attempt_ledger"):
+            if any(part.startswith(REHEARSAL) for part in str(cfg.get(name, "")).split("/")):
+                error(f"{name}: a rehearsal's ({REHEARSAL}-*), never the campaign's")
     # The binary under test (§3): a published archive, or the unpublished
     # candidate H with its build record (§15).
     if cfg["binary"].get("kind") not in candidate.KINDS:
         error(f"binary.kind: one of {candidate.KINDS}")
     s = cfg["settings"]
-    for name, v in SETTINGS.items():
+    for name, v in (REHEARSAL_SETTINGS if rh else SETTINGS).items():
         got = s.get(name)
         if not _num(got) or got != v:
             error(f"setting {name}={got!r}: the plan's is {v}")
@@ -431,18 +627,20 @@ def validate(cfg, error):
             error(f"churn_window_s: {CHURN_WINDOW_S} (T8)")
         live_max = want["max_live"]
     else:
-        for name, v in M_SETTINGS.items():
+        for name, v in (REHEARSAL_M if rh else M_SETTINGS).items():
             if not _num(s.get(name)) or s.get(name) != v:
                 error(f"setting {name}={s.get(name)!r}: M's is {v}")
         churn = s["churn_seconds"] * s["churn_rate"]
         if s["m_fill1"] + 1 + s["m_fill2"] > M_MAX_OBJECTS or churn > s["m_delete"] \
                 or s["m_delete"] + churn > M_MAX_DELETES:
             error("M's work outside §6.2: 2 x 10^4 objects, 10^4 deletes")
-        live_max = M_MAX_LIVE
+        live_max = budget.CEILINGS[ceilings_name(rid)]["max_live"] if rh else M_MAX_LIVE
     extra = set(s) - set(SETTINGS) - (set(M_SETTINGS) if k == "m" else set(S_FRACTIONS) | {"r_b", "churn_seconds", "churn_window_s"})
     if extra:
         error(f"settings not in the plan: {sorted(extra)}")
-    if churn_floors(s["churn_seconds"], s["churn_rate"]) is None:
+    # A rehearsal's churn is one window of its own length.
+    if (judge.churn_window_floors(s["churn_seconds"], s["churn_rate"], s["churn_seconds"]) if rh
+            else churn_floors(s["churn_seconds"], s["churn_rate"])) is None:
         error("the churn: whole 600 s windows at a positive rate")
     ceil = budget.CEILINGS[ceilings_name(rid)]
     lim = cfg["limits"]
@@ -457,7 +655,7 @@ def validate(cfg, error):
         error(f"limit max_live={lim['max_live']} above {live_max} (2 x L0, §5.1)" if k == "s"
               else f"limit max_live={lim['max_live']} above M's {live_max}")
     mx = cfg["stage_max_s"]
-    for st, v in STAGE_MAX_S.items():
+    for st, v in (REHEARSAL_STAGE_MAX_S if rh else STAGE_MAX_S).items():
         if not budget.valid_limit(mx.get(st, v)) or mx.get(st, v) > v:
             error(f"stage {st} maximum above the plan's {v} s")
     if set(mx) - set(STAGE_MAX_S):
@@ -484,7 +682,7 @@ def validate(cfg, error):
             and re.fullmatch(r"[A-Za-z0-9/._-]+", er)):
         error("evidence_root: the campaign's evidence root, an absolute path (§7)")
     lp = cfg.get("attempt_ledger")
-    if not (isinstance(lp, str) and os.path.isabs(lp) and os.path.normpath(lp) == lp and lp.count("/") >= 2
+    if not rh and not (isinstance(lp, str) and os.path.isabs(lp) and os.path.normpath(lp) == lp and lp.count("/") >= 2
             and re.fullmatch(r"[A-Za-z0-9/._-]+", lp)):
         error("attempt_ledger: the campaign's one attempt ledger, an absolute path (§7)")
     sr = cfg["stop_rules"]
@@ -513,7 +711,7 @@ def judgement_values(cfg):
 
 
 def run_max_s(cfg):
-    return RUN_MAX_S[kind(cfg["run_id"])]
+    return REHEARSAL_RUN_S if rehearsal(cfg["run_id"]) else RUN_MAX_S[kind(cfg["run_id"])]
 
 
 def smoke_shares(cfg):
@@ -527,7 +725,7 @@ def smoke_shares(cfg):
 def allocation(cfg):
     """``budget.allocate`` of a run's approved limits: its campaign's
     ceilings and smoke shares (the 0.2.0 ones for any other run)."""
-    if label(cfg["run_id"]):
+    if third(cfg["run_id"]):
         return budget.allocate(cfg["limits"], budget.CEILINGS[ceilings_name(cfg["run_id"])], smoke_shares(cfg))
     return budget.allocate(cfg["limits"])
 
@@ -546,8 +744,12 @@ def check_approval(a, cfg, tools_tree):
     record from the second run of a kind on. The ledger's rules are
     ``claim``'s."""
     lb = label(cfg["run_id"])
+    if lb is None:
+        raise Refused(f"{cfg['run_id']} is not a run of the {CAMPAIGN} campaign")
     if a.get("campaign") != CAMPAIGN or a.get("campaign_run") != lb:
         raise Refused(f"the approval is not for run {lb} of the {CAMPAIGN} campaign")
+    if "rehearsal" in a:
+        raise Refused("rehearsal: a rehearsal's approval never approves a run of the campaign")
     b = cfg["binary"]
     if b.get("kind") == candidate.KIND:
         # Candidate H (§3, §15): the approval names the same binary and its
@@ -586,6 +788,34 @@ def check_approval(a, cfg, tools_tree):
             isinstance(x, dict) and x.get("item") in PIN_ITEMS and isinstance(x.get("record"), str)
             and x["record"].strip() and re.fullmatch(r"[0-9a-f]{64}", str(x.get("from", ""))) for x in pc):
         raise Refused("pin_changes: [{item: archive|tools|binary, from: sha256, record: the plan's §15 record}]")
+
+
+REHEARSAL_REFUSED = ("campaign", "campaign_run", "campaign_slot", "ledger_anchor", "rerun", "pin_changes")
+
+
+def check_rehearsal_approval(a, cfg, tools_tree):
+    """A rehearsal's approval (§15 "Rehearsal of M's stages"): ``rehearsal:
+    true``, the host-smoke ledger's entry recorded before it starts, the
+    tools as computed now and the configuration's binary; none of a
+    campaign run's fields (no slot, no anchor: it never touches the attempt
+    ledger)."""
+    if not rehearsal(cfg["run_id"]):
+        raise Refused(f"{cfg['run_id']} is not a rehearsal's run ID")
+    if a.get("rehearsal") is not True:
+        raise Refused("rehearsal: true (a rehearsal's approval)")
+    bad = [k for k in REHEARSAL_REFUSED if k in a]
+    if bad:
+        raise Refused(f"{', '.join(bad)}: a campaign run's, never a rehearsal's")
+    if type(a.get("smoke_ledger_entry")) is not int or a["smoke_ledger_entry"] < 1:
+        raise Refused("smoke_ledger_entry: the host-smoke ledger's entry, recorded before the rehearsal")
+    check_smoke_ledger(cfg["smoke_ledger"], a["smoke_ledger_entry"], cfg["run_id"])
+    if a.get("tools_sha256") != tools_tree or not isinstance(tools_tree, str):
+        raise Refused(f"tools_sha256: the approval names {a.get('tools_sha256')!r}, the tools here are "
+                      f"{tools_tree!r} (T6)")
+    b = cfg["binary"]
+    want = {k: b.get(k) for k in ("kind", "commit", "sha256", "record_sha256")}
+    if a.get("binary") != want:
+        raise Refused(f"binary: the approval names {a.get('binary')!r}, the configuration {want!r}")
 
 
 # -- the attempt ledger ----------------------------------------------------------
@@ -884,6 +1114,9 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
     line, durable, before the caller's first contact with a host. Returns
     the entry. Raises ``Refused``."""
     path, rid = cfg["attempt_ledger"], cfg["run_id"]
+    if label(rid) is None:
+        # A rehearsal (or any other ID) never takes a slot.
+        raise Refused(f"{rid} is not a run of the {CAMPAIGN} campaign: no slot")
     evidence_root = os.path.abspath(evidence_root)
     with locked(path):
         entries, shas = read(path, evidence_root)
@@ -916,6 +1149,8 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
 def record_verdict(cfg, outcome, result_path):
     """The run's outcome and its ``result.json``'s sha256, appended."""
     path, run_id = cfg["attempt_ledger"], cfg["run_id"]
+    if label(run_id) is None:
+        raise Refused(f"{run_id} is not a run of the {CAMPAIGN} campaign: no verdict line")
     with open(result_path, "rb") as f:
         sha = _sha(f.read())
     with locked(path):

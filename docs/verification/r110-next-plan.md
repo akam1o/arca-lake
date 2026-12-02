@@ -307,7 +307,11 @@ the 600 s churn; M's churn writes again deleted keys), are recorded in
   the missing values are listed) or **Not run**.
 - **No other load.** There is no rehearsal, calibration, diagnostic or
   dry run outside M and the S runs: any attempt that sends a data-plane
-  request to a test cluster of this campaign is a counted run (§7).
+  request to a test cluster of this campaign is a counted run (§7). A
+  rehearsal of M's stages under §13.1 on its own cluster (§15 "Rehearsal
+  of M's stages at the host-smoke scale") is not a campaign run and
+  calibrates nothing: it is a test of the tools, never a source of a
+  value of this plan, never judged.
 
 ### 6.4 Gate after M (feasibility)
 
@@ -1737,189 +1741,135 @@ tools and the plan, not the product.
    the conservative choice (fewer objects). Both places now say so; the
    rule itself is unchanged.
 
-### 2026-12-02, after M1: M1 Not run, a tool bug (DRAFT, not in force)
+### 2026-12-02, before approval: Rehearsal of M's stages at the host-smoke scale (§13.1) (no run)
 
-DRAFT for review. It records M1 and proposes what a second M needs; it
-changes no value of this plan and approves nothing. A second M needs the
-user's re-approval (§7: the tools' pin changes, and the user's rule
-allowed a second M after an Incomplete M; M1 is Not run).
+**Needs the user's approval: it amends §6.3** (the sentence on a
+rehearsal under §13.1 added there). Until approved, no rehearsal is run.
+No run made; no slot claimed; no value of this plan moved.
 
-1. **The run.** M1, run ID `r110-c3-m1-20261202T015842Z`, configuration
-   sha256 `16eca1497edbf5ab95b55ca1ed62976ce9dfcae1b652235bf84ac3c69eaa554b`,
-   approval sha256
-   `2bbdb51f74fbcbed97b927656c7e13d2daf0f2a33e57752ca8043e19d86f34f0`
-   (window 2026-12-02T02:00:25Z to 10:00:25Z), binary candidate H
-   (`89b45663…cf995`, record `63d37df4…bc46d`), tools T `7c107403`
-   (`tools_sha256` `672369fd…bad2`), plan P `7f1b9332`.
-2. **The attempt ledger** (seq, sha256 of the line):
-   - 1 `init`, 2026-12-02T01:58:51Z:
-     `088c52a5894b611835bae8fc441d1c44debd82afffa75b003533c71682dce7ac`
-     (the approval's anchor);
-   - 2 `contact`, `preflight`, slot 1, 02:00:46Z:
-     `54e1a5f9b213b5980a83a434e205ce202300b2bca551c6ec8856d3b460a2fbf5`;
-   - 3 `contact`, `run`, slot 1, 02:01:08Z:
-     `d305c72dfa1cb988d9e9a787ddc51fc63a5102188a3b3e535525db3c7f34f773`;
-   - 4 `verdict`, **Not run**, `result.json` sha256
-     `61d8b97508d5cbee357c1225f7c98432917fb3197f7f980c8040655972132b8c`:
-     `2a9f24a6b6ae127cb6ee851c9c8e2bb3df35c0ae2b3815dfbf633cfacc223635`.
-   Slot 1 is used; M1's run ID is never run again.
-3. **What happened.** The preflight passed (23 checks; 02:00:46Z to
-   02:00:54Z). The run's stage 1 passed (7.2 s). Stage 2 (smoke) started
-   the cluster (the private FoundationDB, four nodes, the controller, the
-   gateway, the sampler, the sentinel, the watchdog); each of its three
-   sub-run loads (`smoke-hb`, `smoke-limit`, `smoke-ops`) exited at once
-   with status 2 and
+1. **What it is.** Host-side testing of the tool changes under §13.1:
+   the driver runs M's exact stage sequence (preflight checks, smoke,
+   fills, M's three points, deletes, a churn, the reclaim chain,
+   verification, manifests, scrub, collection, teardown) with M's code
+   (the same sampling, floors, tools pin, binary and process checks), on a
+   private cluster of its own, at the host-smoke scale. It exists because
+   M1 stopped on a command line no test had parsed (M1's record, drafted
+   separately): the tools' path is exercised on the hosts before a second
+   M spends a slot.
+2. **Its bounds** (§13.1, fixed in the tools, `campaign.REHEARSAL_*`,
+   `budget.CEILINGS["r110-rh-m"]`): at most 2,000 HTTP attempts, 128 MiB,
+   500 live objects, 30 min, the 20/s bucket with burst 5 and concurrency
+   4; fills of 99 + 1 + 100 objects of 1 KiB, 60 deletes, a 60 s churn at
+   1 + 1/s; the controller's GC grace 60 s and its GC and reclaim
+   intervals 10 s, the nodes' retention 60 s and skew 10 s, the driver's
+   chain wait 180 s and stage 7's settle 60 s.
+3. **Never a campaign run.** Its run ID is `r110-rh-m-<UTC>` and its
+   campaign `r110-rh`: the attempt ledger never takes it (no slot taken
+   or skipped; the ledger's commands refuse it). Its configuration has no
+   attempt ledger and names the campaign's configuration, from whose
+   evidence root, attempt ledger, operator directory and run directories
+   its own paths must be disjoint (none equal to, inside or around
+   another); its evidence root is its own (`r110-rh-…`); its area and
+   ports on HOST_B are the tester's own. A run of the campaign refuses
+   every one of its values.
+4. **Never a source of plan values, never judged.** Its outcome is
+   "Rehearsal (not judged)", never Complete; `derive-s` and
+   `campaign.derive_r_b` refuse it; its numbers set nothing.
+5. **Recorded before it starts.** At most 3 load-starting attempts per
+   tool PR (§13.1), each a row of the host-smoke ledger written before it
+   starts; the approval names that row (`smoke_ledger_entry`) and the
+   driver checks it in the ledger file the configuration names: it
+   exists, names this rehearsal's run ID, is attempt k/3 with k at most
+   3, has no result yet, and at most 3 rows name a rehearsal of M's
+   stages. That the row was written before the start is the operator's
+   rule; the driver reads it before its first contact.
+6. **What it does not exercise**, so a rehearsal that ends well says
+   nothing of them:
+   - M's real waits and maxima: the 22 min quiet wait before point 0, the
+     25 min reclaim chain and stage 7's settle, M's stage maxima and its
+     4 h limit;
+   - segment rollover and compaction between M's points, so not the
+     compaction add-back of `R_b`'s derivation;
+   - T8's 600 s churn windows at 5 + 5/s;
+   - `derive-s` on real data;
+   - the attempt ledger, the campaign's approval checks, `init-ledger`,
+     `close` and `build-candidate`;
+   - M's exact controller and node command lines: the rehearsal's
+     controller gets `--gc-grace-secs 60`, `--gc-interval-secs 10` and
+     `--reclaim-interval-secs 10`, and its nodes a retention of 60 s and a
+     skew of 10 s, so M's own command lines are covered only by #107's
+     argument test, never run on a host by it;
+   - H at its own path: it runs a copy of H in its own directory, checked
+     by sha256 and build record as M checks H, not the file M runs.
+   Limits of its own checks (its third review):
+   - its ports are guarded only by the preflight's `ports_free` on the
+     load host, not compared with the campaign configuration's;
+   - the "at most 3" count is over every rehearsal row the host-smoke
+     ledger ever holds, stricter than §13.1's per tool PR; the attempt
+     number k/3 is written by the operator and read as written.
 
-   ```
-   error: unrecognized arguments: --min-free-pct 20.0
-   ```
+### 2026-12-03, before M2: Rehearsal attempt 1 and the setup and waits it led to (#110) (no run)
 
-   The stage ended not ok after 917 s; the driver stopped the run
-   (`stage-exit`, source driver); every service it started was stopped and
-   confirmed; the evidence was collected complete (71 files, verified; the
-   main load's ledger, status and guard result absent, never made). The
-   outcome is **Not run** (no stage with load started).
-4. **No data-plane request was sent**: no load got past its argument
-   parser, so no bucket was made and no PUT, GET or DELETE reached the
-   gateway. No integrity violation, unexpected delete or protection
-   breach; the system FoundationDB on HOST_A and HOST_B answered `status
-   minimal` ("available") before and after, its processes unchanged;
-   HOST_A and HOST_C only read. The run's directory on HOST_B is kept
-   (no teardown yet) as the coordinator asked.
-5. **Cause: a tool bug, not the product.** T4 (#102, `017277d1`) added the
-   data file system's floor in per cent (`--min-free-pct`) for the guard
-   and the sentinel, and `remote.SshCluster._campaign_args` passed the same
-   options to the load, whose parser has no such option. The unit tests
-   compared substrings of the built commands and never parsed them with
-   the programs' parsers; the T4 host tests (smoke ledger) did not start a
-   load through the third campaign's path. So CI and the reviews passed a
-   command line the load refuses.
-6. **The change (tools only; the binary stays H).** In #107:
-   - the load gets `--campaign` only; the guard (each load's) and the
-     sentinel keep `--min-free-pct`. The floor max(10 GiB, 20 %) stays
-     enforced where §9 and T4 put it: the guards and the sentinel on
-     HOST_B, the watchdog (HOST_B's data mount and `/`, the operator's file
-     systems), the preflight; the load never had a free-space check of its
-     own;
-   - `tests/test_argv.py` builds every command line the run starts (the
-     services, the admin commands, the sampler, the sentinel, each guard
-     and its load for the main run and the three smoke sub-runs, the
-     watchdog, stage 7's manifests and scrub) with the real
-     `remote.SshCluster` builders for a 0.2.0, an M and an S configuration,
-     and parses each tool's with that tool's own `main` (its argparse and
-     the checks after it); the binary's are written to
-     `argv-arca-lake.tsv`, which the product's test
-     (`crates/cli/src/main.rs`, `r110_command_lines`) parses with the real
-     command-line parser; the sampler's process targets are matched
-     against the command lines that run. The test fails on the code of T
-     with M1's error; five `tests/mutate.py` entries.
-   - Not checkable in CI, so left to the rehearsal (item 8):
-     `fdbserver`'s and `fdbcli`'s options (FoundationDB 7.3 on the hosts;
-     the preflight checks `--memory`), the shell around the commands, and
-     the formats of the product's output the tools read (the scrub's and
-     the manifests' lines).
-7. **Rerun record (proposed, for the second M's approval and its
-   `rerun-record.json` in M1's evidence directory):**
-   - `previous_run_id`: `r110-c3-m1-20261202T015842Z`;
-   - `cause`: "The smoke stage's three loads refused their command line
-     (`--min-free-pct`, a guard option the T4 change also passed to the
-     load); no load ran, no data-plane request was sent; a tool bug, not
-     the product.";
-   - `change`: "Tools only (binary H unchanged): the load gets no guard
-     option; every command line of the run's path is parsed by its
-     program's parser in CI; [the rehearsal, if approved]. New tools commit
-     and `tools_sha256` in `pin_changes` (item `tools`, from
-     `672369fdbf863c0e155d122aedd8e31712570823aaa87581ca221b41e564bad2`,
-     this record).";
-   - `hypothesis`: "With the loads' command lines accepted, M runs its
-     stages as planned and its outcome is decided by the measurements
-     (Complete or Incomplete), not by the tools' command lines."
-   The second M would be `m2` (slot 2, S3's, §7), with an approval naming
-   the ledger's head (seq 4, `2a9f24a6…`), the new `tools_sha256` with its
-   `pin_changes`, and the plan's commit of the PR carrying this record.
-8. **Rehearsal (proposed design, not in the tools yet; it needs its own
-   review and the user's go before it is built or run).** The driver has
-   no rehearsal mode: a run ID outside `r110-c3-(m[12]|s[123])-<UTC>`
-   takes the earlier campaigns' stages, not M's. The smallest change that
-   runs M's exact stage sequence (preflight checks, smoke, fills, points,
-   deletes, a short churn, the reclaim chain, verification, manifests,
-   scrub, collection, teardown) under the host-smoke envelope, without the
-   attempt ledger:
-   - **Its own ID**: `r110-rh-m-<UTC>`. `campaign.label` stays None for it
-     (so it is never a campaign run); a new `campaign.rehearsal(run_id)`
-     is true, and `campaign.kind` gives `m`, so M's stages, M's judgement
-     and the third campaign's sampling, floors and pins apply. The sites
-     that switch on "the third campaign" use a new `campaign.third` (a
-     label or a rehearsal); the ledger's sites keep `label`: `claim`,
-     the approval's campaign part, `known`. A rehearsal never calls
-     `claim`, and `campaign.read` ignores evidence names without a label,
-     so it can neither take nor skip a slot.
-   - **Its limits**: `budget.CEILINGS["r110-rh-m"]` = the smoke envelope
-     (2,000 attempts, 128 MiB, 500 live objects, 1,800 s; 20/s, burst 5,
-     concurrency 4), the guard's floor as M's (max(10 GiB, 20 %)); the
-     smoke's heartbeat sub-run capped at 150 live objects, M's fills at
-     100 + 100, 50 deletes, a 60 s churn at 1 + 1/s: at most about 1,800
-     attempts and 450 live objects with the smoke's.
-   - **Its times** (only a rehearsal may set them; the configuration of an
-     M or S run refuses the keys): the controller's GC grace and intervals
-     and the nodes' retention shortened (`--gc-grace-secs 60`,
-     `--gc-interval-secs 10`, `--reclaim-interval-secs 10`, retention 60 s,
-     skew 10 s), the reclaim chain's wait and stage 7's settle 120 s and
-     60 s, the stage maxima within 1,800 s.
-   - **Its approval**: the same file with `rehearsal: true` and the smoke
-     ledger's entry; no `campaign`, `campaign_slot` or `ledger_anchor`
-     (refused if present); its configuration has no `attempt_ledger`
-     (refused if present), an evidence root of its own, its run directory
-     under the tester's own area (never `r110-c3-*`), its own ports, and a
-     copy of the H binary with its record there (same sha256 values, so the
-     binary and process checks run as in M).
-   - **Tests**: a rehearsal's preflight, run and teardown leave the ledger
-     byte for byte; a campaign ID refuses every rehearsal-only key; the
-     rehearsal's stages are M's with smaller counts; its ceilings; mutation
-     entries. A rehearsal is recorded in the smoke ledger before it starts
-     and is never evidence for R-110 or a source of plan values.
-9. **Residual risk after #107 (its review, Low; recorded, not fixed by
-   it).** These host commands are still not parsed by their program in
-   CI and stay a risk until a host rehearsal (item 8) runs them:
-   - `fdbcli` in the cluster's start (`remote.py`, `cluster_services`:
-     `configure new single ssd`, `status minimal`) and the watchdog's and
-     preflight's `status minimal` of the system FoundationDB;
-   - `fdbserver`'s options, checked only as a set (`-p`, `-C`, `-d`, `-L`,
-     `--memory`, `--cache-memory`; the preflight checks `--memory`);
-   - the positional arguments of the scripts sent on standard input
-     (`START`, `STOP`, `BOOT`, `WRITE_STOP`, `EXE_HASHES`, the evidence's
-     inventory and file scripts), run locally by the integration tests on
-     Linux but not through the third campaign's builders;
-   - the preflight's shell commands (`du`, `df`, `ss`, `find`, `command
-     -v`, `sha256sum` and the like);
-   - `build-candidate`'s `git`, `ssh` and `cargo` commands (used once, for
-     H, and verified then by its record).
-   The product's side of #107's check parses main's `Cli`, built with
-   `--all-features` in CI, not H's `--features fdb` build. They are the
-   same today: from H (`6fa65b39`) to main with #107, `crates/` changes
-   only by that test module (`crates/cli/src/main.rs`, 25 lines added, no
-   argument changed). A later change to the command-line definitions in
-   `crates/` would break that equality, and the check would then speak for
-   main, not H; such a change before S needs its own record (or a test
-   pinned to H's CLI).
-10. **What the rehearsal does not exercise** (#109, implementing item 8;
-    its review). A rehearsal runs M's code with its own fixed counts,
-    limits and waits, so it does **not** show:
-    - M's real waits and maxima: the 22 min quiet wait before point 0 (the
-      controller's default GC grace and intervals, the nodes' 600 s
-      retention), the 25 min reclaim chain and stage 7's settle, and M's
-      stage maxima and 4 h run limit;
-    - segment rollover and compaction between M's points, so not the
-      compaction add-back of `R_b`'s derivation (its fills stay far below
-      one 64 MiB segment);
-    - T8's 600 s churn windows at 5 + 5/s (its churn is one 60 s window at
-      1 + 1/s);
-    - `derive-s` on real data (refused for a rehearsal by design: its
-      evidence is never M's and never gives `R_b`);
-    - the attempt ledger, the campaign's approval checks, `init-ledger`,
-      `close` and `build-candidate` (all refused for a rehearsal by design).
-    Its `smoke_ledger_entry` is only a positive integer in the approval:
-    the driver does not read the host-smoke ledger, so that the entry
-    exists, was written before the rehearsal and names its scenario is the
-    operator's to check (the smoke ledger's rule), not the tools'.
+No campaign run; no slot claimed; no value of this plan moved.
+
+1. **Attempt 1** (`r110-rh-m-20261202T132229Z`, host-smoke ledger row 7,
+   tools `75d7b744`): the preflight passed (23 checks), stage 2 (smoke)
+   passed (its loads ran: M1's stop fixed), stage 3 stopped at its
+   600 s maximum: M's point 0 waits for every sampler target fresh and
+   read, and the private FoundationDB's trace directory (`fdbserver -L`)
+   was never made, so the `fdb-trace` target failed every round. Not
+   the product. In M it would have held stage 3 for up to 9,000 s. Its
+   evidence was collected complete; its directories were removed by
+   `teardown`.
+2. **The change (#110, tools only).** `setup` makes every directory the
+   run's processes write to or the sampler reads before any starts;
+   stage 2 of every run of the third campaign (M, S, a rehearsal) waits
+   at most three sampling intervals, before any load, for every sampler
+   target whose process exists by then (all but the main load's process
+   target, whose record its guard writes in stage 3) and stops with
+   `sampler-targets` naming the target otherwise (no load stage started:
+   M's outcome Not run); M's points still require every target; every
+   wait that runs out names what blocked it (timeline, events, the
+   stage's stop).
+3. **Not covered by its directory test** (`tests/test_dirs.py`, which
+   replays the host commands of the real builders): the watchdog's files
+   on the operator's machine (its directory made by `start_watchdog`) and
+   the evidence's staging (made by the driver and `evidence.collect`
+   before they write); both are local, not on the hosts.
+
+### 2026-12-03, before M2: Rehearsal attempt 2 and its offline audit (#111) (no run)
+
+No campaign run; no slot claimed; no value of this plan moved.
+
+1. **Attempt 2** (`r110-rh-m-20261202T161703Z`, host-smoke ledger row 8,
+   tools `fa9faf13`) ran M's stages through at the host-smoke scale (no
+   stop, no wait run out; 1,307 HTTP attempts, about 456 objects live at
+   most). Its offline audit (`tests/audit_evidence.py`, test-only) found
+   two tool bugs, fixed in #111: M2's key named the index gauge without its
+   label (the product exports `arca_node_index_entries{kind=...}` only; M2
+   reads `{kind="live"}`, the records each node holds), and a point could
+   be read on a sample from before its writes ended (each point now waits
+   for every node and the controller read in a sample started after its
+   wait began).
+2. **The audit's numbers set nothing.** It extracts M's measurements and
+   a would-be `derive_r_b` from a rehearsal's evidence as if it were an
+   M, to show the code paths on real output; every line it prints is
+   marked "AUDIT ONLY - NOT A VERDICT, NOT AN M". Nothing it prints is a
+   measurement of the campaign or a source of a value of this plan (§6.3,
+   §13.1).
+3. **A retried PUT can leave records the ledger does not count.** A PUT
+   answered 503 and retried may leave, from its first attempt, shards on
+   the nodes that no object references; until the controller's GC
+   removes them they are records the nodes hold beyond 3 × the ledger's
+   live objects. `derive_r_b` requires the nodes' records' increase to be
+   exactly (k + m) × the ledger's increase, so such a leftover at a point
+   leaves `R_b` underived and the gate after M fails: the correct failure
+   mode (never an adjusted count). Each point's wait for a quiet cluster
+   (no GC backlog) makes it unlikely, not impossible.
+4. **The real-samples fixture is H's output.**
+   `tests/fixtures/real-samples-rh2.json` is an excerpt of what candidate
+   H exported in that rehearsal; `tests/test_real_names.py` checks the
+   tools' metric names against it. A product change after H that renames
+   or relabels a metric needs a new fixture from a run of that binary;
+   until then the test speaks for H only.
 
