@@ -629,6 +629,9 @@ SETTLE7_S = 1500
 SCRUB_RESERVE_S = 900
 DRAIN_OBSERVE_S = 1800  # §6.2: observe the drain after a stop that is not a resource danger
 STRICT_WAIT_S = 120  # 0.2.0 plan §4.2: the nodes strict before stage 3's first write
+# Stage 2 of the third campaign: every sampler target read fresh within
+# three sampling intervals of the cluster's start, before any load.
+TARGETS_WAIT_S = 3 * judge.VALUES["interval_s"]
 COLLECT_S = 1800  # the host's evidence at the run's end (after the stops); a teardown collects again
 
 
@@ -920,6 +923,20 @@ class Run:
         return bool(checks) and not missing and all(c.get("ok") for c in checks.values())
 
     def s2(self, st, deadline):
+        if self.kind:
+            # The cluster first, then every sampler target fresh and read
+            # (the same condition as M's points, ``_complete``) before any
+            # load: a target that cannot be read stops the run here, in
+            # TARGETS_WAIT_S, as a tooling stop, never after a stage's
+            # maximum (§15 "Rehearsal of M's stages"). No load stage has
+            # started: M's outcome is Not run, S's criteria are not run.
+            if hasattr(self.c, "setup"):
+                self.c.setup()
+            if not self.wait("2", min(deadline, self.clock.monotonic() + TARGETS_WAIT_S), self._complete):
+                if not self.stop:
+                    lb = self._last_blocking
+                    self._stop("2", "sampler-targets", **({"blocking": lb[1]} if lb and lb[0] == "2" else {}))
+                return False
         r = self.c.smoke(remaining_s=self.remaining())  # its own sub-runs: their stops are not this run's
         self.tl["2"]["smoke"] = r
         if self.kind:
@@ -1191,6 +1208,17 @@ class Run:
                     break
                 self.clock.sleep(self.poll_s)
             if win is None or self.clock.monotonic() - win < hold:
+                # C3a's window not completed: what blocked it at the end (the
+                # admission's reasons), as a wait that ran out records it.
+                self._why = []
+                if not self._admission(self.c.samples(), 0):
+                    blocking = list(dict.fromkeys(self._why))[:20]
+                else:
+                    blocking = [f"C3a: an uninterrupted {hold} s window not completed by the deadline"]
+                self.tl.setdefault("5", {}).setdefault("wait_timeouts", []).append(
+                    {"at_ms": self.host_ms(), "blocking": blocking})
+                self.ev.event(self.clock.wall_ms(), "wait timeout", stage="5", blocking=blocking)
+                self._last_blocking = ("5", blocking)
                 return False
             if "c2_judge_ms" in tl and not self.wait("5", deadline, lambda x: self.clock.monotonic() >= c2_end):
                 return False

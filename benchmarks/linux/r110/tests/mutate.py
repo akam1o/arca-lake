@@ -535,6 +535,12 @@ muts = [
  ("rehearsal: the plan's chain wait", 'r110/driver.py', 'lambda x: self.clock.monotonic() >= dels_done + self.times["chain_s"]', 'lambda x: self.clock.monotonic() >= dels_done + CHAIN_S', 'test_rehearsal'),
  ("rehearsal: the plan's waits for every run", 'r110/campaign.py', '    return dict(REHEARSAL_TIMES) if rehearsal(cfg["run_id"]) else None', '    return dict(REHEARSAL_TIMES)', 'test_rehearsal'),
  # Directories made before their processes; waits that name what blocked them.
+ ('targets: not checked before any load', 'r110/driver.py', '            if not self.wait("2", min(deadline, self.clock.monotonic() + TARGETS_WAIT_S), self._complete):', '            if False:', 'test_c3'),
+ ('targets: the check waits the whole stage', 'r110/driver.py', '            if not self.wait("2", min(deadline, self.clock.monotonic() + TARGETS_WAIT_S), self._complete):', '            if not self.wait("2", deadline, self._complete):', 'test_c3'),
+ ('targets: an unread target stops as a stage exit', 'r110/driver.py', '                    self._stop("2", "sampler-targets",', '                    self._stop("2", "stage-exit",', 'test_c3'),
+ ('M: a finding before any load read as Not run', 'r110/judge.py', '    if span is None and not findings:', '    if span is None:', 'test_c3'),
+ ("waits: C3a's window that runs out not named", 'r110/driver.py', '                self._last_blocking = ("5", blocking)\n                return False', '                return False', 'test_driver'),
+ ('dirs: a started command writes under the run by an unknown option', 'r110/remote.py', '"-L", f"{self.fdb_data}/l", "--memory", self.cfg["fdb_memory"],', '"-L", f"{self.fdb_data}/l", "--knob_extra_log", f"{self.fdb_data}/x", "--memory", self.cfg["fdb_memory"],', 'test_dirs'),
  ('waits: a smoke sub-run that did not exit not named', 'r110/remote.py', '        self.smoke_waits = getattr(self, "smoke_waits", []) + [', '        _unused = getattr(self, "smoke_waits", []) + [', 'test_dirs'),
  ("dirs: the FoundationDB trace directory not made (the rehearsal's stop)", 'r110/remote.py', 'self.load_dir, self.fdb_data, f"{self.fdb_data}/d", f"{self.fdb_data}/l"] + [', 'self.load_dir, self.fdb_data, f"{self.fdb_data}/d"] + [', 'test_dirs'),
  ("dirs: the nodes' data directories not made", 'r110/remote.py', '                    f"{self.run_dir}/d{i}" for i in range(self.cfg["settings"]["nodes"])]', '                    f"{self.run_dir}/d{i}" for i in range(0)]', 'test_dirs'),

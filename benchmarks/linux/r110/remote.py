@@ -831,8 +831,11 @@ class SshCluster:
 
     def smoke(self, remaining_s=None):
         """Stage 2 in sub-runs of their own: a withheld heartbeat stops a
-        load; an attempt limit ends one; 100 PUT, GET, DELETE and a verify."""
-        self.setup()
+        load; an attempt limit ends one; 100 PUT, GET, DELETE and a verify.
+        The cluster is set up here unless the driver did it first (the
+        third campaign checks the sampler's targets before any load)."""
+        if not getattr(self, "setup_started", False):
+            self.setup()
         res = {"errors": 0}
         t0 = time.monotonic()
 

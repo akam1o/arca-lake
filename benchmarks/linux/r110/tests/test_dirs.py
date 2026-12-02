@@ -17,7 +17,7 @@ from r110 import remote
 from r110.tests import test_argv as ta
 
 DIR_OPTS = {"--run-dir", "--services", "--alarms", "--record-dir", "--data-dir", "--dir", "-d", "-L"}
-PARENT_OPTS = {"--heartbeat", "--stop-file", "--out", "--config"}
+PARENT_OPTS = {"--heartbeat", "--stop-file", "--out", "--config", "-C", "--cluster-file"}
 SHELL = {"&&", "||", ";", "|", ">", "2>&1"}
 
 
@@ -70,6 +70,26 @@ def required(cmd):
     return out
 
 
+def unrecognised(cmd, roots):
+    """Words of a started command line naming a path under ``roots`` (the
+    run's and FoundationDB's directories) that are not the value of an
+    option this test knows (``DIR_OPTS``, ``PARENT_OPTS``): a new option
+    writing there (say ``--trace-dir``) cannot escape the check."""
+    cmd = ta.unwrap(cmd)
+    out = []
+    if "--" in cmd:
+        i = cmd.index("--")
+        out += unrecognised(cmd[i + 1:], roots)
+        cmd = cmd[:i]
+    for i, w in enumerate(cmd):
+        value = w.split("=", 1)[1] if w.startswith("-") and "=" in w else w
+        if not any(value == r or value.startswith(r + "/") for r in roots):
+            continue
+        if "=" in w or i == 0 or cmd[i - 1] not in DIR_OPTS | PARENT_OPTS:
+            out.append((cmd[i - 1] if i else None, w))
+    return out
+
+
 class Directories(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -98,11 +118,40 @@ class Directories(unittest.TestCase):
                     with self.subTest(config=name, target=t["name"]):
                         self.assertIn(want, before)
 
+    def test_no_path_under_the_run_escapes_the_check(self):
+        for name, cfg in self.cfgs.items():
+            if name == "0.2.0":
+                continue
+            calls = []
+            c = remote.SshCluster(cfg, runner=lambda t, cmd, stdin=None, timeout=120: (calls.append((cmd, stdin))
+                                                                                      or (0, "", "")))
+            with mock.patch.object(remote.subprocess, "Popen"):
+                c.setup()
+            for sub, hb in ta.SUBS:
+                c.start_load(sub, heartbeat=hb, remaining_s=600)
+            roots = [c.run_dir, c.fdb_data]
+            for command, stdin in calls:
+                if stdin == remote.START:
+                    _tools, svc, _cwd, *cmd = shlex.split(command)[3:]
+                    with self.subTest(config=name, service=svc):
+                        self.assertEqual(unrecognised(cmd, roots), [])
+        # A new option writing under the run is caught.
+        self.assertEqual(unrecognised(["fdbserver", "--trace-dir", "/r/run/t"], ["/r/run"]),
+                         [("--trace-dir", "/r/run/t")])
+        self.assertEqual(unrecognised(["x", "--log=/r/run/l"], ["/r/run"]), [("x", "--log=/r/run/l")])
+        self.assertEqual(unrecognised(["x", "-L", "/r/run/l"], ["/r/run"]), [])
+
     def test_the_fdb_trace_directory_by_name(self):
         # The rehearsal's stop (§15 "Rehearsal of M's stages"), by name.
         c, made, _ = replay(self.cfgs["m"])
         self.assertIn(f"{c.fdb_data}/l", made)
         self.assertIn(f"{c.fdb_data}/l", c.run_dirs())
+
+
+# Not replayed here (recorded in §15 "Rehearsal of M's stages"): the
+# watchdog's files on the operator's machine (its directory made by
+# start_watchdog with os.makedirs) and the evidence's staging (made by the
+# driver and evidence.collect before they write), both local.
 
 
 class SmokeWaits(unittest.TestCase):
