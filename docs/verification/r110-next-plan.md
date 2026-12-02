@@ -1878,3 +1878,28 @@ allowed a second M after an Incomplete M; M1 is Not run).
      rehearsal's stages are M's with smaller counts; its ceilings; mutation
      entries. A rehearsal is recorded in the smoke ledger before it starts
      and is never evidence for R-110 or a source of plan values.
+9. **Residual risk after #107 (its review, Low; recorded, not fixed by
+   it).** These host commands are still not parsed by their program in
+   CI and stay a risk until a host rehearsal (item 8) runs them:
+   - `fdbcli` in the cluster's start (`remote.py`, `cluster_services`:
+     `configure new single ssd`, `status minimal`) and the watchdog's and
+     preflight's `status minimal` of the system FoundationDB;
+   - `fdbserver`'s options, checked only as a set (`-p`, `-C`, `-d`, `-L`,
+     `--memory`, `--cache-memory`; the preflight checks `--memory`);
+   - the positional arguments of the scripts sent on standard input
+     (`START`, `STOP`, `BOOT`, `WRITE_STOP`, `EXE_HASHES`, the evidence's
+     inventory and file scripts), run locally by the integration tests on
+     Linux but not through the third campaign's builders;
+   - the preflight's shell commands (`du`, `df`, `ss`, `find`, `command
+     -v`, `sha256sum` and the like);
+   - `build-candidate`'s `git`, `ssh` and `cargo` commands (used once, for
+     H, and verified then by its record).
+   The product's side of #107's check parses main's `Cli`, built with
+   `--all-features` in CI, not H's `--features fdb` build. They are the
+   same today: from H (`6fa65b39`) to main with #107, `crates/` changes
+   only by that test module (`crates/cli/src/main.rs`, 25 lines added, no
+   argument changed). A later change to the command-line definitions in
+   `crates/` would break that equality, and the check would then speak for
+   main, not H; such a change before S needs its own record (or a test
+   pinned to H's CLI).
+
