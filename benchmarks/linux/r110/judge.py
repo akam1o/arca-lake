@@ -1058,7 +1058,13 @@ M_PROCESSES = ("fdb", "controller", "gateway0", "load", "sampler")
 M_FDB_TARGETS = ("fdb-data", "fdb-trace")
 M1_KEYS = ('arca_node_capacity_bytes{kind="live"}', 'arca_node_capacity_bytes{kind="available"}',
            'arca_node_capacity_bytes{kind="allocated"}', "arca_node_live_bytes")
-M2_KEYS = ("arca_node_index_entries",)
+# M2: the records each node holds (§6.1: node0/node1 against node2/node3),
+# the index's live entries. The product exports the gauge only with its
+# kind (crates/cli/src/main.rs: live, dead_tracked, tombstone_history,
+# quarantined); the family is sampled whole, so the other kinds are in the
+# evidence too. The rehearsal r110-rh-m-20261202T161703Z found the
+# unlabelled name never sampled (M2 missing at every point).
+M2_KEYS = ('arca_node_index_entries{kind="live"}',)
 M_POINTS = ("0", "1", "2")
 # §12.1: M1's check of C2's unit, within 1 %.
 SHARD_CHECK_TOLERANCE = fractions.Fraction(1, 100)

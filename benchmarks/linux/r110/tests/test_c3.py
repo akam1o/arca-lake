@@ -1089,9 +1089,16 @@ class MFake(td.FakeCluster):
         mk = lambda target, vals: {"target": target, "status": "ok", "ended_wall_ms": t,  # noqa: E731
                                    "started_wall_ms": t,
                                    "values": {k: {"value": v, "unit": "count"} for k, v in vals.items()}}
+        # A scrape reads the state of the moment before (``lagging``): the
+        # sampler's round runs apart from the writes, as on a host.
+        shown = getattr(self, "_shown", self.objects) if getattr(self, "lagging", False) else self.objects
+        self._shown = self.objects
         for x in self._samples[-len(self.nodes()):]:
-            x["values"].update({k: {"value": 768 * self.objects, "unit": "bytes"} for k in judge.M1_KEYS})
-            x["values"]["arca_node_index_entries"] = {"value": self.objects, "unit": "count"}
+            x["values"].update({k: {"value": 768 * shown, "unit": "bytes"} for k in judge.M1_KEYS})
+            # The product's labelled series (the unlabelled name is never
+            # exported: the rehearsal's finding).
+            x["values"]['arca_node_index_entries{kind="live"}'] = {"value": self.objects, "unit": "count"}
+            x["values"]['arca_node_index_entries{kind="dead_tracked"}'] = {"value": 0, "unit": "count"}
         ctl = [x for x in self._samples if x["target"] == "controller"][-1]
         ctl["values"]['arca_controller_pass_last_seconds{task="gc"}'] = {"value": 1.0, "unit": "seconds"}
         late = self.drop_from is not None and not any(
@@ -1279,6 +1286,21 @@ class MRun(td.EngineBase):
         self.assertFalse(r._all_nodes([], "arca_node_write_ownership_strict", lambda v: v == 1))
         self.assertIn("node1 arca_node_write_ownership_strict: not sampled fresh", r._why)
 
+    def test_each_point_reads_a_sample_taken_after_its_writes(self):
+        # The audit of rehearsal r110-rh-m-20261202T161703Z: point 1 was
+        # taken on a sample from before the fill's end. With scrapes that
+        # lag the writes, every point's sample still shows its objects.
+        c = MFake(self.cfg, self.clock)
+        c.tools_transferred = {"verified": True}
+        c.lagging = True
+        res, ev = self.go(c)
+        tl = common.read_json(os.path.join(ev.dir, "timeline.json"))
+        samples = common.read_json(os.path.join(ev.dir, "samples.json"))
+        key = 'arca_node_capacity_bytes{kind="live"}'
+        for p in tl["m_points"]:
+            v = judge.at_or_before(judge.series(samples, "node0", key), p["ms"], judge.VALUES["interval_s"] * 1000)
+            self.assertEqual(v, 768 * p["live"], p)
+
     def test_point_0_waits_for_the_smokes_reclaim(self):
         # §15 "R_b derivation fixed": the empty point is quiet, so no record
         # of the smoke leaves a node between M's points.
@@ -1287,9 +1309,11 @@ class MRun(td.EngineBase):
         c.pending, seen, sample = 5, {}, c.sample
 
         def slow_reclaim():
+            # The smoke's reclaim ends 300 s into stage 3 (well after any
+            # other condition of point 0 holds).
             if any(s.get("stage") == "3" for s in c.steps):
-                seen["polls"] = seen.get("polls", 0) + 1
-                if seen["polls"] > 3 and c.pending:
+                seen.setdefault("from", c.clock.wall_ms())
+                if c.clock.wall_ms() >= seen["from"] + 300_000 and c.pending:
                     c.pending, seen["cleared"] = 0, c.clock.wall_ms()
             sample()
         c.sample = slow_reclaim
