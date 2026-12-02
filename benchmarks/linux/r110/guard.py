@@ -355,7 +355,7 @@ def _common_args(p):
 
 # The data file system's floor per campaign, (GiB, per cent): the third's
 # max(10 GiB, 20 %) (r110-next-plan.md §9, T4).
-FREE_FLOORS = {"r110-c3-m": (10, 20), "r110-c3-s": (10, 20)}
+FREE_FLOORS = {"r110-c3-m": (10, 20), "r110-c3-s": (10, 20), "r110-rh-m": (10, 20)}
 
 
 def _run_seconds(args):

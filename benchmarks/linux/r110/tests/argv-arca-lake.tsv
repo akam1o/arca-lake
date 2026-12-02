@@ -28,6 +28,21 @@ arca-lake	admin	--cluster-file	/mnt/data/r110-c3-m1-20270101T000000Z/run/fdb.clu
 arca-lake	admin	--cluster-file	/mnt/data/r110-c3-m1-20270101T000000Z/run/fdb.cluster	integrity	verify-manifests
 arca-lake	admin	--cluster-file	/mnt/data/r110-c3-m1-20270101T000000Z/run/fdb.cluster	status
 arca-lake	admin	--cluster-file	/mnt/data/r110-c3-m1-20270101T000000Z/run/fdb.cluster	integrity	scrub	--group	1	--wait
+arca-lake	storage-node	--listen	127.0.0.1:9410	--dir	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/d0	--metrics-listen	127.0.0.1:9910	--capacity-bytes	1073741824	--segment-max-bytes	67108864	--reclaim-retention-secs	60	--reclaim-skew-secs	10
+arca-lake	storage-node	--listen	127.0.0.1:9411	--dir	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/d1	--metrics-listen	127.0.0.1:9911	--capacity-bytes	1073741824	--segment-max-bytes	67108864	--reclaim-retention-secs	60	--reclaim-skew-secs	10
+arca-lake	storage-node	--listen	127.0.0.1:9412	--dir	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/d2	--metrics-listen	127.0.0.1:9912	--capacity-bytes	1073741824	--segment-max-bytes	67108864	--reclaim-retention-secs	60	--reclaim-skew-secs	10
+arca-lake	storage-node	--listen	127.0.0.1:9413	--dir	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/d3	--metrics-listen	127.0.0.1:9913	--capacity-bytes	1073741824	--segment-max-bytes	67108864	--reclaim-retention-secs	60	--reclaim-skew-secs	10
+arca-lake	controller	--cluster-file	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/fdb.cluster	--id	ctl	--http	127.0.0.1:9990	--failure-domain	node	--admission-max-chunk-bytes	1048576	--gc-grace-secs	60	--gc-interval-secs	10	--reclaim-interval-secs	10
+arca-lake	gateway	--backend	cluster	--cluster-file	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/fdb.cluster	--allow-anonymous	--listen	127.0.0.1:9490	--metrics-listen	127.0.0.1:9690	--k	2	--m	1	--chunk-bytes	1048576	--small-threshold	0	--failure-domain	node
+arca-lake	admin	--cluster-file	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/fdb.cluster	init
+arca-lake	admin	--cluster-file	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/fdb.cluster	register-node	--address	127.0.0.1:9410	--label	node=n0	--label	device_class=hdd
+arca-lake	admin	--cluster-file	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/fdb.cluster	register-node	--address	127.0.0.1:9411	--label	node=n1	--label	device_class=hdd
+arca-lake	admin	--cluster-file	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/fdb.cluster	register-node	--address	127.0.0.1:9412	--label	node=n2	--label	device_class=hdd
+arca-lake	admin	--cluster-file	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/fdb.cluster	register-node	--address	127.0.0.1:9413	--label	node=n3	--label	device_class=hdd
+arca-lake	admin	--cluster-file	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/fdb.cluster	create-groups	--tier	default	--device-class	hdd	--failure-domain	node	--count	2	--k	2	--m	1	--chunk-bytes	1048576	--small-threshold	0
+arca-lake	admin	--cluster-file	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/fdb.cluster	integrity	verify-manifests
+arca-lake	admin	--cluster-file	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/fdb.cluster	status
+arca-lake	admin	--cluster-file	/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run/fdb.cluster	integrity	scrub	--group	1	--wait
 arca-lake	storage-node	--listen	127.0.0.1:9310	--dir	/mnt/data/r110-c3-m1-20270101T000000Z/run/d0	--metrics-listen	127.0.0.1:9810	--capacity-bytes	1073741824	--segment-max-bytes	67108864	--reclaim-retention-secs	600	--reclaim-skew-secs	60
 arca-lake	storage-node	--listen	127.0.0.1:9311	--dir	/mnt/data/r110-c3-m1-20270101T000000Z/run/d1	--metrics-listen	127.0.0.1:9811	--capacity-bytes	1073741824	--segment-max-bytes	67108864	--reclaim-retention-secs	600	--reclaim-skew-secs	60
 arca-lake	storage-node	--listen	127.0.0.1:9312	--dir	/mnt/data/r110-c3-m1-20270101T000000Z/run/d2	--metrics-listen	127.0.0.1:9812	--capacity-bytes	1073741824	--segment-max-bytes	67108864	--reclaim-retention-secs	600	--reclaim-skew-secs	60
