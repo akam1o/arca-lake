@@ -2010,9 +2010,9 @@ cites this record (`pin_changes[].record`).
    rehearsals, the most the tool accepts (`campaign.check_smoke_ledger`):
    no further rehearsal without amending that limit.
 
-### 2026-12-03, after M2: S1 values and the gate after M2 (DRAFT, verdict BLOCKED_BY_FEASIBILITY)
+### 2026-12-03, after M2: S1 values and the gate after M2 (verdict BLOCKED_BY_FEASIBILITY)
 
-DRAFT for the maintainer. It records M2's outcome, the values the plan's
+For the maintainer. It records M2's outcome, the values the plan's
 formulas give for S from it, and the gate after M (§6.4; §15 "Candidate
 H fixed" item 5 as amended), evaluated from M2's evidence only. Any
 condition unknown or not evaluable counts as failed; where the plan
@@ -2084,7 +2084,10 @@ leaves a choice, the conservative one is taken and named.
    acknowledgement plus the smallest chain observed (1,210.4 s, over the
    16 rises of the reclaimed count; the reclaim pass runs every 60 s,
    samples every 15 s), each rise came at most 36.1 s after the last
-   record it covered became eligible. So M measured no reclaim capacity,
+   record it covered became eligible. Older records covered by the same
+   rise may have waited up to one reclaim interval (60 s) longer, which
+   puts reading B's condition 13 at about 900 s at most; no verdict
+   changes. So M measured no reclaim capacity,
    only that it kept pace at about 60 records/s of eligibility. The same
    reading of "M5's reclaim rate" governs conditions 11 (stage 5's
    chain), 13 and 14 (C1b):
