@@ -1489,7 +1489,8 @@ def main(argv=None, now=None, cluster_factory=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("command", nargs="?", default="check", choices=["check", "preflight", "run", "collect", "teardown",
                                                                  "init-ledger", "close",
-                                                                 "repair-orphan-sidecar", "build-candidate"])
+                                                                 "repair-orphan-sidecar", "build-candidate",
+                                                                 "derive-s"])
     p.add_argument("config")
     p.add_argument("--approval")
     p.add_argument("--execute", action="store_true")
@@ -1502,6 +1503,22 @@ def main(argv=None, now=None, cluster_factory=None):
     p.add_argument("--inventory-timeout", type=seconds_arg, help="seconds for the host's listing (default 600)")
     p.add_argument("--call-timeout", type=seconds_arg, help="seconds for each hash or read (default 120)")
     a = p.parse_args(argv)
+    if a.command == "derive-s":
+        # Local only: R_b and S's values from a Complete M run's evidence
+        # directory (its config.json, timeline.json, samples.json and
+        # result.json), for the feasibility report (§6.4, §15 "R_b
+        # derivation fixed"). Here ``config`` names that directory.
+        try:
+            d = a.config
+            saved = common.read_json(os.path.join(d, "config.json"))
+            out = c3.derive_r_b(saved["config"], common.read_json(os.path.join(d, "timeline.json")),
+                                common.read_json(os.path.join(d, "samples.json")),
+                                common.read_json(os.path.join(d, "result.json")))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print(f"R_b not derived (the gate after M fails): {e}", file=sys.stderr)
+            return 1
+        print(json.dumps(dict(out, m_config_sha256=saved.get("config_sha256")), indent=1))
+        return 0
     collect_kw = {k: v for k, v in (("log_cap", a.log_cap), ("total_cap", a.log_total_cap),
                                     ("deadline_s", a.collect_deadline), ("inventory_s", a.inventory_timeout),
                                     ("call_s", a.call_timeout)) if v is not None}

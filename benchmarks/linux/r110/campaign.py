@@ -171,6 +171,108 @@ def s_values(r_b):
     return out
 
 
+# R_b from M (r110-next-plan.md §4.2, §6.1, §15 "R_b derivation fixed"):
+# the 10^4 point may be off the line through the empty and the 2 x 10^4
+# points by at most this share of the line's increase there.
+R_B_LINEARITY = fractions.Fraction(1, 20)
+M_POINT_LABELS = ("0", "1", "2")
+
+
+class Underived(ValueError):
+    """R_b cannot be derived from M's evidence: the gate after M fails."""
+
+
+def derive_r_b(cfg, tl, samples, result, nodes=("node0", "node1", "node2", "node3")):
+    """``R_b`` from a Complete M run's evidence (§15 "R_b derivation
+    fixed"), in exact arithmetic, with every input it used:
+
+    - each node's live records at M's points 0, 10^4 and 2 x 10^4: its
+      ``arca_node_capacity_bytes{kind="live"}`` divided by one shard's
+      payload (``shard_bytes_per_object / (k + m)``), a whole number, and
+      all nodes' together ``(k + m)`` times the objects the timeline's point
+      records (the ledger's live objects);
+    - the busiest node: the most live records at the 2 x 10^4 point (on a
+      tie, the one giving the smaller R_b);
+    - its used capacity ``total - available`` (``arca_node_capacity_bytes``)
+      at each point, ``total`` the configured allotment;
+    - ``reserve`` its used capacity at the empty point; ``c_r`` = (used at
+      2 x 10^4 - reserve) / (its records at 2 x 10^4 - at 0);
+    - linearity: at the 10^4 point, ``|used - (reserve + c_r x records)|``
+      at most ``R_B_LINEARITY`` of ``c_r x records`` (the line's increase
+      there, records counted from the empty point);
+    - ``R_b`` = floor((allotment - reserve) / c_r), rounded down.
+
+    Every sample read is the node's last at or before the point, at most
+    one sampling interval old. Raises ``Underived`` (a missing, partial or
+    inconsistent input, a non-linear one) or ``ValueError`` from
+    ``s_values`` (R_b outside its band, a value above its ceiling)."""
+    F = fractions.Fraction
+    if not isinstance(result, dict) or result.get("outcome") != COMPLETE or result.get("kind") != "m":
+        raise Underived(f"M's outcome {(result or {}).get('outcome')!r}: R_b only from a Complete M")
+    s = cfg["settings"]
+    allot = s["allotment_bytes"]
+    payload = F(cfg["judgement"]["shard_bytes_per_object"], s["k"] + s["m"])
+    if payload.denominator != 1:
+        raise Underived("a shard's payload is not a whole number of bytes")
+    iv = judge.VALUES["interval_s"] * 1000
+    pts = {p.get("label"): p for p in tl.get("m_points") or []}
+    if tuple(sorted(pts)) != M_POINT_LABELS:
+        raise Underived(f"M's points {sorted(pts)}, not {M_POINT_LABELS}")
+
+    def value(node, kind, point):
+        key = f'arca_node_capacity_bytes{{kind="{kind}"}}'
+        v = judge.at_or_before(judge.series(samples, node, key), pts[point]["ms"], iv)
+        if v is None:
+            raise Underived(f"{node} {kind} not sampled at point {point}")
+        if v != int(v):
+            raise Underived(f"{node} {kind} {v} not a whole number of bytes")
+        return int(v)
+
+    per = {}
+    for p in M_POINT_LABELS:
+        objects = pts[p].get("live")
+        if type(objects) is not int:
+            raise Underived(f"point {p}: the ledger's live objects not recorded")
+        total = 0
+        for n in nodes:
+            rec = F(value(n, "live", p)) / payload
+            if rec.denominator != 1:
+                raise Underived(f"{n}'s live bytes at point {p} are not whole records")
+            per.setdefault(n, {})[p] = {"records": int(rec), "used": value(n, "total", p) - value(n, "available", p),
+                                        "total": value(n, "total", p)}
+            if per[n][p]["total"] != allot:
+                raise Underived(f"{n}'s total capacity {per[n][p]['total']} is not the allotment {allot}")
+            total += int(rec)
+        if total != (s["k"] + s["m"]) * objects:
+            raise Underived(f"point {p}: {total} records on the nodes, {(s['k'] + s['m']) * objects} from the "
+                            "ledger's live objects")
+    top = max(per[n]["2"]["records"] for n in nodes)
+    cands = []
+    for n in nodes:
+        if per[n]["2"]["records"] != top:
+            continue
+        r0, r1, r2 = (per[n][p]["records"] for p in M_POINT_LABELS)
+        u0, u1, u2 = (per[n][p]["used"] for p in M_POINT_LABELS)
+        if r2 <= r0 or u2 <= u0:
+            raise Underived(f"{n}: no growth between the empty and the 2 x 10^4 points")
+        c_r = F(u2 - u0, r2 - r0)
+        off = abs(F(u1 - u0) - c_r * (r1 - r0))
+        tol = R_B_LINEARITY * c_r * (r1 - r0)
+        lin = {"at_10e4_used": u1, "on_line": float(u0 + c_r * (r1 - r0)), "off_bytes": float(off),
+               "tolerance_bytes": float(tol)}
+        if r1 <= r0 or off > tol:
+            raise Underived(f"{n}: the 10^4 point is off the line by {float(off):.0f} bytes, more than "
+                            f"{R_B_LINEARITY} of its increase")
+        q = F(allot - u0) / c_r
+        cands.append({"node": n, "r_b": q.numerator // q.denominator, "c_r": f"{c_r.numerator}/{c_r.denominator}",
+                      "c_r_bytes": float(c_r), "reserve": u0, "allotment": allot, "linearity": lin,
+                      "records": [r0, r1, r2], "used": [u0, u1, u2]})
+    pick = min(cands, key=lambda c: c["r_b"])
+    out = dict(pick, busiest=[c["node"] for c in cands], nodes={n: per[n] for n in nodes})
+    out["s_values"] = s_values(pick["r_b"])
+    return out
+
+
 def churn_floors(seconds, rate):
     """T8's floors: ``(overall, per window, windows)`` per operation (90 %,
     rounded up, exact arithmetic); None when the churn is not whole

@@ -112,7 +112,7 @@ R-111 measurement (about 8 KiB of node capacity per small record: a
 | Allotment per node | 1 GiB (run 3's) | P |
 | Object size | 1 KiB, one chunk (`--small-threshold 0`, as run 3), so every object is one record on each of its group's three nodes | P |
 | Node capacity per small record, `c_r` | about 8 KiB | E → M1 |
-| Records on the busiest node at the refusal, `R_b` | (1 GiB − 196 MiB) / `c_r` ≈ 1.06 × 10⁵ | E → M1 |
+| Records on the busiest node at the refusal, `R_b` | (1 GiB − 196 MiB) / `c_r` ≈ 1.06 × 10⁵; from M: ⌊(1 GiB − reserve) / `c_r`⌋ with the busiest node's measured reserve and `c_r`, rounded down (§15 "R_b derivation fixed") | E → M1 |
 | Objects at the refusal | ≈ `R_b` (each object has one record on the busiest node, as in run 3) | E → M1, M2 |
 | Records on the other two nodes | about half of `R_b` each (run 3's 2 : 1) | E → M2 |
 
@@ -265,7 +265,7 @@ it before any S run.
 
 | # | Measures | Replaces |
 | --- | --- | --- |
-| M1 | node capacity used per live small record on each node (`arca_node_capacity_bytes{kind}` and `arca_node_live_bytes` against the ledger's live count; at 0, 10⁴, 2 × 10⁴ records) | `c_r`, `R_b` |
+| M1 | node capacity used per live small record on each node (`arca_node_capacity_bytes{kind}` and `arca_node_live_bytes` against the ledger's live count; at 0, 10⁴, 2 × 10⁴ records); `c_r`, the reserve and `R_b` derived as §15 "R_b derivation fixed" states (`campaign.derive_r_b`, `driver.py derive-s`) | `c_r`, `R_b` |
 | M2 | records per node (the 2 : 1 ratio of node0/node1 against node2/node3) | the objects at the refusal |
 | M3 | per-process RSS and CPU (FoundationDB, four nodes, controller, gateway, load, sampler) every 15 s; the host's available memory; the load's memory during its verification step, which reads the whole ledger (E: about 240 MB of ledger at 5 × 10⁵ attempts, at about 475 B per attempt from run 3; its in-memory size is not known) | `fdb_memory`; the memory feasibility at 10⁵ (§9) |
 | M4 | fill rate and per-request latency of 1 KiB PUT, DELETE and GET at concurrency 4 under the 20/s bucket | stage 3–5 durations |
@@ -1360,3 +1360,58 @@ No run made; no value of this plan moved.
    script's start time, the pre-check's own processes, another
    `CARGO_HOME`) are run on HOST_B in the tester's own area (unit tests
    only, recorded in its smoke ledger), not by CI; the entries say so.
+
+### 2026-12-02, before approval: R_b derivation fixed (no run)
+
+No run made; no value of this plan moved. The plan gave `R_b` as "(1 GiB
+− 196 MiB) / `c_r`" (§4.2) with both terms "E → M1" but did not fix how
+M's measurements become `R_b`. Fixed now, before M, by the maintainer's
+decision of 2026-12-02 (rounding down), implemented and tested
+(`campaign.derive_r_b`; `driver.py derive-s <M evidence directory>`
+prints every input and the S values for the feasibility report):
+
+1. **Inputs**, from a **Complete** M run's evidence only (its
+   `timeline.json`, `samples.json`, `result.json` and configuration): M's
+   three points (§6.1, M1: the empty cluster, 10⁴ and 2 × 10⁴ live
+   objects), each with the ledger's live objects the driver recorded. At
+   each point every node's last sample at or before it, at most one
+   sampling interval (15 s) old, of `arca_node_capacity_bytes` `total`,
+   `available` and `live`.
+2. **Records per node** = its `live` bytes ÷ one shard's payload
+   (`shard_bytes_per_object` ÷ (k + m) = 512 bytes), a whole number; the
+   nodes' records together must be (k + m) × the ledger's live objects at
+   every point.
+3. **The busiest node**: the most live records at the 2 × 10⁴ point (run
+   3's layout makes node0 and node1 tie); on a tie, the node giving the
+   smaller `R_b`.
+4. **Used capacity** of that node at a point = `total` − `available`;
+   `total` must be the configured allotment (1 GiB). **Reserve** = its used
+   capacity at the empty point (M's own, not run 3's 196 MiB).
+5. **`c_r`** = (used at 2 × 10⁴ − reserve) ÷ (records at 2 × 10⁴ −
+   records at 0), an exact fraction.
+6. **Linearity**: at the 10⁴ point the node's used capacity is within
+   ±5 % of the line's increase there: |used − (reserve + `c_r` × records)|
+   ≤ 1/20 × `c_r` × records (records from the empty point). Off the line
+   is not adjusted: the gate after M fails (§6.4).
+7. **`R_b`** = ⌊(allotment − reserve) ÷ `c_r`⌋, exact arithmetic,
+   **rounded down** (fewer objects, the conservative side). Then the
+   existing rules: the band [74,000, 115,000] and the ceilings, refused
+   and never clamped (`campaign.s_values`; §15 T1, T2, T6, T7, item 4),
+   which give S's L0, D1, stage 4's maximum, L1 and the live set.
+8. **Not derived = the gate fails**: an M not Complete, a point missing,
+   a sample missing or too old at any point, live bytes that are not whole
+   records, records that do not add up to the ledger's objects, a total
+   that is not the allotment, no growth, or a 10⁴ point off the line make
+   `R_b` unknown, and S is not run (§6.4: back to the maintainer).
+9. Tests (`test_c3_rb`): the exact value (105,984 at a 196 MiB reserve and
+   8,192 bytes per record), M's own reserve, rounding down at x + 8191/8192,
+   a fractional `c_r`, the busiest node (a cheaper node never chosen) and
+   the tie, linearity at and beyond 5 % both ways, each missing or
+   inconsistent input, M not Complete, the band and a ceiling; the
+   `derive-s` command; the binary's commit and the tools' sha256 pinned
+   apart (an approval's `tools_sha256` is checked against the tools in
+   use whatever `binary.commit` names). Eleven `tests/mutate.py` entries.
+10. **The tools change** with this record: the binary stays candidate H
+    (`6fa65b39…`, not rebuilt); the tools commit becomes the merge commit
+    of this change, and the "Candidate H fixed" record (#105) names that
+    commit and its `tools_sha256` and per-file digests once it is merged.

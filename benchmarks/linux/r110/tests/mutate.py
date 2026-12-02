@@ -463,6 +463,18 @@ muts = [
  ('H: another CARGO_HOME accepted', 'r110/candidate.py', 'if set_home and os.path.abspath(set_home) != default_home:', 'if False:', 'test_c3_binary'),
  ('binary: a missing service taken as shown', 'r110/judge.py', '    if unknown:\n        return f"services\' binaries not read: {unknown}"', '    if False:\n        return f"services\' binaries not read: {unknown}"', 'test_c3_binary'),
  ('binary: the expected services not required', 'r110/judge.py', '    if not ours or other is None:', '    if False:', 'test_c3_binary'),
+ # R_b's derivation from M (§15 "R_b derivation fixed").
+ ('R_b: rounded up', 'r110/campaign.py', '        cands.append({"node": n, "r_b": q.numerator // q.denominator,', '        cands.append({"node": n, "r_b": -(-q.numerator // q.denominator),', 'test_c3_rb'),
+ ('R_b: the least busy node', 'r110/campaign.py', '    top = max(per[n]["2"]["records"] for n in nodes)', '    top = min(per[n]["2"]["records"] for n in nodes)', 'test_c3_rb'),
+ ('R_b: the larger R_b of a tie', 'r110/campaign.py', '    pick = min(cands, key=lambda c: c["r_b"])', '    pick = max(cands, key=lambda c: c["r_b"])', 'test_c3_rb'),
+ ('R_b: linearity not checked', 'r110/campaign.py', '        if r1 <= r0 or off > tol:', '        if r1 <= r0:', 'test_c3_rb'),
+ ('R_b: linearity loosened to 10 %', 'r110/campaign.py', 'R_B_LINEARITY = fractions.Fraction(1, 20)', 'R_B_LINEARITY = fractions.Fraction(1, 10)', 'test_c3_rb'),
+ ("R_b: run 3's reserve instead of M's", 'r110/campaign.py', '        q = F(allot - u0) / c_r', '        q = F(allot - 196 * 2 ** 20) / c_r', 'test_c3_rb'),
+ ('R_b: a missing sample taken as 0', 'r110/campaign.py', '        if v is None:\n            raise Underived(f"{node} {kind} not sampled at point {point}")', '        if v is None:\n            return 0', 'test_c3_rb'),
+ ("R_b: the ledger's objects not compared", 'r110/campaign.py', '        if total != (s["k"] + s["m"]) * objects:', '        if False:', 'test_c3_rb'),
+ ('R_b: from an M not Complete', 'r110/campaign.py', '    if not isinstance(result, dict) or result.get("outcome") != COMPLETE or result.get("kind") != "m":', '    if not isinstance(result, dict):', 'test_c3_rb'),
+ ('R_b: band and ceilings skipped', 'r110/campaign.py', '    out["s_values"] = s_values(pick["r_b"])', '    out["s_values"] = None', 'test_c3_rb'),
+ ('R_b: the allotment not checked', 'r110/campaign.py', '            if per[n][p]["total"] != allot:', '            if False:', 'test_c3_rb'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]
