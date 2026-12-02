@@ -76,6 +76,8 @@ break compatibility).
 
 ### Changed
 
+- Dependency `pin-project-lite` 0.2.17 → 0.2.19 (0.2.14–0.2.18 were
+  yanked upstream); lock file only, no code change.
 - A storage node's delete-fence refusal now says why, after the
   unchanged `delete fence: node holds generation G (open|closed), request
   carries G at protocol P` part (same `FAILED_PRECONDITION` status):
