@@ -1902,4 +1902,24 @@ allowed a second M after an Incomplete M; M1 is Not run).
    `crates/` would break that equality, and the check would then speak for
    main, not H; such a change before S needs its own record (or a test
    pinned to H's CLI).
+10. **What the rehearsal does not exercise** (#109, implementing item 8;
+    its review). A rehearsal runs M's code with its own fixed counts,
+    limits and waits, so it does **not** show:
+    - M's real waits and maxima: the 22 min quiet wait before point 0 (the
+      controller's default GC grace and intervals, the nodes' 600 s
+      retention), the 25 min reclaim chain and stage 7's settle, and M's
+      stage maxima and 4 h run limit;
+    - segment rollover and compaction between M's points, so not the
+      compaction add-back of `R_b`'s derivation (its fills stay far below
+      one 64 MiB segment);
+    - T8's 600 s churn windows at 5 + 5/s (its churn is one 60 s window at
+      1 + 1/s);
+    - `derive-s` on real data (refused for a rehearsal by design: its
+      evidence is never M's and never gives `R_b`);
+    - the attempt ledger, the campaign's approval checks, `init-ledger`,
+      `close` and `build-candidate` (all refused for a rehearsal by design).
+    Its `smoke_ledger_entry` is only a positive integer in the approval:
+    the driver does not read the host-smoke ledger, so that the entry
+    exists, was written before the rehearsal and names its scenario is the
+    operator's to check (the smoke ledger's rule), not the tools'.
 
