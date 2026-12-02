@@ -156,7 +156,7 @@ muts = [
  ("P1: system FDB hosts optional", "r110/driver.py", "    if not isinstance(sf, list) or not sf or not set(sf) <= set(cfg[\"hosts\"]):", "    if False:", "test_driver"),
  # Re-review of #24.
  ("a stop's ssh shorter than the stop", "r110/remote.py", "                          timeout=1.5 * wait + 60).strip()", "                          timeout=120).strip()", "test_driver"),
- ("protection unchecked in a running step", "r110/driver.py", "        return self.c.run_step(step, deadline, check=check)", "        return self.c.run_step(step, deadline)", "test_driver"),
+ ("protection unchecked in a running step", "r110/driver.py", "        r = self.c.run_step(step, deadline, check=check)", "        r = self.c.run_step(step, deadline)", "test_driver"),
  ("a load record replaced", "r110/guard.py", "        return common.link_new(os.path.join(d, name + \".json\"), json.dumps(ident))", "        common.atomic_write_json(os.path.join(d, name + \".json\"), ident)\n        return True", "test_guard"),
  ("an unconfirmed sentinel ended", "r110/watchdog.py", "            unconfirmed = res.get(\"group_empty\") is False or res.get(\"services_confirmed\") is False", "            unconfirmed = res.get(\"group_empty\") is False", "test_integration"),
  ("an interrupt in the drain loses the evidence", "r110/driver.py", "            except KeyboardInterrupt:\n                self.ev.failures.append(\"drain: interrupted (SIGINT): the stops and the evidence follow\")\n", "", "test_driver"),
@@ -534,6 +534,26 @@ muts = [
  ('rehearsal: its approval accepted for a campaign run', 'r110/campaign.py', '    if "rehearsal" in a:\n        raise Refused', '    if False:\n        raise Refused', 'test_rehearsal'),
  ("rehearsal: the plan's chain wait", 'r110/driver.py', 'lambda x: self.clock.monotonic() >= dels_done + self.times["chain_s"]', 'lambda x: self.clock.monotonic() >= dels_done + CHAIN_S', 'test_rehearsal'),
  ("rehearsal: the plan's waits for every run", 'r110/campaign.py', '    return dict(REHEARSAL_TIMES) if rehearsal(cfg["run_id"]) else None', '    return dict(REHEARSAL_TIMES)', 'test_rehearsal'),
+ # Directories made before their processes; waits that name what blocked them.
+ ("targets: stage 2 requires the main load's target too (every run stops)", 'r110/driver.py', '            ready = self.c.ready_targets() if hasattr(self.c, "ready_targets") else self.c.targets()', '            ready = self.c.targets()', 'test_dirs'),
+ ("targets: stage 2 requires the main load's target too (an M run)", 'r110/driver.py', '            ready = self.c.ready_targets() if hasattr(self.c, "ready_targets") else self.c.targets()', '            ready = self.c.targets()', 'test_c3'),
+ ('targets: a process target ready without its record', 'r110/remote.py', '                if t["kind"] != "proc" or os.path.basename(t["record"])[:-len(".json")] in names]', '                if True]', 'test_dirs'),
+ ("targets: the guard's load record not counted", 'r110/remote.py', '        self.started_names = getattr(self, "started_names", []) + ["load-" + sub if sub else "load"]', '        pass', 'test_dirs'),
+ ('targets: not checked before any load', 'r110/driver.py', '            if not self.wait("2", min(deadline, self.clock.monotonic() + TARGETS_WAIT_S),\n                             lambda s: self._complete(s, ready)):', '            if False:', 'test_c3'),
+ ('targets: the check waits the whole stage', 'r110/driver.py', '            if not self.wait("2", min(deadline, self.clock.monotonic() + TARGETS_WAIT_S),', '            if not self.wait("2", deadline,', 'test_c3'),
+ ('targets: an unread target stops as a stage exit', 'r110/driver.py', '                    self._stop("2", "sampler-targets",', '                    self._stop("2", "stage-exit",', 'test_c3'),
+ ('M: a finding before any load read as Not run', 'r110/judge.py', '    if span is None and not findings:', '    if span is None:', 'test_c3'),
+ ("waits: C3a's window that runs out not named", 'r110/driver.py', '                self._last_blocking = ("5", blocking)\n                return False', '                return False', 'test_driver'),
+ ('dirs: a started command writes under the run by an unknown option', 'r110/remote.py', '"-L", f"{self.fdb_data}/l", "--memory", self.cfg["fdb_memory"],', '"-L", f"{self.fdb_data}/l", "--knob_extra_log", f"{self.fdb_data}/x", "--memory", self.cfg["fdb_memory"],', 'test_dirs'),
+ ('waits: a smoke sub-run that did not exit not named', 'r110/remote.py', '        self.smoke_waits = getattr(self, "smoke_waits", []) + [', '        _unused = getattr(self, "smoke_waits", []) + [', 'test_dirs'),
+ ("dirs: the FoundationDB trace directory not made (the rehearsal's stop)", 'r110/remote.py', 'self.load_dir, self.fdb_data, f"{self.fdb_data}/d", f"{self.fdb_data}/l"] + [', 'self.load_dir, self.fdb_data, f"{self.fdb_data}/d"] + [', 'test_dirs'),
+ ("dirs: the nodes' data directories not made", 'r110/remote.py', '                    f"{self.run_dir}/d{i}" for i in range(self.cfg["settings"]["nodes"])]', '                    f"{self.run_dir}/d{i}" for i in range(0)]', 'test_dirs'),
+ ('waits: a wait that runs out not recorded', 'r110/driver.py', '                self.tl.setdefault(stage, {}).setdefault("wait_timeouts", []).append(\n                    {"at_ms": self.host_ms(), "blocking": blocking})', '                pass', 'test_c3'),
+ ("waits: the stage's stop without what blocked it", 'r110/driver.py', '                       **({"blocking": lb[1]} if lb and lb[0] == st["stage"] else {}))', '                       **{})', 'test_c3'),
+ ('waits: a target never sampled not named', 'r110/driver.py', '                self._block(f"target {t}: never sampled")', '                pass', 'test_c3'),
+ ('waits: the GC backlog not named', 'r110/driver.py', '            self._block(f"controller arca_controller_gc_backlog: {\'not sampled fresh\' if g is None else g}")', '            pass', 'test_c3'),
+ ("waits: a node's value not named", 'r110/driver.py', '                self._block(f"{n} {key}: {\'not sampled fresh\' if v is None else v}")', '                pass', 'test_c3'),
+ ('waits: a load step without a result not named', 'r110/driver.py', '            self._last_blocking = (stage, [why])\n        return r', '            pass\n        return r', 'test_c3'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

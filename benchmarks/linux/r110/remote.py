@@ -570,12 +570,23 @@ class SshCluster:
 
     # -- setup, smoke ----------------------------------------------------------
 
+    def run_dirs(self):
+        """Every directory the run's processes write to or the sampler
+        reads, made by ``setup`` before any starts (§15 "Rehearsal of M's
+        stages": the private FoundationDB's trace directory was not, and
+        point 0 never came): the run's logs, records, alarms, tools and
+        main load; FoundationDB's data and trace directories (``-d``,
+        ``-L``); each node's data directory (``--dir``). A smoke sub-run's
+        directory is made when it starts (``start_load``)."""
+        return [f"{self.run_dir}/logs", f"{self.run_dir}/services", f"{self.run_dir}/alarms", f"{self.tools}/r110",
+                self.load_dir, self.fdb_data, f"{self.fdb_data}/d", f"{self.fdb_data}/l"] + [
+                    f"{self.run_dir}/d{i}" for i in range(self.cfg["settings"]["nodes"])]
+
     def setup(self):
         rid = self.cfg["run_id"]
         self.ssh(f"[ ! -e {Q(self.run_dir)} ] && [ ! -e {Q(self.fdb_data)} ] || "
                  f"{{ echo 'run directories exist' >&2; exit 1; }}; "
-                 f"mkdir -p {Q(self.run_dir)}/logs {Q(self.run_dir)}/services {Q(self.run_dir)}/alarms "
-                 f"{Q(self.tools)}/r110 {Q(self.fdb_data)} && "
+                 f"mkdir -p {' '.join(Q(d) for d in self.run_dirs())} && "
                  f"echo {Q(rid)} > {Q(self.run_dir)}/{MARK} && echo {Q(rid)} > {Q(self.fdb_data)}/{MARK} && "
                  f": > {Q(self.run_dir)}/services/started.list")
         # From here on (this run's directories made, no process started yet)
@@ -657,7 +668,20 @@ class SshCluster:
         return self._stop("sampler.json", 30)
 
     def start(self, name, command):
-        return self.py(START, self.tools, name, self.run_dir, *command)
+        out = self.py(START, self.tools, name, self.run_dir, *command)
+        # Each service started (START writes its record services/<name>.json).
+        self.started_names = getattr(self, "started_names", []) + [name]
+        return out
+
+    def ready_targets(self):
+        """The sampler's targets that can be read now: every one but a
+        process target whose service record no process of the run has
+        written yet (the main load's, ``proc-load``: its guard writes it in
+        stage 3). Derived from ``sampler_config`` and the services started
+        so far, never a list of names (the third campaign's stage 2)."""
+        names = set(getattr(self, "started_names", []))
+        return [t["name"] for t in self.sampler_config()["targets"]
+                if t["kind"] != "proc" or os.path.basename(t["record"])[:-len(".json")] in names]
 
     def cluster_services(self):
         """FoundationDB, four nodes with their allotments, controller,
@@ -815,13 +839,18 @@ class SshCluster:
                           *([] if sub else ["--services", f"{self.run_dir}/services"]),
                           "--", "sh", "-c", "exec " + load)
         self.start("guard" + (f"-{sub}" if sub else ""), ["sh", "-c", "exec " + guard])
+        # The guard writes its load's record (--record-name) as it starts it.
+        self.started_names = getattr(self, "started_names", []) + ["load-" + sub if sub else "load"]
         self.step_n = 0
         return d
 
     def smoke(self, remaining_s=None):
         """Stage 2 in sub-runs of their own: a withheld heartbeat stops a
-        load; an attempt limit ends one; 100 PUT, GET, DELETE and a verify."""
-        self.setup()
+        load; an attempt limit ends one; 100 PUT, GET, DELETE and a verify.
+        The cluster is set up here unless the driver did it first (the
+        third campaign checks the sampler's targets before any load)."""
+        if not getattr(self, "setup_started", False):
+            self.setup()
         res = {"errors": 0}
         t0 = time.monotonic()
 
@@ -857,6 +886,8 @@ class SshCluster:
         if not verify or verify.get("violations") or not verify.get("complete") or gets != len(keys):
             res["errors"] += 1
         res["ops"] = {"verify": verify, "gets_found": gets}
+        if getattr(self, "smoke_waits", None):
+            res["blocking"] = list(self.smoke_waits)
         return res
 
     def _send(self, d, n, step):
@@ -898,12 +929,19 @@ class SshCluster:
         return st
 
     def _wait_exit(self, d, seconds):
+        """The sub-run's final status once its load exited; None after
+        ``seconds``, with what it was on recorded (``smoke_waits``)."""
         end = time.monotonic() + seconds
+        st = None
         while time.monotonic() < end:
             st = self._status(d)
             if st and st.get("exit"):
                 return st
             time.sleep(2)
+        done = [x.get("n") for x in (st or {}).get("steps", []) if isinstance(x, dict)]
+        self.smoke_waits = getattr(self, "smoke_waits", []) + [
+            f"{os.path.basename(d)}: its load did not exit in {seconds} s "
+            + (f"(steps ended: {done[-3:]})" if st else "(no status read)")]
         return None
 
     # -- the main run's load ----------------------------------------------------

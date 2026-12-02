@@ -1207,7 +1207,10 @@ def judge_m(samples, records, tl, stop=None, values=None, nodes=("node0", "node1
     missing = [f"{k}: {'; '.join(x['missing'][:5])}" for k, x in m.items() if not x["measured"]]
     if binary_unverified(tl):
         missing.append(f"binary: {binary_unverified(tl)}")
-    if span is None:
+    if span is None and not findings:
+        # No stage with load started (a stop before any load, the sampler's
+        # targets unread among them). A finding (an integrity stop, a
+        # protection counter seen before any load) is never Not run.
         outcome = NOT_RUN
     elif stop or missing or findings:
         outcome = M_INCOMPLETE

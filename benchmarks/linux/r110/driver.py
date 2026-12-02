@@ -629,6 +629,9 @@ SETTLE7_S = 1500
 SCRUB_RESERVE_S = 900
 DRAIN_OBSERVE_S = 1800  # §6.2: observe the drain after a stop that is not a resource danger
 STRICT_WAIT_S = 120  # 0.2.0 plan §4.2: the nodes strict before stage 3's first write
+# Stage 2 of the third campaign: every sampler target read fresh within
+# three sampling intervals of the cluster's start, before any load.
+TARGETS_WAIT_S = 3 * judge.VALUES["interval_s"]
 COLLECT_S = 1800  # the host's evidence at the run's end (after the stops); a teardown collects again
 
 
@@ -690,6 +693,7 @@ class Run:
         # counted once from the run's start, never reset by a stage.
         self.run_max = min(run_max_s(cfg), cfg["limits"].get("run_seconds", run_max_s(cfg)))
         self._prot_n, self._prot_seen = 0, None
+        self._why, self._last_blocking = [], None
 
     def remaining(self):
         return max(0.0, self.run_max - (self.clock.monotonic() - self.start))
@@ -741,7 +745,26 @@ class Run:
                 self._stop(self.current, "protection-violation", **bad)
                 return True
             return False
-        return self.c.run_step(step, deadline, check=check)
+        r = self.c.run_step(step, deadline, check=check)
+        if r is None and not self.stop:
+            # No result by the deadline or the load ended: what it was on
+            # (a wait that ran out names what blocked it).
+            try:
+                st = self.c.load_status() if hasattr(self.c, "load_status") else None
+            except Exception as e:  # noqa: BLE001 - the reason is recorded, the run goes on to its stop
+                st = {"error": str(e)[:160]}
+            st = st if isinstance(st, dict) else {}
+            done = [x.get("n") for x in st.get("steps", []) if isinstance(x, dict)]
+            why = (f"load step {step.get('kind')}: no result; the load "
+                   + (f"ended ({st.get('exit')})" if st.get("exit") else
+                      f"status unreadable ({st['error']})" if st.get("error") else
+                      f"still running (steps ended: {done[-3:]})"))
+            stage = step.get("stage") or self.current
+            self.tl.setdefault(stage, {}).setdefault("wait_timeouts", []).append(
+                {"at_ms": self.host_ms(), "blocking": [why]})
+            self.ev.event(self.clock.wall_ms(), "wait timeout", stage=stage, blocking=[why])
+            self._last_blocking = (stage, [why])
+        return r
 
     def protection(self, samples):
         """A protection counter above 0 in any sample (plan §6.2): the run
@@ -765,8 +788,15 @@ class Run:
         self._prot_n = len(samples)
         return self._prot_seen
 
+    def _block(self, why):
+        """A reason the condition being waited for is false now (what a
+        wait that runs out names, §15 "Rehearsal of M's stages")."""
+        self._why.append(why)
+
     def wait(self, stage, deadline, cond):
-        """Poll ``cond(samples)`` until true, a stop, or the deadline."""
+        """Poll ``cond(samples)`` until true, a stop, or the deadline. A wait
+        that runs out records what blocked it at its last poll (the
+        conditions' ``_block`` reasons) in the timeline and the events."""
         while True:
             if self._stopped(stage):
                 return False
@@ -775,10 +805,16 @@ class Run:
             if bad:
                 self._stop(stage, "protection-violation", **bad)
                 return False
+            self._why = []
             v = cond(samples)
             if v:
                 return v
             if self.clock.monotonic() >= deadline:
+                blocking = list(dict.fromkeys(self._why))[:20] or ["a time condition (no value named)"]
+                self.tl.setdefault(stage, {}).setdefault("wait_timeouts", []).append(
+                    {"at_ms": self.host_ms(), "blocking": blocking})
+                self.ev.event(self.clock.wall_ms(), "wait timeout", stage=stage, blocking=blocking)
+                self._last_blocking = (stage, blocking)
                 return False
             self.clock.sleep(self.poll_s)
 
@@ -796,7 +832,9 @@ class Run:
         if not ok and not self.stop:
             # Its exit condition not met by its maximum (or a precondition
             # not formed): the run ends here.
-            self._stop(st["stage"], "stage-exit", stage_name=st["name"])
+            lb = getattr(self, "_last_blocking", None)
+            self._stop(st["stage"], "stage-exit", stage_name=st["name"],
+                       **({"blocking": lb[1]} if lb and lb[0] == st["stage"] else {}))
         return ok
 
     # -- samples: fresh values only ---------------------------------------------
@@ -817,24 +855,39 @@ class Run:
 
     def _all_nodes(self, samples, key, pred):
         vals = [self._fresh(samples, n, key) for n in self.c.nodes()]
+        for n, v in zip(self.c.nodes(), vals):
+            if v is None or not pred(v):
+                self._block(f"{n} {key}: {'not sampled fresh' if v is None else v}")
         return all(v is not None and pred(v) for v in vals)
 
-    def _complete(self, samples):
+    def _complete(self, samples, targets=None):
         """Every sampler target's latest sample fresh and read (plan §7
-        stage 3: samples complete)."""
+        stage 3: samples complete); ``targets``: those of them only (stage
+        2's: the ones whose process exists by then)."""
         now = self.host_ms()
         last = {}
         for x in samples:
             last[x.get("target")] = x
-        for t in self.c.targets():
+        ok = True
+        for t in self.c.targets() if targets is None else targets:
             x = last.get(t)
-            if x is None or x.get("status") not in ("ok", "partial") or now - x["ended_wall_ms"] > 2 * self.iv_ms:
-                return False
-        return True
+            if x is None:
+                self._block(f"target {t}: never sampled")
+            elif x.get("status") not in ("ok", "partial"):
+                self._block(f"target {t}: {x.get('status')} {str(x.get('error') or '')[:160]}".rstrip())
+            elif now - x["ended_wall_ms"] > 2 * self.iv_ms:
+                self._block(f"target {t}: stale ({(now - x['ended_wall_ms']) // 1000} s)")
+            else:
+                continue
+            ok = False
+        return ok
 
     def _quiet(self, s):
-        return self._fresh(s, "controller", "arca_controller_gc_backlog") == 0 and \
-            self._all_nodes(s, "arca_node_reclaim_pending_records", lambda v: v == 0)
+        g = self._fresh(s, "controller", "arca_controller_gc_backlog")
+        if g != 0:
+            self._block(f"controller arca_controller_gc_backlog: {'not sampled fresh' if g is None else g}")
+            return False
+        return self._all_nodes(s, "arca_node_reclaim_pending_records", lambda v: v == 0)
 
     def _rejecting(self, v):
         # 3 write rejected, 4 recovery only (stricter): client writes refused.
@@ -851,9 +904,15 @@ class Run:
     def _admission(self, s, state):
         vals = [self._fresh(s, g, "arca_gateway_admission_state") for g in self.c.gateways()]
         if state == 3:
-            return all(self._rejecting(v) for v in vals)
-        return all(v == state for v in vals) and \
-            (state != 0 or self._fresh(s, "controller", "arca_controller_backpressure_state") == 0)
+            ok = all(self._rejecting(v) for v in vals)
+        else:
+            bp = self._fresh(s, "controller", "arca_controller_backpressure_state") if state == 0 else 0
+            ok = all(v == state for v in vals) and bp == 0
+            if bp != 0:
+                self._block(f"controller arca_controller_backpressure_state: {bp}")
+        if not ok:
+            self._block(f"gateway admission state {vals}, waiting for {'>= 3' if state == 3 else state}")
+        return ok
 
     # -- stage bodies ---------------------------------------------------------
 
@@ -865,6 +924,25 @@ class Run:
         return bool(checks) and not missing and all(c.get("ok") for c in checks.values())
 
     def s2(self, st, deadline):
+        if self.kind:
+            # The cluster first, then every sampler target fresh and read
+            # (the same condition as M's points, ``_complete``) before any
+            # load: a target that cannot be read stops the run here, in
+            # TARGETS_WAIT_S, as a tooling stop, never after a stage's
+            # maximum (§15 "Rehearsal of M's stages"). No load stage has
+            # started: M's outcome is Not run, S's criteria are not run.
+            if hasattr(self.c, "setup"):
+                self.c.setup()
+            # The targets whose process exists before any load (not the main
+            # load's, started in stage 3); M's points require every target.
+            ready = self.c.ready_targets() if hasattr(self.c, "ready_targets") else self.c.targets()
+            self.tl["2"]["targets_checked"] = list(ready)
+            if not self.wait("2", min(deadline, self.clock.monotonic() + TARGETS_WAIT_S),
+                             lambda s: self._complete(s, ready)):
+                if not self.stop:
+                    lb = self._last_blocking
+                    self._stop("2", "sampler-targets", **({"blocking": lb[1]} if lb and lb[0] == "2" else {}))
+                return False
         r = self.c.smoke(remaining_s=self.remaining())  # its own sub-runs: their stops are not this run's
         self.tl["2"]["smoke"] = r
         if self.kind:
@@ -910,7 +988,10 @@ class Run:
     def _settled(self, samples):
         """No compaction between any node's last two samples (M's points,
         §15 "R_b derivation fixed": none half done at the point)."""
-        return all(c3.compaction_settled(samples, n, self.host_ms(), 2 * self.iv_ms) for n in self.c.nodes())
+        moving = [n for n in self.c.nodes() if not c3.compaction_settled(samples, n, self.host_ms(), 2 * self.iv_ms)]
+        for n in moving:
+            self._block(f"{n}: compaction counters moving or not sampled twice")
+        return not moving
 
     def _point(self, stage, label, live):
         """M1's and M2's measuring point (r110-next-plan.md §6.1): the
@@ -1133,6 +1214,17 @@ class Run:
                     break
                 self.clock.sleep(self.poll_s)
             if win is None or self.clock.monotonic() - win < hold:
+                # C3a's window not completed: what blocked it at the end (the
+                # admission's reasons), as a wait that ran out records it.
+                self._why = []
+                if not self._admission(self.c.samples(), 0):
+                    blocking = list(dict.fromkeys(self._why))[:20]
+                else:
+                    blocking = [f"C3a: an uninterrupted {hold} s window not completed by the deadline"]
+                self.tl.setdefault("5", {}).setdefault("wait_timeouts", []).append(
+                    {"at_ms": self.host_ms(), "blocking": blocking})
+                self.ev.event(self.clock.wall_ms(), "wait timeout", stage="5", blocking=blocking)
+                self._last_blocking = ("5", blocking)
                 return False
             if "c2_judge_ms" in tl and not self.wait("5", deadline, lambda x: self.clock.monotonic() >= c2_end):
                 return False

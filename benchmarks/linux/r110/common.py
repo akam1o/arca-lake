@@ -224,6 +224,9 @@ REASONS = {
     "run-deadline": "limit",
     "stage-deadline": "limit",
     "stage-exit": "limit",
+    # A sampler target not read fresh before any load (the third campaign's
+    # stage 2): a tooling stop, nothing of the product judged.
+    "sampler-targets": "limit",
     # The run's live-set limit (plan §6.1) cut the churn short: the test
     # not established, not a product finding (A2, after 0.2.0).
     "live-limit": "limit",

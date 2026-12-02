@@ -1056,12 +1056,27 @@ class MFake(td.FakeCluster):
     """An M run's cluster: every target the measurements need, sampled each
     poll; a ledger made from the steps."""
 
-    def __init__(self, cfg, clock=None, drop=()):
+    def __init__(self, cfg, clock=None, drop=(), drop_from=None):
         super().__init__(cfg, clock)
         self.drop = set(drop)
+        # Targets dropped only once a step of this stage was sent (None:
+        # from the start).
+        self.drop_from = drop_from
         self.objects = 0
         self.records = []
         self.op = 0
+        # Service records written so far, as on a host: every service the
+        # cluster starts; the main load's (``load``) once it starts (stage
+        # 3, its guard writes it). A process target without its record
+        # reads as an error, as the sampler's does.
+        self.service_records = {"fdb", "controller", "gateway0", "sampler"} | set(self.nodes())
+
+    def start_load(self, sub=None, **kw):
+        if sub is None:
+            self.service_records.add("load")
+
+    def ready_targets(self):
+        return [t for t in self.targets() if not t.startswith("proc-") or t[len("proc-"):] in self.service_records]
 
     def targets(self):
         n = self.nodes()
@@ -1079,10 +1094,15 @@ class MFake(td.FakeCluster):
             x["values"]["arca_node_index_entries"] = {"value": self.objects, "unit": "count"}
         ctl = [x for x in self._samples if x["target"] == "controller"][-1]
         ctl["values"]['arca_controller_pass_last_seconds{task="gc"}'] = {"value": 1.0, "unit": "seconds"}
+        late = self.drop_from is not None and not any(
+            str(x.get("stage", "")) >= self.drop_from for x in self.steps)
         for tg in self.targets():
-            if tg in self.drop:
+            if tg in self.drop and not late:
                 continue
-            if tg.startswith("proc-"):
+            if tg.startswith("proc-") and tg[len("proc-"):] not in self.service_records:
+                self._samples.append(dict(mk(tg, {}), status="error", values={},
+                                          error=f"no record: services/{tg[len('proc-'):]}.json"))
+            elif tg.startswith("proc-"):
                 self._samples.append(mk(tg, {"rss_bytes": 1 << 20, "cpu_seconds": 1.0}))
             elif tg in ("host",):
                 self._samples.append(mk(tg, {"mem_available_bytes": 4 << 30}))
@@ -1152,6 +1172,112 @@ class MRun(td.EngineBase):
         c.tools_transferred = {"verified": True}
         res, ev = self.go(c)
         return res, ev, c
+
+    def test_a_wait_that_runs_out_names_what_blocked_it(self):
+        # §15 "Rehearsal of M's stages": point 0 never came and the stop did
+        # not say why; now the stage's wait names what blocked it.
+        c = MFake(self.cfg, self.clock)
+        c.tools_transferred = {"verified": True}
+        step = c.run_step
+
+        def backlog_after_the_bucket(st, deadline, check=None):
+            r = step(st, deadline, check)
+            if st.get("kind") == "create-bucket":
+                c.backlog = 3  # a GC backlog that never drains
+            return r
+        c.run_step = backlog_after_the_bucket
+        res, ev = self.go(c)
+        tl = common.read_json(os.path.join(ev.dir, "timeline.json"))
+        w = tl["3"]["wait_timeouts"]
+        self.assertEqual(len(w), 1)
+        self.assertIn("controller arca_controller_gc_backlog: 3", w[0]["blocking"])
+        self.assertEqual(res["stop"]["reason"], "stage-exit")
+        self.assertIn("controller arca_controller_gc_backlog: 3", res["stop"]["blocking"])
+        with open(os.path.join(ev.dir, "events.jsonl")) as f:
+            events = [json.loads(x) for x in f]
+        self.assertTrue(any(e["event"] == "wait timeout" and e["stage"] == "3"
+                            and "controller arca_controller_gc_backlog: 3" in e["blocking"] for e in events))
+
+    def test_a_load_step_without_a_result_names_what_the_load_was_on(self):
+        c = MFake(self.cfg, self.clock)
+        c.tools_transferred = {"verified": True}
+        put = c.run_step
+
+        def stuck(step, deadline, check=None):
+            if step.get("kind") == "put" and step.get("stage") == "4":
+                c.steps.append(step)
+                return None
+            return put(step, deadline, check)
+        c.run_step = stuck
+        c.load_status = lambda: {"steps": [{"n": 1}, {"n": 2}], "exit": None}
+        res, ev = self.go(c)
+        tl = common.read_json(os.path.join(ev.dir, "timeline.json"))
+        self.assertEqual(tl["4"]["wait_timeouts"][0]["blocking"],
+                         ["load step put: no result; the load still running (steps ended: [1, 2])"])
+        self.assertEqual(res["stop"]["blocking"], tl["4"]["wait_timeouts"][0]["blocking"])
+
+    def test_an_unread_target_stops_the_run_before_any_load(self):
+        # §15 "Rehearsal of M's stages": an unreadable sampler target stops
+        # the run within TARGETS_WAIT_S of the cluster's start, before the
+        # smoke's loads, as a tooling stop; no load stage started: Not run.
+        res, ev, c = self.run_m(drop=("fdb-trace",))
+        self.assertEqual(res["stop"]["reason"], "sampler-targets")
+        self.assertEqual(res["stop"]["stage"], "2")
+        self.assertIn("target fdb-trace: never sampled", res["stop"]["blocking"])
+        self.assertEqual(res["outcome"], judge.NOT_RUN)
+        self.assertEqual(c.steps, [])
+        self.assertNotIn("smoke", common.read_json(os.path.join(ev.dir, "timeline.json"))["2"])
+        tl = common.read_json(os.path.join(ev.dir, "timeline.json"))
+        w = tl["2"]["wait_timeouts"][0]
+        self.assertLessEqual(w["at_ms"] - tl["2"]["start_ms"], driver.TARGETS_WAIT_S * 1000 + 15_000)
+        self.assertEqual(common.reason_class("sampler-targets"), "limit")
+
+    def test_s_runs_check_the_targets_before_any_load_too(self):
+        cfg = s_cfg()
+        cfg["local_dir"] = self.cfg["local_dir"]
+        cfg["fdb_memory"] = "3GiB"
+        cfg = driver.validate(cfg)
+        c = td.FakeCluster(cfg, self.clock)
+        c.tools_transferred = {"verified": True}
+        c.drop_gateway = True
+        ev = driver.Evidence(os.path.join(self.dir, "evidence-s"), cfg["run_id"])
+        res = driver.Run(cfg, c, ev, self.clock, poll_s=15).execute()
+        self.assertEqual(res["stop"]["reason"], "sampler-targets")
+        self.assertIn("target gateway0: never sampled", res["stop"]["blocking"])
+        self.assertEqual(c.steps, [])
+        self.assertNotEqual(res["outcome"], judge.PASSED)
+
+    def test_a_protection_counter_before_any_load_is_never_not_run(self):
+        c = MFake(self.cfg, self.clock)
+        c.tools_transferred = {"verified": True}
+        c.unproven = 1
+        res, _ = self.go(c)
+        self.assertEqual(res["stop"]["reason"], "protection-violation")
+        self.assertEqual(res["outcome"], judge.M_INCOMPLETE)
+
+    def test_each_condition_names_its_blocking_values(self):
+        c = MFake(self.cfg, self.clock)
+        ev = driver.Evidence(os.path.join(self.dir, "evidence-x"), self.cfg["run_id"])
+        r = driver.Run(self.cfg, c, ev, self.clock, poll_s=15)
+        c.backlog, c.pending, c.admission = 3, 0, 0
+        s = c.samples()
+        self.assertFalse(r._quiet(s))
+        self.assertIn("controller arca_controller_gc_backlog: 3", r._why)
+        r._why = []
+        c.backlog, c.pending = 0, 2
+        s = c.samples()
+        self.assertFalse(r._quiet(s))
+        self.assertIn("node0 arca_node_reclaim_pending_records: 2", r._why)
+        r._why = []
+        c.pending, c.admission = 0, 2
+        self.assertFalse(r._admission(c.samples(), 0))
+        self.assertTrue(any(w.startswith("gateway admission state [2]") for w in r._why), r._why)
+        r._why = []
+        self.assertFalse(r._settled([]))
+        self.assertIn("node0: compaction counters moving or not sampled twice", r._why)
+        r._why = []
+        self.assertFalse(r._all_nodes([], "arca_node_write_ownership_strict", lambda v: v == 1))
+        self.assertIn("node1 arca_node_write_ownership_strict: not sampled fresh", r._why)
 
     def test_point_0_waits_for_the_smokes_reclaim(self):
         # §15 "R_b derivation fixed": the empty point is quiet, so no record
@@ -1226,7 +1352,7 @@ class MRun(td.EngineBase):
 
     def test_a_missing_measurement_is_incomplete_and_named(self):
         for drop, name in (("proc-load", "M3"), ("fdb-data", "M7"), ("node1-dir", "M8"), ("host", "M3")):
-            res, _, _ = self.run_m(drop=(drop,))
+            res, _, _ = self.run_m(drop=(drop,), drop_from="3")
             self.assertEqual(res["outcome"], judge.M_INCOMPLETE, drop)
             self.assertFalse(res["measurements"][name]["measured"], drop)
             self.assertTrue(any(drop in x for x in res["missing"]), res["missing"])
