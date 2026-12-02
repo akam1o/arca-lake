@@ -2009,3 +2009,83 @@ cites this record (`pin_changes[].record`).
    maintainer (§6.3, §7). Host-smoke ledger rows 7 to 9 are three
    rehearsals, the most the tool accepts (`campaign.check_smoke_ledger`):
    no further rehearsal without amending that limit.
+
+### 2026-12-03, after M2: S1 values and the gate after M2 (DRAFT, verdict BLOCKED_BY_FEASIBILITY)
+
+DRAFT for the maintainer. It records M2's outcome, the values the plan's
+formulas give for S from it, and the gate after M (§6.4; §15 "Candidate
+H fixed" item 5 as amended), evaluated from M2's evidence only. Any
+condition unknown or not evaluable counts as failed; where the plan
+leaves a choice, the conservative one is taken and named.
+
+1. **M2** `r110-c3-m2-20261202T201102Z` (slot 2; binary H; tools
+   `ceb948e3`; plan `34d46e9e`): **Complete** (M1 to M9 measured, no
+   stop, no finding, evidence complete). Run time 1 h 51 min (stages 1–7:
+   8 s, 156 s, 30.3 min, 10.0 min, 5.9 min, 35.0 min, 25.6 min).
+   Attempt ledger: 5 `contact` preflight
+   `58370e371cbe1435cd88848e062ca5fa14a3bff8f130f90667e7f10ffcb9a3ee`;
+   6 `contact` run
+   `0423ca88e8ebd676905c2c033489b2bd7ff21c57436ab3724b81a33d22c17ac5`;
+   7 `verdict` Complete (`result.json` sha256
+   `354074d640ed5ca54b4d3a452282f109fb7d4d4c22e6c4e3ce8f06d8a600bdb8`)
+   `765e810778947d303734cdf0589b10d0d9fef70991a64e41a9ddf23d88d42eda`.
+2. **`R_b`** (`driver.py derive-s`, §15 "R_b derivation fixed"): busiest
+   node node0 (tie with node1); records 255 / 10,255 / 20,255 at M's
+   points; headroom 865,298,280 / 783,378,280 / 701,450,088 bytes after
+   a compaction between points 1 and 2 freed 819,200 bytes (added back;
+   the segments' change added up exactly); `c_r` = 5120256/625 =
+   8,192.41 bytes per record; the 10⁴ point 4,096 bytes off the line
+   (tolerance 4,096,204.8); **`R_b` = 105,876**, inside [74,000,
+   115,000].
+3. **S's values** (§4.2, §5.3, the integer rule): L0 **63,525**; D1
+   **15,881**; stage 4's new objects at most **63,525**; L1 **31,762**;
+   live set at most **127,050** (2 × L0); churn 5 PUT + 5 DELETE per
+   second for 5,400 s in nine 600 s windows; all below their ceilings.
+   `fdb_memory`: the plan gives no formula (§4.1: chosen at the
+   preflight from M3, run 3's `3GiB` / `1GiB`); M3's FoundationDB peak
+   RSS 127.7 MB at 2 × 10⁴ objects, about 0.8 GB at S linearly, 1.2 GB
+   with its whole 1 GiB cache: **kept at `3GiB`, cache `1GiB`**.
+   Planned attempts about 446,000 of 500,000 (M2: no retry); PUT bytes
+   about 163 MB of 1 GiB.
+4. **The gate after M** (M2's evidence; inputs and extrapolations in
+   the private feasibility report, hashed in the approval if S runs):
+
+   | # | Condition | Result | Limit | |
+   | --- | --- | --- | --- | --- |
+   | 1 | M Complete, M1–M9 obtained | Complete | Complete | PASS |
+   | 2 | `R_b` derived | 105,876, every check held | derived | PASS |
+   | 3 | `R_b` in its band | 105,876 | 74,000–115,000 | PASS |
+   | 4 | S's values at formula and ceilings | as item 3 | ceilings | PASS |
+   | 5 | C2's unit | 1,536.0 | 1,536 ± 1 % | PASS |
+   | 6 | private FoundationDB ×1.5 | 3.46 GiB (data by S's distinct keys from zero, traces by time to 15 h) | 6 GiB | PASS |
+   | 7 | test directories | 7.86 GiB (nodes at their 4 × 1 GiB allotments) | 12 GiB | PASS |
+   | 8 | free floors, every file system written | HOST_B's data mount 28.9 GiB free, 22 GiB needed; the operator's evidence root above its floor | max(10 GiB, 20 %) | PASS |
+   | 9 | `/` on HOST_A, HOST_B | 91.8 %, 81.4 % free | 7 % / 10 % | PASS |
+   | 10 | memory at `R_b` | 4.18 GB (each process linear from zero by its own driver; FoundationDB with its whole cache) | HOST_B's available memory − 2 GiB = 5.34 GB | PASS |
+   | 11 | S within 15 h at M4's rates, probe slot kept | 11.4 h (M4: about 19.8 requests/s in every step, rate-bound; each stage within its maximum) | 15 h | PASS |
+   | 12 | stage 7 | 158 min (settle in full; 154,050 keys at 19.8/s; manifests and scrub at `R_b`) | 240 min | PASS |
+   | 13 | D1 reclaimed at M5's rate | **1,477 s** at M5's average rate (32.3 records/s over its active span) | 1,200 s | **FAIL** |
+   | 14 | C1b from D1's last acknowledged delete | the rule holds in the code; about 1,500 s from M5's timing | 3,000 s | PASS |
+   | 15 | churn 5+5/s sustained | 5.00 + 5.00/s for 600 s, probe and passes running | sustained | PASS |
+
+5. **Condition 13.** M5 reclaimed 30,000 records (10,000 deletes) at an
+   average of 32.3 records/s over 930 s, its fastest 60 s at 96.2/s.
+   The reclaim kept pace with the records' eligibility throughout (at
+   most 159 records behind; the deletes became eligible over 955 s at
+   20/s and then 5/s), so the average is bounded by when records became
+   eligible, not by the reclaim's capacity, which M did not measure. The
+   plan does not say which rate "M5's reclaim rate" is; the conservative
+   reading (the average) gives 1,477 s for D1's 47,643 records, above
+   1,200 s. Other readings: the fastest 60 s gives 495 s; eligibility
+   plus M5's largest lag (215 s) gives about 1,009 s from D1's first
+   eligible record. **Verdict: BLOCKED_BY_FEASIBILITY** on condition 13
+   alone: S1 is not run until the maintainer decides (§6.4) how M5's
+   rate is read, or approves otherwise. No value here moves without that
+   decision.
+6. Notes for the extrapolation (§15 "T1 after its re-review", item 6):
+   M's churn PUTs wrote again deleted keys, where S's write new keys;
+   M5's reclaim burst began 917 s after the bulk deletes' end, after M's
+   600 s churn, so the churn did not run under a reclaim burst, and its
+   own deletes' reclaim (about 1,290 s later) fell outside it. In S, the
+   churn's own deletes are reclaimed during its 5,400 s.
+
