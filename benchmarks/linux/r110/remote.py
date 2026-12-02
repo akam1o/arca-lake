@@ -693,8 +693,8 @@ class SshCluster:
         k, m, small = s.get("k", 2), s.get("m", 1), s.get("small_threshold", 0)
         self.ssh(f"{admin} create-groups --tier default --device-class hdd --failure-domain node --count 2 "
                  f"--k {k} --m {m} --chunk-bytes {s['chunk_bytes']} --small-threshold {small}")
-        # A rehearsal's background chains, shortened (§15 "M1 Not run", item
-        # 8); a run of the campaign keeps the controller's defaults.
+        # A rehearsal's background chains, shortened (§15 "Rehearsal of M's
+        # stages"); a run of the campaign keeps the controller's defaults.
         rh = c3.times(self.cfg)
         fast = ["--gc-grace-secs", str(rh["gc_grace_secs"]), "--gc-interval-secs", str(rh["gc_interval_secs"]),
                 "--reclaim-interval-secs", str(rh["reclaim_interval_secs"])] if rh else []

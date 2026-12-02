@@ -307,7 +307,11 @@ the 600 s churn; M's churn writes again deleted keys), are recorded in
   the missing values are listed) or **Not run**.
 - **No other load.** There is no rehearsal, calibration, diagnostic or
   dry run outside M and the S runs: any attempt that sends a data-plane
-  request to a test cluster of this campaign is a counted run (§7).
+  request to a test cluster of this campaign is a counted run (§7). A
+  rehearsal of M's stages under §13.1 on its own cluster (§15 "Rehearsal
+  of M's stages at the host-smoke scale") is not a campaign run and
+  calibrates nothing: it is a test of the tools, never a source of a
+  value of this plan, never judged.
 
 ### 6.4 Gate after M (feasibility)
 
@@ -1736,3 +1740,58 @@ tools and the plan, not the product.
    user's instruction to fix formulas and rounding before the start, as
    the conservative choice (fewer objects). Both places now say so; the
    rule itself is unchanged.
+
+### 2026-12-02, before approval: Rehearsal of M's stages at the host-smoke scale (§13.1) (no run)
+
+**Needs the user's approval: it amends §6.3** (the sentence on a
+rehearsal under §13.1 added there). Until approved, no rehearsal is run.
+No run made; no slot claimed; no value of this plan moved.
+
+1. **What it is.** Host-side testing of the tool changes under §13.1:
+   the driver runs M's exact stage sequence (preflight checks, smoke,
+   fills, M's three points, deletes, a churn, the reclaim chain,
+   verification, manifests, scrub, collection, teardown) with M's code
+   (the same sampling, floors, tools pin, binary and process checks), on a
+   private cluster of its own, at the host-smoke scale. It exists because
+   M1 stopped on a command line no test had parsed (M1's record, drafted
+   separately): the tools' path is exercised on the hosts before a second
+   M spends a slot.
+2. **Its bounds** (§13.1, fixed in the tools, `campaign.REHEARSAL_*`,
+   `budget.CEILINGS["r110-rh-m"]`): at most 2,000 HTTP attempts, 128 MiB,
+   500 live objects, 30 min, the 20/s bucket with burst 5 and concurrency
+   4; fills of 99 + 1 + 100 objects of 1 KiB, 60 deletes, a 60 s churn at
+   1 + 1/s; the controller's GC grace 60 s and its GC and reclaim
+   intervals 10 s, the nodes' retention 60 s and skew 10 s, the driver's
+   chain wait 180 s and stage 7's settle 60 s.
+3. **Never a campaign run.** Its run ID is `r110-rh-m-<UTC>` and its
+   campaign `r110-rh`: the attempt ledger never takes it (no slot taken
+   or skipped; the ledger's commands refuse it). Its configuration has no
+   attempt ledger and names the campaign's configuration, from whose
+   evidence root, attempt ledger, operator directory and run directories
+   its own paths must be disjoint (none equal to, inside or around
+   another); its evidence root is its own (`r110-rh-…`); its area and
+   ports on HOST_B are the tester's own. A run of the campaign refuses
+   every one of its values.
+4. **Never a source of plan values, never judged.** Its outcome is
+   "Rehearsal (not judged)", never Complete; `derive-s` and
+   `campaign.derive_r_b` refuse it; its numbers set nothing.
+5. **Recorded before it starts.** At most 3 load-starting attempts per
+   tool PR (§13.1), each a row of the host-smoke ledger written before it
+   starts; the approval names that row (`smoke_ledger_entry`) and the
+   driver checks it in the ledger file the configuration names: it
+   exists, names this rehearsal's run ID, is attempt k/3 with k at most
+   3, has no result yet, and at most 3 rows name a rehearsal of M's
+   stages. That the row was written before the start is the operator's
+   rule; the driver reads it before its first contact.
+6. **What it does not exercise**, so a rehearsal that ends well says
+   nothing of them:
+   - M's real waits and maxima: the 22 min quiet wait before point 0, the
+     25 min reclaim chain and stage 7's settle, M's stage maxima and its
+     4 h limit;
+   - segment rollover and compaction between M's points, so not the
+     compaction add-back of `R_b`'s derivation;
+   - T8's 600 s churn windows at 5 + 5/s;
+   - `derive-s` on real data;
+   - the attempt ledger, the campaign's approval checks, `init-ledger`,
+     `close` and `build-candidate`.
+

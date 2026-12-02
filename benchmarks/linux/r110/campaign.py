@@ -72,7 +72,7 @@ def label(run_id):
 
 
 # A rehearsal of M's stages at the host-smoke scale (r110-next-plan.md
-# §15 "M1 Not run: a tool bug", item 8): never a run of the campaign. Its
+# §13.1, §15 "Rehearsal of M's stages"): never a run of the campaign. Its
 # ID never matches ``RUN_ID``, so ``label`` is None for it and the attempt
 # ledger (``read``, ``runs``, ``check_slot``, ``claim``, ``known``) never
 # takes it; it runs M's stages, sampling, floors and pins (``third``).
@@ -159,7 +159,7 @@ M_MAX_OBJECTS, M_MAX_DELETES, M_MAX_LIVE = 20_000, 10_000, 20_000
 STAGE_MAX_S = {"1": 1800, "2": 1800, "3": 9000, "4": 12000, "5": 9000, "6": 6000, "7": 14400}
 RUN_MAX_S = {"m": 4 * 3600, "s": 15 * 3600}
 
-# A rehearsal's values (§15 "M1 Not run", item 8), fixed: the host-smoke
+# A rehearsal's values (§15 "Rehearsal of M's stages"), fixed: the host-smoke
 # envelope (budget.CEILINGS["r110-rh-m"]: 2,000 attempts, 128 MiB, 500 live,
 # 30 min) with M's stages at about 1 % of M's counts, and the background
 # chains shortened so that they fit (the controller's GC grace and
@@ -480,6 +480,88 @@ def rehearsal_root_problem(root):
     return None
 
 
+def _within(a, b):
+    """Whether path ``a`` is ``b`` or below it."""
+    a, b = os.path.normpath(a), os.path.normpath(b)
+    return a == b or a.startswith(b.rstrip("/") + "/")
+
+
+def rehearsal_paths_problem(cfg):
+    """Why a rehearsal's paths are not disjoint from the campaign
+    configuration it names (``campaign_config``), or None. Its evidence
+    root, operator directory and smoke ledger against the campaign's
+    evidence root, attempt ledger (and its ``.heads``) and operator
+    directory, and its run's directories on the load host against the
+    campaign run's and its binary's directory: none equal to, inside or
+    around another."""
+    p = cfg.get("campaign_config")
+    if not (isinstance(p, str) and os.path.isabs(p)):
+        return "campaign_config: the campaign configuration's absolute path (the rehearsal stays apart from it)"
+    try:
+        with open(p) as f:
+            camp = json.load(f)
+    except (OSError, ValueError) as e:
+        return f"campaign_config: unreadable ({e})"
+    if not isinstance(camp, dict) or label(camp.get("run_id")) is None:
+        return "campaign_config: a configuration of a run of the campaign"
+    sl = cfg.get("smoke_ledger")
+    if not (isinstance(sl, str) and os.path.isabs(sl)):
+        return "smoke_ledger: the host-smoke ledger's absolute path"
+    mine = {"evidence_root": cfg.get("evidence_root"), "local_dir": cfg.get("local_dir"), "smoke_ledger": sl}
+    al = camp.get("attempt_ledger") or ""
+    theirs = {"evidence_root": camp.get("evidence_root"), "attempt_ledger": al,
+              "attempt_ledger's directory": os.path.dirname(al) if al else None,
+              "local_dir": camp.get("local_dir")}
+    for a, pa in mine.items():
+        for b, pb in theirs.items():
+            if isinstance(pa, str) and isinstance(pb, str) and pb and (_within(pa, pb) or _within(pb, pa)):
+                return f"{a} {pa} and the campaign's {b} {pb} overlap"
+    r, cr = cfg["remote"], camp.get("remote") or {}
+    mine = {k: r.get(k) for k in ("run_dir", "fdb_data")}
+    mine["binary's directory"] = os.path.dirname(r.get("binary_path", ""))
+    theirs = {k: cr.get(k) for k in ("run_dir", "fdb_data")}
+    theirs["binary's directory"] = os.path.dirname(cr.get("binary_path", "")) if cr.get("binary_path") else None
+    for a, pa in mine.items():
+        for b, pb in theirs.items():
+            if isinstance(pa, str) and isinstance(pb, str) and pa and pb and (_within(pa, pb) or _within(pb, pa)):
+                return f"remote {a} {pa} and the campaign's {b} {pb} overlap"
+    return None
+
+
+SMOKE_ROW = re.compile(r"\|\s*(\d+)\s*\|")
+
+
+def check_smoke_ledger(path, entry, run_id):
+    """The host-smoke ledger's entry for this rehearsal (§13.1: at most 3
+    load-starting attempts, each recorded before it starts): the row
+    ``entry`` exists, names this run ID as a rehearsal, is attempt k/3 with
+    k at most 3, has no result yet (it is read before the first contact),
+    and at most 3 rows name a rehearsal of M's stages. Raises ``Refused``."""
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        raise Refused(f"smoke_ledger: unreadable ({e})") from None
+    rows = {}
+    for line in lines:
+        m = SMOKE_ROW.match(line)
+        if m:
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            rows[int(m.group(1))] = cells
+    row = rows.get(entry)
+    if row is None or len(row) < 8:
+        raise Refused(f"smoke_ledger_entry {entry}: no such row in the host-smoke ledger (recorded before start)")
+    scenario, attempt, result = row[2], row[3], row[-1]
+    if run_id not in scenario or "rehearsal of M's stages" not in scenario:
+        raise Refused(f"smoke_ledger_entry {entry}: its scenario does not name this rehearsal ({run_id})")
+    if not re.fullmatch(r"[123]/3", attempt):
+        raise Refused(f"smoke_ledger_entry {entry}: attempt {attempt!r}, at most 3/3 (§13.1)")
+    if result and not result.lower().startswith("pending"):
+        raise Refused(f"smoke_ledger_entry {entry}: it has a result already (an entry is recorded before start)")
+    if sum("rehearsal of M's stages" in r[2] for r in rows.values() if len(r) > 2) > 3:
+        raise Refused("the host-smoke ledger names more than 3 rehearsals of M's stages (§13.1)")
+
+
 def times(cfg):
     """A rehearsal's waits and the controller's background intervals
     (``REHEARSAL_TIMES``); None for a run of the campaign (the plan's)."""
@@ -506,14 +588,15 @@ def validate(cfg, error):
         for name in ("run_dir", "fdb_data", "binary_path"):
             if "/r110-c3-" in cfg["remote"].get(name, "") or "/r110-c3-" in cfg.get("local_dir", ""):
                 error(f"remote.{name}: a rehearsal's own area, never the campaign's (r110-c3-*)")
-        why = rehearsal_root_problem(cfg.get("evidence_root"))
+        why = rehearsal_root_problem(cfg.get("evidence_root")) or rehearsal_paths_problem(cfg)
         if why:
-            error(f"evidence_root: {why}")
+            error(why if why.startswith(("campaign_config", "smoke_ledger")) else f"evidence_root: {why}")
     else:
         if cfg.get("campaign") != CAMPAIGN:
             error(f"campaign: {CAMPAIGN!r} for a run ID of the third campaign")
-        if "rehearsal_times" in cfg:
-            error("rehearsal_times: a rehearsal's only, never a run of the campaign")
+        for name in ("rehearsal_times", "campaign_config", "smoke_ledger"):
+            if name in cfg:
+                error(f"{name}: a rehearsal's only, never a run of the campaign")
         for name in ("evidence_root", "attempt_ledger"):
             if any(part.startswith(REHEARSAL) for part in str(cfg.get(name, "")).split("/")):
                 error(f"{name}: a rehearsal's ({REHEARSAL}-*), never the campaign's")
@@ -711,7 +794,7 @@ REHEARSAL_REFUSED = ("campaign", "campaign_run", "campaign_slot", "ledger_anchor
 
 
 def check_rehearsal_approval(a, cfg, tools_tree):
-    """A rehearsal's approval (§15 "M1 Not run", item 8): ``rehearsal:
+    """A rehearsal's approval (§15 "Rehearsal of M's stages"): ``rehearsal:
     true``, the host-smoke ledger's entry recorded before it starts, the
     tools as computed now and the configuration's binary; none of a
     campaign run's fields (no slot, no anchor: it never touches the attempt
@@ -725,6 +808,7 @@ def check_rehearsal_approval(a, cfg, tools_tree):
         raise Refused(f"{', '.join(bad)}: a campaign run's, never a rehearsal's")
     if type(a.get("smoke_ledger_entry")) is not int or a["smoke_ledger_entry"] < 1:
         raise Refused("smoke_ledger_entry: the host-smoke ledger's entry, recorded before the rehearsal")
+    check_smoke_ledger(cfg["smoke_ledger"], a["smoke_ledger_entry"], cfg["run_id"])
     if a.get("tools_sha256") != tools_tree or not isinstance(tools_tree, str):
         raise Refused(f"tools_sha256: the approval names {a.get('tools_sha256')!r}, the tools here are "
                       f"{tools_tree!r} (T6)")

@@ -1,5 +1,5 @@
 {
- "_note": "EXAMPLE, NOT APPROVED. A rehearsal of M's stages at the host-smoke scale (r110-next-plan.md \u00a715 \"M1 Not run: a tool bug\", item 8): never a run of the campaign (no attempt ledger, its own ID, area and ports). Placeholders only; `driver.py check` validates this file.",
+ "_note": "EXAMPLE, NOT APPROVED. A rehearsal of M's stages at the host-smoke scale (r110-next-plan.md \u00a713.1, \u00a715 \"Rehearsal of M's stages\"): never a run of the campaign (no attempt ledger, its own ID, area, ports and evidence root, disjoint from the campaign configuration it names). Placeholders only; `driver.py check` validates this file. `campaign_config` names the campaign's configuration file (read by the check: the rehearsal's paths must be disjoint from its evidence root, attempt ledger and run directories); `smoke_ledger` the host-smoke ledger whose entry the approval names.",
  "run_id": "r110-rh-m-20270101T000000Z",
  "campaign": "r110-rh",
  "hosts": {
@@ -105,5 +105,7 @@
   "chain_s": 180,
   "settle7_s": 60,
   "scrub_reserve_s": 120
- }
+ },
+ "campaign_config": "/var/lib/r110-c3/m1-config.json",
+ "smoke_ledger": "/tmp/r110-rh-smoke-ledger.md"
 }

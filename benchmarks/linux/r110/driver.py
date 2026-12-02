@@ -664,7 +664,7 @@ class Run:
             self.tl["campaign"] = c3.CAMPAIGN
             self.tl["kind"] = self.kind
             if c3.rehearsal(cfg["run_id"]):
-                # Never a run of the campaign (§15 "M1 Not run", item 8): its
+                # Never a run of the campaign (§15 "Rehearsal of M's stages"): its
                 # evidence never reads as an M's (judge.judge_m: never
                 # Complete; campaign.derive_r_b refuses it). The engine is
                 # M's all the same (self.kind).

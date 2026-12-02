@@ -1,5 +1,5 @@
 """A rehearsal of M's stages at the host-smoke scale (r110-next-plan.md §15
-"M1 Not run: a tool bug", item 8): its own ID (``r110-rh-m-<UTC>``), M's
+"Rehearsal of M's stages", §13.1): its own ID (``r110-rh-m-<UTC>``), M's
 stages with its own fixed counts, limits and waits, and never the attempt
 ledger. A rehearsal can neither take nor skip a slot, nor write the
 campaign's ledger; a run of the campaign can never take a rehearsal's
@@ -22,10 +22,25 @@ EXAMPLE_RH = os.path.join(HERE, "example-rh-m.json")
 RID = "r110-rh-m-20270101T000000Z"
 
 
-def rh_cfg(run_id=RID):
+def smoke_ledger(path, run_id=RID, entry=7, attempt="1/3", result="", extra=()):
+    rows = ["# host smoke ledger", "", "| # | when (UTC) | scenario | attempt | scope | HTTP attempts | objects | result |",
+            "|---|---|---|---|---|---|---|---|"]
+    rows += [f"| {i} | 2027-01-01 | earlier scenario | 1/3 | x | 0 | 0 | passed |" for i in range(1, entry)]
+    rows += list(extra)
+    rows.append(f"| {entry} | 2027-01-01 (recorded before start) | rehearsal of M's stages, {run_id} | {attempt} | own "
+                f"area | <= 2000 | <= 500 | {result} |")
+    with open(path, "w") as f:
+        f.write("\n".join(rows) + "\n")
+
+
+def rh_cfg(run_id=RID, smoke_ledger="/tmp/r110-rh-smoke-ledger.md"):
+    """The example, naming the repository's example campaign configuration
+    (its paths under /var/lib/r110-c3, /tmp/r110-c3-… and /mnt/data/r110-…)."""
     with open(EXAMPLE_RH) as f:
         cfg = json.load(f)
     cfg["run_id"] = run_id
+    cfg["campaign_config"] = t3.EXAMPLE_M
+    cfg["smoke_ledger"] = smoke_ledger
     return cfg
 
 
@@ -157,6 +172,80 @@ class EvidenceRoot(unittest.TestCase):
                 driver.validate(cfg)
 
 
+class SmokeLedger(unittest.TestCase):
+    """§13.1: the approval's entry is a row of the host-smoke ledger, this
+    rehearsal's, at most attempt 3/3, without a result before the start."""
+
+    def test_the_entry_is_checked_against_the_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "ledger.md")
+            smoke_ledger(p)
+            c3.check_smoke_ledger(p, 7, RID)
+            smoke_ledger(p, result="pending")
+            c3.check_smoke_ledger(p, 7, RID)
+            for kw, entry, text in (({}, 8, "no such row"), ({"run_id": "r110-rh-m-20270102T000000Z"}, 7, "scenario"),
+                                    ({"attempt": "4/3"}, 7, "attempt"), ({"attempt": "1"}, 7, "attempt"),
+                                    ({"result": "passed"}, 7, "result already"),
+                                    ({"extra": [f"| {i} | x | rehearsal of M's stages, r110-rh-m-2027010{i}T000000Z | "
+                                                "1/3 | x | 0 | 0 | done |" for i in (1, 2, 3)]}, 7, "more than 3")):
+                smoke_ledger(p, **kw)
+                with self.assertRaisesRegex(c3.Refused, text, msg=kw):
+                    c3.check_smoke_ledger(p, entry, RID)
+            with self.assertRaisesRegex(c3.Refused, "unreadable"):
+                c3.check_smoke_ledger(os.path.join(d, "none.md"), 7, RID)
+
+
+class Disjoint(unittest.TestCase):
+    """A rehearsal names the campaign's configuration and stays apart from
+    its evidence root, attempt ledger, operator directory and run paths."""
+
+    def test_overlaps_with_the_named_campaign_are_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            camp = t3.m_cfg()
+            camp.update(evidence_root=os.path.join(d, "c", "ev"), attempt_ledger=os.path.join(d, "c", "attempts.jsonl"),
+                        local_dir=os.path.join(d, "c", "op"))
+            cp = os.path.join(d, "camp.json")
+            with open(cp, "w") as f:
+                json.dump(camp, f)
+            def cfg(**kw):
+                c = rh_cfg()
+                c.update(campaign_config=cp, evidence_root=os.path.join(d, "r110-rh-ev"),
+                         local_dir=os.path.join(d, "rh-op"), smoke_ledger=os.path.join(d, "smoke.md"))
+                c.update(kw)
+                return c
+            self.assertIsNone(c3.rehearsal_paths_problem(cfg()))
+            driver.validate(cfg())
+            for kw, text in (({"evidence_root": os.path.join(d, "c", "ev", "r110-rh-x")}, "overlap"),
+                             ({"local_dir": os.path.join(d, "c")}, "overlap"),
+                             ({"local_dir": os.path.join(d, "c", "op")}, "overlap"),
+                             ({"smoke_ledger": os.path.join(d, "c", "smoke.md")}, "overlap"),
+                             ({"campaign_config": os.path.join(d, "none.json")}, "unreadable"),
+                             ({"campaign_config": "relative.json"}, "absolute"),
+                             ({"smoke_ledger": "smoke.md"}, "absolute")):
+                self.assertRegex(c3.rehearsal_paths_problem(cfg(**kw)) or "", text, kw)
+                with self.assertRaises(driver.ConfigError, msg=kw):
+                    driver.validate(cfg(**kw))
+            # Remote: the run's directories and the binary's, against the
+            # campaign run's.
+            for k, v in (("run_dir", camp["remote"]["run_dir"] + "/x"),
+                         ("fdb_data", os.path.dirname(camp["remote"]["run_dir"])),
+                         ("binary_path", os.path.join(os.path.dirname(camp["remote"]["binary_path"]), "arca-lake-0"
+                                                      + "0" * 39))):
+                c = cfg()
+                c["remote"] = dict(c["remote"], **{k: v})
+                self.assertRegex(c3.rehearsal_paths_problem(c) or "", "remote .* overlap", k)
+            # A configuration that is not a campaign run's: refused.
+            with open(cp, "w") as f:
+                json.dump(rh_cfg(), f)
+            self.assertRegex(c3.rehearsal_paths_problem(cfg()) or "", "a run of the campaign")
+        # A campaign run never names these.
+        for name in ("campaign_config", "smoke_ledger"):
+            c = t3.m_cfg()
+            c[name] = "/x/y"
+            with self.assertRaisesRegex(driver.ConfigError, name):
+                driver.validate(c)
+
+
 class Ledger(unittest.TestCase):
     """A rehearsal never takes, skips or writes a slot."""
 
@@ -218,7 +307,9 @@ class Ledger(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
 
     def test_a_rehearsals_preflight_never_touches_the_ledger(self):
-        cfg = rh_cfg()
+        sl = os.path.join(self.tmp.name, "smoke-ledger.md")
+        smoke_ledger(sl)
+        cfg = rh_cfg(smoke_ledger=sl)
         cfg["evidence_root"] = self.rh_root
         cfg["fdb_memory"] = "3GiB"
         cfg["local_dir"] = os.path.join(self.tmp.name, "operator")
@@ -254,7 +345,7 @@ class Ledger(unittest.TestCase):
         # any contact.
         for extra in ({"campaign_slot": 1}, {"ledger_anchor": {"seq": 1, "sha256": "0" * 64}},
                       {"campaign": "r110-c3"}, {"rehearsal": False}, {"smoke_ledger_entry": 0},
-                      {"tools_sha256": "e" * 64}):
+                      {"tools_sha256": "e" * 64}, {"smoke_ledger_entry": 99}):
             with open(ap, "w") as f:
                 json.dump(dict(a, **extra), f)
             with contextlib.redirect_stderr(io.StringIO()) as err:

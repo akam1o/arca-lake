@@ -1048,7 +1048,7 @@ def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1",
 # -- the pre-measurement M (r110-next-plan.md §6) ------------------------------
 
 M_COMPLETE, M_INCOMPLETE = "Complete", "Incomplete"
-# A rehearsal of M's stages (r110-next-plan.md §15 "M1 Not run", item 8):
+# A rehearsal of M's stages (r110-next-plan.md §15 "Rehearsal of M's stages"):
 # measured as M is, never judged: its outcome is never Complete.
 REHEARSAL = "Rehearsal (not judged)"
 # M3's processes (their per-process samples, ``proc-<name>``), the host's
