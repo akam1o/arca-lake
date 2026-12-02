@@ -1360,3 +1360,125 @@ No run made; no value of this plan moved.
    script's start time, the pre-check's own processes, another
    `CARGO_HOME`) are run on HOST_B in the tester's own area (unit tests
    only, recorded in its smoke ledger), not by CI; the entries say so.
+
+### 2026-12-02, before approval: Candidate H fixed (no run)
+
+No run made; no campaign slot claimed; the attempt ledger not created.
+This record fixes the binary and the tools every run of the campaign uses
+(§3), before M. Nothing measured sets any value here.
+
+1. **Candidate H** is main's commit **`6fa65b39c304d3590b50c98665cd78bb2b4060b5`** (the merge of #104; push CI
+   green, run 46774791855, 7 of 7). Built on HOST_B on 2026-12-02 by
+   `driver.py build-candidate` from a clean worktree of H, with nothing
+   else running on HOST_A, HOST_B or HOST_C (only the system
+   FoundationDB on HOST_A and HOST_B, checked before the build). The
+   build took 152.8 s (`cargo` reports 2 min 28 s for 291 compilation
+   units, a full release build from an empty target directory); the target
+   directory was removed after it (the copied source, 0.14 GB, and the
+   build log stay in `build-6fa65b39c304/` beside the binary, as evidence).
+   - **Binary sha256: `89b4566364a233433e7a586a6f4dc130b930bf829b43d2a12b62e1453b6cf995`**
+     (166,802,064 bytes; `--version` prints `arca-lake 0.2.1`: it is **not**
+     the published 0.2.1).
+   - **Build record sha256: `63d37df4fbd8fcf630105d1508e264e61a3772df79c756e8606f82495bafc46d`**
+     (the record file's exact bytes, next to the binary on HOST_B). Both
+     sha256 values were read again on HOST_B after the build.
+   - The record's fields: `kind` `unpublished-candidate`; `source_sha` H;
+     `main_at_build` H (H was `origin/main`); `command` `cargo build
+     --release --locked -p arca-lake --features fdb`; `features` `["fdb"]`;
+     `build_env` `HOME`, `PATH`, `CARGO_INCREMENTAL` (0),
+     `CARGO_TARGET_DIR` only (`env -i`); `cargo_configs` none;
+     `rustc` 1.99.1 (`58cf8f9c3` 2026-10-13, LLVM 23.1.1); `cargo` 1.99.1
+     (`5f94df478` 2026-08-27); `rustup_active_toolchain`
+     `1.99.1-x86_64-unknown-linux-gnu` (from the source's
+     `rust-toolchain.toml`, sha256
+     `5e7517b95a2b4e810124f84091dd4a6e3f2192523fcac7b6d52abc7fc6aff91d`);
+     `cargo_lock_sha256`
+     `51089e99471a7b9932ebc4cf38a17fc7a72c062113819beac63a7bd7eed7e2dc`;
+     `target` `x86_64-unknown-linux-gnu`; `glibc_max` 2.39; `ldd`
+     `libfdb_c.so` (`/lib/libfdb_c.so`), `libgcc_s.so.1`, `libm.so.6`,
+     `libc.so.6`, `librt.so.1`, `libdl.so.2`, `liblzma.so.5`, `libz.so.1`,
+     `libpthread.so.0`, the loader and the vDSO; `built_on` HOST_B;
+     `built_at` 2026-12-02T00:15:27Z; `published` false; `note` "candidate
+     H: an unpublished build of a main commit; not the published 0.2.1
+     (whatever --version prints)".
+   - The configuration names the binary at its own path
+     (`arca-lake-<H>`), with this record next to it, `binary.kind`
+     `unpublished-candidate`, `binary.commit` H and both sha256 values;
+     every approval names the same four (`binary`) and `candidate: "H"`.
+2. **The tools** are those of H too (the tools commit is H, §3):
+   **`tools_sha256` = `4d746b32bdc9a345b666e7753b92ca7f8198ba386a430df63bc75bd7d44e10f5`**, computed as the driver does
+   (`evidence.tools_sha256`): the sha256 of the lines
+   `<sha256 of the file>  <name>\n` of every `benchmarks/linux/r110/*.py`
+   (not `tests/`), sorted by name, from a clean worktree of H. Each file's
+   digest below was checked against the file's object at H, and the tree
+   recomputed from them:
+
+   | File | sha256 |
+   | --- | --- |
+   | `__init__.py` | `cb992947532206865a02a2469ca06ab860d4b63f15bea7adc0b97efdda292564` |
+   | `budget.py` | `e5e2468a81eeee47f8a6e3ad77fab7ab88f619be59c83aeccd47d0177bc94b43` |
+   | `campaign.py` | `1bbdb58f62df364ca131fafc002a680da8188e1054110eb3b403fcc81c9adcc4` |
+   | `candidate.py` | `fc471432c596ce0f730af7ab31c890f09ab98ec582be7187f9f297b9aeb1ee10` |
+   | `common.py` | `8ca7af4833b33e5778cf816ebf30b258f11d040dff83a6b64c6e296f6c3d7deb` |
+   | `driver.py` | `5a3c3b1a7d75f7053bb41852a3a28c148c7e3899021ec5fbe8a98c8f5bbe43f2` |
+   | `evidence.py` | `cbc6f37f0c356f0eb2d827dff92f2ab47ffc86501d935709a5b43c053e3119ac` |
+   | `guard.py` | `77adebf60a1d58cbec0d2813e4ea4d45888d7eb5c51813feaaf0f86f3820f7e9` |
+   | `judge.py` | `6553e32429f088039937cf24e0927fa856c0b845d3adaf5a15525ac51dc9836d` |
+   | `ledger.py` | `506d0bfe19aebc442800736d07db7fe88064e238157d69406655fa90a05f78ef` |
+   | `load.py` | `227a690dec32b376173fda60cf510d2b896518c52d65412b7b0e454620976d6b` |
+   | `proc.py` | `e99b83c44b14dbe0c93a6457385c2fddbee19b844e965cf22d264a02222981a4` |
+   | `remote.py` | `e18bd4cb441d5433bd79475ba1cea4885a5880399a8144c553d8077cf3a71749` |
+   | `s3.py` | `6c5dfbfa736c76ff9ee1d6bb03587bcd65fcd4705e6ec91f434172a06e9b8a34` |
+   | `sampler.py` | `d91f395355883748bc1b653527570cf7236fe0cd1e4d7fbed85697674574db52` |
+   | `watchdog.py` | `f43bb731ae583ac6d6abb2cd309b7b853e1e5791c6501c74cd5ad0f69d008b9f` |
+3. **The plan's commit.** Each approval's `plan_commit` is the merge
+   commit on main of the PR carrying this record; if a later §15 record is
+   merged before an approval, that approval names the merge commit of the
+   last one (the plan in force when it is written). A later record never
+   moves a value of this one.
+4. **The M1 configuration.** It is private (host addresses and local
+   paths), never published. Its hash is the sha256 of the exact bytes of
+   the configuration file the driver reads (`driver.py check` prints it as
+   `config_sha256`); only that hash is published. It is **fixed in M1's
+   approval**, not here: the run ID's time is set when the approval is
+   written, which changes the file. For reference, the draft checked on
+   2026-12-02 with both sha256 values above filled in hashed to
+   `6b04603062e4c642c732da366a5a6d3b737ce267def762739c5a8239fc9b5eff`.
+   Its settings are M's (§6.2, §15 T1): 9,999 + 1 + 10,000 objects of
+   1 KiB, 7,000 deletes, a 600 s churn at 5/s, at most 70,000 attempts,
+   256 MiB, live set 20,000, 4 h; rate 20/s, burst 5, concurrency 4; four
+   1 GiB nodes, 2+1, 1 MiB chunks, small threshold 0; floors of T4 and
+   T5; FoundationDB `--memory 3GiB`, `--cache-memory 1GiB` (run 3's,
+   §4.1, until M3 measures).
+5. **S from M (unchanged, quoted).** M produces numbers; S's values follow
+   only these rules, recorded in a dated section before S1 (§6.3: "Values
+   only follow the stated formulas; a value outside its formula is a plan
+   change needing the maintainer."):
+   - §4.2: `R_b`, the records on the busiest node at the refusal,
+     "(1 GiB − 196 MiB) / `c_r`" with `c_r` the "node capacity per small
+     record" and the empty-node reserve measured by M1 (E → M1); the S
+     values are fractions of `R_b`: L0 0.6, D1 0.15, stage 4's new objects
+     at most 0.6, L1 0.3, live set at most L0 + stage 4's maximum (2 ×
+     L0); churn 5 PUT and 5 DELETE per second for 5,400 s.
+   - §5.3: absolute ceilings L0 69,000, D1 17,000, stage 4 69,000, L1
+     34,000, live set 138,000; "Re-approval (S not run) when M1's `R_b` is
+     outside [0.74 × 10⁵, 1.15 × 10⁵]".
+   - Integer rule (§15, T1, T2, T7 record, item 4): `R_b` an integer;
+     each value ⌊fraction × `R_b`⌋ in exact arithmetic, rounded down, and
+     at most its ceiling; a value above its ceiling is refused, never
+     clamped, so `R_b` above 113,336 is refused although inside the band
+     (enforced by `campaign.s_values`).
+   - **Open for the maintainer (not fixed by the plan, so not fixed
+     here):** how `R_b` itself is rounded from M1's measured reserve and
+     `c_r` before the rule above applies. Proposed: rounded down to an
+     integer (fewer objects, the tighter side). It needs the maintainer's
+     decision in the record before S1.
+   - §6.4: the gate after M (the FoundationDB and test directories at
+     `R_b` within their caps, memory within HOST_B's less 2 GiB, the work
+     within 15 h, stage 7 within 240 min, D1's records reclaimed within
+     1,200 s at M5's rate, the 5+5/s churn sustained in M4, `R_b` inside
+     its band), and §12.1's check (M1's live bytes per object 1,536 within
+     1 %); any failing one returns the campaign to the maintainer. The
+     note of §15 "T1 after its re-review" (item 6: M5's reclaim runs
+     through M's churn; M's churn writes again deleted keys) applies to
+     the extrapolation.
