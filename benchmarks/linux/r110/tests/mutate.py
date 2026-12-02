@@ -491,11 +491,11 @@ muts = [
  ('R_b: settled compares no counter', 'r110/campaign.py', '    return all(rows[-1][1][k]["value"] == rows[-2][1][k]["value"] for k in COMPACTION_KEYS)', '    return True', 'test_c3_rb'),
  ('R_b: settled against a previous sample of any age', 'r110/campaign.py', '    if len(rows) < 2 or t - rows[-1][0] > interval_ms or rows[-1][0] - rows[-2][0] > 2 * interval_ms:', '    if len(rows) < 2 or t - rows[-1][0] > interval_ms:', 'test_c3_rb'),
  ('R_b: the compaction counters not sampled', 'r110/remote.py', '                     "arca_node_written_bytes_total", "arca_node_compaction_copied_bytes_total",', '', 'test_c3_rb'),
- ('R_b: point 2 read during a compaction', 'r110/driver.py', '        if not self.wait("4", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)\n                         and self._settled(s)):', '        if not self.wait("4", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)):', 'test_c3'),
+ ('R_b: point 2 read during a compaction', 'r110/driver.py', '                         and self._settled(s) and self._sampled_after(s, t2)):', '                         and self._sampled_after(s, t2)):', 'test_c3'),
  ('R_b: from an M not Complete', 'r110/campaign.py', '    if not isinstance(result, dict) or result.get("outcome") != COMPLETE or result.get("kind") != "m":', '    if not isinstance(result, dict):', 'test_c3_rb'),
  ('R_b: band and ceilings skipped', 'r110/campaign.py', '    out["s_values"] = s_values(pick["r_b"])', '    out["s_values"] = None', 'test_c3_rb'),
  ('R_b: the allotment not checked', 'r110/campaign.py', '            if total != allot:', '            if False:', 'test_c3_rb'),
- ("R_b: point 0 not quiet (the smoke's records may leave between the points)", 'r110/driver.py', '        if not self.wait("3", deadline, lambda s: self._quiet(s) and self._complete(s) and self._settled(s)):', '        if not self.wait("3", deadline, lambda s: self._complete(s) and self._settled(s)):', 'test_c3'),
+ ("R_b: point 0 not quiet (the smoke's records may leave between the points)", 'r110/driver.py', '        if not self.wait("3", deadline, lambda s: self._quiet(s) and self._complete(s) and self._settled(s)\n', '        if not self.wait("3", deadline, lambda s: self._complete(s) and self._settled(s)\n', 'test_c3'),
  # Every command line the run starts, parsed by its program (M1's stop).
  ("argv: the load gets the guard's floor option (M1's stop)", 'r110/remote.py', '        if role == "load":\n            return ["--campaign", name]', '        if role == "load":\n            return ["--campaign", name, "--min-free-pct", self.cfg["stop_rules"]["guard"]["min_free_pct"]]', 'test_argv'),
  ('argv: the guard loses the per-cent floor', 'r110/remote.py', '        if role == "guard":\n            return ["--campaign", name, *pct]', '        if role == "guard":\n            return ["--campaign", name]', 'test_argv'),
@@ -554,6 +554,11 @@ muts = [
  ('waits: the GC backlog not named', 'r110/driver.py', '            self._block(f"controller arca_controller_gc_backlog: {\'not sampled fresh\' if g is None else g}")', '            pass', 'test_c3'),
  ("waits: a node's value not named", 'r110/driver.py', '                self._block(f"{n} {key}: {\'not sampled fresh\' if v is None else v}")', '                pass', 'test_c3'),
  ('waits: a load step without a result not named', 'r110/driver.py', '            self._last_blocking = (stage, [why])\n        return r', '            pass\n        return r', 'test_c3'),
+ # Real metric names (rehearsal 2's audit); points read after their writes.
+ ('M2: the unlabelled index name (never exported)', 'r110/judge.py', 'M2_KEYS = (\'arca_node_index_entries{kind="live"}\',)', 'M2_KEYS = ("arca_node_index_entries",)', 'test_real_names'),
+ ("M2: the unlabelled index name, M's judgement", 'r110/judge.py', 'M2_KEYS = (\'arca_node_index_entries{kind="live"}\',)', 'M2_KEYS = ("arca_node_index_entries",)', 'test_c3'),
+ ('points: point 2 on a sample from before its writes', 'r110/driver.py', '                         and self._settled(s) and self._sampled_after(s, t2)):', '                         and self._settled(s)):', 'test_c3'),
+ ('points: a sample counted whatever its start', 'r110/driver.py', '            if x.get("status") in ("ok", "partial") and x.get("started_wall_ms", x.get("ended_wall_ms", 0)) > t:', '            if x.get("status") in ("ok", "partial"):', 'test_c3'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

@@ -1,0 +1,1161 @@
+{
+ "_note": "An excerpt of real sampler output: one ok sample per target near M's point 2 of the rehearsal r110-rh-m-20261202T161703Z (tools fa9faf13, candidate H), metric names and values only (times zeroed, no host, path or address). tests/test_real_names.py checks the tools' metric names against it.",
+ "samples": [
+  {
+   "target": "controller",
+   "status": "ok",
+   "started_wall_ms": -1,
+   "ended_wall_ms": 0,
+   "values": {
+    "arca_controller_admission_excluded_groups": {
+     "value": 0.0
+    },
+    "arca_controller_backpressure_state": {
+     "value": 0.0
+    },
+    "arca_controller_capacity_bytes{kind=\"headroom\"}": {
+     "value": 3458827368.0
+    },
+    "arca_controller_capacity_bytes{kind=\"inflight\"}": {
+     "value": 0.0
+    },
+    "arca_controller_capacity_bytes{kind=\"reclaimable\"}": {
+     "value": 7527424.0
+    },
+    "arca_controller_capacity_bytes{kind=\"reserved\"}": {
+     "value": 827858944.0
+    },
+    "arca_controller_capacity_bytes{kind=\"total\"}": {
+     "value": 4294967296.0
+    },
+    "arca_controller_capacity_bytes{kind=\"usable\"}": {
+     "value": 3467108352.0
+    },
+    "arca_controller_cleanup_left_total": {
+     "value": 0.0
+    },
+    "arca_controller_cleanup_refused_total": {
+     "value": 0.0
+    },
+    "arca_controller_delete_fence_generation": {
+     "value": 2.0
+    },
+    "arca_controller_delete_fence_metadata_behind_total": {
+     "value": 0.0
+    },
+    "arca_controller_delete_fence_nodes_current": {
+     "value": 4.0
+    },
+    "arca_controller_delete_fence_nodes_stale": {
+     "value": 0.0
+    },
+    "arca_controller_delete_fence_open": {
+     "value": 1.0
+    },
+    "arca_controller_delete_fence_refusals_total": {
+     "value": 0.0
+    },
+    "arca_controller_evict_fenced_passes_total": {
+     "value": 0.0
+    },
+    "arca_controller_evict_stopped_passes_total": {
+     "value": 0.0
+    },
+    "arca_controller_gc_backlog": {
+     "value": 78.0
+    },
+    "arca_controller_gc_backlog_bytes": {
+     "value": 79872.0
+    },
+    "arca_controller_gc_backlog_oldest_age_seconds": {
+     "value": 22.0
+    },
+    "arca_controller_gc_backlog_physical_bytes": {
+     "value": 104448.0
+    },
+    "arca_controller_gc_collected_total": {
+     "value": 100.0
+    },
+    "arca_controller_gc_reclaimed_bytes_total": {
+     "value": 153600.0
+    },
+    "arca_controller_gc_skipped_referenced_total": {
+     "value": 0.0
+    },
+    "arca_controller_nodes_write_ownership_lenient": {
+     "value": 0.0
+    },
+    "arca_controller_pass_last_seconds{task=\"evict\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_last_seconds{task=\"gc\"}": {
+     "value": 0.005
+    },
+    "arca_controller_pass_last_seconds{task=\"health\"}": {
+     "value": 0.03
+    },
+    "arca_controller_pass_last_seconds{task=\"rebalance\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_last_seconds{task=\"reclaim\"}": {
+     "value": 0.002
+    },
+    "arca_controller_pass_last_seconds{task=\"reconcile\"}": {
+     "value": 0.061
+    },
+    "arca_controller_pass_last_seconds{task=\"recovery\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_last_seconds{task=\"repair\"}": {
+     "value": 0.006
+    },
+    "arca_controller_pass_last_seconds{task=\"scrub\"}": {
+     "value": 0.004
+    },
+    "arca_controller_pass_last_seconds{task=\"stripe-repair\"}": {
+     "value": 0.005
+    },
+    "arca_controller_pass_last_seconds{task=\"tiering\"}": {
+     "value": 0.001
+    },
+    "arca_controller_pass_last_seconds{task=\"upgrade\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_running_since_seconds{task=\"evict\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_running_since_seconds{task=\"gc\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_running_since_seconds{task=\"health\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_running_since_seconds{task=\"rebalance\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_running_since_seconds{task=\"reclaim\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_running_since_seconds{task=\"reconcile\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_running_since_seconds{task=\"recovery\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_running_since_seconds{task=\"repair\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_running_since_seconds{task=\"scrub\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_running_since_seconds{task=\"stripe-repair\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_running_since_seconds{task=\"tiering\"}": {
+     "value": 0.0
+    },
+    "arca_controller_pass_running_since_seconds{task=\"upgrade\"}": {
+     "value": 0.0
+    },
+    "arca_controller_reclaim_errors_total": {
+     "value": 0.0
+    },
+    "arca_controller_reclaim_refused_total": {
+     "value": 0.0
+    },
+    "arca_controller_reclaimed_bytes_total": {
+     "value": 153600.0
+    },
+    "arca_controller_reclaimed_total": {
+     "value": 300.0
+    },
+    "arca_controller_shards_deleted_total": {
+     "value": 300.0
+    }
+   }
+  },
+  {
+   "target": "controller-log",
+   "status": "ok",
+   "started_wall_ms": -1,
+   "ended_wall_ms": 0,
+   "values": {
+    "reconcile_deleted": {
+     "value": 0
+    },
+    "reconcile_passes": {
+     "value": 2
+    },
+    "reconcile_unreachable": {
+     "value": 0
+    }
+   }
+  },
+  {
+   "target": "fdb-data",
+   "status": "ok",
+   "started_wall_ms": 0,
+   "ended_wall_ms": 0,
+   "values": {
+    "allocated_bytes": {
+     "value": 218259456
+    },
+    "apparent_bytes": {
+     "value": 218251264
+    }
+   }
+  },
+  {
+   "target": "fdb-trace",
+   "status": "ok",
+   "started_wall_ms": 0,
+   "ended_wall_ms": 0,
+   "values": {
+    "allocated_bytes": {
+     "value": 5206016
+    },
+    "apparent_bytes": {
+     "value": 5205097
+    }
+   }
+  },
+  {
+   "target": "gateway0",
+   "status": "ok",
+   "started_wall_ms": -2,
+   "ended_wall_ms": 0,
+   "values": {
+    "arca_gateway_admission_rejected_total": {
+     "value": 0.0
+    },
+    "arca_gateway_admission_state": {
+     "value": 0.0
+    },
+    "arca_gateway_admission_throttled_total": {
+     "value": 0.0
+    },
+    "arca_gateway_cache_cleanup_left_total": {
+     "value": 0.0
+    },
+    "arca_gateway_cache_cleanup_refused_total": {
+     "value": 0.0
+    },
+    "arca_gateway_commit_queue_refused_full_total": {
+     "value": 0.0
+    },
+    "arca_gateway_commit_queue_refused_wait_total": {
+     "value": 0.0
+    },
+    "arca_gateway_node_capacity_refusals_total": {
+     "value": 0.0
+    },
+    "arca_gateway_placement_capacity_failures_total": {
+     "value": 0.0
+    }
+   }
+  },
+  {
+   "target": "host",
+   "status": "ok",
+   "started_wall_ms": -1,
+   "ended_wall_ms": 0,
+   "values": {
+    "mem_available_bytes": {
+     "value": 7432388608
+    },
+    "mem_total_bytes": {
+     "value": 8321478656
+    }
+   }
+  },
+  {
+   "target": "node0",
+   "status": "ok",
+   "started_wall_ms": -2,
+   "ended_wall_ms": 0,
+   "values": {
+    "arca_node_admission_refused_total{class=\"cache\"}": {
+     "value": 0.0
+    },
+    "arca_node_admission_refused_total{class=\"client\"}": {
+     "value": 0.0
+    },
+    "arca_node_admission_refused_total{class=\"migration\"}": {
+     "value": 0.0
+    },
+    "arca_node_admission_refused_total{class=\"repair\"}": {
+     "value": 0.0
+    },
+    "arca_node_capacity_bytes{kind=\"allocated\"}": {
+     "value": 2760704.0
+    },
+    "arca_node_capacity_bytes{kind=\"available\"}": {
+     "value": 1070970729.0
+    },
+    "arca_node_capacity_bytes{kind=\"inflight\"}": {
+     "value": 0.0
+    },
+    "arca_node_capacity_bytes{kind=\"live\"}": {
+     "value": 242176.0
+    },
+    "arca_node_capacity_bytes{kind=\"quarantined\"}": {
+     "value": 0.0
+    },
+    "arca_node_capacity_bytes{kind=\"reclaimable\"}": {
+     "value": 2518528.0
+    },
+    "arca_node_capacity_bytes{kind=\"repair_floor\"}": {
+     "value": 90017792.0
+    },
+    "arca_node_capacity_bytes{kind=\"reserved\"}": {
+     "value": 207458304.0
+    },
+    "arca_node_capacity_bytes{kind=\"total\"}": {
+     "value": 1073741824.0
+    },
+    "arca_node_compaction_backlog_bytes": {
+     "value": 0.0
+    },
+    "arca_node_compaction_backlog_segments": {
+     "value": 0.0
+    },
+    "arca_node_compaction_blocked_segments": {
+     "value": 0.0
+    },
+    "arca_node_compaction_copied_bytes_total": {
+     "value": 0.0
+    },
+    "arca_node_compaction_errors_total": {
+     "value": 0.0
+    },
+    "arca_node_compaction_reclaimed_bytes_total": {
+     "value": 0.0
+    },
+    "arca_node_compaction_skipped_no_space_total": {
+     "value": 0.0
+    },
+    "arca_node_compactions_total": {
+     "value": 0.0
+    },
+    "arca_node_dead_records": {
+     "value": 100.0
+    },
+    "arca_node_delete_fence_generation": {
+     "value": 2.0
+    },
+    "arca_node_delete_fence_hold": {
+     "value": 0.0
+    },
+    "arca_node_delete_fence_open": {
+     "value": 1.0
+    },
+    "arca_node_delete_fence_refusals_total": {
+     "value": 0.0
+    },
+    "arca_node_device_free_bytes": {
+     "value": 1070970729.0
+    },
+    "arca_node_device_usage_bytes{kind=\"delete_reserve\"}": {
+     "value": 6131712.0
+    },
+    "arca_node_device_usage_bytes{kind=\"fs_overhead\"}": {
+     "value": 1137780585.0
+    },
+    "arca_node_device_usage_bytes{kind=\"fs_used\"}": {
+     "value": 1140551680.0
+    },
+    "arca_node_device_usage_bytes{kind=\"segments\"}": {
+     "value": 2760704.0
+    },
+    "arca_node_device_usage_bytes{kind=\"side_files\"}": {
+     "value": 10391.0
+    },
+    "arca_node_index_entries{kind=\"dead_tracked\"}": {
+     "value": 100.0
+    },
+    "arca_node_index_entries{kind=\"live\"}": {
+     "value": 354.0
+    },
+    "arca_node_index_entries{kind=\"quarantined\"}": {
+     "value": 0.0
+    },
+    "arca_node_index_entries{kind=\"tombstone_history\"}": {
+     "value": 0.0
+    },
+    "arca_node_live_bytes": {
+     "value": 181248.0
+    },
+    "arca_node_reclaim_damaged": {
+     "value": 0.0
+    },
+    "arca_node_reclaim_pending_records": {
+     "value": 0.0
+    },
+    "arca_node_reclaim_retained_bytes": {
+     "value": 0.0
+    },
+    "arca_node_reclaim_retention_seconds": {
+     "value": 60.0
+    },
+    "arca_node_segment_bytes": {
+     "value": 2273280.0
+    },
+    "arca_node_write_ownership_strict": {
+     "value": 1.0
+    },
+    "arca_node_writes_unproven_total": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"cache\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"client\"}": {
+     "value": 293376.0
+    },
+    "arca_node_written_bytes_total{kind=\"compaction\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"data_records\"}": {
+     "value": 2347008.0
+    },
+    "arca_node_written_bytes_total{kind=\"migration\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"quarantine_log\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"repair\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"rollover\"}": {
+     "value": 4096.0
+    },
+    "arca_node_written_bytes_total{kind=\"sidecar\"}": {
+     "value": 37.0
+    },
+    "arca_node_written_bytes_total{kind=\"tombstone\"}": {
+     "value": 409600.0
+    }
+   }
+  },
+  {
+   "target": "node0-dir",
+   "status": "ok",
+   "started_wall_ms": -1,
+   "ended_wall_ms": 0,
+   "values": {
+    "allocated_bytes": {
+     "value": 2797568
+    },
+    "apparent_bytes": {
+     "value": 2771095
+    }
+   }
+  },
+  {
+   "target": "node1",
+   "status": "ok",
+   "started_wall_ms": -1,
+   "ended_wall_ms": 0,
+   "values": {
+    "arca_node_admission_refused_total{class=\"cache\"}": {
+     "value": 0.0
+    },
+    "arca_node_admission_refused_total{class=\"client\"}": {
+     "value": 0.0
+    },
+    "arca_node_admission_refused_total{class=\"migration\"}": {
+     "value": 0.0
+    },
+    "arca_node_admission_refused_total{class=\"repair\"}": {
+     "value": 0.0
+    },
+    "arca_node_capacity_bytes{kind=\"allocated\"}": {
+     "value": 2760704.0
+    },
+    "arca_node_capacity_bytes{kind=\"available\"}": {
+     "value": 1070970729.0
+    },
+    "arca_node_capacity_bytes{kind=\"inflight\"}": {
+     "value": 0.0
+    },
+    "arca_node_capacity_bytes{kind=\"live\"}": {
+     "value": 242176.0
+    },
+    "arca_node_capacity_bytes{kind=\"quarantined\"}": {
+     "value": 0.0
+    },
+    "arca_node_capacity_bytes{kind=\"reclaimable\"}": {
+     "value": 2518528.0
+    },
+    "arca_node_capacity_bytes{kind=\"repair_floor\"}": {
+     "value": 90017792.0
+    },
+    "arca_node_capacity_bytes{kind=\"reserved\"}": {
+     "value": 207458304.0
+    },
+    "arca_node_capacity_bytes{kind=\"total\"}": {
+     "value": 1073741824.0
+    },
+    "arca_node_compaction_backlog_bytes": {
+     "value": 0.0
+    },
+    "arca_node_compaction_backlog_segments": {
+     "value": 0.0
+    },
+    "arca_node_compaction_blocked_segments": {
+     "value": 0.0
+    },
+    "arca_node_compaction_copied_bytes_total": {
+     "value": 0.0
+    },
+    "arca_node_compaction_errors_total": {
+     "value": 0.0
+    },
+    "arca_node_compaction_reclaimed_bytes_total": {
+     "value": 0.0
+    },
+    "arca_node_compaction_skipped_no_space_total": {
+     "value": 0.0
+    },
+    "arca_node_compactions_total": {
+     "value": 0.0
+    },
+    "arca_node_dead_records": {
+     "value": 100.0
+    },
+    "arca_node_delete_fence_generation": {
+     "value": 2.0
+    },
+    "arca_node_delete_fence_hold": {
+     "value": 0.0
+    },
+    "arca_node_delete_fence_open": {
+     "value": 1.0
+    },
+    "arca_node_delete_fence_refusals_total": {
+     "value": 0.0
+    },
+    "arca_node_device_free_bytes": {
+     "value": 1070970729.0
+    },
+    "arca_node_device_usage_bytes{kind=\"delete_reserve\"}": {
+     "value": 6131712.0
+    },
+    "arca_node_device_usage_bytes{kind=\"fs_overhead\"}": {
+     "value": 1137780585.0
+    },
+    "arca_node_device_usage_bytes{kind=\"fs_used\"}": {
+     "value": 1140551680.0
+    },
+    "arca_node_device_usage_bytes{kind=\"segments\"}": {
+     "value": 2760704.0
+    },
+    "arca_node_device_usage_bytes{kind=\"side_files\"}": {
+     "value": 10391.0
+    },
+    "arca_node_index_entries{kind=\"dead_tracked\"}": {
+     "value": 100.0
+    },
+    "arca_node_index_entries{kind=\"live\"}": {
+     "value": 354.0
+    },
+    "arca_node_index_entries{kind=\"quarantined\"}": {
+     "value": 0.0
+    },
+    "arca_node_index_entries{kind=\"tombstone_history\"}": {
+     "value": 0.0
+    },
+    "arca_node_live_bytes": {
+     "value": 181248.0
+    },
+    "arca_node_reclaim_damaged": {
+     "value": 0.0
+    },
+    "arca_node_reclaim_pending_records": {
+     "value": 0.0
+    },
+    "arca_node_reclaim_retained_bytes": {
+     "value": 0.0
+    },
+    "arca_node_reclaim_retention_seconds": {
+     "value": 60.0
+    },
+    "arca_node_segment_bytes": {
+     "value": 2273280.0
+    },
+    "arca_node_write_ownership_strict": {
+     "value": 1.0
+    },
+    "arca_node_writes_unproven_total": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"cache\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"client\"}": {
+     "value": 293376.0
+    },
+    "arca_node_written_bytes_total{kind=\"compaction\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"data_records\"}": {
+     "value": 2347008.0
+    },
+    "arca_node_written_bytes_total{kind=\"migration\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"quarantine_log\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"repair\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"rollover\"}": {
+     "value": 4096.0
+    },
+    "arca_node_written_bytes_total{kind=\"sidecar\"}": {
+     "value": 37.0
+    },
+    "arca_node_written_bytes_total{kind=\"tombstone\"}": {
+     "value": 409600.0
+    }
+   }
+  },
+  {
+   "target": "node1-dir",
+   "status": "ok",
+   "started_wall_ms": -1,
+   "ended_wall_ms": 0,
+   "values": {
+    "allocated_bytes": {
+     "value": 2797568
+    },
+    "apparent_bytes": {
+     "value": 2771095
+    }
+   }
+  },
+  {
+   "target": "node2",
+   "status": "ok",
+   "started_wall_ms": -2,
+   "ended_wall_ms": 0,
+   "values": {
+    "arca_node_admission_refused_total{class=\"cache\"}": {
+     "value": 0.0
+    },
+    "arca_node_admission_refused_total{class=\"client\"}": {
+     "value": 0.0
+    },
+    "arca_node_admission_refused_total{class=\"migration\"}": {
+     "value": 0.0
+    },
+    "arca_node_admission_refused_total{class=\"repair\"}": {
+     "value": 0.0
+    },
+    "arca_node_capacity_bytes{kind=\"allocated\"}": {
+     "value": 1429504.0
+    },
+    "arca_node_capacity_bytes{kind=\"available\"}": {
+     "value": 1072306693.0
+    },
+    "arca_node_capacity_bytes{kind=\"inflight\"}": {
+     "value": 0.0
+    },
+    "arca_node_capacity_bytes{kind=\"live\"}": {
+     "value": 124928.0
+    },
+    "arca_node_capacity_bytes{kind=\"quarantined\"}": {
+     "value": 0.0
+    },
+    "arca_node_capacity_bytes{kind=\"reclaimable\"}": {
+     "value": 1304576.0
+    },
+    "arca_node_capacity_bytes{kind=\"repair_floor\"}": {
+     "value": 89079808.0
+    },
+    "arca_node_capacity_bytes{kind=\"reserved\"}": {
+     "value": 206520320.0
+    },
+    "arca_node_capacity_bytes{kind=\"total\"}": {
+     "value": 1073741824.0
+    },
+    "arca_node_compaction_backlog_bytes": {
+     "value": 0.0
+    },
+    "arca_node_compaction_backlog_segments": {
+     "value": 0.0
+    },
+    "arca_node_compaction_blocked_segments": {
+     "value": 0.0
+    },
+    "arca_node_compaction_copied_bytes_total": {
+     "value": 0.0
+    },
+    "arca_node_compaction_errors_total": {
+     "value": 0.0
+    },
+    "arca_node_compaction_reclaimed_bytes_total": {
+     "value": 0.0
+    },
+    "arca_node_compaction_skipped_no_space_total": {
+     "value": 0.0
+    },
+    "arca_node_compactions_total": {
+     "value": 0.0
+    },
+    "arca_node_dead_records": {
+     "value": 52.0
+    },
+    "arca_node_delete_fence_generation": {
+     "value": 2.0
+    },
+    "arca_node_delete_fence_hold": {
+     "value": 0.0
+    },
+    "arca_node_delete_fence_open": {
+     "value": 1.0
+    },
+    "arca_node_delete_fence_refusals_total": {
+     "value": 0.0
+    },
+    "arca_node_device_free_bytes": {
+     "value": 1072306693.0
+    },
+    "arca_node_device_usage_bytes{kind=\"delete_reserve\"}": {
+     "value": 5193728.0
+    },
+    "arca_node_device_usage_bytes{kind=\"fs_overhead\"}": {
+     "value": 1139116549.0
+    },
+    "arca_node_device_usage_bytes{kind=\"fs_used\"}": {
+     "value": 1140551680.0
+    },
+    "arca_node_device_usage_bytes{kind=\"segments\"}": {
+     "value": 1429504.0
+    },
+    "arca_node_device_usage_bytes{kind=\"side_files\"}": {
+     "value": 5627.0
+    },
+    "arca_node_index_entries{kind=\"dead_tracked\"}": {
+     "value": 52.0
+    },
+    "arca_node_index_entries{kind=\"live\"}": {
+     "value": 185.0
+    },
+    "arca_node_index_entries{kind=\"quarantined\"}": {
+     "value": 0.0
+    },
+    "arca_node_index_entries{kind=\"tombstone_history\"}": {
+     "value": 0.0
+    },
+    "arca_node_live_bytes": {
+     "value": 94720.0
+    },
+    "arca_node_reclaim_damaged": {
+     "value": 0.0
+    },
+    "arca_node_reclaim_pending_records": {
+     "value": 0.0
+    },
+    "arca_node_reclaim_retained_bytes": {
+     "value": 0.0
+    },
+    "arca_node_reclaim_retention_seconds": {
+     "value": 60.0
+    },
+    "arca_node_segment_bytes": {
+     "value": 1187840.0
+    },
+    "arca_node_write_ownership_strict": {
+     "value": 1.0
+    },
+    "arca_node_writes_unproven_total": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"cache\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"client\"}": {
+     "value": 151552.0
+    },
+    "arca_node_written_bytes_total{kind=\"compaction\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"data_records\"}": {
+     "value": 1212416.0
+    },
+    "arca_node_written_bytes_total{kind=\"migration\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"quarantine_log\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"repair\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"rollover\"}": {
+     "value": 4096.0
+    },
+    "arca_node_written_bytes_total{kind=\"sidecar\"}": {
+     "value": 38.0
+    },
+    "arca_node_written_bytes_total{kind=\"tombstone\"}": {
+     "value": 212992.0
+    }
+   }
+  },
+  {
+   "target": "node2-dir",
+   "status": "ok",
+   "started_wall_ms": 0,
+   "ended_wall_ms": 0,
+   "values": {
+    "allocated_bytes": {
+     "value": 1462272
+    },
+    "apparent_bytes": {
+     "value": 1435131
+    }
+   }
+  },
+  {
+   "target": "node3",
+   "status": "ok",
+   "started_wall_ms": -2,
+   "ended_wall_ms": 0,
+   "values": {
+    "arca_node_admission_refused_total{class=\"cache\"}": {
+     "value": 0.0
+    },
+    "arca_node_admission_refused_total{class=\"client\"}": {
+     "value": 0.0
+    },
+    "arca_node_admission_refused_total{class=\"migration\"}": {
+     "value": 0.0
+    },
+    "arca_node_admission_refused_total{class=\"repair\"}": {
+     "value": 0.0
+    },
+    "arca_node_capacity_bytes{kind=\"allocated\"}": {
+     "value": 1335296.0
+    },
+    "arca_node_capacity_bytes{kind=\"available\"}": {
+     "value": 1072401297.0
+    },
+    "arca_node_capacity_bytes{kind=\"inflight\"}": {
+     "value": 0.0
+    },
+    "arca_node_capacity_bytes{kind=\"live\"}": {
+     "value": 117248.0
+    },
+    "arca_node_capacity_bytes{kind=\"quarantined\"}": {
+     "value": 0.0
+    },
+    "arca_node_capacity_bytes{kind=\"reclaimable\"}": {
+     "value": 1218048.0
+    },
+    "arca_node_capacity_bytes{kind=\"repair_floor\"}": {
+     "value": 89018368.0
+    },
+    "arca_node_capacity_bytes{kind=\"reserved\"}": {
+     "value": 206458880.0
+    },
+    "arca_node_capacity_bytes{kind=\"total\"}": {
+     "value": 1073741824.0
+    },
+    "arca_node_compaction_backlog_bytes": {
+     "value": 0.0
+    },
+    "arca_node_compaction_backlog_segments": {
+     "value": 0.0
+    },
+    "arca_node_compaction_blocked_segments": {
+     "value": 0.0
+    },
+    "arca_node_compaction_copied_bytes_total": {
+     "value": 0.0
+    },
+    "arca_node_compaction_errors_total": {
+     "value": 0.0
+    },
+    "arca_node_compaction_reclaimed_bytes_total": {
+     "value": 0.0
+    },
+    "arca_node_compaction_skipped_no_space_total": {
+     "value": 0.0
+    },
+    "arca_node_compactions_total": {
+     "value": 0.0
+    },
+    "arca_node_dead_records": {
+     "value": 48.0
+    },
+    "arca_node_delete_fence_generation": {
+     "value": 2.0
+    },
+    "arca_node_delete_fence_hold": {
+     "value": 0.0
+    },
+    "arca_node_delete_fence_open": {
+     "value": 1.0
+    },
+    "arca_node_delete_fence_refusals_total": {
+     "value": 0.0
+    },
+    "arca_node_device_free_bytes": {
+     "value": 1072401297.0
+    },
+    "arca_node_device_usage_bytes{kind=\"delete_reserve\"}": {
+     "value": 5132288.0
+    },
+    "arca_node_device_usage_bytes{kind=\"fs_overhead\"}": {
+     "value": 1139211153.0
+    },
+    "arca_node_device_usage_bytes{kind=\"fs_used\"}": {
+     "value": 1140551680.0
+    },
+    "arca_node_device_usage_bytes{kind=\"segments\"}": {
+     "value": 1335296.0
+    },
+    "arca_node_device_usage_bytes{kind=\"side_files\"}": {
+     "value": 5231.0
+    },
+    "arca_node_index_entries{kind=\"dead_tracked\"}": {
+     "value": 48.0
+    },
+    "arca_node_index_entries{kind=\"live\"}": {
+     "value": 170.0
+    },
+    "arca_node_index_entries{kind=\"quarantined\"}": {
+     "value": 0.0
+    },
+    "arca_node_index_entries{kind=\"tombstone_history\"}": {
+     "value": 0.0
+    },
+    "arca_node_live_bytes": {
+     "value": 87040.0
+    },
+    "arca_node_reclaim_damaged": {
+     "value": 0.0
+    },
+    "arca_node_reclaim_pending_records": {
+     "value": 0.0
+    },
+    "arca_node_reclaim_retained_bytes": {
+     "value": 0.0
+    },
+    "arca_node_reclaim_retention_seconds": {
+     "value": 60.0
+    },
+    "arca_node_segment_bytes": {
+     "value": 1093632.0
+    },
+    "arca_node_write_ownership_strict": {
+     "value": 1.0
+    },
+    "arca_node_writes_unproven_total": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"cache\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"client\"}": {
+     "value": 141824.0
+    },
+    "arca_node_written_bytes_total{kind=\"compaction\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"data_records\"}": {
+     "value": 1134592.0
+    },
+    "arca_node_written_bytes_total{kind=\"migration\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"quarantine_log\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"repair\"}": {
+     "value": 0.0
+    },
+    "arca_node_written_bytes_total{kind=\"rollover\"}": {
+     "value": 4096.0
+    },
+    "arca_node_written_bytes_total{kind=\"sidecar\"}": {
+     "value": 38.0
+    },
+    "arca_node_written_bytes_total{kind=\"tombstone\"}": {
+     "value": 196608.0
+    }
+   }
+  },
+  {
+   "target": "node3-dir",
+   "status": "ok",
+   "started_wall_ms": -2,
+   "ended_wall_ms": 0,
+   "values": {
+    "allocated_bytes": {
+     "value": 1368064
+    },
+    "apparent_bytes": {
+     "value": 1340527
+    }
+   }
+  },
+  {
+   "target": "proc-controller",
+   "status": "ok",
+   "started_wall_ms": -1,
+   "ended_wall_ms": 0,
+   "values": {
+    "cpu_seconds": {
+     "value": 2.25
+    },
+    "rss_bytes": {
+     "value": 53309440
+    },
+    "threads": {
+     "value": 6
+    }
+   }
+  },
+  {
+   "target": "proc-fdb",
+   "status": "ok",
+   "started_wall_ms": 0,
+   "ended_wall_ms": 0,
+   "values": {
+    "cpu_seconds": {
+     "value": 5.86
+    },
+    "rss_bytes": {
+     "value": 99016704
+    },
+    "threads": {
+     "value": 7
+    }
+   }
+  },
+  {
+   "target": "proc-gateway0",
+   "status": "ok",
+   "started_wall_ms": -2,
+   "ended_wall_ms": 0,
+   "values": {
+    "cpu_seconds": {
+     "value": 2.25
+    },
+    "rss_bytes": {
+     "value": 43364352
+    },
+    "threads": {
+     "value": 6
+    }
+   }
+  },
+  {
+   "target": "proc-load",
+   "status": "ok",
+   "started_wall_ms": -1,
+   "ended_wall_ms": 0,
+   "values": {
+    "cpu_seconds": {
+     "value": 0.44
+    },
+    "rss_bytes": {
+     "value": 25612288
+    },
+    "threads": {
+     "value": 2
+    }
+   }
+  },
+  {
+   "target": "proc-node0",
+   "status": "ok",
+   "started_wall_ms": -2,
+   "ended_wall_ms": 0,
+   "values": {
+    "cpu_seconds": {
+     "value": 0.26
+    },
+    "rss_bytes": {
+     "value": 29954048
+    },
+    "threads": {
+     "value": 6
+    }
+   }
+  },
+  {
+   "target": "proc-node1",
+   "status": "ok",
+   "started_wall_ms": 0,
+   "ended_wall_ms": 0,
+   "values": {
+    "cpu_seconds": {
+     "value": 0.25
+    },
+    "rss_bytes": {
+     "value": 29970432
+    },
+    "threads": {
+     "value": 6
+    }
+   }
+  },
+  {
+   "target": "proc-node2",
+   "status": "ok",
+   "started_wall_ms": -1,
+   "ended_wall_ms": 0,
+   "values": {
+    "cpu_seconds": {
+     "value": 0.16
+    },
+    "rss_bytes": {
+     "value": 29843456
+    },
+    "threads": {
+     "value": 6
+    }
+   }
+  },
+  {
+   "target": "proc-node3",
+   "status": "ok",
+   "started_wall_ms": -1,
+   "ended_wall_ms": 0,
+   "values": {
+    "cpu_seconds": {
+     "value": 0.16
+    },
+    "rss_bytes": {
+     "value": 29806592
+    },
+    "threads": {
+     "value": 6
+    }
+   }
+  },
+  {
+   "target": "proc-sampler",
+   "status": "ok",
+   "started_wall_ms": -1,
+   "ended_wall_ms": 0,
+   "values": {
+    "cpu_seconds": {
+     "value": 0.35
+    },
+    "rss_bytes": {
+     "value": 31449088
+    },
+    "threads": {
+     "value": 5
+    }
+   }
+  }
+ ]
+}

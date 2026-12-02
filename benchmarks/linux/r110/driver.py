@@ -993,6 +993,22 @@ class Run:
             self._block(f"{n}: compaction counters moving or not sampled twice")
         return not moving
 
+    def _sampled_after(self, samples, t):
+        """Every node and the controller read in a sample started after
+        ``t`` (the host's time when the point's wait began, after its
+        writes ended): the point's values are then the writes' (the audit
+        of rehearsal r110-rh-m-20261202T161703Z: point 1 was taken on a
+        sample from before the fill's end, and the nodes' records did not
+        match the ledger)."""
+        late = set()
+        for x in samples:
+            if x.get("status") in ("ok", "partial") and x.get("started_wall_ms", x.get("ended_wall_ms", 0)) > t:
+                late.add(x.get("target"))
+        missing = [n for n in list(self.c.nodes()) + ["controller"] if n not in late]
+        for n in missing:
+            self._block(f"target {n}: no sample started after the point's writes ended")
+        return not missing
+
     def _point(self, stage, label, live):
         """M1's and M2's measuring point (r110-next-plan.md §6.1): the
         host time and the live objects the ledger acknowledges."""
@@ -1010,7 +1026,9 @@ class Run:
         # The empty cluster's point: every target sampled fresh, and quiet
         # (the smoke's deletes collected and reclaimed), so that no record
         # leaves a node between the points (§15 "R_b derivation fixed").
-        if not self.wait("3", deadline, lambda s: self._quiet(s) and self._complete(s) and self._settled(s)):
+        t0 = self.host_ms()
+        if not self.wait("3", deadline, lambda s: self._quiet(s) and self._complete(s) and self._settled(s)
+                         and self._sampled_after(s, t0)):
             return False
         self._point("3", "0", 0)
         for step, name in ((fill, "fill_acknowledged"), (base, "base_acknowledged")):
@@ -1019,8 +1037,9 @@ class Run:
         if not self.run_step({"kind": "start-probe", "key": BASE_KEY, "interval": 5.0, "stage": "3"}, deadline):
             return False
         self.tl["3"].update(baseline_probe_started=True)
+        t1 = self.host_ms()
         if not self.wait("3", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)
-                         and self._settled(s)):
+                         and self._settled(s) and self._sampled_after(s, t1)):
             return False
         self._point("3", "1", len(fill["keys"]) + 1)
         return True
@@ -1029,8 +1048,9 @@ class Run:
         (fill,) = st["steps"]
         if not self._put_all(fill, "4", deadline, "fill_acknowledged"):
             return False
+        t2 = self.host_ms()
         if not self.wait("4", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)
-                         and self._settled(s)):
+                         and self._settled(s) and self._sampled_after(s, t2)):
             return False
         s = self.cfg["settings"]
         self._point("4", "2", s["m_fill1"] + 1 + s["m_fill2"])
