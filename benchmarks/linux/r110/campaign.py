@@ -315,6 +315,10 @@ def derive_r_b(cfg, tl, samples, result, nodes=("node0", "node1", "node2", "node
     non-linear one) or ``ValueError`` from ``s_values`` (R_b outside its
     band, a value above its ceiling)."""
     F = fractions.Fraction
+    if label(cfg.get("run_id")) is None or tl.get("rehearsal") or tl.get("kind") == "rehearsal" \
+            or tl.get("campaign") == REHEARSAL:
+        raise Underived(f"{cfg.get('run_id')}: not a run of the {CAMPAIGN} campaign (a rehearsal is never measured "
+                        "for S)")
     if not isinstance(result, dict) or result.get("outcome") != COMPLETE or result.get("kind") != "m":
         raise Underived(f"M's outcome {(result or {}).get('outcome')!r}: R_b only from a Complete M")
     s = cfg["settings"]
@@ -438,6 +442,44 @@ def _real(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+def rehearsal_root_problem(root):
+    """Why ``root`` cannot be a rehearsal's evidence root, or None: its last
+    part ``r110-rh…`` and no part ``r110-c3…``; on this machine, no
+    directory above it holding an attempt ledger (``attempts.jsonl`` or its
+    ``.heads``; a sibling ``r110-c3…`` is not one) and nothing of the
+    campaign's below it (an ``r110-c3…``
+    entry, an attempt ledger) within three levels."""
+    if not isinstance(root, str) or not os.path.isabs(root):
+        return "an absolute path"
+    parts = [p for p in root.split("/") if p]
+    if not parts or not parts[-1].startswith(REHEARSAL):
+        return f"its own directory, named {REHEARSAL}-…"
+    if any(p.startswith(CAMPAIGN) for p in parts):
+        return f"never inside the campaign's ({CAMPAIGN}-…)"
+
+    def ledger(name):
+        return name == "attempts.jsonl" or name.endswith(".jsonl.heads")
+
+    def ledgerish(name):
+        return name.startswith(CAMPAIGN) or ledger(name)
+    d = os.path.dirname(root)
+    while True:
+        try:
+            if any(ledger(n) for n in os.listdir(d)):
+                return f"{d} holds the campaign's attempt ledger or evidence"
+        except OSError:
+            pass
+        if d == os.path.dirname(d):
+            break
+        d = os.path.dirname(d)
+    for top, dirs, files in os.walk(root):
+        if top[len(root):].count(os.sep) >= 3:
+            dirs[:] = []
+        if any(ledgerish(n) for n in dirs + files if not n.startswith(REHEARSAL)):
+            return f"{top} holds the campaign's attempt ledger or evidence"
+    return None
+
+
 def times(cfg):
     """A rehearsal's waits and the controller's background intervals
     (``REHEARSAL_TIMES``); None for a run of the campaign (the plan's)."""
@@ -464,11 +506,17 @@ def validate(cfg, error):
         for name in ("run_dir", "fdb_data", "binary_path"):
             if "/r110-c3-" in cfg["remote"].get(name, "") or "/r110-c3-" in cfg.get("local_dir", ""):
                 error(f"remote.{name}: a rehearsal's own area, never the campaign's (r110-c3-*)")
+        why = rehearsal_root_problem(cfg.get("evidence_root"))
+        if why:
+            error(f"evidence_root: {why}")
     else:
         if cfg.get("campaign") != CAMPAIGN:
             error(f"campaign: {CAMPAIGN!r} for a run ID of the third campaign")
         if "rehearsal_times" in cfg:
             error("rehearsal_times: a rehearsal's only, never a run of the campaign")
+        for name in ("evidence_root", "attempt_ledger"):
+            if any(part.startswith(REHEARSAL) for part in str(cfg.get(name, "")).split("/")):
+                error(f"{name}: a rehearsal's ({REHEARSAL}-*), never the campaign's")
     # The binary under test (§3): a published archive, or the unpublished
     # candidate H with its build record (§15).
     if cfg["binary"].get("kind") not in candidate.KINDS:

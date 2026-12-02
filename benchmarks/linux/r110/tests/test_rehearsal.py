@@ -119,6 +119,44 @@ class Values(unittest.TestCase):
             self.assertIsNone(c3.times(cfg))
 
 
+class EvidenceRoot(unittest.TestCase):
+    """A rehearsal's evidence root is never the campaign's, nor inside or
+    around it; a campaign run's never a rehearsal's."""
+
+    def test_the_roots_stay_apart(self):
+        with tempfile.TemporaryDirectory() as d:
+            camp = os.path.join(d, "r110-c3")
+            os.makedirs(os.path.join(camp, "evidence"))
+            with open(os.path.join(camp, "attempts.jsonl"), "w") as f:
+                f.write("x\n")
+            ok = os.path.join(d, "r110-rh-evidence")
+            self.assertIsNone(c3.rehearsal_root_problem(ok))  # a sibling of the campaign's
+            for bad, text in ((os.path.join(camp, "evidence"), "r110-rh"),
+                              (os.path.join(camp, "r110-rh-evidence"), "inside the campaign"),
+                              (os.path.join(camp, "evidence", "r110-rh-x"), "inside the campaign"),
+                              ("relative/r110-rh", "absolute")):
+                self.assertRegex(c3.rehearsal_root_problem(bad) or "", text, bad)
+            # Above a ledger (a directory holding attempts.jsonl): refused.
+            other = os.path.join(d, "other")
+            os.makedirs(os.path.join(other, "attempts.jsonl.heads"))
+            self.assertRegex(c3.rehearsal_root_problem(os.path.join(other, "r110-rh-ev")) or "", "attempt ledger")
+            # Around the campaign's (it holds its evidence or ledger): refused.
+            around = os.path.join(d, "r110-rh-around")
+            os.makedirs(os.path.join(around, "x", "r110-c3-m1-20270101T000000Z"))
+            self.assertRegex(c3.rehearsal_root_problem(around) or "", "campaign's attempt ledger or evidence")
+            cfg = rh_cfg()
+            cfg["evidence_root"] = os.path.join(camp, "evidence")
+            with self.assertRaisesRegex(driver.ConfigError, "evidence_root"):
+                driver.validate(cfg)
+        # A campaign run with a rehearsal's root or ledger: refused.
+        for name, v in (("evidence_root", "/var/lib/r110-rh-evidence"),
+                        ("attempt_ledger", "/var/lib/r110-rh-evidence/attempts.jsonl")):
+            cfg = t3.m_cfg()
+            cfg[name] = v
+            with self.assertRaisesRegex(driver.ConfigError, name):
+                driver.validate(cfg)
+
+
 class Ledger(unittest.TestCase):
     """A rehearsal never takes, skips or writes a slot."""
 
@@ -126,7 +164,9 @@ class Ledger(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = os.path.join(self.tmp.name, "evidence")
         os.makedirs(self.root)
-        self.ledger = os.path.join(self.tmp.name, "attempts.jsonl")
+        os.makedirs(os.path.join(self.tmp.name, "c3"))
+        self.ledger = os.path.join(self.tmp.name, "c3", "attempts.jsonl")
+        self.rh_root = os.path.join(self.tmp.name, "r110-rh-evidence")
         c3.init(self.ledger, "2027-01-01T00:00:00+00:00")
         self.tools = evidence.tools_sha256()["tree"]
 
@@ -138,7 +178,7 @@ class Ledger(unittest.TestCase):
         for d, _, files in os.walk(self.tmp.name):
             for f in files:
                 p = os.path.join(d, f)
-                if not p.startswith(self.root):
+                if not p.startswith((self.root, self.rh_root)):
                     with open(p, "rb") as fh:
                         out[p] = fh.read()
         return out
@@ -167,7 +207,7 @@ class Ledger(unittest.TestCase):
     def test_the_ledger_commands_refuse_a_rehearsal(self):
         p = os.path.join(self.tmp.name, "rh.json")
         cfg = rh_cfg()
-        cfg["evidence_root"] = self.root
+        cfg["evidence_root"] = self.rh_root
         with open(p, "w") as f:
             json.dump(cfg, f)
         before = self.snapshot()
@@ -179,7 +219,7 @@ class Ledger(unittest.TestCase):
 
     def test_a_rehearsals_preflight_never_touches_the_ledger(self):
         cfg = rh_cfg()
-        cfg["evidence_root"] = self.root
+        cfg["evidence_root"] = self.rh_root
         cfg["fdb_memory"] = "3GiB"
         cfg["local_dir"] = os.path.join(self.tmp.name, "operator")
         p = os.path.join(self.tmp.name, "rh.json")
@@ -208,7 +248,7 @@ class Ledger(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             rc = driver.main(["preflight", p, "--approval", ap, "--execute"], now=now, cluster_factory=Cluster)
         self.assertEqual((rc, calls), (0, ["preflight"]))
-        self.assertTrue(os.path.exists(os.path.join(self.root, RID + ".preflight.json")))
+        self.assertTrue(os.path.exists(os.path.join(self.rh_root, RID + ".preflight.json")))
         self.assertEqual(self.snapshot(), before)
         # A campaign run's fields in a rehearsal's approval: refused before
         # any contact.
@@ -258,8 +298,25 @@ class Engine(t3.MRun):
         self.assertGreaterEqual(tl["6"]["quiet_ms"] - tl["6"]["deletes_done_ms"], 180_000)
         self.assertLess(tl["6"]["quiet_ms"] - tl["6"]["deletes_done_ms"], judge.VALUES["d1_chain_s"] * 1000)
         self.assertEqual(tl["7"]["settle_after_ms"] - (tl["6"]["end_ms"] or tl["7"]["start_ms"]), 60_000)
-        self.assertIn(res["outcome"], (judge.M_COMPLETE, judge.M_INCOMPLETE))
+        # Never judged as an M: its own outcome, kind and campaign.
+        self.assertEqual((res["outcome"], res["kind"], res["campaign"]), (judge.REHEARSAL, "rehearsal", "r110-rh"))
+        self.assertEqual((tl["kind"], tl["campaign"]), ("rehearsal", "r110-rh"))
         self.assertFalse(os.path.exists(os.path.join(ev.dir, "ledger-head.json")))
+        # The same checks ran as in M: the services' binary hashed, the
+        # nodes strict before the first write.
+        self.assertIn("binary_exe", tl)
+        self.assertTrue(tl["3"]["write_ownership_strict"])
+        # R_b is never derived from it.
+        cfg = dict(self.cfg)
+        with self.assertRaisesRegex(c3.Underived, "not a run of the"):
+            c3.derive_r_b(cfg, tl, [], dict(res, outcome=c3.COMPLETE, kind="m"))
+        with self.assertRaisesRegex(c3.Underived, "not a run of the"):
+            c3.derive_r_b(dict(cfg, run_id="r110-c3-m2-20270101T000000Z"), tl, [], dict(res, outcome=c3.COMPLETE,
+                                                                                       kind="m"))
+        ev.save("config.json", {"config": self.cfg, "config_sha256": "c" * 64})
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(driver.main(["derive-s", ev.dir]), 1)
+        self.assertIn("not a run of the", err.getvalue())
 
     # The campaign's M tests do not apply to a rehearsal's counts.
     test_every_measurement_made_is_complete_never_passed = None

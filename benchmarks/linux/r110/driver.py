@@ -664,8 +664,11 @@ class Run:
             self.tl["campaign"] = c3.CAMPAIGN
             self.tl["kind"] = self.kind
             if c3.rehearsal(cfg["run_id"]):
-                # Never a run of the campaign (§15 "M1 Not run", item 8).
-                self.tl["rehearsal"] = True
+                # Never a run of the campaign (§15 "M1 Not run", item 8): its
+                # evidence never reads as an M's (judge.judge_m: never
+                # Complete; campaign.derive_r_b refuses it). The engine is
+                # M's all the same (self.kind).
+                self.tl.update(campaign=c3.REHEARSAL, kind="rehearsal", rehearsal=True)
             # The binary under test as evidence and results name it (§3): the
             # unpublished candidate H is never called a published release.
             self.tl["binary"] = {k: cfg["binary"].get(k) for k in ("kind", "commit", "sha256", "record_sha256",
@@ -1684,6 +1687,8 @@ def main(argv=None, now=None, cluster_factory=None):
             # Not recorded: the slot rules take the run as not Complete.
             print(f"verdict not recorded in the attempt ledger: {e}", file=sys.stderr)
     print(json.dumps({"outcome": res["outcome"], "evidence": ev.dir}))
+    if c3.rehearsal(cfg["run_id"]):
+        return 0 if res["outcome"] == judge.REHEARSAL and not res.get("stop") else 1
     return 0 if res["outcome"] in (judge.PASSED, c3.COMPLETE) else 1
 
 
