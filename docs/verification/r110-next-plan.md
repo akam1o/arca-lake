@@ -1366,9 +1366,8 @@ No run made; no value of this plan moved.
 
 No run made; no value of this plan moved. The plan gave `R_b` as "(1 GiB
 − 196 MiB) / `c_r`" (§4.2) with both terms "E → M1" but did not fix how
-M's measurements become `R_b`. Fixed now, before M, by the maintainer's
-decision of 2026-12-02 (rounding down), from the product's admission
-rule at candidate H, implemented and tested (`campaign.derive_r_b`;
+M's measurements become `R_b`. Fixed now, before M, on 2026-12-02 (rounded
+down: fixed before M by the campaign's coordinating agent under the user's instruction to fix formulas and rounding before the start: the conservative choice, fewer objects), from the product's admission rule at candidate H, implemented and tested (`campaign.derive_r_b`;
 `driver.py derive-s <M evidence directory>` prints every input and the S
 values for the feasibility report).
 
@@ -1481,8 +1480,8 @@ values for the feasibility report).
    refused: the write made while it holds r₀ + n records is admitted iff
    h₀ − `c_r` × n ≥ `needed`, so the last one admitted is at n =
    ⌊(h₀ − `needed`) ÷ `c_r`⌋ and **`R_b` = r₀ + ⌊(h₀ − needed) ÷ `c_r`⌋
-   + 1**, exact arithmetic, **rounded down** (the maintainer's decision:
-   fewer objects); h₀ < `needed` is not derived. `available` is the
+   + 1**, exact arithmetic, **rounded down** (fixed before M by the campaign's coordinating agent under the user's instruction to fix formulas and rounding before the start: the conservative choice, fewer objects); h₀ < `needed` is not
+   derived. `available` is the
    smaller of the file system's free space and the allotment less the
    store's files (`service.rs:387`), so the file system could bind
    instead; on HOST_B it cannot: the data mount keeps at least the
@@ -1647,8 +1646,8 @@ tools and the plan, not the product.
       (`campaign.derive_r_b` at T): from M1's three quiet points, the
       busiest node's headroom, a compaction added back exactly, `c_r` =
       (h₀ − h₂) ÷ (r₂ − r₀), the 10⁴ point within 5 % of the line,
-      **`R_b` = r₀ + ⌊(h₀ − 12,800) ÷ `c_r`⌋ + 1**, rounded down (the
-      maintainer's decision); every check of that record holds.
+      **`R_b` = r₀ + ⌊(h₀ − 12,800) ÷ `c_r`⌋ + 1**, rounded down (fixed before M by the campaign's coordinating agent under the user's instruction to fix formulas and rounding before the start: the conservative choice, fewer objects);
+      every check of that record holds.
    3. **`R_b` in its band** (§5.3): 74,000 ≤ `R_b` ≤ 115,000.
    4. **S's values meet their formulas and absolute ceilings** (§4.2,
       §5.3, the integer rule of §15 T1, T2, T6, T7 item 4): each value
@@ -1730,3 +1729,10 @@ tools and the plan, not the product.
      other writes holding 12,800 bytes each, 38,400 bytes, about 4.7
      records of 8,192 bytes), which the derivation (no write in flight)
      does not count.
+7. **Correction of attribution.** The first text of this record and of
+   §15 "R_b derivation fixed" (as merged with #106) called rounding `R_b`
+   down "the maintainer's decision". The maintainer did not decide it: it
+   was fixed before M by the campaign's coordinating agent under the
+   user's instruction to fix formulas and rounding before the start, as
+   the conservative choice (fewer objects). Both places now say so; the
+   rule itself is unchanged.
