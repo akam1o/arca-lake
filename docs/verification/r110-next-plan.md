@@ -699,8 +699,9 @@ Each per-run approval (a preflight's or a run's) carries:
   `campaign_slot` (the slot it takes in the attempt ledger);
 - `ledger_anchor` (the attempt ledger's head when approved: sequence
   number and sha256), checked against the coordinator's record of it;
-- `tools_sha256` (T6), `plan_commit` (this file's commit) and
-  `shard_bytes_per_object` (1,536);
+- `tools_sha256` (T6), `plan_commit` (the merge commit on main of the PR
+  carrying the last §15 record merged before the approval is written;
+  §15 "Candidate H fixed", item 3) and `shard_bytes_per_object` (1,536);
 - the binary: for candidate H `candidate: "H"` and `binary` (`kind`
   `unpublished-candidate`, `commit`, `sha256`, `record_sha256`), equal to
   the configuration's; for a published archive `candidate: "final"` and
@@ -1365,9 +1366,8 @@ No run made; no value of this plan moved.
 
 No run made; no value of this plan moved. The plan gave `R_b` as "(1 GiB
 − 196 MiB) / `c_r`" (§4.2) with both terms "E → M1" but did not fix how
-M's measurements become `R_b`. Fixed now, before M, by the maintainer's
-decision of 2026-12-02 (rounding down), from the product's admission
-rule at candidate H, implemented and tested (`campaign.derive_r_b`;
+M's measurements become `R_b`. Fixed now, before M, on 2026-12-02 (rounded
+down: fixed before M by the campaign's coordinating agent under the user's instruction to fix formulas and rounding before the start: the conservative choice, fewer objects), from the product's admission rule at candidate H, implemented and tested (`campaign.derive_r_b`;
 `driver.py derive-s <M evidence directory>` prints every input and the S
 values for the feasibility report).
 
@@ -1480,8 +1480,8 @@ values for the feasibility report).
    refused: the write made while it holds r₀ + n records is admitted iff
    h₀ − `c_r` × n ≥ `needed`, so the last one admitted is at n =
    ⌊(h₀ − `needed`) ÷ `c_r`⌋ and **`R_b` = r₀ + ⌊(h₀ − needed) ÷ `c_r`⌋
-   + 1**, exact arithmetic, **rounded down** (the maintainer's decision:
-   fewer objects); h₀ < `needed` is not derived. `available` is the
+   + 1**, exact arithmetic, **rounded down** (fixed before M by the campaign's coordinating agent under the user's instruction to fix formulas and rounding before the start: the conservative choice, fewer objects); h₀ < `needed` is not
+   derived. `available` is the
    smaller of the file system's free space and the allotment less the
    store's files (`service.rs:387`), so the file system could bind
    instead; on HOST_B it cannot: the data mount keeps at least the
@@ -1523,3 +1523,216 @@ values for the feasibility report).
     (`6fa65b39…`, not rebuilt); the tools commit becomes the merge commit
     of this change, and the "Candidate H fixed" record (#105) names that
     commit and its `tools_sha256` and per-file digests once it is merged.
+
+### 2026-12-02, before approval: Candidate H fixed (no run)
+
+No run made; no campaign slot claimed; the attempt ledger not created.
+This record fixes the binary and the tools every run of the campaign uses
+(§3), before M. Nothing measured sets any value here. The binary and the
+tools come from two commits of main: the binary from H, the tools from
+T, the merge of #106 ("R_b derivation fixed"), which changed only the
+tools and the plan, not the product.
+
+1. **Candidate H** is main's commit **`6fa65b39c304d3590b50c98665cd78bb2b4060b5`**, the merge of #104:
+   **reviewed** (#104: three independent review rounds, §15 "Target
+   changed to an unpublished candidate H", "candidate H after its
+   independent review", "candidate H after its re-review") and
+   **CI-green** (main's push CI run 46774791855). Built on HOST_B on 2026-12-02 by
+   `driver.py build-candidate` from a clean worktree of H, with nothing
+   else running on HOST_A, HOST_B or HOST_C (only the system
+   FoundationDB on HOST_A and HOST_B, checked before the build). The
+   build took 152.8 s (`cargo` reports 2 min 28 s for 291 compilation
+   units, a full release build from an empty target directory); the target
+   directory was removed after it (the copied source, 0.14 GB, and the
+   build log stay in `build-6fa65b39c304/` beside the binary, as evidence).
+   - **Binary sha256: `89b4566364a233433e7a586a6f4dc130b930bf829b43d2a12b62e1453b6cf995`**
+     (166,802,064 bytes; `--version` prints `arca-lake 0.2.1`: it is **not**
+     the published 0.2.1).
+   - **Build record sha256: `63d37df4fbd8fcf630105d1508e264e61a3772df79c756e8606f82495bafc46d`**
+     (the record file's exact bytes, next to the binary on HOST_B). Both
+     sha256 values were read again on HOST_B after the build.
+   - The record's fields: `kind` `unpublished-candidate`; `source_sha` H;
+     `main_at_build` H (H was `origin/main`); `command` `cargo build
+     --release --locked -p arca-lake --features fdb`; `features` `["fdb"]`;
+     `build_env` `HOME`, `PATH`, `CARGO_INCREMENTAL` (0),
+     `CARGO_TARGET_DIR` only (`env -i`); `cargo_configs` none;
+     `rustc` 1.99.1 (`58cf8f9c3` 2026-10-13, LLVM 23.1.1); `cargo` 1.99.1
+     (`5f94df478` 2026-08-27); `rustup_active_toolchain`
+     `1.99.1-x86_64-unknown-linux-gnu` (from the source's
+     `rust-toolchain.toml`, sha256
+     `5e7517b95a2b4e810124f84091dd4a6e3f2192523fcac7b6d52abc7fc6aff91d`);
+     `cargo_lock_sha256`
+     `51089e99471a7b9932ebc4cf38a17fc7a72c062113819beac63a7bd7eed7e2dc`;
+     `target` `x86_64-unknown-linux-gnu`; `glibc_max` 2.39; `ldd`
+     `libfdb_c.so` (`/lib/libfdb_c.so`), `libgcc_s.so.1`, `libm.so.6`,
+     `libc.so.6`, `librt.so.1`, `libdl.so.2`, `liblzma.so.5`, `libz.so.1`,
+     `libpthread.so.0`, the loader and the vDSO; `built_on` HOST_B;
+     `built_at` 2026-12-02T00:15:27Z; `published` false; `note` "candidate
+     H: an unpublished build of a main commit; not the published 0.2.1
+     (whatever --version prints)".
+   - The configuration names the binary at its own path
+     (`arca-lake-<H>`), with this record next to it, `binary.kind`
+     `unpublished-candidate`, `binary.commit` H and both sha256 values;
+     every approval names the same four (`binary`) and `candidate: "H"`.
+2. **The tools** are those of **T = `7c10740322a6cb8b2a866c5b54dba45317d05aab`** (the merge of #106; §3):
+   **`tools_sha256` = `672369fdbf863c0e155d122aedd8e31712570823aaa87581ca221b41e564bad2`**, computed as the driver does
+   (`evidence.tools_sha256`): the sha256 of the lines
+   `<sha256 of the file>  <name>\n` of every `benchmarks/linux/r110/*.py`
+   (not `tests/`), sorted by name, from a clean worktree of T. Each of
+   the 16 files' digests below was checked against the file's object at T
+   (and T's file list against them), and the tree recomputed from them.
+   The binary's commit (H) and the tools' (T) are pinned apart: the
+   configuration's `binary.commit` names H (an ancestor of main, as the
+   build requires); each approval's `tools_sha256` names this value, and
+   the driver compares it with the tools it runs whatever `binary.commit`
+   names (`test_c3_rb.ToolsAndBinary`). The plan is not part of
+   `tools_sha256`; a later record changes the plan's commit, not the
+   tools'.
+
+   | File | sha256 at T |
+   | --- | --- |
+   | `__init__.py` | `cb992947532206865a02a2469ca06ab860d4b63f15bea7adc0b97efdda292564` |
+   | `budget.py` | `e5e2468a81eeee47f8a6e3ad77fab7ab88f619be59c83aeccd47d0177bc94b43` |
+   | `campaign.py` | `972c5ad47345c26d0bd90e874f3a95fada364560550da1964bd9bd52cb69d5e3` |
+   | `candidate.py` | `fc471432c596ce0f730af7ab31c890f09ab98ec582be7187f9f297b9aeb1ee10` |
+   | `common.py` | `8ca7af4833b33e5778cf816ebf30b258f11d040dff83a6b64c6e296f6c3d7deb` |
+   | `driver.py` | `669fdce363579a08652025265e62d22bd7dc7b475e32704e617317399f89a490` |
+   | `evidence.py` | `cbc6f37f0c356f0eb2d827dff92f2ab47ffc86501d935709a5b43c053e3119ac` |
+   | `guard.py` | `77adebf60a1d58cbec0d2813e4ea4d45888d7eb5c51813feaaf0f86f3820f7e9` |
+   | `judge.py` | `6553e32429f088039937cf24e0927fa856c0b845d3adaf5a15525ac51dc9836d` |
+   | `ledger.py` | `506d0bfe19aebc442800736d07db7fe88064e238157d69406655fa90a05f78ef` |
+   | `load.py` | `227a690dec32b376173fda60cf510d2b896518c52d65412b7b0e454620976d6b` |
+   | `proc.py` | `e99b83c44b14dbe0c93a6457385c2fddbee19b844e965cf22d264a02222981a4` |
+   | `remote.py` | `99a0342c5bc6ceed0ab60b57d145a4e8d67ede6c32575ea9daa67fd41967ddf3` |
+   | `s3.py` | `6c5dfbfa736c76ff9ee1d6bb03587bcd65fcd4705e6ec91f434172a06e9b8a34` |
+   | `sampler.py` | `d91f395355883748bc1b653527570cf7236fe0cd1e4d7fbed85697674574db52` |
+   | `watchdog.py` | `f43bb731ae583ac6d6abb2cd309b7b853e1e5791c6501c74cd5ad0f69d008b9f` |
+3. **The plan's commit.** Each approval's `plan_commit` is the merge
+   commit on main of the PR carrying this record; if a later §15 record is
+   merged before an approval, that approval names the merge commit of the
+   last one (the plan in force when it is written). A later record never
+   moves a value of this one.
+4. **The M1 configuration.** It is private (host addresses and local
+   paths), never published. Its hash is the sha256 of the exact bytes of
+   the configuration file the driver reads (`driver.py check` prints it as
+   `config_sha256`); only that hash is published. It is **fixed in M1's
+   approval**, not here: the run ID's time is set when the approval is
+   written, which changes the file. For reference, the draft with both
+   sha256 values above filled in, checked again with the tools at T
+   (`driver.py check`: valid; T adds no configuration field, its new
+   sampled families are the sampler's, not the configuration's), hashed
+   to `6b04603062e4c642c732da366a5a6d3b737ce267def762739c5a8239fc9b5eff`
+   (unchanged since the build).
+   Its settings are M's (§6.2, §15 T1): 9,999 + 1 + 10,000 objects of
+   1 KiB, 7,000 deletes, a 600 s churn at 5/s, at most 70,000 attempts,
+   256 MiB, live set 20,000, 4 h; rate 20/s, burst 5, concurrency 4; four
+   1 GiB nodes, 2+1, 1 MiB chunks, small threshold 0; floors of T4 and
+   T5; FoundationDB `--memory 3GiB`, `--cache-memory 1GiB` (run 3's,
+   §4.1, until M3 measures).
+5. **S from M, and the gate after M, in full.** M produces numbers; S's
+   values follow only the rules below, recorded in a dated §15 section
+   before S1 (§6.3: "Values only follow the stated formulas; a value
+   outside its formula is a plan change needing the maintainer."). **S is
+   run only if every one of these conditions holds**, each from M's own
+   evidence, extrapolated linearly to `R_b` where it says so (§6.4);
+   **any condition that cannot be evaluated (a value unknown, a
+   measurement missing, a sample gap, an input inconsistent) counts as
+   failed, never as met**, and a failed condition returns the campaign
+   to the maintainer (S not run, no value adjusted):
+   1. **M complete** (§6.3): M's outcome is Complete, i.e. **all of M1 to
+      M9 obtained** (§6.1's table), the run not stopped, no finding, the
+      evidence complete; an Incomplete or Not run M gates nothing.
+   2. **`R_b` derived** as §15 "R_b derivation fixed" states
+      (`campaign.derive_r_b` at T): from M1's three quiet points, the
+      busiest node's headroom, a compaction added back exactly, `c_r` =
+      (h₀ − h₂) ÷ (r₂ − r₀), the 10⁴ point within 5 % of the line,
+      **`R_b` = r₀ + ⌊(h₀ − 12,800) ÷ `c_r`⌋ + 1**, rounded down (fixed before M by the campaign's coordinating agent under the user's instruction to fix formulas and rounding before the start: the conservative choice, fewer objects);
+      every check of that record holds.
+   3. **`R_b` in its band** (§5.3): 74,000 ≤ `R_b` ≤ 115,000.
+   4. **S's values meet their formulas and absolute ceilings** (§4.2,
+      §5.3, the integer rule of §15 T1, T2, T6, T7 item 4): each value
+      ⌊fraction × `R_b`⌋ in exact arithmetic, and at most its ceiling,
+      refused above it, never clamped (`campaign.s_values`):
+
+      | Value | Fraction of `R_b` | Ceiling |
+      | --- | --- | --- |
+      | L0 (fill) | 0.6 | 69,000 |
+      | D1 (deletes) | 0.15 | 17,000 |
+      | Stage 4's new objects (at most) | 0.6 | 69,000 |
+      | L1 (live set of the churn) | 0.3 | 34,000 |
+      | Live set (at most) | L0 + stage 4's maximum (2 × L0, from the two floors) | 138,000 |
+
+      So an `R_b` above 113,336 is refused although inside the band. The
+      churn stays 5 PUT + 5 DELETE per second for 5,400 s.
+   5. **C2's unit** (§12.1): M1's live gauges' increase from point 0 to
+      point 1, per acknowledged object, within **1 %** of
+      `shard_bytes_per_object` = **1,536**; otherwise S is not run.
+   6. **Private FoundationDB** (§9, M7): its data, logs and traces at
+      `R_b` objects **× 1.5 at most 6 GiB**.
+   7. **Test directories** (§9, M7, M8, M9): node data (4 × 1 GiB), the
+      private FoundationDB (item 6) and process logs, samples and ledger
+      (2 GiB) together at most **12 GiB**, and that much fitting on
+      HOST_B's data mount above its floor (item 8).
+   8. **Free-space floors** (§9): on **every file system the run
+      writes**, free space stays above **max(10 GiB, 20 %)** with the
+      test directories at their cap (the preflight requires the cap above
+      that floor); evidence root on the operator's machine with ≥ 20 GiB
+      free.
+   9. **`/` on the system-FoundationDB hosts** (§9, T5): HOST_A and
+      HOST_B's `/` above **7 % free** (the stop) and at least **10 %
+      free at the preflight**.
+   10. **Memory** (§6.4, §9, M3): the processes' memory at `R_b` (M3,
+       extrapolated) at most HOST_B's memory less the guard's floor
+       (**1 GiB**) and a **1 GiB margin**; HOST_B's preflight requires
+       M3's total plus 2 GiB available.
+   11. **S within 15 h** (§5.2, §6.4, M4, M5, M6): every stage's work at
+       M4's measured rates **with one of the four concurrency slots
+       reserved for the baseline GET probe** from stage 3's
+       `start-probe` (so the load has 3), each stage within its maximum
+       and the run within **15 h**; a maximum may only go down.
+   12. **Stage 7 within 240 min** (§6.4, M4, M6): the settle (25 min),
+       the verification of all of stage 7's keys at the `R_b`-derived
+       counts (live keys and every acknowledged delete) at M4's GET
+       rate, the manifests' check and the scrub of every group at `R_b`
+       objects (M6, extrapolated) together at most **240 min**.
+   13. **D1's reclaim** (§6.4, M5): M5's reclaim rate clears all of D1's
+       records (at most 17,000 deletes, 51,000 records) within
+       **1,200 s**, the conservative share of the about 1,710 s left for
+       D1's last records before C1b's deadline.
+   14. **C1b's 3,000 s** (§6.4): counted from **D1's last acknowledged
+       delete** (`d1_done_ms`; `judge.c1b`), never from its first; C1b's
+       value is never changed (item 13 is its gate).
+   15. **The churn** (§4.2, §6.4, M4): 5 + 5 per second **sustained** in
+       M4's measurement, with the baseline probe running and the
+       background GC, reclaim and compaction passes going on; if not, S
+       is not run at a lower churn without re-approval.
+
+   The extrapolation follows the note of §15 "T1 after its re-review"
+   (item 6: M5's reclaim runs through M's churn; M's churn writes again
+   deleted keys). This closes what the first version of this record left
+   open (how `R_b` is derived).
+6. **Two notes on "R_b derivation fixed"** (its third review, Low; the
+   tools at T unchanged):
+   - **An empty active segment's rollover.** A rollover of an active
+     segment holding no record unlinks it (`storage/src/store.rs:1095`,
+     `:1135-1137`) with no counter: the segments then shrink by its
+     header without any written or compaction counter saying so. It needs
+     two compactions making progress on a node with no write between them
+     (each forces a rollover). If it happens between M's points, the
+     check that the segments' change equals the bytes written less the
+     sources freed fails, and `R_b` is unknown (the gate fails); it is
+     never a wrong `R_b`.
+   - **Against the first refusal** (that record's item 5, "never above
+     it", read as): `R_b` is about 100 records below the first refusal
+     after the compaction of the smoke's dead records, less at most about
+     5 for writes in flight at the refusal (concurrency 4: up to three
+     other writes holding 12,800 bytes each, 38,400 bytes, about 4.7
+     records of 8,192 bytes), which the derivation (no write in flight)
+     does not count.
+7. **Correction of attribution.** The first text of this record and of
+   §15 "R_b derivation fixed" (as merged with #106) called rounding `R_b`
+   down "the maintainer's decision". The maintainer did not decide it: it
+   was fixed before M by the campaign's coordinating agent under the
+   user's instruction to fix formulas and rounding before the start, as
+   the conservative choice (fewer objects). Both places now say so; the
+   rule itself is unchanged.
