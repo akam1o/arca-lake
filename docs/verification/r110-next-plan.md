@@ -699,8 +699,9 @@ Each per-run approval (a preflight's or a run's) carries:
   `campaign_slot` (the slot it takes in the attempt ledger);
 - `ledger_anchor` (the attempt ledger's head when approved: sequence
   number and sha256), checked against the coordinator's record of it;
-- `tools_sha256` (T6), `plan_commit` (this file's commit) and
-  `shard_bytes_per_object` (1,536);
+- `tools_sha256` (T6), `plan_commit` (the merge commit on main of the PR
+  carrying the last §15 record merged before the approval is written;
+  §15 "Candidate H fixed", item 3) and `shard_bytes_per_object` (1,536);
 - the binary: for candidate H `candidate: "H"` and `binary` (`kind`
   `unpublished-candidate`, `commit`, `sha256`, `record_sha256`), equal to
   the configuration's; for a published archive `candidate: "final"` and
@@ -1533,8 +1534,11 @@ tools come from two commits of main: the binary from H, the tools from
 T, the merge of #106 ("R_b derivation fixed"), which changed only the
 tools and the plan, not the product.
 
-1. **Candidate H** is main's commit **`6fa65b39c304d3590b50c98665cd78bb2b4060b5`** (the merge of #104; push CI
-   green, run 46774791855, 7 of 7). Built on HOST_B on 2026-12-02 by
+1. **Candidate H** is main's commit **`6fa65b39c304d3590b50c98665cd78bb2b4060b5`**, the merge of #104:
+   **reviewed** (#104: three independent review rounds, §15 "Target
+   changed to an unpublished candidate H", "candidate H after its
+   independent review", "candidate H after its re-review") and
+   **CI-green** (main's push CI run 46774791855). Built on HOST_B on 2026-12-02 by
    `driver.py build-candidate` from a clean worktree of H, with nothing
    else running on HOST_A, HOST_B or HOST_C (only the system
    FoundationDB on HOST_A and HOST_B, checked before the build). The
@@ -1626,38 +1630,88 @@ tools and the plan, not the product.
    1 GiB nodes, 2+1, 1 MiB chunks, small threshold 0; floors of T4 and
    T5; FoundationDB `--memory 3GiB`, `--cache-memory 1GiB` (run 3's,
    §4.1, until M3 measures).
-5. **S from M.** M produces numbers; S's values follow only these rules,
-   recorded in a dated section before S1 (§6.3: "Values only follow the
-   stated formulas; a value outside its formula is a plan change needing
-   the maintainer."):
-   - **`R_b`**: as §15 "R_b derivation fixed" (2026-12-02) states and
-     `campaign.derive_r_b` (`driver.py derive-s`) at T computes, from a
-     Complete M only: the busiest node's headroom (available − the
-     metric's reserved) at M's three quiet points, a compaction between
-     them added back exactly, `c_r` = (h₀ − h₂) ÷ (r₂ − r₀), the 10⁴ point
-     within 5 % of the line, **`R_b` = r₀ + ⌊(h₀ − 12,800) ÷ `c_r`⌋ + 1**,
-     rounded down (the maintainer's decision); any input missing or
-     inconsistent leaves `R_b` unknown and the gate after M fails. This
-     closes what the first version of this record left open.
-   - §4.2: the S values are fractions of `R_b`: L0 0.6, D1 0.15, stage 4's
-     new objects at most 0.6, L1 0.3, live set at most L0 + stage 4's
-     maximum (2 × L0); churn 5 PUT and 5 DELETE per second for 5,400 s.
-   - §5.3: absolute ceilings L0 69,000, D1 17,000, stage 4 69,000, L1
-     34,000, live set 138,000; "Re-approval (S not run) when M1's `R_b` is
-     outside [0.74 × 10⁵, 1.15 × 10⁵]".
-   - Integer rule (§15, T1, T2, T7 record, item 4): each value ⌊fraction
-     × `R_b`⌋ in exact arithmetic, rounded down, and at most its ceiling;
-     a value above its ceiling is refused, never clamped, so `R_b` above
-     113,336 is refused although inside the band (`campaign.s_values`).
-   - §6.4: the gate after M (the FoundationDB and test directories at
-     `R_b` within their caps, memory within HOST_B's less 2 GiB, the work
-     within 15 h, stage 7 within 240 min, D1's records reclaimed within
-     1,200 s at M5's rate, the 5+5/s churn sustained in M4, `R_b` derived
-     and inside its band), and §12.1's check (M1's live bytes per object
-     1,536 within 1 %); any failing one returns the campaign to the
-     maintainer. The note of §15 "T1 after its re-review" (item 6: M5's
-     reclaim runs through M's churn; M's churn writes again deleted keys)
-     applies to the extrapolation.
+5. **S from M, and the gate after M, in full.** M produces numbers; S's
+   values follow only the rules below, recorded in a dated §15 section
+   before S1 (§6.3: "Values only follow the stated formulas; a value
+   outside its formula is a plan change needing the maintainer."). **S is
+   run only if every one of these conditions holds**, each from M's own
+   evidence, extrapolated linearly to `R_b` where it says so (§6.4);
+   **any condition that cannot be evaluated (a value unknown, a
+   measurement missing, a sample gap, an input inconsistent) counts as
+   failed, never as met**, and a failed condition returns the campaign
+   to the maintainer (S not run, no value adjusted):
+   1. **M complete** (§6.3): M's outcome is Complete, i.e. **all of M1 to
+      M9 obtained** (§6.1's table), the run not stopped, no finding, the
+      evidence complete; an Incomplete or Not run M gates nothing.
+   2. **`R_b` derived** as §15 "R_b derivation fixed" states
+      (`campaign.derive_r_b` at T): from M1's three quiet points, the
+      busiest node's headroom, a compaction added back exactly, `c_r` =
+      (h₀ − h₂) ÷ (r₂ − r₀), the 10⁴ point within 5 % of the line,
+      **`R_b` = r₀ + ⌊(h₀ − 12,800) ÷ `c_r`⌋ + 1**, rounded down (the
+      maintainer's decision); every check of that record holds.
+   3. **`R_b` in its band** (§5.3): 74,000 ≤ `R_b` ≤ 115,000.
+   4. **S's values meet their formulas and absolute ceilings** (§4.2,
+      §5.3, the integer rule of §15 T1, T2, T6, T7 item 4): each value
+      ⌊fraction × `R_b`⌋ in exact arithmetic, and at most its ceiling,
+      refused above it, never clamped (`campaign.s_values`):
+
+      | Value | Fraction of `R_b` | Ceiling |
+      | --- | --- | --- |
+      | L0 (fill) | 0.6 | 69,000 |
+      | D1 (deletes) | 0.15 | 17,000 |
+      | Stage 4's new objects (at most) | 0.6 | 69,000 |
+      | L1 (live set of the churn) | 0.3 | 34,000 |
+      | Live set (at most) | L0 + stage 4's maximum (2 × L0, from the two floors) | 138,000 |
+
+      So an `R_b` above 113,336 is refused although inside the band. The
+      churn stays 5 PUT + 5 DELETE per second for 5,400 s.
+   5. **C2's unit** (§12.1): M1's live gauges' increase from point 0 to
+      point 1, per acknowledged object, within **1 %** of
+      `shard_bytes_per_object` = **1,536**; otherwise S is not run.
+   6. **Private FoundationDB** (§9, M7): its data, logs and traces at
+      `R_b` objects **× 1.5 at most 6 GiB**.
+   7. **Test directories** (§9, M7, M8, M9): node data (4 × 1 GiB), the
+      private FoundationDB (item 6) and process logs, samples and ledger
+      (2 GiB) together at most **12 GiB**, and that much fitting on
+      HOST_B's data mount above its floor (item 8).
+   8. **Free-space floors** (§9): on **every file system the run
+      writes**, free space stays above **max(10 GiB, 20 %)** with the
+      test directories at their cap (the preflight requires the cap above
+      that floor); evidence root on the operator's machine with ≥ 20 GiB
+      free.
+   9. **`/` on the system-FoundationDB hosts** (§9, T5): HOST_A and
+      HOST_B's `/` above **7 % free** (the stop) and at least **10 %
+      free at the preflight**.
+   10. **Memory** (§6.4, §9, M3): the processes' memory at `R_b` (M3,
+       extrapolated) at most HOST_B's memory less the guard's floor
+       (**1 GiB**) and a **1 GiB margin**; HOST_B's preflight requires
+       M3's total plus 2 GiB available.
+   11. **S within 15 h** (§5.2, §6.4, M4, M5, M6): every stage's work at
+       M4's measured rates **with one of the four concurrency slots
+       reserved for the baseline GET probe** from stage 3's
+       `start-probe` (so the load has 3), each stage within its maximum
+       and the run within **15 h**; a maximum may only go down.
+   12. **Stage 7 within 240 min** (§6.4, M4, M6): the settle (25 min),
+       the verification of all of stage 7's keys at the `R_b`-derived
+       counts (live keys and every acknowledged delete) at M4's GET
+       rate, the manifests' check and the scrub of every group at `R_b`
+       objects (M6, extrapolated) together at most **240 min**.
+   13. **D1's reclaim** (§6.4, M5): M5's reclaim rate clears all of D1's
+       records (at most 17,000 deletes, 51,000 records) within
+       **1,200 s**, the conservative share of the about 1,710 s left for
+       D1's last records before C1b's deadline.
+   14. **C1b's 3,000 s** (§6.4): counted from **D1's last acknowledged
+       delete** (`d1_done_ms`; `judge.c1b`), never from its first; C1b's
+       value is never changed (item 13 is its gate).
+   15. **The churn** (§4.2, §6.4, M4): 5 + 5 per second **sustained** in
+       M4's measurement, with the baseline probe running and the
+       background GC, reclaim and compaction passes going on; if not, S
+       is not run at a lower churn without re-approval.
+
+   The extrapolation follows the note of §15 "T1 after its re-review"
+   (item 6: M5's reclaim runs through M's churn; M's churn writes again
+   deleted keys). This closes what the first version of this record left
+   open (how `R_b` is derived).
 6. **Two notes on "R_b derivation fixed"** (its third review, Low; the
    tools at T unchanged):
    - **An empty active segment's rollover.** A rollover of an active
