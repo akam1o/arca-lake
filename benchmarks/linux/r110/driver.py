@@ -892,6 +892,11 @@ class Run:
             self.tl["binary_exe_expected"] = {"arca-lake": list(self.c.nodes()) + ["controller"]
                                               + list(self.c.gateways()), "other": ["fdb"]}
 
+    def _settled(self, samples):
+        """No compaction between any node's last two samples (M's points,
+        §15 "R_b derivation fixed": none half done at the point)."""
+        return all(c3.compaction_settled(samples, n, self.host_ms(), 2 * self.iv_ms) for n in self.c.nodes())
+
     def _point(self, stage, label, live):
         """M1's and M2's measuring point (r110-next-plan.md §6.1): the
         host time and the live objects the ledger acknowledges."""
@@ -906,8 +911,10 @@ class Run:
         self.c.start_load(remaining_s=self.remaining())
         if not self.run_step(dict(bucket, stage="3"), deadline) or self._stopped("3"):
             return False
-        # The empty cluster's point: every target sampled fresh.
-        if not self.wait("3", deadline, self._complete):
+        # The empty cluster's point: every target sampled fresh, and quiet
+        # (the smoke's deletes collected and reclaimed), so that no record
+        # leaves a node between the points (§15 "R_b derivation fixed").
+        if not self.wait("3", deadline, lambda s: self._quiet(s) and self._complete(s) and self._settled(s)):
             return False
         self._point("3", "0", 0)
         for step, name in ((fill, "fill_acknowledged"), (base, "base_acknowledged")):
@@ -916,7 +923,8 @@ class Run:
         if not self.run_step({"kind": "start-probe", "key": BASE_KEY, "interval": 5.0, "stage": "3"}, deadline):
             return False
         self.tl["3"].update(baseline_probe_started=True)
-        if not self.wait("3", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)):
+        if not self.wait("3", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)
+                         and self._settled(s)):
             return False
         self._point("3", "1", len(fill["keys"]) + 1)
         return True
@@ -925,7 +933,8 @@ class Run:
         (fill,) = st["steps"]
         if not self._put_all(fill, "4", deadline, "fill_acknowledged"):
             return False
-        if not self.wait("4", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)):
+        if not self.wait("4", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)
+                         and self._settled(s)):
             return False
         s = self.cfg["settings"]
         self._point("4", "2", s["m_fill1"] + 1 + s["m_fill2"])
@@ -1489,7 +1498,8 @@ def main(argv=None, now=None, cluster_factory=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("command", nargs="?", default="check", choices=["check", "preflight", "run", "collect", "teardown",
                                                                  "init-ledger", "close",
-                                                                 "repair-orphan-sidecar", "build-candidate"])
+                                                                 "repair-orphan-sidecar", "build-candidate",
+                                                                 "derive-s"])
     p.add_argument("config")
     p.add_argument("--approval")
     p.add_argument("--execute", action="store_true")
@@ -1502,6 +1512,22 @@ def main(argv=None, now=None, cluster_factory=None):
     p.add_argument("--inventory-timeout", type=seconds_arg, help="seconds for the host's listing (default 600)")
     p.add_argument("--call-timeout", type=seconds_arg, help="seconds for each hash or read (default 120)")
     a = p.parse_args(argv)
+    if a.command == "derive-s":
+        # Local only: R_b and S's values from a Complete M run's evidence
+        # directory (its config.json, timeline.json, samples.json and
+        # result.json), for the feasibility report (§6.4, §15 "R_b
+        # derivation fixed"). Here ``config`` names that directory.
+        try:
+            d = a.config
+            saved = common.read_json(os.path.join(d, "config.json"))
+            out = c3.derive_r_b(saved["config"], common.read_json(os.path.join(d, "timeline.json")),
+                                common.read_json(os.path.join(d, "samples.json")),
+                                common.read_json(os.path.join(d, "result.json")))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print(f"R_b not derived (the gate after M fails): {e}", file=sys.stderr)
+            return 1
+        print(json.dumps(dict(out, m_config_sha256=saved.get("config_sha256")), indent=1))
+        return 0
     collect_kw = {k: v for k, v in (("log_cap", a.log_cap), ("total_cap", a.log_total_cap),
                                     ("deadline_s", a.collect_deadline), ("inventory_s", a.inventory_timeout),
                                     ("call_s", a.call_timeout)) if v is not None}

@@ -112,7 +112,7 @@ R-111 measurement (about 8 KiB of node capacity per small record: a
 | Allotment per node | 1 GiB (run 3's) | P |
 | Object size | 1 KiB, one chunk (`--small-threshold 0`, as run 3), so every object is one record on each of its group's three nodes | P |
 | Node capacity per small record, `c_r` | about 8 KiB | E → M1 |
-| Records on the busiest node at the refusal, `R_b` | (1 GiB − 196 MiB) / `c_r` ≈ 1.06 × 10⁵ | E → M1 |
+| Records on the busiest node at the refusal, `R_b` | (1 GiB − 196 MiB) / `c_r` ≈ 1.06 × 10⁵; from M: r₀ + ⌊(h₀ − needed) / `c_r`⌋ + 1, the records the busiest node holds when the product first refuses a write, with `h` its headroom (available − reserved) and `c_r` the headroom's fall per record (§15 "R_b derivation fixed") | E → M1 |
 | Objects at the refusal | ≈ `R_b` (each object has one record on the busiest node, as in run 3) | E → M1, M2 |
 | Records on the other two nodes | about half of `R_b` each (run 3's 2 : 1) | E → M2 |
 
@@ -265,7 +265,7 @@ it before any S run.
 
 | # | Measures | Replaces |
 | --- | --- | --- |
-| M1 | node capacity used per live small record on each node (`arca_node_capacity_bytes{kind}` and `arca_node_live_bytes` against the ledger's live count; at 0, 10⁴, 2 × 10⁴ records) | `c_r`, `R_b` |
+| M1 | node capacity used per live small record on each node (`arca_node_capacity_bytes{kind}` and `arca_node_live_bytes` against the ledger's live count; at 0, 10⁴, 2 × 10⁴ records; `kind` total, available, reserved, live, inflight and quarantined, each point quiet); the headroom, `c_r` and `R_b` derived as §15 "R_b derivation fixed" states (`campaign.derive_r_b`, `driver.py derive-s`) | `c_r`, `R_b` |
 | M2 | records per node (the 2 : 1 ratio of node0/node1 against node2/node3) | the objects at the refusal |
 | M3 | per-process RSS and CPU (FoundationDB, four nodes, controller, gateway, load, sampler) every 15 s; the host's available memory; the load's memory during its verification step, which reads the whole ledger (E: about 240 MB of ledger at 5 × 10⁵ attempts, at about 475 B per attempt from run 3; its in-memory size is not known) | `fdb_memory`; the memory feasibility at 10⁵ (§9) |
 | M4 | fill rate and per-request latency of 1 KiB PUT, DELETE and GET at concurrency 4 under the 20/s bucket | stage 3–5 durations |
@@ -1361,11 +1361,177 @@ No run made; no value of this plan moved.
    `CARGO_HOME`) are run on HOST_B in the tester's own area (unit tests
    only, recorded in its smoke ledger), not by CI; the entries say so.
 
+### 2026-12-02, before approval: R_b derivation fixed (no run)
+
+No run made; no value of this plan moved. The plan gave `R_b` as "(1 GiB
+− 196 MiB) / `c_r`" (§4.2) with both terms "E → M1" but did not fix how
+M's measurements become `R_b`. Fixed now, before M, by the maintainer's
+decision of 2026-12-02 (rounding down), from the product's admission
+rule at candidate H, implemented and tested (`campaign.derive_r_b`;
+`driver.py derive-s <M evidence directory>` prints every input and the S
+values for the feasibility report).
+
+1. **What refuses a write (the product at H, `6fa65b39`).** A client
+   shard write is refused when the node would keep less than its floor:
+   `available − needed < reserved + delete reserve`, or `available <
+   needed` (`crates/storage-node/src/capacity.rs:226-228`). There:
+
+   | Term | At H | Where |
+   | --- | --- | --- |
+   | `available` | min(file system free, allotment − (segment bytes + side files)): the store's file bytes only, no reserve subtracted | `service.rs:385-387`; the metric `arca_node_capacity_bytes{kind="available"}`, `service.rs:436` |
+   | `reserved` | max(2 × segment + 64 MiB, total / 50), at most total / 4: **192 MiB** for 1 GiB and 64 MiB segments (no `--reserve-bytes` is given) | `capacity.rs:64-66`, `service.rs:265` |
+   | delete reserve | (records + 1,024) × tombstone; records = live and quarantined index entries | `capacity.rs:37-45`, `service.rs:397` |
+   | tombstone | one record alignment: ⌈(60 + 4) / 4,096⌉ × 4,096 = **4,096** bytes | `storage/src/store.rs:68`, `:873`; `format.rs:25` |
+   | `needed` | the shard's payload + one tombstone + `RECORD_OVERHEAD` (8 KiB): **512 + 4,096 + 8,192 = 12,800** bytes for a 1 KiB object's shard at 2+1 | `service.rs:870-881`, `capacity.rs:33`, `:223` |
+   | the metric's `reserved` | `reserved` + delete reserve | `service.rs:441` |
+
+   So with the **headroom** `h` = `available` − the metric's `reserved`,
+   a write is admitted exactly when `h ≥ needed` (the floor is never
+   negative; writes in flight are 0 at a quiet point). Run 3's "196 MiB"
+   is the 192 MiB reserve and the 4 MiB slack of the delete reserve; the
+   formula of the earlier draft (used = total − available) counted only
+   the file bytes (about 4 KiB per record) and would have given about
+   2.6 × 10⁵. The tests read each of these constants back from the
+   product's source (`test_c3_rb.ProductConstants`): a product change
+   fails them until this derivation follows it.
+2. **Points** (§6.1, M1): the empty cluster (after the smoke), 10⁴ and
+   2 × 10⁴ live objects. Each is taken **quiet**: the controller's GC
+   backlog 0 and no node with records awaiting reclaim, the empty point
+   included (the driver now waits for it there too). The smoke's deleted
+   objects are retired, not removed, and stay in a node's index, its
+   `live` bytes and its delete reserve until reclaimed (600 s retention);
+   waiting for the reclaim before point 0 means none leaves a node between
+   the points. The smoke's objects that are not deleted stay: they are a
+   node's records at point 0 (`r₀`), held by its reserve, and not the main
+   ledger's objects.
+   - **The wait at point 0** is the smoke's deletes' chain: the
+     controller's GC grace (600 s, the default; not set by the tools) and
+     a GC interval (30 s), the nodes' retention (600 s) and a reclaim
+     interval (60 s), about **1,290 s (≈ 22 min)** after the smoke's last
+     delete; inside stage 3's 9,000 s.
+   - **M's time, projected** (before M measures it): preflight and smoke
+     about 15 min; stage 3 about 32 min (the 22 min wait, 10,000 PUTs at
+     20/s); stage 4 about 9 min; stage 5 about 6 min (7,000 deletes);
+     stage 6 about 35 min (the 600 s churn and the deletes' 1,500 s chain);
+     stage 7 about 45 min (about 20,000 GETs at 20/s, the 25 min settle,
+     the manifests and the scrub at 2 × 10⁴ objects): **about 2.4 h of
+     the 4 h cap**, about 1.6 h to spare. The run's own limit still stops
+     it at 4 h.
+   - Each point also waits until **no compaction is under way** (item 5).
+3. **Inputs**, from a **Complete** M run's evidence only: at each point,
+   every node's last sample at or before it, at most one sampling interval
+   (15 s) old, of `arca_node_capacity_bytes` `total`, `available`,
+   `reserved`, `live`, `inflight` and `quarantined`,
+   `arca_node_reclaim_pending_records`, `arca_node_device_usage_bytes`
+   `segments`, `arca_node_written_bytes_total` `data_records`,
+   `tombstone`, `rollover` and `compaction`, and
+   `arca_node_compaction_reclaimed_bytes_total` and
+   `…_copied_bytes_total`, and the controller's `arca_controller_gc_backlog`
+   (the written and copied counters are sampled from this change on).
+4. **Checks, each failing = `R_b` unknown:** `total` = the allotment;
+   `inflight`, `quarantined`, records awaiting reclaim and the GC backlog
+   0; records per node = `live` ÷ 512 (one shard's payload,
+   `shard_bytes_per_object` ÷ (k + m)), a whole number; the nodes'
+   records' **increase** from point 0 = (k + m) × the ledger's live
+   objects' increase, exactly (the smoke's `r₀` not compared with the main
+   ledger); `reserved` = 192 MiB + (records + 1,024) × 4,096 exactly (the
+   product's rule, checked on the evidence).
+5. **Compaction between the points is allowed and added back
+   exactly.** It is expected in a healthy M: `live` counts payload only
+   (`storage/src/index.rs:466`), so a sealed segment of 512-byte shards in
+   4 KiB records looks 87.5 % dead, above the compactor's 0.5
+   (`compactor.rs:36`, `:122`). A segment whose records are all live is
+   left (no progress, `store.rs:1906-1917`), but the busiest node's first
+   segment holds the smoke's reclaimed records and their tombstones and
+   seals between the 10⁴ and 2 × 10⁴ points (about 79 MiB of records on
+   it then, segments of 64 MiB), so it is compacted, and `available` gains
+   what it frees. That gain is **not** the reclaimed counter: the counter
+   adds the source's file bytes less the *payload* bytes copied
+   (`compactor.rs:157`, `store.rs:2013`), while the output holds the
+   copied records padded to 4 KiB and a header
+   (`written_bytes_total{kind="compaction"}`, `store.rs:1985-1997`). The
+   source's size is reclaimed + copied, so what a compaction frees is
+   exactly **Δreclaimed + Δcopied − Δwritten{compaction}**, from point 0
+   to each later point; it is subtracted from that point's headroom (the
+   headroom as if nothing had been compacted). Checked on the evidence:
+   the segments' change from point 0 equals the bytes written (data
+   records, tombstones, rollovers, compaction output) less the sources
+   freed (Δreclaimed + Δcopied), exactly; no counter goes back (a
+   restart); and at each point the sample read and the one before it (at
+   most 30 s apart) carry the same compaction counters, so no compaction
+   was half done (output published, counters not yet counted) when it was
+   read; the driver waits for that at each point. Any of these failing:
+   `R_b` unknown. The rollover a compaction forces (one 4 KiB header) is
+   not added back: it is a real cost. Neither is the freed space credited
+   to the empty point: `R_b` stays at what the node would admit with the
+   smoke's dead bytes still on it (in the tests' simulation, about 100
+   records below the first refusal after the compaction, never above it).
+   **The busiest node**: the most records at the 2 × 10⁴ point (run 3's
+   layout makes node0 and node1 tie); on a tie, the node giving the
+   smaller `R_b`.
+6. **`c_r`** = (h₀ − h₂) ÷ (r₂ − r₀) on that node, h after the add-back,
+   an exact fraction (8,192 bytes when every record takes 4 KiB on the
+   device and 4 KiB of delete reserve, plus a segment header per
+   64 MiB).
+7. **Linearity**: |h₁ − (h₀ − `c_r` × (r₁ − r₀))| ≤ 1/20 × `c_r` × (r₁ −
+   r₀), ±5 % of the headroom's fall at the 10⁴ point. Off the line is not
+   adjusted: the gate after M fails (§6.4).
+8. **`R_b`**, the records the busiest node holds when a write is first
+   refused: the write made while it holds r₀ + n records is admitted iff
+   h₀ − `c_r` × n ≥ `needed`, so the last one admitted is at n =
+   ⌊(h₀ − `needed`) ÷ `c_r`⌋ and **`R_b` = r₀ + ⌊(h₀ − needed) ÷ `c_r`⌋
+   + 1**, exact arithmetic, **rounded down** (the maintainer's decision:
+   fewer objects); h₀ < `needed` is not derived. `available` is the
+   smaller of the file system's free space and the allotment less the
+   store's files (`service.rs:387`), so the file system could bind
+   instead; on HOST_B it cannot: the data mount keeps at least the
+   guard's 10 GiB (and 20 %) free, far above any node's 1 GiB, and the
+   derivation reads the minimum as the product does either way. Then the
+   existing rules:
+   the band [74,000, 115,000] and the ceilings, refused and never clamped
+   (`campaign.s_values`; §15 T1, T2, T6, T7, item 4).
+9. **Worked example** (the tests' simulated node, the product's rule at
+   H): 1 GiB, the first segment's 4 KiB header, no side file; h₀ = 1 GiB −
+   4,096 − 192 MiB − (r₀ + 1,024) × 4,096; `c_r` = 8,192; `R_b` = r₀ +
+   ⌊(1 GiB − 196 MiB − 4,096 − 12,800 − 8,192 r₀) ÷ 8,192⌋ + 1 =
+   **105,982** for any r₀ (300 smoke records: records 300, 10,300, 20,300
+   at the points), within the band; S at it: as `campaign.s_values(105982)`
+   (L0 63,589). The simulated node written to its first refusal holds
+   exactly 105,982 records; one byte less headroom at an exact multiple
+   gives one record fewer.
+10. Tests (`test_c3_rb`, 17), on a simulated node that follows the
+    product's admission, rollovers (a 4 KiB header per 64 MiB) and
+    compaction (output, forced rollover, counters as `compactor.rs`): the
+    value equal to the first refusal (and the earlier formula's 2.6 × 10⁵
+    shown wrong); the boundary (h₀ − needed an exact multiple of `c_r`,
+    one byte more, one less); with rollovers, within 5 records of the
+    first refusal; with a compaction between the points, the headroom
+    after the add-back equal to an uncompacted twin's (less the forced
+    rollover), the reclaimed counter alone shown not to be the gain, no
+    add-back shown to give a larger `R_b` (about 500 more), and `R_b` at
+    or below the first refusal; the busiest node (a cheaper node never
+    chosen) and the tie; linearity at and beyond 5 % both ways; every
+    check of items 4 and 5 (a compaction under way at a point, a segments
+    change that does not add up, a counter going back, a single sample);
+    a stale sample; the smoke's records before point 0; M not Complete;
+    the band and a ceiling; the product's constants and counters read
+    from its source; `derive-s`; the binary's commit and `tools_sha256`
+    pinned apart. In `test_c3`: point 0 waits for the smoke's reclaim, and
+    point 2 for a compaction's counters to settle. 33 `tests/mutate.py`
+    entries, all killed.
+11. **The tools change** with this record: the binary stays candidate H
+    (`6fa65b39…`, not rebuilt); the tools commit becomes the merge commit
+    of this change, and the "Candidate H fixed" record (#105) names that
+    commit and its `tools_sha256` and per-file digests once it is merged.
+
 ### 2026-12-02, before approval: Candidate H fixed (no run)
 
 No run made; no campaign slot claimed; the attempt ledger not created.
 This record fixes the binary and the tools every run of the campaign uses
-(§3), before M. Nothing measured sets any value here.
+(§3), before M. Nothing measured sets any value here. The binary and the
+tools come from two commits of main: the binary from H, the tools from
+T, the merge of #106 ("R_b derivation fixed"), which changed only the
+tools and the plan, not the product.
 
 1. **Candidate H** is main's commit **`6fa65b39c304d3590b50c98665cd78bb2b4060b5`** (the merge of #104; push CI
    green, run 46774791855, 7 of 7). Built on HOST_B on 2026-12-02 by
@@ -1405,29 +1571,36 @@ This record fixes the binary and the tools every run of the campaign uses
      (`arca-lake-<H>`), with this record next to it, `binary.kind`
      `unpublished-candidate`, `binary.commit` H and both sha256 values;
      every approval names the same four (`binary`) and `candidate: "H"`.
-2. **The tools** are those of H too (the tools commit is H, §3):
-   **`tools_sha256` = `4d746b32bdc9a345b666e7753b92ca7f8198ba386a430df63bc75bd7d44e10f5`**, computed as the driver does
+2. **The tools** are those of **T = `7c10740322a6cb8b2a866c5b54dba45317d05aab`** (the merge of #106; §3):
+   **`tools_sha256` = `672369fdbf863c0e155d122aedd8e31712570823aaa87581ca221b41e564bad2`**, computed as the driver does
    (`evidence.tools_sha256`): the sha256 of the lines
    `<sha256 of the file>  <name>\n` of every `benchmarks/linux/r110/*.py`
-   (not `tests/`), sorted by name, from a clean worktree of H. Each file's
-   digest below was checked against the file's object at H, and the tree
-   recomputed from them:
+   (not `tests/`), sorted by name, from a clean worktree of T. Each of
+   the 16 files' digests below was checked against the file's object at T
+   (and T's file list against them), and the tree recomputed from them.
+   The binary's commit (H) and the tools' (T) are pinned apart: the
+   configuration's `binary.commit` names H (an ancestor of main, as the
+   build requires); each approval's `tools_sha256` names this value, and
+   the driver compares it with the tools it runs whatever `binary.commit`
+   names (`test_c3_rb.ToolsAndBinary`). The plan is not part of
+   `tools_sha256`; a later record changes the plan's commit, not the
+   tools'.
 
-   | File | sha256 |
+   | File | sha256 at T |
    | --- | --- |
    | `__init__.py` | `cb992947532206865a02a2469ca06ab860d4b63f15bea7adc0b97efdda292564` |
    | `budget.py` | `e5e2468a81eeee47f8a6e3ad77fab7ab88f619be59c83aeccd47d0177bc94b43` |
-   | `campaign.py` | `1bbdb58f62df364ca131fafc002a680da8188e1054110eb3b403fcc81c9adcc4` |
+   | `campaign.py` | `972c5ad47345c26d0bd90e874f3a95fada364560550da1964bd9bd52cb69d5e3` |
    | `candidate.py` | `fc471432c596ce0f730af7ab31c890f09ab98ec582be7187f9f297b9aeb1ee10` |
    | `common.py` | `8ca7af4833b33e5778cf816ebf30b258f11d040dff83a6b64c6e296f6c3d7deb` |
-   | `driver.py` | `5a3c3b1a7d75f7053bb41852a3a28c148c7e3899021ec5fbe8a98c8f5bbe43f2` |
+   | `driver.py` | `669fdce363579a08652025265e62d22bd7dc7b475e32704e617317399f89a490` |
    | `evidence.py` | `cbc6f37f0c356f0eb2d827dff92f2ab47ffc86501d935709a5b43c053e3119ac` |
    | `guard.py` | `77adebf60a1d58cbec0d2813e4ea4d45888d7eb5c51813feaaf0f86f3820f7e9` |
    | `judge.py` | `6553e32429f088039937cf24e0927fa856c0b845d3adaf5a15525ac51dc9836d` |
    | `ledger.py` | `506d0bfe19aebc442800736d07db7fe88064e238157d69406655fa90a05f78ef` |
    | `load.py` | `227a690dec32b376173fda60cf510d2b896518c52d65412b7b0e454620976d6b` |
    | `proc.py` | `e99b83c44b14dbe0c93a6457385c2fddbee19b844e965cf22d264a02222981a4` |
-   | `remote.py` | `e18bd4cb441d5433bd79475ba1cea4885a5880399a8144c553d8077cf3a71749` |
+   | `remote.py` | `99a0342c5bc6ceed0ab60b57d145a4e8d67ede6c32575ea9daa67fd41967ddf3` |
    | `s3.py` | `6c5dfbfa736c76ff9ee1d6bb03587bcd65fcd4705e6ec91f434172a06e9b8a34` |
    | `sampler.py` | `d91f395355883748bc1b653527570cf7236fe0cd1e4d7fbed85697674574db52` |
    | `watchdog.py` | `f43bb731ae583ac6d6abb2cd309b7b853e1e5791c6501c74cd5ad0f69d008b9f` |
@@ -1441,44 +1614,65 @@ This record fixes the binary and the tools every run of the campaign uses
    the configuration file the driver reads (`driver.py check` prints it as
    `config_sha256`); only that hash is published. It is **fixed in M1's
    approval**, not here: the run ID's time is set when the approval is
-   written, which changes the file. For reference, the draft checked on
-   2026-12-02 with both sha256 values above filled in hashed to
-   `6b04603062e4c642c732da366a5a6d3b737ce267def762739c5a8239fc9b5eff`.
+   written, which changes the file. For reference, the draft with both
+   sha256 values above filled in, checked again with the tools at T
+   (`driver.py check`: valid; T adds no configuration field, its new
+   sampled families are the sampler's, not the configuration's), hashed
+   to `6b04603062e4c642c732da366a5a6d3b737ce267def762739c5a8239fc9b5eff`
+   (unchanged since the build).
    Its settings are M's (§6.2, §15 T1): 9,999 + 1 + 10,000 objects of
    1 KiB, 7,000 deletes, a 600 s churn at 5/s, at most 70,000 attempts,
    256 MiB, live set 20,000, 4 h; rate 20/s, burst 5, concurrency 4; four
    1 GiB nodes, 2+1, 1 MiB chunks, small threshold 0; floors of T4 and
    T5; FoundationDB `--memory 3GiB`, `--cache-memory 1GiB` (run 3's,
    §4.1, until M3 measures).
-5. **S from M (unchanged, quoted).** M produces numbers; S's values follow
-   only these rules, recorded in a dated section before S1 (§6.3: "Values
-   only follow the stated formulas; a value outside its formula is a plan
-   change needing the maintainer."):
-   - §4.2: `R_b`, the records on the busiest node at the refusal,
-     "(1 GiB − 196 MiB) / `c_r`" with `c_r` the "node capacity per small
-     record" and the empty-node reserve measured by M1 (E → M1); the S
-     values are fractions of `R_b`: L0 0.6, D1 0.15, stage 4's new objects
-     at most 0.6, L1 0.3, live set at most L0 + stage 4's maximum (2 ×
-     L0); churn 5 PUT and 5 DELETE per second for 5,400 s.
+5. **S from M.** M produces numbers; S's values follow only these rules,
+   recorded in a dated section before S1 (§6.3: "Values only follow the
+   stated formulas; a value outside its formula is a plan change needing
+   the maintainer."):
+   - **`R_b`**: as §15 "R_b derivation fixed" (2026-12-02) states and
+     `campaign.derive_r_b` (`driver.py derive-s`) at T computes, from a
+     Complete M only: the busiest node's headroom (available − the
+     metric's reserved) at M's three quiet points, a compaction between
+     them added back exactly, `c_r` = (h₀ − h₂) ÷ (r₂ − r₀), the 10⁴ point
+     within 5 % of the line, **`R_b` = r₀ + ⌊(h₀ − 12,800) ÷ `c_r`⌋ + 1**,
+     rounded down (the maintainer's decision); any input missing or
+     inconsistent leaves `R_b` unknown and the gate after M fails. This
+     closes what the first version of this record left open.
+   - §4.2: the S values are fractions of `R_b`: L0 0.6, D1 0.15, stage 4's
+     new objects at most 0.6, L1 0.3, live set at most L0 + stage 4's
+     maximum (2 × L0); churn 5 PUT and 5 DELETE per second for 5,400 s.
    - §5.3: absolute ceilings L0 69,000, D1 17,000, stage 4 69,000, L1
      34,000, live set 138,000; "Re-approval (S not run) when M1's `R_b` is
      outside [0.74 × 10⁵, 1.15 × 10⁵]".
-   - Integer rule (§15, T1, T2, T7 record, item 4): `R_b` an integer;
-     each value ⌊fraction × `R_b`⌋ in exact arithmetic, rounded down, and
-     at most its ceiling; a value above its ceiling is refused, never
-     clamped, so `R_b` above 113,336 is refused although inside the band
-     (enforced by `campaign.s_values`).
-   - **Open for the maintainer (not fixed by the plan, so not fixed
-     here):** how `R_b` itself is rounded from M1's measured reserve and
-     `c_r` before the rule above applies. Proposed: rounded down to an
-     integer (fewer objects, the tighter side). It needs the maintainer's
-     decision in the record before S1.
+   - Integer rule (§15, T1, T2, T7 record, item 4): each value ⌊fraction
+     × `R_b`⌋ in exact arithmetic, rounded down, and at most its ceiling;
+     a value above its ceiling is refused, never clamped, so `R_b` above
+     113,336 is refused although inside the band (`campaign.s_values`).
    - §6.4: the gate after M (the FoundationDB and test directories at
      `R_b` within their caps, memory within HOST_B's less 2 GiB, the work
      within 15 h, stage 7 within 240 min, D1's records reclaimed within
-     1,200 s at M5's rate, the 5+5/s churn sustained in M4, `R_b` inside
-     its band), and §12.1's check (M1's live bytes per object 1,536 within
-     1 %); any failing one returns the campaign to the maintainer. The
-     note of §15 "T1 after its re-review" (item 6: M5's reclaim runs
-     through M's churn; M's churn writes again deleted keys) applies to
-     the extrapolation.
+     1,200 s at M5's rate, the 5+5/s churn sustained in M4, `R_b` derived
+     and inside its band), and §12.1's check (M1's live bytes per object
+     1,536 within 1 %); any failing one returns the campaign to the
+     maintainer. The note of §15 "T1 after its re-review" (item 6: M5's
+     reclaim runs through M's churn; M's churn writes again deleted keys)
+     applies to the extrapolation.
+6. **Two notes on "R_b derivation fixed"** (its third review, Low; the
+   tools at T unchanged):
+   - **An empty active segment's rollover.** A rollover of an active
+     segment holding no record unlinks it (`storage/src/store.rs:1095`,
+     `:1135-1137`) with no counter: the segments then shrink by its
+     header without any written or compaction counter saying so. It needs
+     two compactions making progress on a node with no write between them
+     (each forces a rollover). If it happens between M's points, the
+     check that the segments' change equals the bytes written less the
+     sources freed fails, and `R_b` is unknown (the gate fails); it is
+     never a wrong `R_b`.
+   - **Against the first refusal** (that record's item 5, "never above
+     it", read as): `R_b` is about 100 records below the first refusal
+     after the compaction of the smoke's dead records, less at most about
+     5 for writes in flight at the refusal (concurrency 4: up to three
+     other writes holding 12,800 bytes each, 38,400 bytes, about 4.7
+     records of 8,192 bytes), which the derivation (no write in flight)
+     does not count.
