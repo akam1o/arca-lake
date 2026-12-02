@@ -628,20 +628,26 @@ class SshCluster:
                         "--services", f"{self.run_dir}/services", "--alarms", f"{self.run_dir}/alarms",
                         "--stop-file", f"{self.load_dir}/stop.json",
                         "--min-free-gib", g["min_free_gib"], "--min-mem-mib", g["min_mem_mib"],
-                        "--heartbeat-timeout", g["heartbeat_timeout_s"], *self._campaign_args(sentinel=True))
+                        "--heartbeat-timeout", g["heartbeat_timeout_s"], *self._campaign_args("sentinel"))
         self.ssh(f"mkdir -p {Q(self.load_dir)}")
         self.start("sentinel", ["sh", "-c", "exec " + cmd])
 
-    def _campaign_args(self, sentinel=False):
+    def _campaign_args(self, role):
         """The third campaign's limits for a host-side tool (none for the
-        0.2.0 one: its commands are as before)."""
+        0.2.0 one: its commands are as before). ``role``: ``load``, ``guard``
+        or ``sentinel``. The data file system's floor in per cent (T4) is
+        the guard's and the sentinel's to enforce (and the watchdog's and
+        the preflight's); the load has no free-space check of its own and
+        no such option."""
         if not c3.label(self.cfg["run_id"]):
             return []
         name = c3.ceilings_name(self.cfg["run_id"])
-        # T4: the data file system's floor in per cent too.
+        if role == "load":
+            return ["--campaign", name]
         pct = ["--min-free-pct", self.cfg["stop_rules"]["guard"]["min_free_pct"]]
-        if not sentinel:
+        if role == "guard":
             return ["--campaign", name, *pct]
+        assert role == "sentinel", role
         return ["--campaign", name, *pct, "--max-seconds", c3.run_max_s(self.cfg) + 1800 + 1800]
 
     def stop_sentinel(self):
@@ -792,11 +798,11 @@ class SshCluster:
                          "--object-size", self.cfg["settings"]["object_size"],
                          "--bucket", f"r110-{sub}" if sub else "r110",
                          *(["--heartbeat", hb, "--heartbeat-id", self.cfg["run_id"]] if heartbeat else []),
-                         "--limits", json.dumps(lim), *self._campaign_args())
+                         "--limits", json.dumps(lim), *self._campaign_args("load"))
         guard = self.tool("guard", "run", "--run-dir", d, "--heartbeat", hb, "--data-dir", self.mount,
                           "--min-free-gib", g["min_free_gib"], "--min-mem-mib", g["min_mem_mib"],
                           "--heartbeat-timeout", g["heartbeat_timeout_s"], "--heartbeat-id", self.cfg["run_id"],
-                          "--max-seconds", lim["run_seconds"] + 600, *self._campaign_args(),
+                          "--max-seconds", lim["run_seconds"] + 600, *self._campaign_args("guard"),
                           "--record-dir", f"{self.run_dir}/services", "--record-name", "load-" + sub if sub else "load",
                           # A smoke sub-run's exercised stop must not reach the
                           # main run's services: only the main guard gets them.
