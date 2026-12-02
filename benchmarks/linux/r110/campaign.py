@@ -171,9 +171,27 @@ def s_values(r_b):
     return out
 
 
-# R_b from M (r110-next-plan.md §4.2, §6.1, §15 "R_b derivation fixed"):
-# the 10^4 point may be off the line through the empty and the 2 x 10^4
-# points by at most this share of the line's increase there.
+# R_b from M (r110-next-plan.md §4.2, §6.1, §15 "R_b derivation fixed").
+# The product's admission of a client shard write at H (6fa65b39), which
+# R_b follows; tests/test_c3_rb.py reads each constant back from the
+# product's source so that a change there fails the tests:
+# - needed = payload + tombstone + RECORD_OVERHEAD (service.rs:870-881,
+#   capacity.rs:223; RECORD_OVERHEAD = 8 KiB, capacity.rs:33);
+# - refused when available - needed < reserved + delete reserve, or
+#   available < needed (capacity.rs:226-228), available being
+#   min(fs free, allotment - (segments + side files)) (service.rs:385-387);
+# - reserved = max(2 x segment + 64 MiB, total / 50), at most total / 4
+#   (capacity.rs:64-66; no --reserve-bytes is given);
+# - delete reserve = (records + DELETE_SLACK_RECORDS) x tombstone
+#   (capacity.rs:37-45, service.rs:397), the tombstone one record
+#   alignment (store.rs:68, :873: round_up(60 + 4, 4096) = 4 KiB);
+# - the metric's reserved = reserved + delete reserve (service.rs:441),
+#   its available the same min as admission's (service.rs:436).
+RECORD_OVERHEAD = 8 << 10
+DELETE_SLACK_RECORDS = 1024
+TOMBSTONE_BYTES = 4096
+# The 10^4 point may be off the line through the empty and the 2 x 10^4
+# points (of the headroom) by at most this share of the line's fall there.
 R_B_LINEARITY = fractions.Fraction(1, 20)
 M_POINT_LABELS = ("0", "1", "2")
 
@@ -182,91 +200,132 @@ class Underived(ValueError):
     """R_b cannot be derived from M's evidence: the gate after M fails."""
 
 
+def node_reserve(allotment, segment_max):
+    """The product's default client reserve (capacity.rs:64-66)."""
+    return min(max(2 * segment_max + (64 << 20), allotment // 50), allotment // 4)
+
+
+def admitted(headroom, payload):
+    """Whether the product admits one client write of a ``payload``-byte
+    shard (no write in flight) at ``headroom`` = available - the metric's
+    reserved: ``available - needed >= floor`` and ``available >= needed``,
+    i.e. ``headroom >= needed`` (the floor is never negative)."""
+    return headroom >= payload + TOMBSTONE_BYTES + RECORD_OVERHEAD
+
+
 def derive_r_b(cfg, tl, samples, result, nodes=("node0", "node1", "node2", "node3")):
     """``R_b`` from a Complete M run's evidence (§15 "R_b derivation
     fixed"), in exact arithmetic, with every input it used:
 
-    - each node's live records at M's points 0, 10^4 and 2 x 10^4: its
-      ``arca_node_capacity_bytes{kind="live"}`` divided by one shard's
-      payload (``shard_bytes_per_object / (k + m)``), a whole number, and
-      all nodes' together ``(k + m)`` times the objects the timeline's point
-      records (the ledger's live objects);
-    - the busiest node: the most live records at the 2 x 10^4 point (on a
-      tie, the one giving the smaller R_b);
-    - its used capacity ``total - available`` (``arca_node_capacity_bytes``)
-      at each point, ``total`` the configured allotment;
-    - ``reserve`` its used capacity at the empty point; ``c_r`` = (used at
-      2 x 10^4 - reserve) / (its records at 2 x 10^4 - at 0);
-    - linearity: at the 10^4 point, ``|used - (reserve + c_r x records)|``
-      at most ``R_B_LINEARITY`` of ``c_r x records`` (the line's increase
-      there, records counted from the empty point);
-    - ``R_b`` = floor((allotment - reserve) / c_r), rounded down.
+    - at each of M's points 0, 10^4 and 2 x 10^4 (each taken quiet: no GC
+      backlog, nothing retired awaiting reclaim), every node's
+      ``arca_node_capacity_bytes`` total, available, reserved, live,
+      inflight and quarantined, its reclaim-pending records and the
+      controller's GC backlog (the last sample at or before the point, at
+      most one interval old);
+    - records = live bytes / one shard's payload (whole); the nodes'
+      records' increase from point 0 = (k + m) x the ledger's live objects'
+      increase; reserved = the product's reserve + the delete reserve of
+      those records, exactly;
+    - headroom ``h`` = available - reserved;
+    - the busiest node: the most records at the 2 x 10^4 point (a tie: the
+      one giving the smaller R_b); no compaction on it between the points;
+    - ``c_r`` = (h at 0 - h at 2 x 10^4) / (records at 2 x 10^4 - at 0);
+    - linearity: at the 10^4 point h is off the line by at most
+      ``R_B_LINEARITY`` of the line's fall there;
+    - the last write admitted is the one made at r0 + n records with
+      h(r0 + n) = h0 - c_r x n >= needed; so ``R_b``, the records the node
+      holds when a write is first refused, is r0 + floor((h0 - needed) /
+      c_r) + 1 (``admitted`` holds for the floor, not for one more).
 
-    Every sample read is the node's last at or before the point, at most
-    one sampling interval old. Raises ``Underived`` (a missing, partial or
-    inconsistent input, a non-linear one) or ``ValueError`` from
-    ``s_values`` (R_b outside its band, a value above its ceiling)."""
+    Raises ``Underived`` (a missing, partial or inconsistent input, a
+    non-linear one) or ``ValueError`` from ``s_values`` (R_b outside its
+    band, a value above its ceiling)."""
     F = fractions.Fraction
     if not isinstance(result, dict) or result.get("outcome") != COMPLETE or result.get("kind") != "m":
         raise Underived(f"M's outcome {(result or {}).get('outcome')!r}: R_b only from a Complete M")
     s = cfg["settings"]
-    allot = s["allotment_bytes"]
-    payload = F(cfg["judgement"]["shard_bytes_per_object"], s["k"] + s["m"])
+    allot, width = s["allotment_bytes"], s["k"] + s["m"]
+    payload = F(cfg["judgement"]["shard_bytes_per_object"], width)
     if payload.denominator != 1:
         raise Underived("a shard's payload is not a whole number of bytes")
+    payload = int(payload)
+    needed = payload + TOMBSTONE_BYTES + RECORD_OVERHEAD
+    fixed = node_reserve(allot, s["segment_max_bytes"])
     iv = judge.VALUES["interval_s"] * 1000
     pts = {p.get("label"): p for p in tl.get("m_points") or []}
     if tuple(sorted(pts)) != M_POINT_LABELS:
         raise Underived(f"M's points {sorted(pts)}, not {M_POINT_LABELS}")
 
-    def value(node, kind, point):
-        key = f'arca_node_capacity_bytes{{kind="{kind}"}}'
-        v = judge.at_or_before(judge.series(samples, node, key), pts[point]["ms"], iv)
+    def value(target, key, point):
+        v = judge.at_or_before(judge.series(samples, target, key), pts[point]["ms"], iv)
         if v is None:
-            raise Underived(f"{node} {kind} not sampled at point {point}")
+            raise Underived(f"{target} {key} not sampled at point {point}")
         if v != int(v):
-            raise Underived(f"{node} {kind} {v} not a whole number of bytes")
+            raise Underived(f"{target} {key} {v} not a whole number")
         return int(v)
+
+    def cap(node, kind, point):
+        return value(node, f'arca_node_capacity_bytes{{kind="{kind}"}}', point)
 
     per = {}
     for p in M_POINT_LABELS:
-        objects = pts[p].get("live")
-        if type(objects) is not int:
+        if type(pts[p].get("live")) is not int:
             raise Underived(f"point {p}: the ledger's live objects not recorded")
-        total = 0
+        if value("controller", "arca_controller_gc_backlog", p) != 0:
+            raise Underived(f"point {p}: the controller's GC backlog not empty")
         for n in nodes:
-            rec = F(value(n, "live", p)) / payload
+            for kind in ("inflight", "quarantined"):
+                if cap(n, kind, p) != 0:
+                    raise Underived(f"{n} {kind} bytes not 0 at point {p}")
+            if value(n, "arca_node_reclaim_pending_records", p) != 0:
+                raise Underived(f"{n}: records awaiting reclaim at point {p}")
+            rec = F(cap(n, "live", p), payload)
             if rec.denominator != 1:
                 raise Underived(f"{n}'s live bytes at point {p} are not whole records")
-            per.setdefault(n, {})[p] = {"records": int(rec), "used": value(n, "total", p) - value(n, "available", p),
-                                        "total": value(n, "total", p)}
-            if per[n][p]["total"] != allot:
-                raise Underived(f"{n}'s total capacity {per[n][p]['total']} is not the allotment {allot}")
-            total += int(rec)
-        if total != (s["k"] + s["m"]) * objects:
-            raise Underived(f"point {p}: {total} records on the nodes, {(s['k'] + s['m']) * objects} from the "
-                            "ledger's live objects")
+            rec = int(rec)
+            total, avail, reserved = cap(n, "total", p), cap(n, "available", p), cap(n, "reserved", p)
+            if total != allot:
+                raise Underived(f"{n}'s total capacity {total} is not the allotment {allot}")
+            want = fixed + (rec + DELETE_SLACK_RECORDS) * TOMBSTONE_BYTES
+            if reserved != want:
+                raise Underived(f"{n}'s reserved {reserved} at point {p} is not the product's {want} for {rec} "
+                                "records")
+            per.setdefault(n, {})[p] = {"records": rec, "available": avail, "reserved": reserved,
+                                        "headroom": avail - reserved,
+                                        "compactions": value(n, "arca_node_compactions_total", p)}
+        grew = sum(per[n][p]["records"] - per[n]["0"]["records"] for n in nodes)
+        objects = pts[p]["live"] - pts["0"]["live"]
+        if grew != width * objects:
+            raise Underived(f"point {p}: the nodes' records grew by {grew}, {width * objects} from the ledger's "
+                            "live objects")
     top = max(per[n]["2"]["records"] for n in nodes)
     cands = []
     for n in nodes:
         if per[n]["2"]["records"] != top:
             continue
         r0, r1, r2 = (per[n][p]["records"] for p in M_POINT_LABELS)
-        u0, u1, u2 = (per[n][p]["used"] for p in M_POINT_LABELS)
-        if r2 <= r0 or u2 <= u0:
-            raise Underived(f"{n}: no growth between the empty and the 2 x 10^4 points")
-        c_r = F(u2 - u0, r2 - r0)
-        off = abs(F(u1 - u0) - c_r * (r1 - r0))
-        tol = R_B_LINEARITY * c_r * (r1 - r0)
-        lin = {"at_10e4_used": u1, "on_line": float(u0 + c_r * (r1 - r0)), "off_bytes": float(off),
+        h0, h1, h2 = (per[n][p]["headroom"] for p in M_POINT_LABELS)
+        if per[n]["2"]["compactions"] != per[n]["0"]["compactions"]:
+            raise Underived(f"{n}: a compaction between the points moved its headroom")
+        if r2 <= r0 or h2 >= h0 or r1 <= r0:
+            raise Underived(f"{n}: no growth between the points")
+        c_r = F(h0 - h2, r2 - r0)
+        fall = c_r * (r1 - r0)
+        off = abs(F(h0 - h1) - fall)
+        tol = R_B_LINEARITY * fall
+        lin = {"at_10e4_headroom": h1, "on_line": float(h0 - fall), "off_bytes": float(off),
                "tolerance_bytes": float(tol)}
-        if r1 <= r0 or off > tol:
+        if off > tol:
             raise Underived(f"{n}: the 10^4 point is off the line by {float(off):.0f} bytes, more than "
-                            f"{R_B_LINEARITY} of its increase")
-        q = F(allot - u0) / c_r
-        cands.append({"node": n, "r_b": q.numerator // q.denominator, "c_r": f"{c_r.numerator}/{c_r.denominator}",
-                      "c_r_bytes": float(c_r), "reserve": u0, "allotment": allot, "linearity": lin,
-                      "records": [r0, r1, r2], "used": [u0, u1, u2]})
+                            f"{R_B_LINEARITY} of its fall")
+        if h0 < needed:
+            raise Underived(f"{n}: no write admitted at the empty point")
+        q = F(h0 - needed) / c_r
+        cands.append({"node": n, "r_b": r0 + q.numerator // q.denominator + 1,
+                      "c_r": f"{c_r.numerator}/{c_r.denominator}", "c_r_bytes": float(c_r), "headroom_0": h0,
+                      "needed": needed, "records_0": r0, "reserve_fixed": fixed, "allotment": allot,
+                      "linearity": lin, "records": [r0, r1, r2], "headroom": [h0, h1, h2]})
     pick = min(cands, key=lambda c: c["r_b"])
     out = dict(pick, busiest=[c["node"] for c in cands], nodes={n: per[n] for n in nodes})
     out["s_values"] = s_values(pick["r_b"])

@@ -906,8 +906,10 @@ class Run:
         self.c.start_load(remaining_s=self.remaining())
         if not self.run_step(dict(bucket, stage="3"), deadline) or self._stopped("3"):
             return False
-        # The empty cluster's point: every target sampled fresh.
-        if not self.wait("3", deadline, self._complete):
+        # The empty cluster's point: every target sampled fresh, and quiet
+        # (the smoke's deletes collected and reclaimed), so that no record
+        # leaves a node between the points (§15 "R_b derivation fixed").
+        if not self.wait("3", deadline, lambda s: self._quiet(s) and self._complete(s)):
             return False
         self._point("3", "0", 0)
         for step, name in ((fill, "fill_acknowledged"), (base, "base_acknowledged")):

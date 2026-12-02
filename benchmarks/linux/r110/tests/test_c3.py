@@ -1153,6 +1153,25 @@ class MRun(td.EngineBase):
         res, ev = self.go(c)
         return res, ev, c
 
+    def test_point_0_waits_for_the_smokes_reclaim(self):
+        # §15 "R_b derivation fixed": the empty point is quiet, so no record
+        # of the smoke leaves a node between M's points.
+        c = MFake(self.cfg, self.clock)
+        c.tools_transferred = {"verified": True}
+        c.pending, seen, sample = 5, {}, c.sample
+
+        def slow_reclaim():
+            if any(s.get("stage") == "3" for s in c.steps):
+                seen["polls"] = seen.get("polls", 0) + 1
+                if seen["polls"] > 3 and c.pending:
+                    c.pending, seen["cleared"] = 0, c.clock.wall_ms()
+            sample()
+        c.sample = slow_reclaim
+        res, ev = self.go(c)
+        self.assertEqual(res["outcome"], judge.M_COMPLETE, (res["missing"], res["findings"]))
+        tl = common.read_json(os.path.join(ev.dir, "timeline.json"))
+        self.assertGreaterEqual(tl["m_points"][0]["ms"], seen["cleared"])
+
     def test_every_measurement_made_is_complete_never_passed(self):
         res, ev, c = self.run_m()
         self.assertEqual(res["outcome"], judge.M_COMPLETE, (res["missing"], res["findings"]))
