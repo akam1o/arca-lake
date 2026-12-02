@@ -1793,5 +1793,18 @@ No run made; no slot claimed; no value of this plan moved.
    - T8's 600 s churn windows at 5 + 5/s;
    - `derive-s` on real data;
    - the attempt ledger, the campaign's approval checks, `init-ledger`,
-     `close` and `build-candidate`.
+     `close` and `build-candidate`;
+   - M's exact controller and node command lines: the rehearsal's
+     controller gets `--gc-grace-secs 60`, `--gc-interval-secs 10` and
+     `--reclaim-interval-secs 10`, and its nodes a retention of 60 s and a
+     skew of 10 s, so M's own command lines are covered only by #107's
+     argument test, never run on a host by it;
+   - H at its own path: it runs a copy of H in its own directory, checked
+     by sha256 and build record as M checks H, not the file M runs.
+   Limits of its own checks (its third review):
+   - its ports are guarded only by the preflight's `ports_free` on the
+     load host, not compared with the campaign configuration's;
+   - the "at most 3" count is over every rehearsal row the host-smoke
+     ledger ever holds, stricter than §13.1's per tool PR; the attempt
+     number k/3 is written by the operator and read as written.
 
