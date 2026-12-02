@@ -18,7 +18,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from r110 import common, driver, judge, proc, remote
+from r110 import campaign as c3, common, driver, judge, proc, remote
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXAMPLE = os.path.join(HERE, "example-run.json")
@@ -328,7 +328,8 @@ class FakeCluster:
                                             "arca_controller_nodes_write_ownership_lenient": 0 if self.strict else 1})]
         self._samples += [mk(n, {"arca_node_reclaim_pending_records": self.pending,
                                  "arca_node_write_ownership_strict": self.strict,
-                                 "arca_node_writes_unproven_total": self.unproven}) for n in self.nodes()]
+                                 "arca_node_writes_unproven_total": self.unproven,
+                                 **{k: 0 for k in c3.COMPACTION_KEYS}}) for n in self.nodes()]
 
     def samples(self):
         self.sample()
