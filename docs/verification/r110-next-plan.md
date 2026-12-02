@@ -1934,9 +1934,10 @@ cites this record (`pin_changes[].record`).
      (the unlabelled name is never exported: rehearsal 2); each M point
      reads a sample started after its writes (found by rehearsal 2's
      audit); the real-output name checks.
-   - #112 (`b0c02f32`): `Cargo.lock` only (`pin-project-lite` 0.2.17 to
-     0.2.19, yanked upstream); not part of the tools, the binary H
-     unchanged.
+   - #112 (`b0c02f32`): `Cargo.lock` (`pin-project-lite` 0.2.17 to
+     0.2.19, yanked upstream) and `CHANGELOG.md`; not part of the tools
+     (`tools_sha256` covers `benchmarks/linux/r110/*.py` only), the binary
+     H unchanged.
 4. **Rehearsals** (host-smoke ledger rows 7 to 9; never campaign runs;
    §15 "Rehearsal of M's stages at the host-smoke scale (§13.1)"):
    - row 7 (`r110-rh-m-20261202T132229Z`, tools `75d7b744`): M1's bug
@@ -1995,12 +1996,16 @@ cites this record (`pin_changes[].record`).
      before any load; waits name their blocker; M2's labelled key; points
      read after their writes. Rehearsed on HOST_B (smoke ledger rows 7 to
      9).";
-   - `hypothesis`: "With the tools' path exercised end to end at the
-     host-smoke scale, M2 runs its stages as planned and its outcome is
-     decided by its measurements, not by the tools."
+   - `hypothesis`: "M2 reaches stage 7 with no tool stop and no wait that
+     ran out for a tooling reason; any Incomplete names a missing
+     measurement."
 7. **`pin_changes` for M2's approval:** `[{"item": "tools", "from":
    "672369fdbf863c0e155d122aedd8e31712570823aaa87581ca221b41e564bad2",
    "record": "2026-12-03, before M2: M1 Not run, the user's decisions and the tools pin for M2 (no run)"}]`
    (the record's heading as written above).
 8. **Budget after M2:** slots 1 (M1) and 2 (M2) used; S1 and S2 remain;
-   S3's slot is gone (§7, item 2).
+   S3's slot is gone (§7, item 2). **If M2 is not Complete, no further M
+   is possible and S is not run**: the campaign goes back to the
+   maintainer (§6.3, §7). Host-smoke ledger rows 7 to 9 are three
+   rehearsals, the most the tool accepts (`campaign.check_smoke_ledger`):
+   no further rehearsal without amending that limit.
