@@ -62,6 +62,10 @@ CEILINGS = {
                   "max_body_bytes": 256 << 20, "max_live": 20_000, "run_seconds": 4 * 3600},
     "r110-c3-s": {"rate_per_s": 20.0, "burst": 5, "concurrency": 4, "max_attempts": 500_000,
                   "max_body_bytes": 1 << 30, "max_live": 138_000, "run_seconds": 15 * 3600},
+    # A rehearsal of M's stages (r110-next-plan.md §15 "M1 Not run", item
+    # 8): the host-smoke envelope, never a run of the campaign.
+    "r110-rh-m": {"rate_per_s": 20.0, "burst": 5, "concurrency": 4, "max_attempts": 2_000,
+                  "max_body_bytes": 128 << 20, "max_live": 500, "run_seconds": 1800},
 }
 
 

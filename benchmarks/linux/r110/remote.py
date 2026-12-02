@@ -337,7 +337,7 @@ class SshCluster:
                 + [f"system_fdb {h}" for h in self.cfg.get("system_fdb_hosts", [])]
                 + (["archive"] if self.cfg["binary"].get("archive_sha256") else [])
                 + (["local_space"] + [f"system_fdb_detected {h}" for h in hosts]
-                   if c3.label(self.cfg["run_id"]) else [])
+                   if c3.third(self.cfg["run_id"]) else [])
                 + (["build_record"] if self.cfg["binary"].get("kind") == candidate.KIND else []))
 
     def clock_offset_ms(self, host=None):
@@ -361,7 +361,7 @@ class SshCluster:
         need = self.cfg["stop_rules"].get("preflight_free_gib", 12.2) - (1.0 if s["allotment_bytes"] < (1 << 30) else 0)
         c["space"] = {"ok": data >= need * (1 << 30) and root >= 3 * (1 << 30), "data": data, "root": root,
                       "need_gib": need}
-        if c3.label(self.cfg["run_id"]):
+        if c3.third(self.cfg["run_id"]):
             for h in self.cfg["hosts"]:
                 c[f"system_fdb_detected {h}"] = self._system_fdb_detected(h)
             c["space"] = self._space_c3(data, root)
@@ -402,7 +402,7 @@ class SshCluster:
                     and (r["free_data"] is None or r["free_data"] >= 3 << 30)
             except (ValueError, IndexError, KeyError, TypeError):
                 r, ok = {"raw": raw[-200:]}, False
-            if ok and c3.label(self.cfg["run_id"]) and h in self.cfg.get("system_fdb_hosts", []):
+            if ok and c3.third(self.cfg["run_id"]) and h in self.cfg.get("system_fdb_hosts", []):
                 # T5: a host whose system FoundationDB is on / keeps 10 % of it
                 # free at the preflight (the run stops below 7 %).
                 floor = common.free_floor(r["total_root"], 0, self.cfg["stop_rules"]
@@ -639,7 +639,7 @@ class SshCluster:
         the guard's and the sentinel's to enforce (and the watchdog's and
         the preflight's); the load has no free-space check of its own and
         no such option."""
-        if not c3.label(self.cfg["run_id"]):
+        if not c3.third(self.cfg["run_id"]):
             return []
         name = c3.ceilings_name(self.cfg["run_id"])
         if role == "load":
@@ -693,9 +693,15 @@ class SshCluster:
         k, m, small = s.get("k", 2), s.get("m", 1), s.get("small_threshold", 0)
         self.ssh(f"{admin} create-groups --tier default --device-class hdd --failure-domain node --count 2 "
                  f"--k {k} --m {m} --chunk-bytes {s['chunk_bytes']} --small-threshold {small}")
+        # A rehearsal's background chains, shortened (§15 "M1 Not run", item
+        # 8); a run of the campaign keeps the controller's defaults.
+        rh = c3.times(self.cfg)
+        fast = ["--gc-grace-secs", str(rh["gc_grace_secs"]), "--gc-interval-secs", str(rh["gc_interval_secs"]),
+                "--reclaim-interval-secs", str(rh["reclaim_interval_secs"])] if rh else []
         self.start("controller", env + [self.bin, "controller", "--cluster-file", cf, "--id", "ctl",
                                         "--http", f"{addr}:{p['controller_metrics']}", "--failure-domain", "node",
-                                        "--admission-max-chunk-bytes", str(s["admission_max_chunk_bytes"])])
+                                        "--admission-max-chunk-bytes", str(s["admission_max_chunk_bytes"]),
+                                        *fast])
         self.start("gateway0", env + [self.bin, "gateway", "--backend", "cluster", "--cluster-file", cf,
                                       "--allow-anonymous", "--listen", f"{addr}:{p['gateway']}",
                                       "--metrics-listen", f"{addr}:{p['gateway_metrics']}", "--k", str(k),
@@ -733,7 +739,7 @@ class SshCluster:
                    "arca_gateway_node_capacity_refusals_total", "arca_gateway_placement_capacity_failures_total",
                    # 0.2.0 (ADR-0041): SlowDown from the commit queue, before any commit.
                    "arca_gateway_commit_queue_refused_full_total", "arca_gateway_commit_queue_refused_wait_total"]
-        if c3.label(self.cfg["run_id"]):
+        if c3.third(self.cfg["run_id"]):
             # The delete fence and cache clean-up of E1-E4 (after 0.2.1), as
             # evidence only (no criterion reads them): a C1b or M5 shortfall
             # can then be told apart from a fence that refused or held
@@ -749,7 +755,7 @@ class SshCluster:
               {"name": "gateway0", "kind": "metrics", "url": f"http://127.0.0.1:{p['gateway_metrics']}/metrics",
                "families": gw_fams},
               {"name": "controller-log", "kind": "log", "path": f"{self.run_dir}/logs/controller.log"}]
-        if c3.label(self.cfg["run_id"]):
+        if c3.third(self.cfg["run_id"]):
             t += self.measurement_targets()
         return {"run_id": self.cfg["run_id"], "interval": judge.VALUES["interval_s"], "targets": t}
 
@@ -952,7 +958,7 @@ class SshCluster:
                "boot_ids": getattr(self, "boot_seed", None) or {},
                "limits": {"max_test_dir_bytes": self.cfg["stop_rules"]["max_test_dir_bytes"],
                           **self._watchdog_floors()}}
-        if c3.label(self.cfg["run_id"]):
+        if c3.third(self.cfg["run_id"]):
             # The operator's file systems the run writes (T4).
             cfg["local_paths"] = [self.cfg["local_dir"]] + (
                 [self.evidence_root] if getattr(self, "evidence_root", None) else [])
@@ -966,7 +972,7 @@ class SshCluster:
 
     def _watchdog_floors(self):
         """The third campaign's free-space floors for the watchdog (T4, T5)."""
-        if not c3.label(self.cfg["run_id"]):
+        if not c3.third(self.cfg["run_id"]):
             return {}
         sr = self.cfg["stop_rules"]
         return {"data_min_free_gib": sr["guard"]["min_free_gib"], "data_min_free_pct": sr["guard"]["min_free_pct"],
@@ -1147,7 +1153,7 @@ class SshCluster:
         from . import evidence
         meta = dict(meta or {}, binary_sha256=self.cfg["binary"]["sha256"],
                     binary_commit=self.cfg["binary"]["commit"])
-        if c3.label(self.cfg["run_id"]):
+        if c3.third(self.cfg["run_id"]):
             meta.update(binary_kind=self.cfg["binary"]["kind"], binary_label=candidate.label(self.cfg["binary"]),
                         binary_record_sha256=self.cfg["binary"].get("record_sha256"))
         return evidence.collect(self._evidence_call, self.evidence_roots(), dest, self.cfg["run_id"], meta=meta, **kw)

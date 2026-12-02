@@ -502,6 +502,20 @@ muts = [
  ('argv: a node flag renamed', 'r110/remote.py', '"--segment-max-bytes", str(s["segment_max_bytes"]),', '"--segment-max", str(s["segment_max_bytes"]),', 'test_argv'),
  ('argv: the sampler looks for another gateway command line', 'r110/remote.py', '"gateway0": [self.bin, "gateway", "--listen", f"{addr}:{p[\'gateway\']}"],', '"gateway0": [self.bin, "gateway", "--listen-addr", f"{addr}:{p[\'gateway\']}"],', 'test_argv'),
  ('argv: a sentinel option the guard lacks', 'r110/remote.py', '        return ["--campaign", name, *pct, "--max-seconds", c3.run_max_s(self.cfg) + 1800 + 1800]', '        return ["--campaign", name, *pct, "--max-seconds", c3.run_max_s(self.cfg) + 1800 + 1800, "--drain-s", 1800]', 'test_argv'),
+ # A rehearsal of M's stages: never a run of the campaign.
+ ('rehearsal: its tools not compared', 'r110/campaign.py', '    if a.get("tools_sha256") != tools_tree or not isinstance(tools_tree, str):', '    if False:', 'test_rehearsal'),
+ ('rehearsal: a slot claimed for it', 'r110/campaign.py', '    if label(rid) is None:\n        # A rehearsal (or any other ID) never takes a slot.\n        raise Refused', '    if False:\n        # A rehearsal (or any other ID) never takes a slot.\n        raise Refused', 'test_rehearsal'),
+ ('rehearsal: a verdict line for it', 'r110/campaign.py', '    if label(run_id) is None:\n        raise Refused(f"{run_id} is not a run of the {CAMPAIGN} campaign: no verdict line")', '    if False:\n        raise Refused(f"{run_id} is not a run of the {CAMPAIGN} campaign: no verdict line")', 'test_rehearsal'),
+ ('rehearsal: an attempt ledger allowed', 'r110/campaign.py', '        if "attempt_ledger" in cfg:\n            error("attempt_ledger: a rehearsal has none', '        if False:\n            error("attempt_ledger: a rehearsal has none', 'test_rehearsal'),
+ ('rehearsal: its waits allowed in a campaign run', 'r110/campaign.py', '        if "rehearsal_times" in cfg:', '        if False:', 'test_rehearsal'),
+ ("rehearsal: the campaign's limits for it", 'r110/campaign.py', '    return f"{REHEARSAL}-m" if rehearsal(run_id) else f"{CAMPAIGN}-{kind(run_id)}"', '    return f"{CAMPAIGN}-{kind(run_id)}"', 'test_rehearsal'),
+ ("rehearsal: its area may be the campaign's", 'r110/campaign.py', '            if "/r110-c3-" in cfg["remote"].get(name, "")', '            if False and "/r110-c3-" in cfg["remote"].get(name, "")', 'test_rehearsal'),
+ ('rehearsal: the driver claims for it', 'r110/driver.py', '        if ledgered and campaign:', '        if third and campaign:', 'test_rehearsal'),
+ ('rehearsal: the ledger commands accept it', 'r110/driver.py', '        if not ledgered:\n            print(f"{a.command}: the third campaign\'s runs only (never a rehearsal)"', '        if not third:\n            print(f"{a.command}: the third campaign\'s runs only (never a rehearsal)"', 'test_rehearsal'),
+ ("rehearsal: a campaign run's fields in its approval", 'r110/campaign.py', '    bad = [k for k in REHEARSAL_REFUSED if k in a]', '    bad = []', 'test_rehearsal'),
+ ('rehearsal: its approval accepted for a campaign run', 'r110/campaign.py', '    if "rehearsal" in a:\n        raise Refused', '    if False:\n        raise Refused', 'test_rehearsal'),
+ ("rehearsal: the plan's chain wait", 'r110/driver.py', 'lambda x: self.clock.monotonic() >= dels_done + self.times["chain_s"]', 'lambda x: self.clock.monotonic() >= dels_done + CHAIN_S', 'test_rehearsal'),
+ ("rehearsal: the plan's waits for every run", 'r110/campaign.py', '    return dict(REHEARSAL_TIMES) if rehearsal(cfg["run_id"]) else None', '    return dict(REHEARSAL_TIMES)', 'test_rehearsal'),
 ]
 for entry in muts:
     name, path, old, new = entry[:4]

@@ -2,8 +2,8 @@
 parser (r110-next-plan.md §15 "M1 Not run: tool bug"): the services
 (FoundationDB, nodes, controller, gateway), the admin commands, the sampler,
 the sentinel, each guard and its load (the main run's and the smoke's three
-sub-runs) and the watchdog, built by ``remote.SshCluster`` for a 0.2.0, an M
-and an S configuration. The tools' commands are parsed by their ``main``
+sub-runs) and the watchdog, built by ``remote.SshCluster`` for a 0.2.0, an
+M, an S and a rehearsal configuration. The tools' commands are parsed by their ``main``
 (the program's real argparse and its checks after it, nothing run); the
 product's are written to ``argv-arca-lake.tsv``, which the product's own
 test parses with its real command-line parser
@@ -37,7 +37,8 @@ def configs(tmp):
     with open(td.EXAMPLE) as f:
         old = json.load(f)
     out = {}
-    for name, cfg in (("0.2.0", old), ("m", t3.m_cfg()), ("s", t3.s_cfg())):
+    from r110.tests import test_rehearsal as trh
+    for name, cfg in (("0.2.0", old), ("m", t3.m_cfg()), ("s", t3.s_cfg()), ("rh", trh.rh_cfg())):
         cfg = driver.validate(cfg)
         cfg["fdb_memory"] = "3GiB"
         cfg["local_dir"] = os.path.join(tmp, name, "operator")
@@ -208,7 +209,7 @@ class CommandLines(unittest.TestCase):
 
     def test_the_samplers_process_targets_match_what_runs(self):
         # T3's per-process samples find their process by its command line.
-        for name in ("m", "s"):
+        for name in ("m", "s", "rh"):
             c, services, _s, _w = capture(self.cfgs[name])
             run = {svc: unwrap(cmd) for svc, cmd in services}
             # The main load runs under its guard: its command follows "--".

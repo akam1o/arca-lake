@@ -1,0 +1,109 @@
+{
+ "_note": "EXAMPLE, NOT APPROVED. A rehearsal of M's stages at the host-smoke scale (r110-next-plan.md \u00a715 \"M1 Not run: a tool bug\", item 8): never a run of the campaign (no attempt ledger, its own ID, area and ports). Placeholders only; `driver.py check` validates this file.",
+ "run_id": "r110-rh-m-20270101T000000Z",
+ "campaign": "r110-rh",
+ "hosts": {
+  "host1": "host-1.invalid",
+  "host2": "host-2.invalid",
+  "host3": "host-3.invalid"
+ },
+ "load_host": "host2",
+ "system_fdb_hosts": [
+  "host1",
+  "host2"
+ ],
+ "local_dir": "/tmp/r110-rh-m-20270101T000000Z-operator",
+ "optional_checks": [],
+ "remote": {
+  "data_mount": "/mnt/data",
+  "run_dir": "/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/run",
+  "fdb_data": "/mnt/data/v023-tools/r110-rh-m-20270101T000000Z/fdb",
+  "binary_path": "/mnt/data/v023-tools/bin/arca-lake-0000000000000000000000000000000000000000",
+  "ports": {
+   "fdb": 4890,
+   "node": 9410,
+   "node_metrics": 9910,
+   "controller_metrics": 9990,
+   "gateway": 9490,
+   "gateway_metrics": 9690
+  },
+  "build_record_path": "/mnt/data/v023-tools/bin/arca-lake-0000000000000000000000000000000000000000.build-record.json"
+ },
+ "binary": {
+  "kind": "unpublished-candidate",
+  "commit": "0000000000000000000000000000000000000000",
+  "features": [
+   "fdb"
+  ],
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "record_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+ },
+ "limits": {},
+ "settings": {
+  "nodes": 4,
+  "allotment_bytes": 1073741824,
+  "segment_max_bytes": 67108864,
+  "reclaim_retention_secs": 60,
+  "reclaim_skew_secs": 10,
+  "chunk_bytes": 1048576,
+  "admission_max_chunk_bytes": 1048576,
+  "object_size": 1024,
+  "k": 2,
+  "m": 1,
+  "small_threshold": 0,
+  "churn_rate": 1,
+  "m_fill1": 99,
+  "m_fill2": 100,
+  "m_delete": 60,
+  "churn_seconds": 60
+ },
+ "stage_max_s": {},
+ "stop_rules": {
+  "guard": {
+   "min_free_gib": 10.0,
+   "min_mem_mib": 1024.0,
+   "heartbeat_timeout_s": 120.0,
+   "min_free_pct": 20.0
+  },
+  "preflight_free_gib": 12.2,
+  "max_test_dir_bytes": 12884901888,
+  "fdb_dir_cap_bytes": 6442450944,
+  "root_min_free_pct_system_fdb": 7,
+  "preflight_root_min_free_pct_system_fdb": 10
+ },
+ "judgement": {
+  "shard_bytes_per_object": 1536
+ },
+ "fdb_memory": null,
+ "fdb_cache_memory": null,
+ "_fdb_memory_note": "The test FoundationDB's memory limit (fdbserver --memory, e.g. \"3GiB\", above its --cache-memory: fdb_cache_memory or FoundationDB's default 2GiB): set at preflight; `check` accepts null, every command that runs refuses it.",
+ "retained_record": {
+  "host1": {
+   "/mnt/data/retained-cluster-placeholder": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "host2": {
+   "/mnt/data/retained-cluster-placeholder": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "host3": {
+   "/mnt/data/retained-cluster-placeholder": "0000000000000000000000000000000000000000000000000000000000000000"
+  }
+ },
+ "teardown": {
+  "scope": "run-directories-and-processes"
+ },
+ "host_roles": {
+  "HOST_A": "host1",
+  "HOST_B": "host2",
+  "HOST_C": "host3"
+ },
+ "evidence_root": "/tmp/r110-rh-evidence",
+ "_binary_note": "Candidate H (r110-next-plan.md \u00a73, \u00a715): an unpublished build of a reviewed main commit by `driver.py build-candidate`, its build record's sha256 pinned here and in the approval. A published archive instead: kind published-archive with archive_sha256 and remote.archive_path, as the 0.2.0 configurations.",
+ "rehearsal_times": {
+  "gc_grace_secs": 60,
+  "gc_interval_secs": 10,
+  "reclaim_interval_secs": 10,
+  "chain_s": 180,
+  "settle7_s": 60,
+  "scrub_reserve_s": 120
+ }
+}

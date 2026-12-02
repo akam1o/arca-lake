@@ -104,17 +104,18 @@ def campaign_run(run_id):
 
 def run_max_s(cfg):
     """The plan's run time of ``cfg``'s campaign (the third: M's or S's)."""
-    return c3.run_max_s(cfg) if c3.label(cfg["run_id"]) else RUN_MAX_S
+    return c3.run_max_s(cfg) if c3.third(cfg["run_id"]) else RUN_MAX_S
 
 
 def stage_max(cfg, stage):
-    plan = c3.STAGE_MAX_S if c3.label(cfg["run_id"]) else STAGE_MAX_S
+    plan = (c3.REHEARSAL_STAGE_MAX_S if c3.rehearsal(cfg["run_id"]) else c3.STAGE_MAX_S) \
+        if c3.third(cfg["run_id"]) else STAGE_MAX_S
     return cfg["stage_max_s"].get(stage, plan[stage])
 
 
 def limit_ceilings(cfg):
     """``budget.CEILINGS``' entry of ``cfg``'s campaign."""
-    return budget.CEILINGS[c3.ceilings_name(cfg["run_id"])] if c3.label(cfg["run_id"]) else budget.DEFAULTS
+    return budget.CEILINGS[c3.ceilings_name(cfg["run_id"])] if c3.third(cfg["run_id"]) else budget.DEFAULTS
 
 
 allocation = c3.allocation
@@ -147,10 +148,11 @@ def validate(cfg, execute=False, legacy=False):
         if k not in cfg:
             raise ConfigError(f"{k} missing")
     n = campaign_run(cfg["run_id"])
-    third = c3.label(cfg["run_id"])
+    third = c3.third(cfg["run_id"])
     if n is None and third is None and not (
             legacy and isinstance(cfg["run_id"], str) and LEGACY_RUN_ID.fullmatch(cfg["run_id"])):
-        raise ConfigError("run_id: r110-c3-<m1|m2|s1|s2|s3>-YYYYMMDDTHHMMSSZ (the third campaign), or "
+        raise ConfigError("run_id: r110-c3-<m1|m2|s1|s2|s3>-YYYYMMDDTHHMMSSZ (the third campaign), "
+                          "r110-rh-m-YYYYMMDDTHHMMSSZ (a rehearsal of its M), or "
                           "r110-020-<n>-YYYYMMDDTHHMMSSZ (the 0.2.0 campaign's main run n)")
     if n is not None:
         if not 1 <= n <= CAMPAIGN_RUNS:
@@ -412,6 +414,11 @@ def check_approval(path, config_sha, scope, now, duration_s=0, campaign=None, to
             c3.check_approval(a, campaign[0], tools_tree)
         except c3.Refused as e:
             raise NotApproved(str(e)) from None
+    elif campaign is not None and c3.rehearsal(campaign[0]["run_id"]):
+        try:
+            c3.check_rehearsal_approval(a, campaign[0], tools_tree)
+        except c3.Refused as e:
+            raise NotApproved(str(e)) from None
     elif campaign is not None:
         check_campaign_approval(a, campaign[0], campaign_ledger(campaign[1]), campaign[1])
     try:
@@ -656,6 +663,9 @@ class Run:
             # by the criteria, an M run by its measurements only.
             self.tl["campaign"] = c3.CAMPAIGN
             self.tl["kind"] = self.kind
+            if c3.rehearsal(cfg["run_id"]):
+                # Never a run of the campaign (§15 "M1 Not run", item 8).
+                self.tl["rehearsal"] = True
             # The binary under test as evidence and results name it (§3): the
             # unpublished candidate H is never called a published release.
             self.tl["binary"] = {k: cfg["binary"].get(k) for k in ("kind", "commit", "sha256", "record_sha256",
@@ -670,6 +680,8 @@ class Run:
         self.current = None
         self.offset_ms = 0
         self.iv_ms = judge.VALUES["interval_s"] * 1000
+        # The chains' waits: the plan's, or a rehearsal's shorter ones.
+        self.times = c3.times(cfg) or {"chain_s": CHAIN_S, "settle7_s": SETTLE7_S, "scrub_reserve_s": SCRUB_RESERVE_S}
         self.start = self.clock.monotonic()
         # The run's time: the approved limit (never above the plan's 7.5 h),
         # counted once from the run's start, never reset by a stage.
@@ -965,7 +977,8 @@ class Run:
         dels_done = self.clock.monotonic()
         tl["deletes_done_ms"] = self.host_ms()
         # M5: the 10^4 deletes' chain (GC grace, retention, reclaim) to its end.
-        if not self.wait("6", deadline, lambda x: self.clock.monotonic() >= dels_done + CHAIN_S and self._quiet(x)):
+        if not self.wait("6", deadline, lambda x: self.clock.monotonic() >= dels_done + self.times["chain_s"]
+                         and self._quiet(x)):
             return False
         tl["quiet_ms"] = self.host_ms()
         return True
@@ -1211,8 +1224,8 @@ class Run:
         # r110-20261122T030322Z). Bounded: the scrub keeps a reserve.
         tl7 = self.tl["7"]
         settle_from = (self.tl.get("6") or {}).get("end_ms") or tl7["start_ms"]
-        tl7["settle_after_ms"] = settle_from + SETTLE7_S * 1000
-        wait_end = deadline - SCRUB_RESERVE_S
+        tl7["settle_after_ms"] = settle_from + self.times["settle7_s"] * 1000
+        wait_end = deadline - self.times["scrub_reserve_s"]
         settled = self.wait("7", wait_end, lambda s: self.host_ms() >= tl7["settle_after_ms"] and self._quiet(s)) \
             if self.clock.monotonic() < wait_end else False
         if self._stopped("7"):
@@ -1537,7 +1550,9 @@ def main(argv=None, now=None, cluster_factory=None):
     except (ConfigError, OSError, ValueError) as e:
         print(f"configuration refused: {e}", file=sys.stderr)
         return 2
-    third = c3.label(cfg["run_id"]) is not None
+    third = c3.third(cfg["run_id"]) is not None
+    # A run of the campaign (the attempt ledger's), never a rehearsal.
+    ledgered = c3.label(cfg["run_id"]) is not None
     # T6: the tools as they are now (every r110/*.py), named by the approval
     # of the third campaign's preflights and runs; the files the run copies
     # to the host are checked against the same digests.
@@ -1553,8 +1568,8 @@ def main(argv=None, now=None, cluster_factory=None):
     if a.command in ("init-ledger", "close", "repair-orphan-sidecar"):
         # The third campaign's attempt ledger (local only, no host): created
         # once; a run that left no verdict closed (never as Passed).
-        if not third:
-            print(f"{a.command}: the third campaign's configurations only", file=sys.stderr)
+        if not ledgered:
+            print(f"{a.command}: the third campaign's runs only (never a rehearsal)", file=sys.stderr)
             return 2
         try:
             if a.command == "init-ledger":
@@ -1577,7 +1592,7 @@ def main(argv=None, now=None, cluster_factory=None):
         # Candidate H (§3, §15): built on the load host from the
         # configuration's commit; not a run (no ledger line, no load). It
         # prints the record and its sha256 for the configuration.
-        if not third or cfg["binary"].get("kind") != candidate.KIND:
+        if not ledgered or cfg["binary"].get("kind") != candidate.KIND:
             print("build-candidate: a third-campaign configuration of an unpublished candidate", file=sys.stderr)
             return 2
         from . import remote
@@ -1615,10 +1630,10 @@ def main(argv=None, now=None, cluster_factory=None):
                                   campaign=(cfg, a.evidence) if campaign else None,
                                   tools_tree=tools["tree"] if tools else None)
         seed = preflight_boot_ids(a.evidence, cfg) if campaign and a.command == "run" else None
-        if third and not campaign and not c3.known(cfg, cfg["run_id"]):
+        if ledgered and not campaign and not c3.known(cfg, cfg["run_id"]):
             # Collect and teardown only for a run the ledger knows.
             raise NotApproved(f"{cfg['run_id']} made no contact in the campaign's attempt ledger")
-        if third and campaign:
+        if ledgered and campaign:
             # The run's slot (r110-next-plan.md §7), consumed here, before
             # its first contact with a host.
             with open(a.approval, "rb") as f:
@@ -1655,14 +1670,14 @@ def main(argv=None, now=None, cluster_factory=None):
                          {k: res[k] for k in ("complete", "attempt", "incomplete", "errors")}, indent=1))
         return 0 if (res.get("complete") if a.command == "collect" else "kept" not in res) else 1
     ev = Evidence(a.evidence, cfg["run_id"])
-    if third:
+    if ledgered:
         # The ledger's head the run's own claim wrote (§7), with its evidence.
         ev.save("ledger-head.json", claimed["ledger_head"])
     ev.save("config.json", {"config": cfg, "config_sha256": sha})
     # The campaign's ledger reads the candidate and the archive from here.
     ev.save("approval.json", approval)
     res = Run(cfg, cluster, ev, collect=collect_kw).execute()
-    if third:
+    if ledgered:
         try:
             c3.record_verdict(cfg, res["outcome"], os.path.join(ev.dir, "result.json"))
         except (OSError, c3.Refused) as e:
