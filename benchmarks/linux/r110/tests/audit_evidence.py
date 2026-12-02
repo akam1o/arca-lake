@@ -8,7 +8,9 @@ real samples. Run from ``benchmarks/linux``:
     python3 -I r110/tests/audit_evidence.py <evidence directory>
 
 The names come from the code (``code_keys``), so a new reader is audited
-without editing this file."""
+without editing this file. Every line it prints starts with ``PREFIX``; its
+numbers set nothing (never a source of a plan value, never a measurement of
+the campaign)."""
 
 import json
 import os
@@ -168,9 +170,22 @@ def derive(cfg, tl, samples, res):
         c3.s_values = real
 
 
+PREFIX = "AUDIT ONLY - NOT A VERDICT, NOT AN M: "
+
+
 def main(argv):
-    res, keys, rb, rb_later, rule = audit(argv[1])
-    print(f"M as judged on this evidence (audit only): {res['outcome']}")
+    lines = report(argv[1])
+    print("\n".join(PREFIX + line for line in lines))
+    return 0
+
+
+def report(evidence_dir):
+    """The audit's lines (each printed with ``PREFIX``; no outcome is ever
+    printed bare)."""
+    out = []
+    print = out.append  # noqa: A001 - every line is collected, then prefixed
+    res, keys, rb, rb_later, rule = audit(evidence_dir)
+    print(f"would-be judgement of M's measurements on this evidence: {res['outcome']}")
     for name, m in sorted(res["measurements"].items()):
         print(f"  {name}: {'measured' if m['measured'] else 'MISSING ' + '; '.join(m['missing'][:3])}")
     print(f"  missing: {res['missing']}")
@@ -180,11 +195,11 @@ def main(argv):
     print(f"the product's rule on every node sample: {json.dumps(rule)}")
     for title, r in (("at the points the run recorded", rb),
                      ("at each point's next sampling round (where _sampled_after puts it)", rb_later)):
-        print(f"derive_r_b on this evidence, {title} (audit only; band and ceilings not applied):")
+        print(f"would-be derive_r_b on this evidence, {title} (band and ceilings not applied):")
         print("  " + json.dumps({k: r.get(k) for k in ("refused", "node", "r_b", "c_r", "c_r_bytes", "headroom_0",
                                                         "needed", "records", "headroom", "compaction_freed",
                                                         "linearity", "busiest") if k in r}))
-    return 0
+    return out
 
 
 if __name__ == "__main__":

@@ -555,6 +555,7 @@ muts = [
  ("waits: a node's value not named", 'r110/driver.py', '                self._block(f"{n} {key}: {\'not sampled fresh\' if v is None else v}")', '                pass', 'test_c3'),
  ('waits: a load step without a result not named', 'r110/driver.py', '            self._last_blocking = (stage, [why])\n        return r', '            pass\n        return r', 'test_c3'),
  # Real metric names (rehearsal 2's audit); points read after their writes.
+ ('audit: its lines not marked as an audit', 'r110/tests/audit_evidence.py', '    print("\\n".join(PREFIX + line for line in lines))', '    print("\\n".join(lines))', 'test_real_names'),
  ('M2: the unlabelled index name (never exported)', 'r110/judge.py', 'M2_KEYS = (\'arca_node_index_entries{kind="live"}\',)', 'M2_KEYS = ("arca_node_index_entries",)', 'test_real_names'),
  ("M2: the unlabelled index name, M's judgement", 'r110/judge.py', 'M2_KEYS = (\'arca_node_index_entries{kind="live"}\',)', 'M2_KEYS = ("arca_node_index_entries",)', 'test_c3'),
  ('points: point 2 on a sample from before its writes', 'r110/driver.py', '                         and self._settled(s) and self._sampled_after(s, t2)):', '                         and self._settled(s)):', 'test_c3'),

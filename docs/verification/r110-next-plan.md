@@ -1837,3 +1837,39 @@ No campaign run; no slot claimed; no value of this plan moved.
    the evidence's staging (made by the driver and `evidence.collect`
    before they write); both are local, not on the hosts.
 
+### 2026-12-03, before M2: Rehearsal attempt 2 and its offline audit (#111) (no run)
+
+No campaign run; no slot claimed; no value of this plan moved.
+
+1. **Attempt 2** (`r110-rh-m-20261202T161703Z`, host-smoke ledger row 8,
+   tools `fa9faf13`) ran M's stages through at the host-smoke scale (no
+   stop, no wait run out; 1,307 HTTP attempts, about 456 objects live at
+   most). Its offline audit (`tests/audit_evidence.py`, test-only) found
+   two tool bugs, fixed in #111: M2's key named the index gauge without its
+   label (the product exports `arca_node_index_entries{kind=...}` only; M2
+   reads `{kind="live"}`, the records each node holds), and a point could
+   be read on a sample from before its writes ended (each point now waits
+   for every node and the controller read in a sample started after its
+   wait began).
+2. **The audit's numbers set nothing.** It extracts M's measurements and
+   a would-be `derive_r_b` from a rehearsal's evidence as if it were an
+   M, to show the code paths on real output; every line it prints is
+   marked "AUDIT ONLY - NOT A VERDICT, NOT AN M". Nothing it prints is a
+   measurement of the campaign or a source of a value of this plan (§6.3,
+   §13.1).
+3. **A retried PUT can leave records the ledger does not count.** A PUT
+   answered 503 and retried may leave, from its first attempt, shards on
+   the nodes that no object references; until the controller's GC
+   removes them they are records the nodes hold beyond 3 × the ledger's
+   live objects. `derive_r_b` requires the nodes' records' increase to be
+   exactly (k + m) × the ledger's increase, so such a leftover at a point
+   leaves `R_b` underived and the gate after M fails: the correct failure
+   mode (never an adjusted count). Each point's wait for a quiet cluster
+   (no GC backlog) makes it unlikely, not impossible.
+4. **The real-samples fixture is H's output.**
+   `tests/fixtures/real-samples-rh2.json` is an excerpt of what candidate
+   H exported in that rehearsal; `tests/test_real_names.py` checks the
+   tools' metric names against it. A product change after H that renames
+   or relabels a metric needs a new fixture from a run of that binary;
+   until then the test speaks for H only.
+

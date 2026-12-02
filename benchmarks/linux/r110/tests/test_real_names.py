@@ -48,5 +48,25 @@ class RealNames(unittest.TestCase):
         self.assertEqual((r["samples"], r["reserved_exact"], r["mismatches"]), (4, 4, []))
 
 
+class AuditOutput(unittest.TestCase):
+    def test_every_line_is_marked_and_no_outcome_is_bare(self):
+        from unittest import mock
+        import contextlib
+        import io
+        res = {"outcome": "Complete", "measurements": {"M1": {"measured": True, "missing": []}}, "missing": []}
+        rb = {"node": "node0", "r_b": 1, "c_r": "8192/1"}
+        with mock.patch.object(audit, "audit", lambda d: (res, {"arca_x": ("exact", ["judge.py"])}, rb, rb,
+                                                          {"samples": 1})):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(audit.main(["audit", "/nowhere"]), 0)
+        lines = out.getvalue().splitlines()
+        self.assertTrue(lines)
+        for line in lines:
+            self.assertTrue(line.startswith(audit.PREFIX), line)
+            self.assertNotRegex(line[len(audit.PREFIX):], r"^\s*(Complete|Incomplete|Passed)\b")
+        self.assertIn("would-be judgement", lines[0])
+
+
 if __name__ == "__main__":
     unittest.main()
