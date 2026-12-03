@@ -59,7 +59,7 @@ import os
 import re
 import sys
 
-from . import budget, campaign as c3, candidate, common, judge, ledger as ledger_mod
+from . import budget, campaign as c3, candidate, cap, common, judge, ledger as ledger_mod
 
 # The plan's values (docs/verification/phase-4.1-r110-retest-plan.md).
 STAGE_MAX_S = {"1": 1800, "2": 1800, "3": 3600, "4": 3600, "5": 3600, "6": 6000, "7": 3600}
@@ -151,7 +151,7 @@ def validate(cfg, execute=False, legacy=False):
     third = c3.third(cfg["run_id"])
     if n is None and third is None and not (
             legacy and isinstance(cfg["run_id"], str) and LEGACY_RUN_ID.fullmatch(cfg["run_id"])):
-        raise ConfigError("run_id: r110-c3-<m1|m2|s1|s2|s3>-YYYYMMDDTHHMMSSZ (the third campaign), "
+        raise ConfigError("run_id: r110-c3-<m1|m2|cap1|s1|s2|s3>-YYYYMMDDTHHMMSSZ (the third campaign), "
                           "r110-rh-m-YYYYMMDDTHHMMSSZ (a rehearsal of its M), or "
                           "r110-020-<n>-YYYYMMDDTHHMMSSZ (the 0.2.0 campaign's main run n)")
     if n is not None:
@@ -663,7 +663,8 @@ class Run:
         self.kind = c3.kind(cfg["run_id"])
         if self.kind:
             # The third campaign (the 0.2.0 amendments too): an S run judged
-            # by the criteria, an M run by its measurements only.
+            # by the criteria, an M run by its measurements only, CAP1 by
+            # its capacity analysis (never judged, cap.judge_cap).
             self.tl["campaign"] = c3.CAMPAIGN
             self.tl["kind"] = self.kind
             if c3.rehearsal(cfg["run_id"]):
@@ -677,7 +678,7 @@ class Run:
             self.tl["binary"] = {k: cfg["binary"].get(k) for k in ("kind", "commit", "sha256", "record_sha256",
                                                                   "archive_sha256")}
             self.tl["binary"]["label"] = candidate.label(cfg["binary"])
-            if self.kind == "s" and cfg["settings"].get("churn_window_s") == c3.CHURN_WINDOW_S:
+            if self.kind in c3.S_KINDS and cfg["settings"].get("churn_window_s") == c3.CHURN_WINDOW_S:
                 # T8: stage 6 established only with its planned PUTs and
                 # DELETEs, overall and per 600 s window (judge.churn_windows);
                 # an S configuration states its windows (campaign.validate).
@@ -1313,7 +1314,7 @@ class Run:
         # Completed only when the load says the planned schedule ran to its
         # end; a missing result, an unknown end or an error never is.
         self.tl[stage]["completed"] = ch["done"] and not stopped
-        if self.kind == "s":
+        if self.kind in c3.S_KINDS:
             # T8: and only with the planned PUTs and DELETEs sent. The
             # schedule's own end is kept apart: C3b judges the PUTs that were
             # sent whether or not the churn was established.
@@ -1559,9 +1560,10 @@ class Run:
                 self.tl["host_evidence"]["state"] = "complete, writers not confirmed stopped"
             if not man["complete"]:
                 self.ev.failures.append(f"host_evidence: incomplete: {man['incomplete'][:5]}")
-        if self.kind == "m":
+        if self.kind in ("m", c3.CAP):
             # M9 (r110-next-plan.md §6.1): the evidence's size, from the saved
-            # manifest (the ledger's bytes per attempt, the samples per round).
+            # manifest (the ledger's bytes per attempt, the samples per round);
+            # CAP1's too, as S's budget evidence.
             self.tl["m9"] = m9(man if isinstance(man, dict) else None, parts["ledger"], parts["samples"],
                                len(self.c.targets()))
         self.ev.save("timeline.json", self.tl)
@@ -1573,6 +1575,11 @@ class Run:
             self.result = judge.judge_m(parts["samples"], parts["ledger"], self.tl, self.stop,
                                         self.cfg["judgement"], tuple(self.c.nodes()), tuple(self.c.gateways()),
                                         tuple(self.c.targets()))
+        elif self.kind == c3.CAP:
+            # Never judged for R-110 (§15 "CAP1"): Complete, Incomplete or
+            # Not run, with the reclaim capacity's analysis (pre-fixed rules).
+            self.result = cap.judge_cap(parts["samples"], parts["ledger"], self.tl, self.stop, self.cfg,
+                                        tuple(self.c.nodes()), tuple(self.c.gateways()))
         else:
             self.result = judge.judge(parts["samples"] or [], parts["ledger"] or [], self.tl, self.stop,
                                       self.cfg["judgement"], tuple(self.c.nodes()), tuple(self.c.gateways()))

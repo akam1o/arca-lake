@@ -1,0 +1,573 @@
+"""CAP1, the reclaim capacity measurement of the third campaign
+(docs/verification/r110-next-plan.md §15 "CAP1"): its outcome and the
+analysis of its evidence by rules fixed before the run.
+
+CAP1 runs S's stages at S1's values (kind ``cap``) and is never judged
+for R-110: its outcome is ``Complete``, ``Incomplete`` or ``Not run``,
+never ``Passed``, and its data never becomes S's. What it measures are
+three cohorts of deletes, each drained completely by the reclaim under S's
+own interference:
+
+- P1, stage 4: D1's deletes, reclaimed while stage 4's fill runs at 10/s
+  toward the refusal (conditions 13 and 14 / C1b of the gate);
+- P2, stage 5: stage 5's deletes (condition 11, stage 5);
+- P3, stage 6: the churn's own deletes during the 5,400 s churn (and the
+  probe keys stage 5 deletes just before it, stage ``5-tail``).
+
+The rules (fixed before the run; this file is pinned by the tools' sha256
+the approval names):
+
+R1. The cohort: ``n`` = the phase's DELETE operations (kind ``op``) not
+    shown refused (an outcome unknown counts as a delete); ``N`` = the
+    reclaimed records' rise from the base to the end, cross-checked
+    against ``3n`` (one record per shard of a 2+1 object).
+R2. ``t_s`` = the first DELETE's request (the load's intent time); the
+    window starts at ``t_e = t_s + 1,200 s``, the earliest a record of it
+    can be reclaimed at H (GC grace 600 s, then the nodes' retention):
+    conservative, the earliest possible eligibility.
+R3. The end ``t_end`` = the first controller sample (at or after ``t_s``)
+    with ``reclaimed - base >= 3n`` and every node's pending records at
+    or below its base: the true end is no later (conservative). Not
+    drained by the evidence's end: not evaluable.
+R4. The drain rate ``r = N / (t_end - t_e)`` (a lower bound).
+R5. Validity of the window [the base sample, ``t_end``]: not evaluable on
+    a controller or node sample gap above two intervals (30 s), a counter
+    going back (a restart or reset) on the controller or a node, a
+    process's CPU time going back or not sampled over the window (the
+    private FoundationDB, the controller, the gateway, every node: one never
+    sampled would hide its restart), a leadership change (``leader`` not 1,
+    its token or acquisitions or losses changing), a delete fence not
+    open, its generation changing or a node stale, a pass skipped for the
+    cluster's state, a required value not sampled; and on anything else
+    in the reclaimed counter: a base not quiet (a GC backlog or a record
+    pending on a node), a DELETE of another stage requested early enough
+    to be reclaimed by the end, orphans reconciliation removed, shard writes
+    a node refused for capacity, PUTs the commit queue refused (their
+    aborted generations are retired too, ``judge.d1_reclaimed_bound``), or
+    a write refusal (a gateway's admission state 3 or more, stage 4's
+    recorded refusal start) at or before ``t_end``.
+R6. Each reclaim pass (one rise of ``arca_controller_reclaimed_total``,
+    which a pass adds at its end) is a backlog-continuous interval: its
+    records ``N_i`` over its time ``d_i``
+    (``arca_controller_pass_last_seconds{task="reclaim"}``, the slowest
+    node's: every node is worked on at once). Per node, a lower bound of
+    what it reclaimed: its pending records' drop across the pass's
+    samples. ``c_lb`` = the least ``N_i / d_i`` over passes of at least
+    ``PASS_N_MIN`` records; explanatory only, never extrapolated past
+    the largest pass seen.
+R7. Every projected end adds one reclaim interval (60 s, the scheduler's
+    phase) and one sampling interval (15 s); one run: the minima and
+    maxima as stated, never a mean, no further margin, no factor applied
+    afterwards.
+R8. The gate's reclaim conditions, from these only (``gate``):
+    13 passes if and only if ``T13 = (t_end - t_e) + 75 s`` of P1 <= 1,200 s
+    (T13 already includes R7's 60 s and 15 s);
+    14 / C1b: ``(t_end - D1's last acknowledgement) + 75 s`` of P1 <= 3,000 s;
+    11: every stage's time as CAP1 ran it, plus 75 s for each of stages 4
+    and 5 (their waits are the reclaim's), each within its maximum,
+    stage 5 <= 9,000 s, the run within 15 h; and reading A at P2's rate
+    (P2's first reclaim after its first delete, then ``3n / r``, then the
+    780 s of C2's settle and C3a's window) <= 9,000 s;
+    the churn: P3 drained, the churn completed, and every node's pending
+    records at its passes over the churn after the chain's floor and a
+    cycle not grown: the largest of the last ``TREND_PASSES`` passes less
+    the least of the first ``TREND_PASSES`` at most one GC pass's bunch
+    (``GC_BUNCH_RECORDS``).
+R9. No extrapolation: a phase not evaluable leaves its conditions not
+    evaluable (never taken from another phase); unknowns never pass.
+
+The compaction's tail (the time until each node's compaction backlog is
+back to its base and its compaction counters are still) is reported per
+phase, apart from the drain window.
+"""
+
+import bisect
+import json
+import os
+import statistics
+import sys
+
+from . import campaign as c3, common, judge, ledger as ledger_mod
+
+COMPLETE, INCOMPLETE, NOT_RUN = c3.COMPLETE, c3.INCOMPLETE, judge.NOT_RUN
+
+# H's chain (6fa65b39; crates/cli/src/main.rs: --gc-grace-secs and
+# --reclaim-interval-secs defaults, kept by every run of the campaign).
+GC_GRACE_S = 600
+RECLAIM_INTERVAL_S = 60
+RECORDS_PER_OBJECT = judge.VALUES["c1_records_per_object"]
+PASS_N_MIN = 500
+# A GC pass's bunch at the bucket's rate: 20 deletes/s x 30 s x 3 records.
+GC_BUNCH_RECORDS = 1800
+TREND_PASSES = 10
+# C2's settle (180 s) and C3a's window (600 s) after stage 5's reclaim.
+STAGE5_TAIL_S = 780
+LIMITS = {"13": 1200, "14": 3000, "stage5": 9000, "run": 15 * 3600}
+# Each phase's stages: P3's cohort also has the probe keys stage 5 deletes
+# after C3a (stage "5-tail"), just before the churn.
+PHASES = {"P1": ("4",), "P2": ("5",), "P3": ("5-tail", "6")}
+
+CONTROLLER = "controller"
+RECLAIMED = "arca_controller_reclaimed_total"
+PASS_RECLAIM = 'arca_controller_pass_last_seconds{task="reclaim"}'
+PASS_GC = 'arca_controller_pass_last_seconds{task="gc"}'
+PENDING = "arca_node_reclaim_pending_records"
+# Counters that never go back unless their process restarted.
+CONTROLLER_COUNTERS = (RECLAIMED, "arca_controller_reclaimed_bytes_total", "arca_controller_reclaim_refused_total",
+                       "arca_controller_reclaim_errors_total", "arca_controller_gc_collected_total",
+                       "arca_controller_shards_deleted_total", "arca_controller_leader_acquired_total",
+                       "arca_controller_leader_lost_total", "arca_controller_task_errors_total",
+                       "arca_controller_gc_passes_total", "arca_controller_passes_skipped_by_state_total",
+                       "arca_controller_delete_fence_refusals_total")
+NODE_COUNTERS = ("arca_node_compactions_total", "arca_node_compaction_reclaimed_bytes_total",
+                 "arca_node_compaction_copied_bytes_total", "arca_node_delete_fence_refusals_total")
+NODE_COUNTER_FAMILIES = ("arca_node_written_bytes_total",)
+# Values that must hold over a window: (key, the rule).
+CONSTANT = ("arca_controller_leader_token", "arca_controller_leader_acquired_total",
+            "arca_controller_leader_lost_total", "arca_controller_delete_fence_generation",
+            "arca_controller_passes_skipped_by_state_total")
+REQUIRED_CONTROLLER = (RECLAIMED, PASS_RECLAIM, "arca_controller_gc_backlog", "arca_controller_leader",
+                       "arca_controller_delete_fence_open", "arca_controller_delete_fence_nodes_stale") + CONSTANT
+REQUIRED_NODE = (PENDING, "arca_node_delete_fence_open", "arca_node_delete_fence_generation")
+# The processes whose restart a window must show it did not have (their
+# ``proc-<name>`` CPU time, sampled in the third campaign).
+PROCESSES = ("fdb", "controller", "gateway0")
+
+
+class Index:
+    """The samples by target, in time order: ``[(wall_ms, values)]`` of the
+    read ones (``ok`` or ``partial``)."""
+
+    def __init__(self, samples):
+        self.by = {}
+        for x in samples or []:
+            if x.get("status") in ("ok", "partial") and isinstance(x.get("values"), dict):
+                self.by.setdefault(x.get("target"), []).append((x["ended_wall_ms"], x["values"]))
+        for v in self.by.values():
+            v.sort(key=lambda p: p[0])
+        self.times = {k: [t for t, _ in v] for k, v in self.by.items()}
+
+    def rows(self, target, t0=None, t1=None):
+        rows, ts = self.by.get(target, []), self.times.get(target, [])
+        a = 0 if t0 is None else bisect.bisect_left(ts, t0)
+        b = len(ts) if t1 is None else bisect.bisect_right(ts, t1)
+        return rows[a:b]
+
+    def series(self, target, key, t0=None, t1=None):
+        return [(t, v[key]["value"]) for t, v in self.rows(target, t0, t1) if key in v]
+
+    def before(self, target, key, t, within_ms):
+        """The last value at or before ``t``, at most ``within_ms`` older."""
+        rows, ts = self.by.get(target, []), self.times.get(target, [])
+        i = bisect.bisect_right(ts, t) - 1
+        while i >= 0 and ts[i] >= t - within_ms:
+            if key in rows[i][1]:
+                return rows[i][1][key]["value"]
+            i -= 1
+        return None
+
+
+def _deletes(records, stages):
+    """The phase's DELETE operations (kind ``op``) not shown refused: ``(n,
+    first request ms, last end ms, last acknowledgement ms)``."""
+    intents, outcomes = {}, {}
+    for r in records or []:
+        if r.get("type") == "intent" and r.get("stage") in stages and r.get("op") == "DELETE" \
+                and r.get("kind") == "op":
+            intents.setdefault(r["op_id"], []).append(r)
+        elif r.get("type") == "outcome":
+            outcomes[(r["op_id"], r["attempt"])] = r
+    keys, t_s, t_last, t_ack = set(), None, None, None
+    for op, its in intents.items():
+        res = [outcomes.get((i["op_id"], i["attempt"])) for i in its]
+        if all(o is not None and o["result"] in ("refused", "not-sent") for o in res):
+            continue
+        keys.add(its[0]["key"])
+        first = min(i["wall_ms"] for i in its)
+        t_s = first if t_s is None else min(t_s, first)
+        end = max([o["wall_ms"] for o in res if o is not None] + [i["wall_ms"] for i in its])
+        t_last = end if t_last is None else max(t_last, end)
+        for o in res:
+            if o is not None and o["result"] == "ack":
+                t_ack = o["wall_ms"] if t_ack is None else max(t_ack, o["wall_ms"])
+    return len(keys), t_s, t_last, t_ack
+
+
+def window_problems(ix, nodes, t0, t1, iv, gap):
+    """Why [t0, t1] cannot be evaluated (R5's sampling, restarts,
+    leadership and fence), as a list (empty: valid)."""
+    out = []
+    span = gap * iv
+
+    def covered(target):
+        ts = [t for t, _ in ix.rows(target, t0, t1)]
+        return judge.covered([(t, 0) for t in ts], t0, t1, iv, gap)
+
+    for target in [CONTROLLER] + list(nodes):
+        if not covered(target):
+            out.append(f"{target}: a sample gap above {span // 1000} s")
+    for key in REQUIRED_CONTROLLER:
+        if not ix.series(CONTROLLER, key, t0, t1):
+            out.append(f"{CONTROLLER} {key}: not sampled")
+    for n in nodes:
+        for key in REQUIRED_NODE:
+            if not ix.series(n, key, t0, t1):
+                out.append(f"{n} {key}: not sampled")
+    for key in CONTROLLER_COUNTERS:
+        if not judge._monotone(ix.series(CONTROLLER, key, t0, t1)):
+            out.append(f"{CONTROLLER} {key} went back (a restart or a reset)")
+    for n in nodes:
+        keys = set(NODE_COUNTERS)
+        for _, v in ix.rows(n, t0, t1):
+            keys |= {k for k in v if any(k.startswith(f + "{") for f in NODE_COUNTER_FAMILIES)}
+        for key in sorted(keys):
+            if not judge._monotone(ix.series(n, key, t0, t1)):
+                out.append(f"{n} {key} went back (a restart)")
+    for p in list(PROCESSES) + list(nodes):
+        # A process never sampled would hide its restart: its samples are
+        # required, over the whole window.
+        pts = ix.series(f"proc-{p}", "cpu_seconds", t0, t1)
+        if not judge.covered(pts, t0, t1, iv, gap):
+            out.append(f"proc-{p}: its CPU time not sampled over the window (a restart would not be seen)")
+        elif not judge._monotone(pts):
+            out.append(f"proc-{p}: its CPU time went back (the process restarted)")
+    for key in CONSTANT:
+        vals = {v for _, v in ix.series(CONTROLLER, key, t0, t1)}
+        if len(vals) > 1:
+            out.append(f"{CONTROLLER} {key} changed ({sorted(vals)})")
+    for key, want, what in (("arca_controller_leader", 1, "not the leader"),
+                            ("arca_controller_delete_fence_open", 1, "the delete fence not open"),
+                            ("arca_controller_delete_fence_nodes_stale", 0, "a node's fence stale")):
+        if any(v != want for _, v in ix.series(CONTROLLER, key, t0, t1)):
+            out.append(f"{CONTROLLER} {key}: {what}")
+    for n in nodes:
+        if any(v != 1 for _, v in ix.series(n, "arca_node_delete_fence_open", t0, t1)):
+            out.append(f"{n} arca_node_delete_fence_open: the delete fence not open")
+        gens = {v for _, v in ix.series(n, "arca_node_delete_fence_generation", t0, t1)}
+        if len(gens) > 1:
+            out.append(f"{n} arca_node_delete_fence_generation changed ({sorted(gens)})")
+    return out
+
+
+def _passes(ix, nodes, t0, t1):
+    """R6: each rise of the reclaimed count in (t0, t1] with its pass's time
+    and each node's lower bound."""
+    rows = ix.series(CONTROLLER, RECLAIMED)
+    durs = dict(ix.series(CONTROLLER, PASS_RECLAIM))
+    times = [t for t, _ in rows]
+    out = []
+    for i in range(1, len(rows)):
+        (ta, a), (tb, b) = rows[i - 1], rows[i]
+        if not (t0 < tb <= t1) or b <= a:
+            continue
+        d = durs.get(tb)
+        if d is not None and d == durs.get(ta) and i + 1 < len(rows):
+            # The pass's time not yet shown with its count: the next sample's.
+            d = durs.get(times[i + 1], d)
+        drops = {}
+        for n in nodes:
+            pa = ix.before(n, PENDING, ta, 2 * (tb - ta) or 1)
+            pb = ix.before(n, PENDING, tb, 2 * (tb - ta) or 1)
+            drops[n] = None if pa is None or pb is None else max(0, pa - pb)
+        out.append({"ms": tb, "records": b - a, "seconds": d,
+                    "records_per_s": (b - a) / d if d else None, "node_drop_at_least": drops})
+    return out
+
+
+def _capacity(passes, nodes):
+    big = [p for p in passes if p["records"] >= PASS_N_MIN and p["records_per_s"]]
+    small = [p["seconds"] for p in passes if p["records"] < PASS_N_MIN and p["seconds"] is not None]
+    rates = [p["records_per_s"] for p in big]
+    per_node = {}
+    for n in nodes:
+        r = [p["node_drop_at_least"][n] / p["seconds"] for p in big
+             if p["node_drop_at_least"].get(n) and p["seconds"]]
+        per_node[n] = {"min_records_per_s": min(r) if r else None, "max_records_per_s": max(r) if r else None}
+    return {"passes": len(passes), "passes_of_at_least": PASS_N_MIN,
+            "c_lb_records_per_s": min(rates) if rates else None,
+            "median_records_per_s": statistics.median(rates) if rates else None,
+            "max_records_per_s": max(rates) if rates else None,
+            "largest_pass_records": max((p["records"] for p in passes), default=None),
+            "fixed_seconds_max": max(small) if small else None,
+            "longest_pass_s": max((p["seconds"] for p in passes if p["seconds"] is not None), default=None),
+            "per_node_lower_bound": per_node}
+
+
+def _tail(ix, nodes, base_ms, t_end, t_stop, iv):
+    """The compaction's tail after ``t_end`` (reported apart): per node, the
+    seconds until its compaction backlog is at most its base and its
+    compaction counters equal in two samples at most two intervals apart
+    (``campaign.compaction_settled``'s rule); None if not by ``t_stop``."""
+    out = {}
+    key = "arca_node_compaction_backlog_bytes"
+    for n in nodes:
+        base = ix.before(n, key, base_ms, 2 * iv)
+        rows = [(t, x) for t, x in ix.rows(n, None, t_stop) if key in x and all(k in x for k in c3.COMPACTION_KEYS)]
+        done = None
+        for i in range(1, len(rows)):
+            (ta, a), (tb, b) = rows[i - 1], rows[i]
+            if tb < t_end or base is None or b[key]["value"] > base or tb - ta > 2 * iv:
+                continue
+            if all(a[k]["value"] == b[k]["value"] for k in c3.COMPACTION_KEYS):
+                done = (tb - t_end) / 1000
+                break
+        out[n] = done
+    vals = list(out.values())
+    return {"per_node_s": out, "max_s": None if not vals or None in vals else max(vals)}
+
+
+def phase(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v):
+    """One cohort's drain by R1 to R6 (``evaluable`` and its ``problems``)."""
+    iv, gap = v["interval_s"] * 1000, v["max_gap_factor"]
+    floor_s = GC_GRACE_S + cfg["settings"]["reclaim_retention_secs"]
+    out = {"phase": name, "stages": list(stages), "evaluable": False, "problems": []}
+    n, t_s, t_last, t_ack = _deletes(records, stages)
+    out.update(deletes=n, first_request_ms=t_s, last_end_ms=t_last, last_ack_ms=t_ack)
+    if not n:
+        out["problems"].append(f"no DELETE of stage {', '.join(stages)}")
+        return out
+    need = RECORDS_PER_OBJECT * n
+    out["records_expected"] = need
+    base = None
+    for t, x in reversed(ix.series(CONTROLLER, RECLAIMED, None, t_s)):
+        if t_s - t <= gap * iv:
+            base = (t, x)
+        break
+    if base is None:
+        out["problems"].append("the reclaimed count not sampled before the first delete")
+        return out
+    base_ms, base_r = base
+    base_pending = {nn: ix.before(nn, PENDING, t_s, gap * iv) for nn in nodes}
+    if any(p is None for p in base_pending.values()):
+        out["problems"].append("a node's pending records not sampled before the first delete")
+        return out
+    out.update(base_ms=base_ms, base_reclaimed=base_r, base_pending=base_pending)
+    t_end = None
+    for t, x in ix.series(CONTROLLER, RECLAIMED, t_s):
+        if x - base_r < need:
+            continue
+        now = [ix.before(nn, PENDING, t, iv) for nn in nodes]
+        if all(p is not None and p <= base_pending[nn] for nn, p in zip(nodes, now)):
+            t_end = t
+            break
+    if t_end is None:
+        out["problems"].append(f"not drained by the evidence's end ({need} records and every node back to its "
+                               "base)")
+        return out
+    got = ix.before(CONTROLLER, RECLAIMED, t_end, 0) - base_r
+    t_e = t_s + floor_s * 1000
+    out.update(end_ms=t_end, records=got, records_differ_from_expected=got - need,
+               window_start_ms=t_e, chain_floor_s=floor_s)
+    probs = window_problems(ix, nodes, base_ms, t_end, iv, gap)
+    # Nothing else in the reclaimed count: nothing in flight at the base,
+    # and no other delete early enough to be reclaimed by the end.
+    if ix.before(CONTROLLER, "arca_controller_gc_backlog", t_s, gap * iv) != 0 \
+            or any(p != 0 for p in base_pending.values()):
+        probs.append(f"the base not quiet (GC backlog or records pending: {base_pending})")
+    other = sum(1 for r in records or [] if r.get("type") == "intent" and r.get("op") == "DELETE"
+                and r.get("stage") not in stages and base_ms <= r["wall_ms"] <= t_end - floor_s * 1000)
+    if other:
+        probs.append(f"{other} DELETE requests of other stages could be reclaimed by the end")
+    bound, parts = judge.d1_reclaimed_bound(samples, t_s, t_end, v, queue=True)
+    out["counter_parts"] = parts
+    for k in ("reconcile_deleted", "node_capacity_refusals", "commit_queue_refusals"):
+        if parts.get(k) is None:
+            probs.append(f"{k} not sampled over the window")
+        elif parts[k] > 0:
+            probs.append(f"{k} rose by {parts[k]} before the drain ended: other records in the reclaimed count")
+    for g in gateways:
+        if any(x >= 3 for _, x in ix.series(g, "arca_gateway_admission_state", t_s, t_end)):
+            probs.append(f"{g}: writes refused (admission state 3 or more) before the drain ended")
+    for st in stages:
+        rs = (tl.get(st) or {}).get("refusal_start_ms")
+        if rs is not None and rs <= t_end:
+            probs.append(f"stage {st}'s refusal began at {rs}, before the drain ended at {t_end}")
+    if t_end <= t_e:
+        probs.append("drained before the chain's floor: other records in the reclaimed count")
+    for k in ("arca_controller_reclaim_refused_total", "arca_controller_reclaim_errors_total"):
+        pts = ix.series(CONTROLLER, k, base_ms, t_end)
+        out[k] = (pts[-1][1] - pts[0][1]) if pts else None
+    passes = _passes(ix, nodes, t_s, t_end)
+    out["pass_list"] = passes
+    out["capacity"] = _capacity(passes, nodes)
+    out["first_reclaim_after_first_delete_s"] = (passes[0]["ms"] - t_s) / 1000 if passes else None
+    out["end_after_last_delete_s"] = (t_end - t_last) / 1000
+    w = (t_end - t_e) / 1000
+    out["window_s"] = w
+    out["drain_rate_records_per_s"] = got / w if w > 0 else None
+    out["gc_oldest_age_max_s"] = max((x for _, x in ix.series(CONTROLLER, "arca_controller_gc_backlog_oldest_age_"
+                                                              "seconds", t_s, t_end)), default=None)
+    out["gc_pass_max_s"] = max((x for _, x in ix.series(CONTROLLER, PASS_GC, t_s, t_end)), default=None)
+    last = max((t for target in [CONTROLLER] + list(nodes) for t, _ in ix.rows(target)), default=t_end)
+    out["compaction_tail"] = _tail(ix, nodes, base_ms, t_end, last, iv)
+    out["problems"] = probs
+    out["evaluable"] = not probs
+    return out
+
+
+def churn_trend(ix, nodes, p3, tl, v):
+    """R8's churn rule: every node's pending records at the passes over the
+    churn, after the chain's floor and one cycle, not grown by more than
+    one GC bunch."""
+    s6 = tl.get("6") or {}
+    t0, t1 = s6.get("start_ms"), s6.get("end_ms")
+    if t0 is None or t1 is None:
+        return {"holds": None, "reason": "stage 6 not recorded"}
+    t0 += (p3.get("chain_floor_s", 1200) + 90) * 1000
+    passes = [p for p in _passes(ix, nodes, t0, t1)]
+    if len(passes) < 2 * TREND_PASSES:
+        return {"holds": None, "reason": f"{len(passes)} passes over the churn, {2 * TREND_PASSES} needed"}
+    growth = {}
+    for n in nodes:
+        m = [ix.before(n, PENDING, p["ms"], 2 * v["interval_s"] * 1000) for p in passes]
+        if any(x is None for x in m):
+            return {"holds": None, "reason": f"{n}: pending records not sampled at every pass"}
+        growth[n] = max(m[-TREND_PASSES:]) - min(m[:TREND_PASSES])
+    return {"holds": all(g <= GC_BUNCH_RECORDS for g in growth.values()), "growth": growth,
+            "limit": GC_BUNCH_RECORDS, "passes": len(passes)}
+
+
+def analyse(samples, records, tl, cfg, nodes, gateways=("gateway0",)):
+    """Every phase by the rules, and the churn's trend."""
+    v = dict(judge.VALUES, **(cfg.get("judgement") or {}))
+    ix = Index(samples)
+    out = {name: phase(ix, samples, records, tl, cfg, nodes, gateways, name, st, v) for name, st in PHASES.items()}
+    out["P3"]["churn_trend"] = churn_trend(ix, nodes, out["P3"], tl, v)
+    out["rules"] = {"pass_n_min": PASS_N_MIN, "gc_bunch_records": GC_BUNCH_RECORDS, "trend_passes": TREND_PASSES,
+                    "allowance_s": RECLAIM_INTERVAL_S + judge.VALUES["interval_s"], "limits": LIMITS}
+    return out
+
+
+def _verdict(ok, **ev):
+    return dict(ev, result="NOT EVALUABLE" if ok is None else "PASS" if ok else "FAIL")
+
+
+def gate(analysis, tl, cfg):
+    """R8: the gate's reclaim conditions (11, 13, 14 / C1b, the churn's
+    reclaim) from CAP1's evidence only; any unknown is not evaluable."""
+    add = RECLAIM_INTERVAL_S + judge.VALUES["interval_s"]
+    p1, p2, p3 = (analysis or {}).get("P1") or {}, (analysis or {}).get("P2") or {}, (analysis or {}).get("P3") or {}
+    out = {"allowance_s": add}
+    if p1.get("evaluable"):
+        t13 = p1["window_s"] + add
+        out["13"] = _verdict(t13 <= LIMITS["13"], t13_s=t13, limit_s=LIMITS["13"])
+        t14 = (p1["end_ms"] - p1["last_ack_ms"]) / 1000 + add if p1.get("last_ack_ms") is not None else None
+        out["14"] = _verdict(None if t14 is None else t14 <= LIMITS["14"], t14_s=t14, limit_s=LIMITS["14"])
+    else:
+        out["13"] = out["14"] = _verdict(None, reason="P1 not evaluable", problems=p1.get("problems"))
+    stages = {}
+    for st in ("1", "2", "3", "4", "5", "6", "7"):
+        x = tl.get(st) or {}
+        if x.get("start_ms") is None or x.get("end_ms") is None:
+            stages = None
+            break
+        stages[st] = (x["end_ms"] - x["start_ms"]) / 1000 + (add if st in ("4", "5") else 0)
+    if not p2.get("evaluable") or stages is None:
+        out["11"] = _verdict(None, reason="P2 not evaluable" if not p2.get("evaluable") else "a stage not recorded",
+                             problems=p2.get("problems"))
+    else:
+        mx = {k: min(v, cfg.get("stage_max_s", {}).get(k, v)) for k, v in c3.STAGE_MAX_S.items()}
+        run_s = (tl["7"]["end_ms"] - tl["1"]["start_ms"]) / 1000 + 2 * add
+        a = None
+        if p2.get("drain_rate_records_per_s") and p2.get("first_reclaim_after_first_delete_s") is not None:
+            a = p2["first_reclaim_after_first_delete_s"] + p2["records_expected"] / p2["drain_rate_records_per_s"] \
+                + STAGE5_TAIL_S
+        over = [k for k, s in stages.items() if s > mx[k]]
+        ok = None if a is None else (not over and stages["5"] <= LIMITS["stage5"] and run_s <= LIMITS["run"]
+                                     and a <= LIMITS["stage5"])
+        out["11"] = _verdict(ok, stages_s=stages, stage_max_s=mx, over=over, run_s=run_s, run_limit_s=LIMITS["run"],
+                             stage5_reading_a_s=a, stage5_limit_s=LIMITS["stage5"])
+    s6 = tl.get("6") or {}
+    trend = p3.get("churn_trend") or {}
+    if not p3.get("evaluable") or trend.get("holds") is None or s6.get("completed") is None:
+        out["churn"] = _verdict(None, reason="P3 not evaluable" if not p3.get("evaluable") else
+                                trend.get("reason") or "stage 6 not recorded", problems=p3.get("problems"))
+    else:
+        out["churn"] = _verdict(bool(trend["holds"] and s6["completed"]), trend=trend, completed=s6["completed"])
+    return out
+
+
+def judge_cap(samples, records, tl, stop, cfg, nodes=("node0", "node1", "node2", "node3"), gateways=("gateway0",)):
+    """CAP1's outcome: ``Complete`` only when it ran S's stages to their end
+    unstopped, nothing was found, the binary is shown, the churn was
+    established and every phase is evaluable (a valid measurement; the
+    gate's verdicts are reported, not part of it); ``Not run`` when no
+    stage with load started; otherwise ``Incomplete`` with what is
+    missing. Never ``Passed``: CAP1 is not judged for R-110."""
+    v = dict(judge.VALUES, **(cfg.get("judgement") or {}))
+    have = samples is not None and records is not None
+    samples, records = samples or [], records or []
+    span = judge._run_span(tl)
+    findings = []
+    watch = [(CONTROLLER, "arca_controller_gc_skipped_referenced_total")] + \
+        [(n, k) for n in nodes for k in ("arca_node_reclaim_damaged", "arca_node_writes_unproven_total")]
+    findings += [f"{t} {k}" for t, k in watch if any(x > 0 for _, x in judge.series(samples, t, k))]
+    if span:
+        findings += [f"{n} arca_node_write_ownership_strict not 1" for n in nodes
+                     if any(x != 1 for t, x in judge.series(samples, n, "arca_node_write_ownership_strict")
+                            if span[0] <= t <= span[1])]
+    s7 = tl.get("7") or {}
+    vr = s7.get("verify") or {}
+    if vr.get("violations"):
+        findings.append(f"{len(vr['violations'])} keys differ from every candidate")
+    by = s7.get("scrub_by_class")
+    if (isinstance(by, list) and sum(by)) or (s7.get("manifest_findings") or 0) > 0:
+        findings.append(f"manifest findings {s7.get('manifest_findings')}, scrub findings {by}")
+    if stop and common.reason_class(stop.get("reason")) == "integrity":
+        findings.append(f"an integrity stop: {stop.get('reason')}")
+    missing = []
+    if not have:
+        missing.append("the samples or the ledger not read")
+    if "end_ms" not in s7 or not isinstance(vr, dict) or not vr.get("complete"):
+        missing.append("stage 7's verification not complete")
+    if s7.get("scrub_findings") is None:
+        missing.append("the scrub incomplete")
+    if not (tl.get("6") or {}).get("completed"):
+        missing.append("the churn not established (stage 6)")
+    for why in (judge.binary_unverified(tl), judge.baseline_probe_lost(tl)):
+        if why:
+            missing.append(why)
+    analysis = analyse(samples, records, tl, cfg, nodes, gateways) if have and span else None
+    if analysis:
+        for name in PHASES:
+            if not analysis[name]["evaluable"]:
+                missing.append(f"{name}: not evaluable: {'; '.join(analysis[name]['problems'][:5])}")
+    if span is None and not findings:
+        outcome = NOT_RUN
+    elif stop or missing or findings:
+        outcome = INCOMPLETE
+    else:
+        outcome = COMPLETE
+    return {"outcome": outcome, "kind": c3.CAP, "judged": False, "campaign": tl.get("campaign"),
+            "capacity": analysis, "gate": gate(analysis, tl, cfg) if analysis else None,
+            "missing": missing + ([f"stopped: {stop.get('reason')}"] if stop else []), "findings": findings,
+            "stop": stop, "values": v,
+            "never_judged": "CAP1 is never judged for R-110, and its data is never S's (§15 \"CAP1\")"}
+
+
+def report(d):
+    """The analysis and the gate's reclaim conditions of the run whose
+    evidence is in ``d`` (offline: its config.json, timeline.json,
+    samples.json and ledger.json)."""
+    cfg = common.read_json(os.path.join(d, "config.json"))["config"]
+    tl = common.read_json(os.path.join(d, "timeline.json"))
+    samples = common.read_json(os.path.join(d, "samples.json"))
+    records = common.read_json(os.path.join(d, "ledger.json"))
+    nodes = tuple(f"node{i}" for i in range(cfg["settings"]["nodes"]))
+    a = analyse(samples, records, tl, cfg, nodes)
+    return {"run_id": cfg["run_id"], "kind": tl.get("kind"), "analysis": a, "gate": gate(a, tl, cfg)}
+
+
+def main(argv=None):
+    """``report <evidence directory>``: prints the analysis (offline only,
+    no host)."""
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 2 or argv[0] != "report":
+        print("usage: python3 -I -m r110.cap report <evidence directory>", file=sys.stderr)
+        return 2
+    print(json.dumps(report(argv[1]), indent=1, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

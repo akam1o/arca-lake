@@ -2110,3 +2110,249 @@ leaves a choice, the conservative one is taken and named.
    own deletes' reclaim (about 1,290 s later) fell outside it. In S, the
    churn's own deletes are reclaimed during its 5,400 s.
 
+
+### 2026-12-03, after M2: CAP1, the reclaim capacity measurement (tools; no run)
+
+For the maintainer. The gate after M2 is BLOCKED_BY_FEASIBILITY because
+M measured no reclaim capacity (§15 "S1 values and the gate after M2",
+items 4 and 5). The user's decision (2026-12-03): slot 3 of the attempt
+ledger is **CAP1**, a counted run never judged for R-110; slot 4 is S1,
+run only if CAP1 is valid and all 15 conditions of the gate are known and
+met. No new rehearsal; no host measurement outside the slots. No run is
+made by this record, and no value of this plan moves.
+
+1. **What H does** (6fa65b39, read only; `crates/controller/src/process.rs`,
+   `gc.rs`, `crates/storage-node/src/reclaim.rs`, `service.rs`).
+   - A DELETE commits metadata only. GC collects a generation `gc_grace`
+     (600 s) after its retirement: a pass every 30 s after the last one
+     ends, in batches of 1,000 (32 at once) until a batch is short or
+     30 s have passed. GC's shard delete retires the record on the node,
+     at the node's time.
+   - The record is due 600 s later (the retention). The skew (60 s) only
+     refuses an observation ahead of the node's clock; it never delays a
+     record. So a record is reclaimable at least 1,200 s after its
+     delete's request, typically about 1,290 s plus the passes' times.
+   - A reclaim pass runs 60 s after the last one ended, on every node at
+     once (`reclaim_parallel_nodes` 4). It has no cap and no time
+     budget: it drains every due record. It adds its count to
+     `arca_controller_reclaimed_total` at its end, so one rise is one
+     pass, and `arca_controller_pass_last_seconds{task="reclaim"}` is
+     that pass's time, the slowest node's.
+   - GC and reclaim delete only on nodes holding the current delete
+     fence. A node refuses a reclaim on an incarnation, fence, epoch,
+     identity, store epoch or retention mismatch (counted as refused).
+2. **No backlog is compressed.** The only legitimate way to compress
+   one, an operator hold of the delete fence, would stop GC,
+   reconciliation, reclaim and eviction cluster-wide. It would write
+   the hold to the metadata and change the admission's GC-backlog input
+   during the fill, and it would create pass sizes S never has. It is
+   excluded (the user, 2026-12-03). A controller restart resets the
+   counters and the leadership, and ReadOnly refuses client deletes.
+   Instead, CAP1 forms **finite cohorts at S's own shapes** and observes
+   their complete drain. No setting, schedule or clock is changed.
+3. **CAP1 runs S's stages and values verbatim** (S1's: L0 63,525; D1
+   15,881; stage 4 at most 63,525; L1 31,762; the churn at 5 + 5/s for
+   5,400 s in nine 600 s windows). It uses one 20/s bucket (burst 5,
+   concurrency 4, the probe's slot kept), binary H, S's limits, stage
+   maxima and stop rules, and the end-of-run integrity check of stage 7.
+   Its phases:
+   - **P1**, stage 4: D1's 47,643 records, reclaimed while the fill runs
+     at 10/s toward the refusal.
+   - **P2**, stage 5: 238,221 records.
+   - **P3**, stage 6: the churn's 81,000 records, plus the probe keys
+     deleted just before it (stage `5-tail`), reaching reclaim from about
+     1,290 s on.
+
+   A C3a or C1b shortfall ends CAP1 as it would end S, and is reported.
+4. **The rules, fixed before the run** (`benchmarks/linux/r110/cap.py`,
+   pinned by the tools' sha256 in CAP1's approval):
+   - **R1, the cohort.** n is the phase's DELETE operations not shown
+     refused; an unknown outcome counts as a delete. N is the reclaimed
+     count's rise, cross-checked against 3n.
+   - **R2, the window's start:** the first DELETE's request plus
+     1,200 s, the earliest possible reclaim.
+   - **R3, the end:** the first controller sample with the count risen
+     by 3n **and** every node's pending records back to its base.
+   - **R4, the drain rate:** r = N / (end − start).
+   - **R5, validity.** A phase is **not evaluable** when its window has:
+     - a controller or **per-node** sample gap above 30 s;
+     - a counter going back on the controller or a node (a restart or
+       reset), or a process's CPU time going back;
+     - a process (the private FoundationDB, the controller, the gateway,
+       each node) whose CPU time is not sampled over the whole window
+       (none sampled would hide its restart);
+     - a leadership change (not leader; token, acquisitions or losses
+       changing);
+     - a fence not open, a fence generation change, or a stale node;
+     - a pass skipped for the cluster's state, or a required value not
+       sampled;
+     - a base that is not quiet;
+     - a DELETE of another stage early enough to be reclaimed by the end;
+     - orphans removed, shard writes refused for capacity, or PUTs the
+       commit queue refused (their aborted generations retire too;
+       `judge.d1_reclaimed_bound`'s parts);
+     - a write refusal (a gateway's admission state 3 or more, or stage
+       4's recorded refusal start) at or before the end.
+
+     In particular, P1 is not evaluable if the fill's refusal began
+     before D1's drain ended. **A single commit-queue SlowDown or node
+     capacity refusal in P1's window** makes P1, and so conditions 13
+     and 14, not evaluable: the slot is spent and S1 is not run.
+   - **R6, passes.** Each pass is a backlog-continuous interval: its
+     records over its time, plus a per-node lower bound from each node's
+     pending drop. These are explanatory only, never extrapolated past
+     the largest pass seen.
+   - **The compaction's tail** (each node's compaction backlog back to its
+     base, its counters still) is reported per phase, **apart from** the
+     drain window.
+   - **R7, the allowance.** Every projected end adds one reclaim interval
+     and one sampling interval (60 + 15 s). There is one run, so the
+     minima and maxima are used as stated, never a mean. No further
+     margin and no factor afterwards.
+   - **R8, the gate's reclaim conditions**, from CAP1's evidence only:
+     - **13 passes if and only if** T13 = (P1's window) + 75 s ≤
+       1,200 s; T13 already includes the 60 s and the 15 s.
+     - **14 / C1b:** (P1's end − D1's last acknowledgement) + 75 s ≤
+       3,000 s.
+     - **11:**
+       - every stage's time as CAP1 ran it, plus 75 s for each of stages
+         4 and 5, within its maximum;
+       - stage 5 ≤ 9,000 s and the run ≤ 15 h;
+       - reading A at P2's rate ≤ 9,000 s: P2's first reclaim after its
+         first delete, + 3n / r, + 780 s for C2's settle and C3a's
+         window. Reading A only makes the check stricter: both the
+         measured stage times and reading A must pass.
+     - **The churn:** P3 drained, the churn established, and no node's
+       pending records at its passes grown by more than one GC bunch
+       (1,800 records) from the first ten passes to the last ten (after
+       the chain's floor and a cycle).
+   - **R9, no extrapolation.** A phase not evaluable leaves its
+     conditions not evaluable; unknowns never pass.
+5. **The outcome.** CAP1 is `Complete` only when all of these hold:
+   - S's stages ran to their end unstopped and nothing was found;
+   - the binary is shown and the baseline probe was kept;
+   - the churn was established, and every phase is evaluable (a valid
+     measurement).
+
+   Otherwise it is `Incomplete` (`Not run` before any load). It is never
+   `Passed`. `result.json` carries `kind: cap`, `judged: false`, the
+   analysis and the gate's reclaim conditions. The judge refuses a CAP
+   timeline, and `derive-s` refuses CAP's evidence. CAP1's data is never
+   S's.
+6. **The ledger** (§7 as amended).
+   - Run ID `r110-c3-cap1-<UTC time>`, kind `cap`, S's limits and run
+     time (15 h).
+   - CAP1 runs only after a Complete M and before any S. It takes **S2's
+     slot** (M2 took S3's), so it takes slot 3.
+   - No M after CAP1. **S1 only if CAP1 is valid and all 15 conditions
+     are known and met:** the claim refuses S1 unless CAP1's ledger
+     verdict is `Complete` with its `result.json` digest intact, and
+     unless S1's approval names CAP1's `result.json` sha256 (the
+     ledger's) and the gate's record (path and sha256; item 11). The
+     claim reads the record again: verdict `MET`, every row `PASS`,
+     naming S1's run ID and configuration sha256, and the ledger's M and
+     CAP1 with their recorded result digests. An `Incomplete` or `Not run`
+     CAP1, or one closed without a result, leaves no S1.
+   - After CAP1 only S1 remains: **no S2, no S3, no S rerun.** A CAP1
+     that leaves no result is closed as `Incomplete`.
+   - CAP1's approval is its own: `kind: "cap"`, `judged: false`.
+     Neither field is allowed in an M's or an S's approval.
+7. **Sampled in CAP1 and S1** (one tools pin): the controller's
+   `arca_controller_leader`, `_leader_token`, `_leader_acquired_total`,
+   `_leader_lost_total`, `_task_errors_total`, `_guard_refusals_total`,
+   `_passes_skipped_by_state_total`, `_gc_passes_total` and
+   `_nodes_not_deferring`.
+8. **The risk of S's program's first execution, mitigated offline.** S's
+   program has never run on H, and CAP1 is its first execution;
+   rehearsals are not allowed. A **local test** (never a host
+   measurement; `tests/test_cap.py`, `StagePaths`) drives the real
+   driver through **every S stage path** and CAP's against a simulated
+   cluster:
+   - the chain's model on a virtual clock;
+   - the fill to its refusal and the hold;
+   - D1's chain;
+   - stage 5's probes, deletes, settle and C3a loop, and its volume
+     (stage 4's keys plus the baseline share);
+   - the churn's T8 windows at 5,400 s and 5 + 5/s;
+   - stage 7's verification, manifests and scrub;
+   - the collection, S's judgement and CAP's analysis.
+
+   The command lines, directories and stage-2 targets of an S and a CAP
+   configuration are parsed and checked (`test_argv`, `test_dirs`).
+   **Not exercised offline:**
+   - the new families' real output (`arca_controller_leader` and the
+     others of item 7: names checked against the product's source only);
+   - the analyser on real evidence (only the labelled offline replay of
+     M2, whose windows are not evaluable);
+   - the reconcile counter's part (`reconcile_deleted` from the
+     controller's log) on real data;
+   - the real load against a real admission refusal;
+   - a natural recovery of the refusal (covered by the fakes' unit tests
+     only);
+   - the churn's 5,400 s at the real bucket;
+   - `live_count` against a real cluster;
+   - the sampler, guard and sentinel over 15 h;
+   - a collection at S's size (about 0.45 GB, `--log-cap 256M`);
+   - the product's own pass times at S's volume.
+9. **Budget** (S's limits):
+   - 446,170 planned attempts (of 500,000); about 163 MB of PUTs (of
+     1 GiB); live at most 127,050;
+   - about 11 to 12 h (of 15 h);
+   - the private FoundationDB's cap 3,711,503,209 B and the test
+     directories' 10,153,954,153 B;
+   - evidence about 0.45 GB;
+   - within the 24 h window, with the drain and the collection.
+10. **Mutation entries** for the new checks come after the mutation
+    harness's open change merges. The two entries on the S2/S3 rule
+    ("another S after a Passed one", "an S without a recorded verdict
+    passed over") name lines this change removed (S2 and S3 are never
+    claimed now), and are retired then.
+11. **The gate after M and CAP1** (`benchmarks/linux/r110/gate.py`, fixed
+    now; review of #115). One record of all 15 conditions with their
+    inputs, formulas, values, limits and `PASS`, `FAIL` or `NOT
+    EVALUABLE`, from M's evidence, CAP1's evidence and S1's
+    configuration:
+    - `R_b`, S's values and condition 5 (C2's unit) stay M's (1 to 5).
+    - Every resource and time condition takes the **larger** of CAP1's
+      measurement at S's scale and M's extrapolation, against the
+      plan's limits, unchanged:
+      - 6, the private FoundationDB (data, and traces to 15 h) × 1.5,
+        within 6 GiB and S1's cap;
+      - 7, the test directories' rows and the projected use;
+      - 8, the free floors (HOST_B's data mount, the operator's
+        evidence root; both preflights' smaller free space);
+      - 9, the roots of HOST_A and HOST_B;
+      - 10, memory at `R_b` against HOST_B's available memory less
+        2 GiB; the processes no target samples (the guards, the
+        sentinel, sshd: tens of MB) count as a fixed **256 MiB**
+        allowance added to the value;
+      - 11, each stage's time and S's total;
+      - 12, stage 7;
+      - 15, the churn, M4's and CAP1's 5,400 s with the reclaim
+        keeping pace under it;
+      - B1 to B3, the attempts, the PUT bytes and the evidence.
+    - 11, 13 and 14 / C1b take the reclaim from CAP1 with the one
+      cohort-drain model (item 4). CAP1 Complete with every phase
+      evaluable is a row too.
+    - Anything unknown is not met. The verdict is `MET` only when every
+      row passes. The record is written once
+      (`python3 -I -m r110.gate <M evidence> <CAP1 evidence> <S1
+      configuration> <record>`), and S1's approval names its sha256. The
+      record is stored **outside both evidence directories** (the
+      command refuses a path inside either).
+    - Rows 8 and B3 (and the logs in 7's extrapolation) take the sizes
+      of the logs, samples and ledger from each run's collection
+      manifest (`private/manifest.json`), fixed at its collection, never
+      from walking the directory. A file added there later never changes
+      a row. An incomplete manifest leaves them unknown. The operator
+      keeps each run's evidence about twice (its saved copies and the
+      driver's samples and ledger), so row 8 counts twice the
+      collection.
+    - At S1's claim the gate is **computed again** from the ledger's M and
+      CAP1 evidence directories and S1's configuration. Its rows and
+      verdict must equal the record's exactly. An edited record approved
+      under its new sha256 never passes, and the rows B1 to B3 and
+      CAP1's row are enforced as computed. Evidence changed after the
+      record also fails the claim.
+    - This use of CAP1's data is for the gate only. S's results never
+      take it.

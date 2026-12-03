@@ -170,11 +170,11 @@ class SameBinary(t3.Ledger):
     """M and S run the same binary (commit, sha256, record), unless the
     approval names the §15 change (the attempt budget kept)."""
 
-    def test_s_on_another_binary_is_refused(self):
+    def test_cap1_on_another_binary_is_refused(self):
         m1 = self.cfg("m1")
         self.claim(m1)
         self.finish(m1, c3.COMPLETE)
-        s1 = self.cfg("s1")
+        s1 = self.cfg("cap1")
         for k, v in (("sha256", "e" * 64), ("commit", "e" * 40), ("record_sha256", "e" * 64)):
             other = copy.deepcopy(s1)
             other["binary"][k] = v
@@ -363,7 +363,8 @@ class Window(td.Base):
                                window_start="2027-01-01T11:00:00+00:00", window_end=end, approved_by="x",
                                campaign=c3.CAMPAIGN, campaign_run="s1", tools_sha256=evidence.tools_sha256()["tree"],
                                plan_commit="1" * 40, shard_bytes_per_object=1536, campaign_slot=2,
-                               ledger_anchor={"seq": 1, "sha256": "0" * 64},
+                               ledger_anchor={"seq": 1, "sha256": "0" * 64}, cap_result_sha256="0" * 64,
+                               gate_record="/nowhere/gate.json", gate_record_sha256="0" * 64,
                                rerun={"previous_run_id": "r110-c3-m1-20270101T000000Z", "cause": "c",
                                       "change": "c", "hypothesis": "h"}), f)
             err = io.StringIO()
