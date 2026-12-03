@@ -154,6 +154,9 @@ class Record(GateBase):
         # maximum (reading A only makes the check stricter).
         self.assertEqual(r["11"]["result"], gate.FAIL)
         self.assertGreater(r["11"]["inputs"]["m_extrapolation"]["5"], c3.STAGE_MAX_S["5"])
+        # Each stage the larger of M's and CAP1's.
+        for st, v in r["11"]["value"]["stages_s"].items():
+            self.assertEqual(v, max(r["11"]["inputs"]["m_extrapolation"][st], r["11"]["inputs"]["cap1_measured"][st]))
         self.assertEqual(rec["verdict"], gate.NOT_MET)
         self.assertEqual((rec["m_run_id"], rec["cap_run_id"], rec["s1_run_id"]),
                          (self.m_id, self.k_id, self.s1["run_id"]))
@@ -165,6 +168,14 @@ class Record(GateBase):
         with self.good_p2():
             rec = gate.evaluate(self.m, self.k, self.s1_path)
         self.assertEqual(rec["verdict"], gate.MET, {r["n"]: r["result"] for r in rec["rows"]})
+        r11 = self.rows(rec)["11"]
+        m_total = sum(r11["inputs"]["m_extrapolation"].values()) + gate.TRANSITIONS_S
+        k_total = gate.Run(self.k).span_h() * 3600 + 2 * 75
+        self.assertEqual(r11["value"]["total_s"], max(m_total, k_total))
+        # A record missing a row (all the others passing) is never met.
+        m, k = gate.Run(self.m), gate.Run(self.k)
+        part = gate._record(m, k, "0" * 64, self.s1, [r for r in rec["rows"] if r["n"] != "B2"])
+        self.assertEqual(part["verdict"], gate.NOT_MET)
         p = os.path.join(self.t.name, "gate.json")
         sha = gate.write(rec, p)
         self.assertEqual(sha, gate._sha_file(p))
@@ -208,6 +219,25 @@ class Record(GateBase):
         with self.good_p2():
             r = self.rows(gate.evaluate(self.m, self.k, self.s1_path))
         self.assertEqual((r["8"]["result"], r["9"]["result"]), (gate.PASS, gate.FAIL))
+
+    def test_s1s_own_foundationdb_cap(self):
+        s1 = json.loads(open(self.s1_path).read())
+        s1["stop_rules"]["fdb_dir_cap_bytes"] = 1 << 20
+        with open(self.s1_path, "w") as f:
+            json.dump(s1, f)
+        with self.good_p2():
+            r = self.rows(gate.evaluate(self.m, self.k, self.s1_path))["6"]
+        self.assertLess(r["value"], c3.FDB_DIR_CAP_MAX)
+        self.assertEqual(r["result"], gate.FAIL)
+
+    def test_the_churn_needs_ms_too(self):
+        p = os.path.join(self.m, "timeline.json")
+        tl = common.read_json(p)
+        tl["6"]["churn"]["done"] = False
+        common.atomic_write_json(p, tl)
+        with self.good_p2():
+            r = self.rows(gate.evaluate(self.m, self.k, self.s1_path))["15"]
+        self.assertEqual(r["result"], gate.FAIL)
 
     def test_an_incomplete_cap1_or_m_is_not_met(self):
         res = common.read_json(os.path.join(self.k, "result.json"))
@@ -278,6 +308,8 @@ class Record(GateBase):
                                                                                     default=str))
         self.assertAlmostEqual(after["B3"]["inputs"]["cap1_measured"],
                                9000 * 15 / gate.Run(self.k).span_h())
+        self.assertEqual(after["B3"]["value"], max(after["B3"]["inputs"]["cap1_measured"],
+                                                   after["B3"]["inputs"]["m_extrapolation"]))
         # An incomplete collection: its sizes are not known.
         _manifest(self.k, complete=False)
         with self.good_p2():

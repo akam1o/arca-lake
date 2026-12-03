@@ -310,6 +310,29 @@ class Analysis(unittest.TestCase):
         s.edit("node1", 0, 120, **{cap.PENDING: 5})
         self.assertTrue(any("the base not quiet" in x for x in s.p1()["problems"]))
 
+    def test_a_counter_part_not_sampled_is_not_evaluable(self):
+        s = Synthetic()
+        s.drop("controller-log", 0, 4000)
+        p = s.p1()
+        self.assertIn("reconcile_deleted not sampled over the window", p["problems"])
+
+    def test_a_gc_backlog_at_the_base_is_not_evaluable(self):
+        s = Synthetic()
+        s.edit("controller", 0, 90, arca_controller_gc_backlog=4)
+        p = s.p1()
+        self.assertTrue(any("the base not quiet" in x for x in p["problems"]), p["problems"])
+
+    def test_a_count_risen_before_the_chains_floor_is_not_evaluable(self):
+        # Other records in the count: it reaches 3n at 300 s, before any of
+        # the cohort's could be reclaimed (1,300 s), nothing pending.
+        s = Synthetic()
+        for x in s.samples:
+            if x["target"] == "controller" and x["ended_wall_ms"] >= s.ms(300):
+                x["values"][cap.RECLAIMED]["value"] += 1800
+        p = s.p1()
+        self.assertLessEqual(p["end_ms"], p["window_start_ms"])
+        self.assertIn("drained before the chain's floor: other records in the reclaimed count", p["problems"])
+
     def test_a_refused_delete_is_not_in_the_cohort_and_an_unknown_one_is(self):
         s = Synthetic()
         s.ledger.op_("4", "op", "DELETE", "r", s.ms(120), result="refused")
