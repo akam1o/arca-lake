@@ -176,13 +176,58 @@ class Harness(unittest.TestCase):
         self.assertEqual(res[LOOSE[0]]["outcome"], "error")
         self.assertTrue(any(x.startswith("control test_dep: error") for x in lines), lines)
 
-    def test_a_crash_outside_the_mutated_code_is_an_error(self):
+    def test_an_environment_error_is_not_a_kill(self):
         self.write("pkg/tests/test_crash.py", TEST.replace("        self.assertTrue(mod.ok(10))\n",
                                                            "        if mod.ok(11):\n"
                                                            "            raise OSError('unrelated')\n"))
         res, _ = self.run_new([LOOSE[:4] + ("test_crash",)])
         self.assertEqual(res[LOOSE[0]]["outcome"], "error")
-        self.assertIn("outside the mutated code", res[LOOSE[0]]["detail"])
+        self.assertIn("environment errors only", res[LOOSE[0]]["detail"])
+
+    def test_a_test_erring_on_the_mutants_result_kills(self):
+        # A record the mutant left out, read by the test: a KeyError there.
+        self.write("pkg/tests/test_key.py", TEST.replace("        self.assertFalse(mod.ok(11))\n",
+                                                         "        {False: 1}[mod.ok(11)]\n"))
+        res, _ = self.run_new([SAME[:4] + ("test_key",), LOOSE[:4] + ("test_key",)])
+        self.assertEqual((res[SAME[0]]["outcome"], res[LOOSE[0]]["outcome"]), ("survived", "killed"))
+        self.assertIn("KeyError", res[LOOSE[0]]["detail"])
+
+    def test_a_run_ended_through_the_mutated_code_kills(self):
+        # The test interrupts the code; the protection was its handler.
+        self.write("pkg/mod.py", MOD + "\n\ndef guarded(f):\n    try:\n        f()\n"
+                   "    except KeyboardInterrupt:\n        return 'stopped'\n")
+        self.write("pkg/tests/test_int.py", TEST + "\n    def test_interrupt(self):\n"
+                   "        def f():\n            raise KeyboardInterrupt\n"
+                   "        self.assertEqual(mod.guarded(f), 'stopped')\n")
+        res, _ = self.run_new([("no handler", "pkg/mod.py", "    except KeyboardInterrupt:\n        return 'stopped'\n",
+                                "    finally:\n        pass\n", "test_int")])
+        self.assertEqual(res["no handler"]["outcome"], "killed")
+        self.assertIn("KeyboardInterrupt raised through the mutated code", res["no handler"]["detail"])
+
+    def test_a_mutant_run_by_the_tests_own_processes_is_proven(self):
+        # The test imports the module only in a child process.
+        self.write("pkg/tests/test_child.py", "import subprocess, sys, unittest\n\n\nclass T(unittest.TestCase):\n"
+                   "    def test_limit(self):\n        r = subprocess.run([sys.executable, '-I', '-c', "
+                   "\"import sys; sys.path.insert(0, '.'); from pkg import mod; sys.exit(mod.ok(11))\"])\n"
+                   "        self.assertEqual(r.returncode, 0)\n")
+        res, _ = self.run_new([SAME[:4] + ("test_child",), LOOSE[:4] + ("test_child",)])
+        self.assertEqual((res[SAME[0]]["outcome"], res[LOOSE[0]]["outcome"]), ("survived", "killed"))
+        self.assertIn("the tests' own processes", res[LOOSE[0]]["detail"])
+        # Without bytecode written by the child, nothing proves its source.
+        self.write("pkg/tests/test_child.py", open(os.path.join(self.root, "pkg/tests/test_child.py")).read()
+                   .replace("'-I', '-c'", "'-I', '-B', '-c'"))
+        res, _ = self.run_new([LOOSE[:4] + ("test_child",)])
+        self.assertEqual(res[LOOSE[0]]["outcome"], "error")
+
+    def test_a_dead_test_process_kills_only_when_declared(self):
+        self.write("pkg/tests/test_die.py", "import os, signal\n" + TEST.replace(
+            "        self.assertFalse(mod.ok(11))\n", "        if mod.ok(11):\n            os.kill(os.getpid(), signal.SIGKILL)\n"))
+        entry = LOOSE[:4] + ("test_die",)
+        res, _ = self.run_new([entry])
+        self.assertEqual(res[LOOSE[0]]["outcome"], "error")
+        with mock.patch.dict(mutate.DIED_DETECTS, {LOOSE[0]: "the code signals its own process"}):
+            res, _ = self.run_new([entry])
+        self.assertEqual(res[LOOSE[0]]["outcome"], "killed")
 
     def test_a_test_failing_without_a_mutant_does_not_kill(self):
         self.write("pkg/tests/test_flaky.py", TEST + "\n    def test_always(self):\n        self.fail('no')\n")

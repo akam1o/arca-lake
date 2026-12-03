@@ -5,17 +5,23 @@ benchmarks/linux: python3 -I r110/tests/mutate.py [test_module ...]
 
 Each mutant runs in a fresh temporary copy of the tools (the working tree
 is only read, so an interrupted run never leaves it mutated), with no
-bytecode cache read or written (no ``__pycache__`` copied, ``-B``, an
-empty ``pycache_prefix``), and the test process records the sha256 of
-every source it compiles: a mutant counts only when the mutated file was
-compiled from exactly the mutated text. Outcomes: killed (a test failed,
-or raised through the mutated code), survived, broken mutant (the mutant
-does not compile or fails with a name, syntax or import error in the
-mutated file), timeout (killed only for the entries in
-``TIMEOUT_DETECTS``, each with its reason), not run here (``LINUX_ONLY``
-off Linux) and error (anything else: no proof of the source, a failing
-control, a test erroring outside the mutated code)."""
-import concurrent.futures, hashlib, json, os, shutil, signal, subprocess, sys, tempfile, threading
+bytecode cache read or written by the test process (no ``__pycache__``
+copied, ``-B``, an empty ``pycache_prefix``), and the test process
+records the sha256 of every source it compiles: a mutant counts only when
+the mutated file was compiled from exactly the mutated text (or, imported
+only by the tests' own processes, when the bytecode they wrote for it is
+the mutant's code). Each test module first runs without a mutant (its
+control); tests that fail there are left out of its mutants' verdicts.
+
+Outcomes: killed (a test failed, or errored on the mutant's behaviour,
+or the run ended with an exception raised through the mutated code);
+survived; broken mutant (the mutant does not compile, or a name, syntax
+or import error in the mutated file); timeout and a test process killed
+by a signal (killed only for the entries in ``TIMEOUT_DETECTS`` and
+``DIED_DETECTS``, each with its reason); not run here (``LINUX_ONLY`` off
+Linux); error (anything else: no proof of the source, a control that does
+not load, an environment error such as ``OSError``, a crash)."""
+import concurrent.futures, hashlib, json, marshal, os, shutil, signal, subprocess, sys, tempfile, threading
 # (name, file, original, replacement[, test module]): the module defaults
 # to test_load.
 muts = [
@@ -82,7 +88,7 @@ muts = [
  ("load: 5xx does not stop", "r110/load.py", "        if r.status >= 500 and r.status != 503:\n            self.stop(\"unexpected-5xx\")", "        pass"),
  ("load: refused new key keeps its slot", "r110/load.py", "            if new_live and (result in (\"refused\", \"not-sent\") or (result is None and not handed)):", "            if new_live and result is None and not handed:"),
  ("load: connection refused taken as sent", "r110/s3.py", "            if self._c.sock is None:\n                # A failed connection sends nothing: ``not-sent``, not unknown.\n                self._c.connect()\n", ""),
- ("load: probe failures ignored", "r110/load.py", "                if bad >= failures or slow:\n                    self.stop(\"probe\")\n                    return", "                pass"),
+ ("load: probe failures ignored", "r110/load.py", "                if bad >= failures or slow:\n                    self.stop(\"probe\")\n                    return \"probe-rule\"", "                pass"),
  ("watchdog: arguments not quoted", "r110/watchdog.py", "    return \" \".join([\"python3\", \"-I\", \"-\"] + [shlex.quote(str(a)) for a in argv])", "    return \" \".join([\"python3\", \"-I\", \"-\"] + [str(a) for a in argv])", "test_guard"),
  ("guard: signals itself (pid)", "r110/guard.py", "        if rec[\"pid\"] in mine:", "        if False:", "test_guard"),
  ("guard: signals the guard records", "r110/guard.py", "KEEP_PREFIXES = (\"guard\", \"sampler\", \"sentinel\")", "KEEP_PREFIXES = (\"sampler\", \"sentinel\")", "test_guard"),
@@ -172,7 +178,7 @@ muts = [
  ("an unconfirmed sentinel ended", "r110/watchdog.py", "            unconfirmed = res.get(\"group_empty\") is False or res.get(\"services_confirmed\") is False", "            unconfirmed = res.get(\"group_empty\") is False", "test_integration"),
  ("an interrupt in the drain loses the evidence", "r110/driver.py", "            except KeyboardInterrupt:\n                self.ev.failures.append(\"drain: interrupted (SIGINT): the stops and the evidence follow\")\n", "", "test_driver"),
  # The final stops (0.1.0 preparation).
- ("finish: unconfirmed services pass", "r110/driver.py", "        if not stop_confirmed(v):\n            out[n] = v\n    return out", "    return out", "test_driver"),
+ ("finish: unconfirmed services pass", "r110/driver.py", "    for n, v in verdicts.items():\n        if not stop_confirmed(v):\n            out[n] = v\n    return out", "    return out", "test_driver"),
  ("finish: watching ended with stops unconfirmed", "r110/driver.py", "            self.ev.failures.append(f\"final stops not confirmed: {sorted(problems)}\")\n            return False", "            self.ev.failures.append(f\"final stops not confirmed: {sorted(problems)}\")", "test_integration"),
  ("finish: an empty listing after setup passes", "r110/driver.py", "    if setup_started and not started:\n        out[\"listing\"] = \"started.list is empty after setup\"", "    pass", "test_driver"),
  ("finish: no retry", "r110/driver.py", "FINAL_STOP_ROUNDS = 2  # retries", "FINAL_STOP_ROUNDS = 0  # retries", "test_driver"),
@@ -573,12 +579,29 @@ muts = [
  ('points: a sample counted whatever its start', 'r110/driver.py', '            if x.get("status") in ("ok", "partial") and x.get("started_wall_ms", x.get("ended_wall_ms", 0)) > t:', '            if x.get("status") in ("ok", "partial"):', 'test_c3'),
 ]
 
-# Entries whose protection is a deadline or a watchdog: with it removed the
-# tests wait, so their timeout is the detection (name -> why).
-TIMEOUT_DETECTS = {}
-# Entries whose killing tests need Linux /proc (name -> why): elsewhere they
-# are "not run here", never killed or survived.
-LINUX_ONLY = {}
+# Entries whose removal makes the code under test wait for ever: their
+# timeout is the detection (name -> why).
+TIMEOUT_DETECTS = {
+    "load group not stopped": "the group's stop faked as confirmed: the guard then reaps the load with no timeout, "
+                              "and the load, never stopped, never ends",
+    "F3: the load reaped before its group is stopped": "the guard waits for the load before stopping it: the load "
+                                                       "only ends when stopped",
+}
+# Entries whose removal makes the code under test kill the test process
+# itself: its death by a signal is the detection (name -> why).
+DIED_DETECTS = {
+    "guard: signals itself (pid)": "the guard's own pid no longer skipped: the guard, run in the test process, "
+                                   "signals that process (test_guard's test_the_guard_never_signals_itself)",
+}
+# Entries whose killing tests run only on Linux (name -> why): elsewhere
+# they are "not run here", never killed or survived.
+LINUX_ONLY = {
+    "binary: the exe read without the start time (Linux only)": "test_c3_binary's /proc tests (skipped elsewhere)",
+    "H: the precheck takes itself for the campaign": "test_c3_binary's /proc tests (skipped elsewhere)",
+    "H: another CARGO_HOME accepted": "test_c3_binary's /proc tests (skipped elsewhere)",
+    "finish: watching ended with stops unconfirmed": "test_integration.FinalStops, whose real sentinel does not "
+                                                     "start on macOS (both its tests fail there without a mutant)",
+}
 
 BENCH = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # What a mutant's tree holds: ``fresh`` copied for each mutant, ``shared``
@@ -608,13 +631,15 @@ def source_to_code(self, data, path, *a, **k):
 
 importlib.machinery.SourceFileLoader.source_to_code = source_to_code
 sys.path.insert(0, ".")
+# The environment's errors: never a test seeing a change.
+ENV = (OSError, MemoryError, RecursionError, SystemExit)
 
 
 class Result(unittest.TestResult):
     def note(self, kind, test, err):
         frames = [os.path.realpath(f.filename) for f in traceback.extract_tb(err[2])]
         self.notes.append({"kind": kind, "test": test.id(), "type": err[0].__name__, "in_target": target in frames,
-                           "text": "".join(traceback.format_exception(*err))[-3000:]})
+                           "env": issubclass(err[0], ENV), "text": "".join(traceback.format_exception(*err))[-3000:]})
 
     def addFailure(self, test, err):
         super().addFailure(test, err)
@@ -636,8 +661,10 @@ try:
     result.notes = []
     unittest.defaultTestLoader.loadTestsFromName(module).run(result)
     out.update(run=result.testsRun, skipped=len(result.skipped), notes=result.notes)
-except BaseException:  # noqa: BLE001 - recorded, never taken as a test failure
+except BaseException as e:  # noqa: BLE001 - recorded, never taken as a test failure
     out["load_error"] = traceback.format_exc()[-3000:]
+    out["load_error_type"] = type(e).__name__
+    out["load_error_in_target"] = target in [os.path.realpath(f.filename) for f in traceback.extract_tb(e.__traceback__)]
 loaded = {}
 for m in list(sys.modules.values()):
     f = getattr(m, "__file__", None)
@@ -699,7 +726,7 @@ def kill_group(p):
 
 def execute(tree, root, d, module, target, timeout):
     """Runs one test module in the tree at ``root``: (report or None, log
-    tail), or ("timeout", log tail)."""
+    tail, exit status), or ("timeout", log tail, None)."""
     work = os.path.join(root, tree["workdir"])
     report = os.path.join(d, "report.json")
     log_path = os.path.join(d, "log")
@@ -712,10 +739,10 @@ def execute(tree, root, d, module, target, timeout):
         with LIVE_LOCK:
             LIVE.add(p)
         try:
-            p.wait(timeout=timeout)
+            rc = p.wait(timeout=timeout)
             timed_out = False
         except subprocess.TimeoutExpired:
-            timed_out = True
+            rc, timed_out = None, True
         finally:
             kill_group(p)
             with LIVE_LOCK:
@@ -723,38 +750,68 @@ def execute(tree, root, d, module, target, timeout):
     with open(log_path, "rb") as f:
         tail = f.read()[-2000:].decode(errors="replace")
     if timed_out:
-        return "timeout", tail
+        return "timeout", tail, None
     try:
         with open(report) as f:
-            return json.load(f), tail
+            return json.load(f), tail, rc
     except (OSError, ValueError):
-        return None, tail
+        return None, tail, rc
 
 
-def classify(rep, target, want, tail="", baseline=()):
+def child_proof(target, mutated):
+    """Why the tests' own processes ran the mutant of ``target`` when the
+    test process did not import it, or None: the file still holds the
+    mutant, and the bytecode a process of this run wrote for it (the tree
+    had none before) is the mutant's code."""
+    raw = mutated.encode()
+    with open(target, "rb") as f:
+        if f.read() != raw:
+            return None
+    base = os.path.splitext(os.path.basename(target))[0]
+    pyc = os.path.join(os.path.dirname(target), "__pycache__", f"{base}.{sys.implementation.cache_tag}.pyc")
+    try:
+        with open(pyc, "rb") as f:
+            data = f.read()
+        code = marshal.loads(data[16:])
+    except (OSError, ValueError, EOFError, TypeError):
+        return None
+    if int.from_bytes(data[4:8], "little") != 0 or int.from_bytes(data[12:16], "little") != len(raw) \
+            or code != compile(mutated, target, "exec", dont_inherit=True):
+        return None
+    return "imported by the tests' own processes only: their bytecode of it is the mutant's"
+
+
+def classify(rep, target, want, tail="", baseline=(), elsewhere=None):
     """(outcome, detail) of one run; ``want`` is the sha256 the mutated
     file must have been compiled from (None: a control, no target).
     Failures and errors of the tests in ``baseline`` (those that fail in
-    the control too) are not counted."""
+    the control too) are not counted. ``elsewhere``: the proof that the
+    tests' own processes ran the mutant when the test process did not
+    import it (None: none)."""
     if rep is None:
         return "error", f"no report: the test process crashed ({tail[-300:]!r})"
     if rep.get("load_error"):
-        return "error", "the tests did not load: " + rep["load_error"].strip().splitlines()[-1]
+        last = rep["load_error"].strip().splitlines()[-1]
+        if want is not None and rep.get("load_error_in_target") and rep.get("load_error_type") not in BROKEN:
+            return "killed", f"the test run ended: {rep['load_error_type']} raised through the mutated code"
+        if want is not None and rep.get("load_error_in_target"):
+            return "broken mutant", f"the test run ended: {last}"
+        return "error", "the tests did not load: " + last
     cached = sorted(p for p, h in rep["loaded"].items() if h is None)
     if cached:
         return "error", f"loaded without compiling their source (a cache?): {cached}"
     if want is not None:
         real = os.path.realpath(target)
-        if rep["target_sha256"] is None:
-            return "error", "the mutated file was not imported by the test process"
-        if rep["target_sha256"] != want:
+        if rep["target_sha256"] is None and elsewhere is None:
+            return "error", "the mutated file was not imported by the test process (nor proven in its children)"
+        if rep["target_sha256"] is not None and rep["target_sha256"] != want:
             return "error", f"compiled {rep['target_sha256'][:12]}, not the mutant {want[:12]}"
     notes = [n for n in rep["notes"] if n["test"] not in baseline]
     rel = os.path.basename(target or "")
     broken = [n for n in notes if n["type"] in BROKEN and want and (n["in_target"] or f"{rel}\"" in n["text"])]
     if broken:
         return "broken mutant", f"{broken[0]['type']} in {broken[0]['test']}"
-    if want is not None and rep["loaded"].get(real) != want:
+    if want is not None and rep["target_sha256"] is not None and rep["loaded"].get(real) != want:
         return "error", "the imported module is not the mutant's source"
     imports = [n for n in notes if n["type"] in BROKEN]
     if imports:
@@ -768,8 +825,13 @@ def classify(rep, target, want, tail="", baseline=()):
     if through:
         return "killed", f"{len(through)} raised through the mutated code, e.g. {through[0]['test']} " \
                          f"({through[0]['type']})"
+    # A test's own code erring on what the mutant returned or left out (a
+    # missing key, None where a record was): seen, as the control passes.
+    seen = [n for n in notes if n["kind"] == "error" and not n.get("env")]
+    if seen:
+        return "killed", f"{len(seen)} errored in the test, e.g. {seen[0]['test']} ({seen[0]['type']})"
     if notes:
-        return "error", f"errors outside the mutated code only, e.g. {notes[0]['test']} ({notes[0]['type']})"
+        return "error", f"environment errors only, e.g. {notes[0]['test']} ({notes[0]['type']})"
     return "survived", f"{rep['run']} ran, {rep['skipped']} skipped"
 
 
@@ -799,13 +861,21 @@ def run_one(tree, entry, session, shared_dir, timeout, prepare=None, baseline=()
                 f.write(mutated)
         if prepare:
             prepare(d, root, target)
-        rep, tail = execute(tree, root, d, module, target or root, timeout)
+        rep, tail, rc = execute(tree, root, d, module, target or root, timeout)
+        if rep is None and want is not None and name in DIED_DETECTS and rc is not None and rc < 0:
+            return dict(res, outcome="killed", detail=f"the test process died by signal {-rc}, declared: "
+                                                      f"{DIED_DETECTS[name]}")
         if rep == "timeout":
             if name in TIMEOUT_DETECTS:
                 return dict(res, outcome="killed", detail=f"timeout after {timeout} s, declared: "
                                                           f"{TIMEOUT_DETECTS[name]}")
             return dict(res, outcome="timeout", detail=f"after {timeout} s")
-        outcome, detail = classify(rep, target, want, tail, baseline)
+        elsewhere = None
+        if isinstance(rep, dict) and want is not None and rep.get("target_sha256") is None:
+            elsewhere = child_proof(target, mutated)
+        outcome, detail = classify(rep, target, want, tail, baseline, elsewhere)
+        if outcome in ("killed", "survived") and elsewhere:
+            detail += f"; {elsewhere}"
         failing = sorted({n["test"] for n in rep["notes"]}) if isinstance(rep, dict) else []
         if want is None and outcome != "survived" and failing \
                 and not any(t.startswith("unittest.loader.") for t in failing) and rep["run"] > len(failing) \
