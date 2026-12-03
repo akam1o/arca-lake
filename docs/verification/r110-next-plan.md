@@ -2178,6 +2178,9 @@ made by this record, and no value of this plan moves.
      - a controller or **per-node** sample gap above 30 s;
      - a counter going back on the controller or a node (a restart or
        reset), or a process's CPU time going back;
+     - a process (the private FoundationDB, the controller, the gateway,
+       each node) whose CPU time is not sampled over the whole window
+       (none sampled would hide its restart);
      - a leadership change (not leader; token, acquisitions or losses
        changing);
      - a fence not open, a fence generation change, or a stale node;
@@ -2192,7 +2195,9 @@ made by this record, and no value of this plan moves.
        4's recorded refusal start) at or before the end.
 
      In particular, P1 is not evaluable if the fill's refusal began
-     before D1's drain ended.
+     before D1's drain ended. **A single commit-queue SlowDown or node
+     capacity refusal in P1's window** makes P1, and so conditions 13
+     and 14, not evaluable: the slot is spent and S1 is not run.
    - **R6, passes.** Each pass is a backlog-continuous interval: its
      records over its time, plus a per-node lower bound from each node's
      pending drop. These are explanatory only, never extrapolated past
@@ -2215,7 +2220,8 @@ made by this record, and no value of this plan moves.
        - stage 5 ≤ 9,000 s and the run ≤ 15 h;
        - reading A at P2's rate ≤ 9,000 s: P2's first reclaim after its
          first delete, + 3n / r, + 780 s for C2's settle and C3a's
-         window.
+         window. Reading A only makes the check stricter: both the
+         measured stage times and reading A must pass.
      - **The churn:** P3 drained, the churn established, and no node's
        pending records at its passes grown by more than one GC bunch
        (1,800 records) from the first ten passes to the last ten (after
@@ -2238,8 +2244,15 @@ made by this record, and no value of this plan moves.
      time (15 h).
    - CAP1 runs only after a Complete M and before any S. It takes **S2's
      slot** (M2 took S3's), so it takes slot 3.
-   - No M after CAP1. S1 only after CAP1's verdict line; whether S1 runs
-     is the gate in S1's approval.
+   - No M after CAP1. **S1 only if CAP1 is valid and all 15 conditions
+     are known and met:** the claim refuses S1 unless CAP1's ledger
+     verdict is `Complete` with its `result.json` digest intact, and
+     unless S1's approval names CAP1's `result.json` sha256 (the
+     ledger's) and the gate's record (path and sha256; item 11). The
+     claim reads the record again: verdict `MET`, every row `PASS`,
+     naming S1's run ID and configuration sha256, and the ledger's M and
+     CAP1 with their recorded result digests. An `Incomplete` or `Not run`
+     CAP1, or one closed without a result, leaves no S1.
    - After CAP1 only S1 remains: **no S2, no S3, no S rerun.** A CAP1
      that leaves no result is closed as `Incomplete`.
    - CAP1's approval is its own: `kind: "cap"`, `judged: false`.
@@ -2267,6 +2280,12 @@ made by this record, and no value of this plan moves.
    The command lines, directories and stage-2 targets of an S and a CAP
    configuration are parsed and checked (`test_argv`, `test_dirs`).
    **Not exercised offline:**
+   - the new families' real output (`arca_controller_leader` and the
+     others of item 7: names checked against the product's source only);
+   - the analyser on real evidence (only the labelled offline replay of
+     M2, whose windows are not evaluable);
+   - the reconcile counter's part (`reconcile_deleted` from the
+     controller's log) on real data;
    - the real load against a real admission refusal;
    - a natural recovery of the refusal (covered by the fakes' unit tests
      only);
@@ -2288,3 +2307,34 @@ made by this record, and no value of this plan moves.
     ("another S after a Passed one", "an S without a recorded verdict
     passed over") name lines this change removed (S2 and S3 are never
     claimed now), and are retired then.
+11. **The gate after M and CAP1** (`benchmarks/linux/r110/gate.py`, fixed
+    now; review of #115). One record of all 15 conditions with their
+    inputs, formulas, values, limits and `PASS`, `FAIL` or `NOT
+    EVALUABLE`, from M's evidence, CAP1's evidence and S1's
+    configuration:
+    - `R_b`, S's values and condition 5 (C2's unit) stay M's (1 to 5).
+    - Every resource and time condition takes the **larger** of CAP1's
+      measurement at S's scale and M's extrapolation, against the
+      plan's limits, unchanged:
+      - 6, the private FoundationDB (data, and traces to 15 h) × 1.5,
+        within 6 GiB and S1's cap;
+      - 7, the test directories' rows and the projected use;
+      - 8, the free floors (HOST_B's data mount, the operator's
+        evidence root; both preflights' smaller free space);
+      - 9, the roots of HOST_A and HOST_B;
+      - 10, memory at `R_b` against HOST_B's available memory less
+        2 GiB;
+      - 11, each stage's time and S's total;
+      - 12, stage 7;
+      - 15, the churn, M4's and CAP1's 5,400 s with the reclaim
+        keeping pace under it;
+      - B1 to B3, the attempts, the PUT bytes and the evidence.
+    - 11, 13 and 14 / C1b take the reclaim from CAP1 with the one
+      cohort-drain model (item 4). CAP1 Complete with every phase
+      evaluable is a row too.
+    - Anything unknown is not met. The verdict is `MET` only when every
+      row passes. The record is written once
+      (`python3 -I -m r110.gate <M evidence> <CAP1 evidence> <S1
+      configuration> <record>`), and S1's approval names its sha256.
+    - This use of CAP1's data is for the gate only. S's results never
+      take it.

@@ -363,7 +363,8 @@ class Window(td.Base):
                                window_start="2027-01-01T11:00:00+00:00", window_end=end, approved_by="x",
                                campaign=c3.CAMPAIGN, campaign_run="s1", tools_sha256=evidence.tools_sha256()["tree"],
                                plan_commit="1" * 40, shard_bytes_per_object=1536, campaign_slot=2,
-                               ledger_anchor={"seq": 1, "sha256": "0" * 64},
+                               ledger_anchor={"seq": 1, "sha256": "0" * 64}, cap_result_sha256="0" * 64,
+                               gate_record="/nowhere/gate.json", gate_record_sha256="0" * 64,
                                rerun={"previous_run_id": "r110-c3-m1-20270101T000000Z", "cause": "c",
                                       "change": "c", "hypothesis": "h"}), f)
             err = io.StringIO()

@@ -23,6 +23,7 @@ from r110.tests import test_driver as td
 
 CAP_ID = "r110-c3-cap1-20270101T000000Z"
 NODES = ("node0", "node1", "node2", "node3")
+PROCS = ("fdb", "controller", "gateway0", "load", "sampler") + NODES
 IV = 15_000
 
 
@@ -113,6 +114,14 @@ def metrics_round(chain, t_s, wall_ms, admission=0, extra=None):
                           "arca_node_writes_unproven_total": 0, "arca_node_reclaim_damaged": 0,
                           "arca_node_delete_fence_open": 1, "arca_node_delete_fence_generation": 2,
                           "arca_node_compaction_backlog_bytes": 0, **{k: 0 for k in c3.COMPACTION_KEYS}}))
+    # The third campaign's measurement targets (remote.measurement_targets):
+    # every process's RSS and CPU time, the host's memory, the private
+    # FoundationDB's and the nodes' directories.
+    for p in PROCS:
+        out.append(mk(f"proc-{p}", {"cpu_seconds": t_s, "rss_bytes": 64 << 20}))
+    out.append(mk("host", {"mem_available_bytes": 6 << 30}))
+    for d in ("fdb-data", "fdb-trace") + tuple(f"{n}-dir" for n in NODES):
+        out.append(mk(d, {"allocated_bytes": 64 << 20, "apparent_bytes": 64 << 20}))
     for x in out:
         x["values"].update({k: {"value": v, "unit": "count"} for k, v in (extra or {}).get(x["target"], {}).items()})
     return out
@@ -263,12 +272,26 @@ class Analysis(unittest.TestCase):
 
     def test_a_process_restart_is_not_evaluable(self):
         s = Synthetic()
-        for t, cpu in ((1000, 10.0), (1015, 11.0), (1030, 0.5)):
-            s.samples.append({"target": "proc-controller", "status": "ok", "ended_wall_ms": s.ms(t),
-                              "started_wall_ms": s.ms(t), "values": {"cpu_seconds": {"value": cpu}}})
+        s.edit("proc-controller", 1020, 4000, cpu_seconds=0.5)
         p = s.p1()
         self.assertFalse(p["evaluable"])
         self.assertIn("proc-controller: its CPU time went back (the process restarted)", p["problems"])
+
+    def test_a_process_not_sampled_is_not_evaluable(self):
+        # Review of #115: no samples must never read as no restart.
+        for p_ in ("fdb", "controller", "gateway0", "node2"):
+            s = Synthetic()
+            s.drop(f"proc-{p_}", 0, 4000)
+            p = s.p1()
+            self.assertFalse(p["evaluable"], p_)
+            self.assertIn(f"proc-{p_}: its CPU time not sampled over the window (a restart would not be seen)",
+                          p["problems"])
+        s = Synthetic()
+        s.drop("proc-node1", 1000, 1035)  # a gap inside the window
+        self.assertFalse(s.p1()["evaluable"])
+        s = Synthetic()
+        s.drop("proc-load", 0, 4000)  # not one whose restart the reclaim depends on
+        self.assertTrue(s.p1()["evaluable"])
 
     def test_a_required_value_not_sampled_is_not_evaluable(self):
         s = Synthetic()
@@ -411,11 +434,12 @@ class Kind(unittest.TestCase):
 
 class CapLedger(unittest.TestCase):
     """§7 as amended (§15 "CAP1"): CAP1 after a Complete M, before any S, in
-    the slot it takes; S1 only after CAP1's verdict; no S2 or S3."""
+    the slot it takes; S1 only after a Complete CAP1 and with the gate's
+    record met (``campaign.check_gate``); no S2 or S3."""
 
-    setUp, tearDown, cfg, head, slot, approval, claim, record, finish = (
+    setUp, tearDown, cfg, head, slot, approval, claim, record, finish, gate_extra = (
         t3.Ledger.setUp, t3.Ledger.tearDown, t3.Ledger.cfg, t3.Ledger.head, t3.Ledger.slot, t3.Ledger.approval,
-        t3.Ledger.claim, t3.Ledger.record, t3.Ledger.finish)
+        t3.Ledger.claim, t3.Ledger.record, t3.Ledger.finish, t3.Ledger.gate_extra)
 
     def cap_claim(self, cfg, command="run", **extra):
         return self.claim(cfg, command, **dict({"kind": "cap", "judged": False}, **extra))
@@ -429,14 +453,14 @@ class CapLedger(unittest.TestCase):
         m2 = self.cfg("m2")
         self.claim(m2)
         self.finish(m2, c3.COMPLETE)
-        with self.assertRaisesRegex(c3.Refused, "only after CAP1's verdict"):
+        with self.assertRaisesRegex(c3.Refused, "a Complete CAP1"):
             self.claim(self.cfg("s1"))
         cap1 = self.cfg("cap1")
         self.assertEqual(self.cap_claim(cap1, "preflight")["slot"], 3)
         self.assertEqual(self.cap_claim(cap1)["slot"], 3)
-        with self.assertRaisesRegex(c3.Refused, "only after CAP1's verdict"):
+        with self.assertRaisesRegex(c3.Refused, "a Complete CAP1"):
             self.claim(self.cfg("s1"))
-        self.finish(cap1, c3.INCOMPLETE)
+        self.finish(cap1, c3.COMPLETE)
         s1 = self.cfg("s1")
         self.assertEqual(self.claim(s1)["slot"], 4)
         self.finish(s1, judge.FAILED)
@@ -452,11 +476,10 @@ class CapLedger(unittest.TestCase):
         self.assertEqual(self.cap_claim(cap1)["slot"], 2)
         with self.assertRaisesRegex(c3.Refused, "no M after CAP1"):
             self.claim(self.cfg("m2"))
-        # A verdict closed without a result is a verdict line too.
+        # A CAP1 closed without a result is Incomplete: never S1 after it.
         self.assertEqual(c3.close(cap1)["outcome"], c3.INCOMPLETE)
-        s1 = self.cfg("s1")
-        self.assertEqual(self.claim(s1)["slot"], 3)
-        self.finish(s1, judge.INCONCLUSIVE)
+        with self.assertRaisesRegex(c3.Refused, "a Complete CAP1"):
+            self.claim(self.cfg("s1"))
         with self.assertRaisesRegex(c3.Refused, "no s2: CAP1 took S2's slot"):
             self.claim(self.cfg("s2"))
         with self.assertRaisesRegex(c3.Refused, "no s3"):
@@ -473,6 +496,40 @@ class CapLedger(unittest.TestCase):
             self.cap_claim(self.cfg("cap1", day=2))
         with self.assertRaisesRegex(c3.Refused, "never repeated"):
             self.cap_claim(cap1)
+
+    def test_s1_needs_the_gates_record_met_and_naming_the_ledgers_runs(self):
+        m1 = self.cfg("m1")
+        self.claim(m1)
+        self.finish(m1, c3.COMPLETE)
+        cap1 = self.cfg("cap1")
+        self.cap_claim(cap1)
+        self.finish(cap1, c3.COMPLETE)
+        s1 = self.cfg("s1")
+        good = self.gate_extra(s1)
+        cases = [
+            (self.gate_extra(s1, verdict="NOT MET"), "not met"),
+            (self.gate_extra(s1, rows=[{"n": str(i), "result": "PASS"} for i in range(1, 15)]), "not met"),
+            (self.gate_extra(s1, rows=[{"n": str(i), "result": "PASS" if i != 8 else "NOT EVALUABLE"}
+                                       for i in range(1, 16)]), "not met"),
+            (self.gate_extra(s1, cap_result_sha256="e" * 64), "cap_result_sha256 is not"),
+            (self.gate_extra(s1, m_result_sha256="e" * 64), "m_result_sha256 is not"),
+            (self.gate_extra(s1, s1_run_id="r110-c3-s1-20270102T000000Z"), "s1_run_id is not"),
+            (self.gate_extra(s1, s1_config_sha256="e" * 64), "s1_config_sha256 is not"),
+            (dict(good, cap_result_sha256="e" * 64), "not CAP1's result"),
+            (dict(good, gate_record_sha256="e" * 64), "differs from the approved one"),
+            (dict(good, gate_record="/nowhere/gate.json"), "not read"),
+        ]
+        for extra, want in cases:
+            with self.subTest(want=want), self.assertRaisesRegex(c3.Refused, want):
+                self.claim(s1, **extra)
+        for k in c3.GATE_FIELDS:
+            bad = dict(good)
+            bad.pop(k)
+            with self.assertRaisesRegex(c3.Refused, "S1's approval names"):
+                c3.check_approval(self.approval(s1, **bad), s1, self.tools)
+        with self.assertRaisesRegex(c3.Refused, "S1's approval fields only"):
+            c3.check_approval(self.approval(cap1, kind="cap", judged=False, gate_record="/x"), cap1, self.tools)
+        self.assertEqual(self.claim(s1, **good)["slot"], 3)
 
     def test_caps_approval_is_its_own(self):
         m1 = self.cfg("m1")
@@ -518,7 +575,8 @@ class SimCluster(td.FakeCluster):
         return list(NODES)
 
     def targets(self):
-        return ["gateway0", "controller", "controller-log"] + list(NODES)
+        return (["gateway0", "controller", "controller-log", "host", "fdb-data", "fdb-trace"] + list(NODES)
+                + [f"{n}-dir" for n in NODES] + [f"proc-{p}" for p in PROCS])
 
     def _tick(self):
         now = self.clock.monotonic()

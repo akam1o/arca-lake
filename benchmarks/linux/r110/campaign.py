@@ -29,9 +29,10 @@ new time in the run ID or a new evidence root adds none. A ledger that
 cannot be read, whose chain is broken, or that misses a run found in the
 evidence root refuses everything. Order: M1 first; M2 only when M1 is not
 Complete, and it takes S3's slot; CAP1 only after a Complete M and before
-any S, and it takes S2's slot; S1 only after CAP1's verdict is recorded
-(whether S1 runs at all is the maintainer's gate after M and CAP1, in
-S1's approval); never S2 or S3 (CAP1 took S2's slot, M2 or S1 the last
+any S, and it takes S2's slot; S1 only after a Complete CAP1 (its
+result.json as recorded) and with the gate after M and CAP1 met
+(``check_gate``: S1's approval names CAP1's result and the gate's record);
+never S2 or S3 (CAP1 took S2's slot, M2 or S1 the last
 one, and S has no rerun: §15 "CAP1").
 
 A run's outcome for these rules is the ledger's ``verdict`` line whose
@@ -775,6 +776,16 @@ def check_approval(a, cfg, tools_tree):
             raise Refused(f'kind: "{CAP}" and judged: false (CAP1 is never judged for R-110)')
     elif "kind" in a or "judged" in a:
         raise Refused("kind, judged: CAP1's approval fields, never an M's or an S's")
+    # S1's approval names CAP1's result and the gate's record (§15 "CAP1";
+    # checked against the ledger and the record by ``check_gate``).
+    if lb == "s1":
+        if not (re.fullmatch(r"[0-9a-f]{64}", str(a.get("cap_result_sha256", "")))
+                and re.fullmatch(r"[0-9a-f]{64}", str(a.get("gate_record_sha256", "")))
+                and isinstance(a.get("gate_record"), str) and os.path.isabs(a["gate_record"])):
+            raise Refused("cap_result_sha256, gate_record (absolute path), gate_record_sha256: S1's approval names "
+                          "CAP1's result and the gate's record")
+    elif any(x in a for x in GATE_FIELDS):
+        raise Refused(f"{', '.join(GATE_FIELDS)}: S1's approval fields only")
     b = cfg["binary"]
     if b.get("kind") == candidate.KIND:
         # Candidate H (§3, §15): the approval names the same binary and its
@@ -1074,6 +1085,46 @@ def verdict(entries, run_id):
     return v["outcome"]
 
 
+GATE_FIELDS = ("cap_result_sha256", "gate_record", "gate_record_sha256")
+
+
+def check_gate(entries, approval, run_id):
+    """S1's gate (§15 "CAP1"): the approval's record of the gate after M and
+    CAP1 (``gate.py``) read again, its sha256 the approval's, its verdict
+    ``MET`` with every row passed, naming this run, its configuration, the
+    ledger's M and CAP1 and their recorded result digests; CAP1's result
+    digest the approval's. Raises ``Refused``."""
+    rs = runs(entries)
+    by = {r["label"]: rid for rid, r in rs.items()}
+    last = {}
+    for e in entries:
+        if e["event"] == "verdict":
+            last[e["run_id"]] = e
+    m = by.get("m2") or by.get("m1")
+    cap1 = by.get("cap1")
+    if cap1 is None or last.get(cap1, {}).get("result_sha256") != approval.get("cap_result_sha256"):
+        raise Refused("cap_result_sha256: not CAP1's result as the attempt ledger recorded it")
+    try:
+        with open(approval["gate_record"], "rb") as f:
+            raw = f.read()
+        rec = json.loads(raw)
+    except (OSError, ValueError, KeyError) as e:
+        raise Refused(f"the gate's record not read: {e}") from None
+    if _sha(raw) != approval.get("gate_record_sha256"):
+        raise Refused("gate_record_sha256: the record differs from the approved one")
+    rows = rec.get("rows") if isinstance(rec, dict) else None
+    want = {str(i) for i in range(1, 16)}
+    if not isinstance(rows, list) or not want <= {r.get("n") for r in rows if isinstance(r, dict)} \
+            or any(r.get("result") != "PASS" for r in rows) or rec.get("verdict") != "MET":
+        raise Refused("the gate after M and CAP1 is not met (every one of the 15 conditions, and the budget's rows, "
+                      "PASS)")
+    for k, v in (("s1_run_id", run_id), ("s1_config_sha256", approval.get("config_sha256")), ("cap_run_id", cap1),
+                 ("cap_result_sha256", approval.get("cap_result_sha256")), ("m_run_id", m),
+                 ("m_result_sha256", last.get(m, {}).get("result_sha256"))):
+        if v is None or rec.get(k) != v:
+            raise Refused(f"the gate's record: {k} is not this run's, its configuration's or the ledger's")
+
+
 def check_slot(entries, run_id, command):
     """The slot ``run_id`` takes (an int), or ``Refused`` (§7)."""
     lb = label(run_id)
@@ -1106,9 +1157,9 @@ def check_slot(entries, run_id, command):
         m = by.get("m2") or by.get("m1")
         if m is None or verdict(entries, m) != COMPLETE:
             raise Refused("S1 needs a Complete M run (§6.3, §7)")
-        if "cap1" not in by or verdict(entries, by["cap1"]) is None:
-            raise Refused("S1 only after CAP1's verdict is recorded (§15 \"CAP1\"; the gate after M and CAP1 is "
-                          "the approval's)")
+        if "cap1" not in by or verdict(entries, by["cap1"]) != COMPLETE:
+            raise Refused("S1 only after a Complete CAP1, its result.json as recorded (§15 \"CAP1\"; and only "
+                          "with the gate after M and CAP1 met, check_gate)")
     elif lb in ("s2", "s3"):
         raise Refused(f"no {lb}: CAP1 took S2's slot, and S has no rerun (§15 \"CAP1\")")
     elif lb == "m1" and rs:
@@ -1155,6 +1206,8 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
         _pins({k: v for k, v in rs.items() if k != rid}, approval, cfg["binary"].get("archive_sha256"), tools_tree,
               binary_pin(cfg["binary"]))
         lb = label(rid)
+        if lb == "s1":
+            check_gate(entries, approval, rid)
         if lb in PREVIOUS:
             r = approval["rerun"]
             by = {x["label"]: k for k, x in rs.items()}

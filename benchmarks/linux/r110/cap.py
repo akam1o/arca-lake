@@ -33,7 +33,9 @@ R4. The drain rate ``r = N / (t_end - t_e)`` (a lower bound).
 R5. Validity of the window [the base sample, ``t_end``]: not evaluable on
     a controller or node sample gap above two intervals (30 s), a counter
     going back (a restart or reset) on the controller or a node, a
-    process's CPU time going back, a leadership change (``leader`` not 1,
+    process's CPU time going back or not sampled over the window (the
+    private FoundationDB, the controller, the gateway, every node: one never
+    sampled would hide its restart), a leadership change (``leader`` not 1,
     its token or acquisitions or losses changing), a delete fence not
     open, its generation changing or a node stale, a pass skipped for the
     cluster's state, a required value not sampled; and on anything else
@@ -127,7 +129,9 @@ CONSTANT = ("arca_controller_leader_token", "arca_controller_leader_acquired_tot
 REQUIRED_CONTROLLER = (RECLAIMED, PASS_RECLAIM, "arca_controller_gc_backlog", "arca_controller_leader",
                        "arca_controller_delete_fence_open", "arca_controller_delete_fence_nodes_stale") + CONSTANT
 REQUIRED_NODE = (PENDING, "arca_node_delete_fence_open", "arca_node_delete_fence_generation")
-PROCESSES = ("controller", "gateway0")
+# The processes whose restart a window must show it did not have (their
+# ``proc-<name>`` CPU time, sampled in the third campaign).
+PROCESSES = ("fdb", "controller", "gateway0")
 
 
 class Index:
@@ -220,7 +224,12 @@ def window_problems(ix, nodes, t0, t1, iv, gap):
             if not judge._monotone(ix.series(n, key, t0, t1)):
                 out.append(f"{n} {key} went back (a restart)")
     for p in list(PROCESSES) + list(nodes):
-        if not judge._monotone(ix.series(f"proc-{p}", "cpu_seconds", t0, t1)):
+        # A process never sampled would hide its restart: its samples are
+        # required, over the whole window.
+        pts = ix.series(f"proc-{p}", "cpu_seconds", t0, t1)
+        if not judge.covered(pts, t0, t1, iv, gap):
+            out.append(f"proc-{p}: its CPU time not sampled over the window (a restart would not be seen)")
+        elif not judge._monotone(pts):
             out.append(f"proc-{p}: its CPU time went back (the process restarted)")
     for key in CONSTANT:
         vals = {v for _, v in ix.series(CONTROLLER, key, t0, t1)}
