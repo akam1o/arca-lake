@@ -1,10 +1,21 @@
 """Mutation checks of the R-110 tooling tests: each protection removed in
-turn, the tests run, the file restored. Every line must report FAILED (or
-TIMEOUT). Run from benchmarks/linux: python3 -I r110/tests/mutate.py
-[test_module ...]
-(it edits the sources in place and restores them; run it on a clean
-tree)."""
-import subprocess, sys
+turn and the tests run; every entry must end "killed". Run from
+benchmarks/linux: python3 -I r110/tests/mutate.py [test_module ...]
+[--name NAME ...] [--json FILE] [--timeout S] [--jobs N].
+
+Each mutant runs in a fresh temporary copy of the tools (the working tree
+is only read, so an interrupted run never leaves it mutated), with no
+bytecode cache read or written (no ``__pycache__`` copied, ``-B``, an
+empty ``pycache_prefix``), and the test process records the sha256 of
+every source it compiles: a mutant counts only when the mutated file was
+compiled from exactly the mutated text. Outcomes: killed (a test failed,
+or raised through the mutated code), survived, broken mutant (the mutant
+does not compile or fails with a name, syntax or import error in the
+mutated file), timeout (killed only for the entries in
+``TIMEOUT_DETECTS``, each with its reason), not run here (``LINUX_ONLY``
+off Linux) and error (anything else: no proof of the source, a failing
+control, a test erroring outside the mutated code)."""
+import concurrent.futures, hashlib, json, os, shutil, signal, subprocess, sys, tempfile, threading
 # (name, file, original, replacement[, test module]): the module defaults
 # to test_load.
 muts = [
@@ -45,8 +56,8 @@ muts = [
  ("driver: approval not checked", "r110/driver.py", "        approval = check_approval(a.approval, sha, a.command, now, duration,\n", "        approval = (lambda *_a, **_k: {})(a.approval, sha, a.command, now, duration,\n", "test_driver"),
  ("driver: approval window ignored", "r110/driver.py", "    if not w0 <= now <= w1:", "    if False:", "test_driver"),
  ("driver: approval of another config accepted", "r110/driver.py", "    if a.get(\"config_sha256\") != config_sha:", "    if False:", "test_driver"),
- # Survives by design: budget.allocate (called by validate) refuses the
- # same limits (above the plan's or not finite): a second layer.
+ # budget.allocate (called by validate) refuses the same limits (above the
+ # plan's or not finite): a second layer; the check is tested on its own.
  ("driver: looser limits accepted", "r110/driver.py", "        if k not in budget.DEFAULTS or not budget.valid_limit(v) or v > budget.DEFAULTS[k]:", "        if k not in budget.DEFAULTS or not budget.valid_limit(v):", "test_driver"),
  ("driver: looser judgement accepted", "r110/driver.py", "        if judge.VALUES.get(k) != v:", "        if False:", "test_driver"),
  ("driver: evidence overwritten", "r110/driver.py", "        os.mkdir(self.dir)", "        os.makedirs(self.dir, exist_ok=True)", "test_driver"),
@@ -104,7 +115,7 @@ muts = [
  ("guard: SIGTERM ignored", "r110/guard.py", "        if getattr(self, \"terminated\", False):\n            return \"operator\", \"guard\"", "", "test_guard"),
  ("driver: a sampling gap ends the hold", "r110/driver.py", "            if hold_on and self._left(s, 3):", "            if hold_on and not self._admission(s, 3):", "test_driver"),
  ("driver: C3a judged with a probe in flight", "r110/driver.py", "        res = self.c.wait_step(n, deadline)\n", "        res = {}\n", "test_driver"),
- # Survives by design, as "driver: looser limits accepted" above.
+ # A second layer as "driver: looser limits accepted" above.
  ("driver: NaN limits accepted", "r110/driver.py", "        if k not in budget.DEFAULTS or not budget.valid_limit(v) or v > budget.DEFAULTS[k]:", "        if k not in budget.DEFAULTS or v > budget.DEFAULTS[k]:", "test_driver"),
  ("driver: retained record unchecked", "r110/driver.py", "            raise ConfigError(\"retained_record: every host -> {absolute directory -> sha256 of its listing} \"\n                              \"(0.2.0 plan §5)\")", "            pass", "test_driver"),
  ("driver: stale against the newest sample", "r110/driver.py", "                if now - x[\"ended_wall_ms\"] > 2 * self.iv_ms:", "                if max(y[\"ended_wall_ms\"] for y in samples) - x[\"ended_wall_ms\"] > 2 * self.iv_ms:", "test_driver"),
@@ -561,22 +572,342 @@ muts = [
  ('points: point 2 on a sample from before its writes', 'r110/driver.py', '                         and self._settled(s) and self._sampled_after(s, t2)):', '                         and self._settled(s)):', 'test_c3'),
  ('points: a sample counted whatever its start', 'r110/driver.py', '            if x.get("status") in ("ok", "partial") and x.get("started_wall_ms", x.get("ended_wall_ms", 0)) > t:', '            if x.get("status") in ("ok", "partial"):', 'test_c3'),
 ]
-for entry in muts:
-    name, path, old, new = entry[:4]
-    module = entry[4] if len(entry) > 4 else "test_load"
-    if len(sys.argv) > 1 and module not in sys.argv[1:]:
-        continue
-    src = open(path).read()
-    assert src.count(old) == 1, (name, src.count(old))
-    open(path, "w").write(src.replace(old, new))
+
+# Entries whose protection is a deadline or a watchdog: with it removed the
+# tests wait, so their timeout is the detection (name -> why).
+TIMEOUT_DETECTS = {}
+# Entries whose killing tests need Linux /proc (name -> why): elsewhere they
+# are "not run here", never killed or survived.
+LINUX_ONLY = {}
+
+BENCH = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# What a mutant's tree holds: ``fresh`` copied for each mutant, ``shared``
+# (read by the tests only) copied once per run and linked into each tree.
+TREE = {"root": os.path.dirname(os.path.dirname(BENCH)), "fresh": ["benchmarks/linux/r110"],
+        "shared": ["crates"], "workdir": "benchmarks/linux", "package": "r110.tests"}
+# Errors that say the mutant is broken, not that a test saw the change.
+BROKEN = ("SyntaxError", "IndentationError", "TabError", "NameError", "UnboundLocalError", "ImportError",
+          "ModuleNotFoundError")
+IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
+
+# Runs one test module and writes what it saw, with the sha256 of every
+# source the import system compiled (argv: module, report, target, tree).
+BOOT = r'''
+import hashlib, importlib.machinery, json, os, sys, traceback, unittest
+module, report, target, tree = sys.argv[1:5]
+target, tree = os.path.realpath(target), os.path.realpath(tree)
+compiled = {}
+to_code = importlib.machinery.SourceFileLoader.source_to_code
+
+
+def source_to_code(self, data, path, *a, **k):
+    raw = data if isinstance(data, bytes) else bytes(data) if not isinstance(data, str) else data.encode()
+    compiled[os.path.realpath(path)] = hashlib.sha256(raw).hexdigest()
+    return to_code(self, data, path, *a, **k)
+
+
+importlib.machinery.SourceFileLoader.source_to_code = source_to_code
+sys.path.insert(0, ".")
+
+
+class Result(unittest.TestResult):
+    def note(self, kind, test, err):
+        frames = [os.path.realpath(f.filename) for f in traceback.extract_tb(err[2])]
+        self.notes.append({"kind": kind, "test": test.id(), "type": err[0].__name__, "in_target": target in frames,
+                           "text": "".join(traceback.format_exception(*err))[-3000:]})
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.note("failure", test, err)
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.note("error", test, err)
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is not None:
+            self.note("failure" if issubclass(err[0], test.failureException) else "error", subtest, err)
+
+
+out = {"run": 0, "skipped": 0, "notes": [], "load_error": None}
+try:
+    result = Result()
+    result.notes = []
+    unittest.defaultTestLoader.loadTestsFromName(module).run(result)
+    out.update(run=result.testsRun, skipped=len(result.skipped), notes=result.notes)
+except BaseException:  # noqa: BLE001 - recorded, never taken as a test failure
+    out["load_error"] = traceback.format_exc()[-3000:]
+loaded = {}
+for m in list(sys.modules.values()):
+    f = getattr(m, "__file__", None)
+    if isinstance(f, str) and f.endswith(".py") and os.path.realpath(f).startswith(tree + os.sep):
+        loaded[os.path.realpath(f)] = compiled.get(os.path.realpath(f))
+out.update(loaded=loaded, target_sha256=compiled.get(target))
+with open(report, "w") as f:
+    json.dump(out, f)
+'''
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def tree_digest(tree):
+    """sha256 over every file of the tree's mutated part (path and bytes;
+    bytecode caches left out: tests run from the tree may write them)."""
+    h = hashlib.sha256()
+    for part in tree["fresh"]:
+        top = os.path.join(tree["root"], part)
+        for d, dirs, files in os.walk(top):
+            dirs[:] = sorted(x for x in dirs if x != "__pycache__")
+            for n in sorted(x for x in files if not x.endswith((".pyc", ".pyo"))):
+                p = os.path.join(d, n)
+                h.update(os.path.relpath(p, tree["root"]).encode() + b"\0")
+                with open(p, "rb") as f:
+                    h.update(sha256(f.read()).encode())
+    return h.hexdigest()
+
+
+def make_tree(tree, dest, shared_dir):
+    """A fresh copy of the tree under ``dest``; returns its root."""
+    root = os.path.join(dest, "tree")
+    for part in tree["fresh"]:
+        shutil.copytree(os.path.join(tree["root"], part), os.path.join(root, part), ignore=IGNORE, symlinks=True)
+    for part in tree.get("shared", []):
+        if os.path.exists(os.path.join(shared_dir, part)):
+            os.makedirs(os.path.dirname(os.path.join(root, part)), exist_ok=True)
+            os.symlink(os.path.join(shared_dir, part), os.path.join(root, part))
+    return root
+
+
+def module_of(entry):
+    return entry[4] if len(entry) > 4 else "test_load"
+
+
+# The test processes running (killed when the run is interrupted).
+LIVE, LIVE_LOCK = set(), threading.Lock()
+
+
+def kill_group(p):
     try:
-        r = subprocess.run([sys.executable, "-I", "-W", "ignore", "-c",
-                            "import sys, unittest; sys.path.insert(0, '.'); "
-                            f"unittest.main(module='r110.tests.{module}', argv=['m'])"],
-                           capture_output=True, text=True, timeout=600)
-        last = [l for l in r.stderr.splitlines() if l.startswith(("OK", "FAILED"))]
-        print(f"{name}: {last[-1] if last else f'KILLED rc {r.returncode} (detected: the run did not pass)'}")
-    except subprocess.TimeoutExpired:
-        print(f"{name}: TIMEOUT (counts as detected: the run did not pass)")
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    p.wait()
+
+
+def execute(tree, root, d, module, target, timeout):
+    """Runs one test module in the tree at ``root``: (report or None, log
+    tail), or ("timeout", log tail)."""
+    work = os.path.join(root, tree["workdir"])
+    report = os.path.join(d, "report.json")
+    log_path = os.path.join(d, "log")
+    argv = [sys.executable, "-I", "-B", "--check-hash-based-pycs", "always", "-X",
+            f"pycache_prefix={os.path.join(d, 'pyc')}", "-W", "ignore", "-c", BOOT,
+            f"{tree['package']}.{module}", report, target, root]
+    with open(log_path, "wb") as log:
+        p = subprocess.Popen(argv, cwd=work, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                             start_new_session=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        with LIVE_LOCK:
+            LIVE.add(p)
+        try:
+            p.wait(timeout=timeout)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        finally:
+            kill_group(p)
+            with LIVE_LOCK:
+                LIVE.discard(p)
+    with open(log_path, "rb") as f:
+        tail = f.read()[-2000:].decode(errors="replace")
+    if timed_out:
+        return "timeout", tail
+    try:
+        with open(report) as f:
+            return json.load(f), tail
+    except (OSError, ValueError):
+        return None, tail
+
+
+def classify(rep, target, want, tail="", baseline=()):
+    """(outcome, detail) of one run; ``want`` is the sha256 the mutated
+    file must have been compiled from (None: a control, no target).
+    Failures and errors of the tests in ``baseline`` (those that fail in
+    the control too) are not counted."""
+    if rep is None:
+        return "error", f"no report: the test process crashed ({tail[-300:]!r})"
+    if rep.get("load_error"):
+        return "error", "the tests did not load: " + rep["load_error"].strip().splitlines()[-1]
+    cached = sorted(p for p, h in rep["loaded"].items() if h is None)
+    if cached:
+        return "error", f"loaded without compiling their source (a cache?): {cached}"
+    if want is not None:
+        real = os.path.realpath(target)
+        if rep["target_sha256"] is None:
+            return "error", "the mutated file was not imported by the test process"
+        if rep["target_sha256"] != want:
+            return "error", f"compiled {rep['target_sha256'][:12]}, not the mutant {want[:12]}"
+    notes = [n for n in rep["notes"] if n["test"] not in baseline]
+    rel = os.path.basename(target or "")
+    broken = [n for n in notes if n["type"] in BROKEN and want and (n["in_target"] or f"{rel}\"" in n["text"])]
+    if broken:
+        return "broken mutant", f"{broken[0]['type']} in {broken[0]['test']}"
+    if want is not None and rep["loaded"].get(real) != want:
+        return "error", "the imported module is not the mutant's source"
+    imports = [n for n in notes if n["type"] in BROKEN]
+    if imports:
+        return "error", f"{imports[0]['type']} outside the mutated file in {imports[0]['test']}"
+    if rep["run"] == 0:
+        return "error", "no test ran"
+    failures = [n for n in notes if n["kind"] == "failure"]
+    if failures:
+        return "killed", f"{len(failures)} failed, e.g. {failures[0]['test']}"
+    through = [n for n in notes if n["kind"] == "error" and n["in_target"]]
+    if through:
+        return "killed", f"{len(through)} raised through the mutated code, e.g. {through[0]['test']} " \
+                         f"({through[0]['type']})"
+    if notes:
+        return "error", f"errors outside the mutated code only, e.g. {notes[0]['test']} ({notes[0]['type']})"
+    return "survived", f"{rep['run']} ran, {rep['skipped']} skipped"
+
+
+def run_one(tree, entry, session, shared_dir, timeout, prepare=None, baseline=()):
+    """One mutant (``entry`` None: the control of ``module``) in its own
+    fresh tree: a dict with outcome, detail and the mutant's sha256."""
+    name, path, old, new = entry[:4]
+    module = module_of(entry)
+    res = {"name": name, "module": module, "file": path, "sha256": None}
+    d = tempfile.mkdtemp(prefix="mutant-", dir=session)
+    try:
+        root = make_tree(tree, d, shared_dir)
+        target = os.path.join(root, tree["workdir"], path) if path else None
+        want = None
+        if old is not None:
+            with open(target, encoding="utf-8") as f:
+                src = f.read()
+            if src.count(old) != 1:
+                return dict(res, outcome="error", detail=f"the original text found {src.count(old)} times")
+            mutated = src.replace(old, new)
+            want = res["sha256"] = sha256(mutated.encode())
+            try:
+                compile(mutated, target, "exec")
+            except SyntaxError as e:
+                return dict(res, outcome="broken mutant", detail=f"does not compile: {e}")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(mutated)
+        if prepare:
+            prepare(d, root, target)
+        rep, tail = execute(tree, root, d, module, target or root, timeout)
+        if rep == "timeout":
+            if name in TIMEOUT_DETECTS:
+                return dict(res, outcome="killed", detail=f"timeout after {timeout} s, declared: "
+                                                          f"{TIMEOUT_DETECTS[name]}")
+            return dict(res, outcome="timeout", detail=f"after {timeout} s")
+        outcome, detail = classify(rep, target, want, tail, baseline)
+        failing = sorted({n["test"] for n in rep["notes"]}) if isinstance(rep, dict) else []
+        if want is None and outcome != "survived" and failing \
+                and not any(t.startswith("unittest.loader.") for t in failing) and rep["run"] > len(failing) \
+                and classify(rep, target, want, tail, set(failing))[0] == "survived":
+            # A control whose only problem is some tests failing without a
+            # mutant: those tests are left out of the mutants' verdicts.
+            return dict(res, outcome="baseline", detail=f"{len(failing)} test(s) fail without a mutant, "
+                                                        f"not counted: {failing}", baseline=failing)
+        return dict(res, outcome=outcome, detail=detail)
     finally:
-        open(path, "w").write(src)
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def run(entries, tree=TREE, timeout=600, out=print, tmp=None, prepare=None, jobs=1):
+    """Every entry (``jobs`` at a time), after a run of each test module it
+    uses without a mutant (its control); returns the results in the
+    entries' order. The tree at ``tree["root"]`` is only read."""
+    before = tree_digest(tree)
+    session = tempfile.mkdtemp(prefix="r110-mutate-", dir=tmp)
+    results = [None] * len(entries)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs))
+    try:
+        shared_dir = os.path.join(session, "shared")
+        for part in tree.get("shared", []):
+            if os.path.isdir(os.path.join(tree["root"], part)):
+                shutil.copytree(os.path.join(tree["root"], part), os.path.join(shared_dir, part), ignore=IGNORE,
+                                symlinks=True)
+        here = sys.platform.startswith("linux")
+        modules = sorted({module_of(e) for e in entries if here or e[0] not in LINUX_ONLY})
+        futures = {m: pool.submit(run_one, tree, (f"control {m}", None, None, None, m), session, shared_dir, timeout)
+                   for m in modules}
+        controls = {}
+        for m in modules:
+            controls[m] = c = futures[m].result()
+            out(f"control {m}: {c['outcome']} ({c['detail']})")
+
+        def one(entry):
+            name, module = entry[0], module_of(entry)
+            base = {"name": name, "module": module, "file": entry[1], "sha256": None}
+            if name in LINUX_ONLY and not here:
+                return dict(base, outcome="not run here", detail=LINUX_ONLY[name])
+            c = controls[module]
+            if c["outcome"] not in ("survived", "baseline"):
+                return dict(base, outcome="error", detail=f"the control of {module} is not clean: {c['outcome']}")
+            return run_one(tree, entry, session, shared_dir, timeout, prepare, c.get("baseline", ()))
+
+        pending = {pool.submit(one, e): i for i, e in enumerate(entries)}
+        for f in concurrent.futures.as_completed(pending):
+            r = results[pending[f]] = f.result()
+            proof = f"; compiled {r['sha256'][:12]}" if r["sha256"] and r["outcome"] in ("killed", "survived") else ""
+            out(f"{r['name']}: {r['outcome']} ({r['detail']}) [{r['module']}{proof}]")
+    finally:
+        with LIVE_LOCK:
+            for p in list(LIVE):
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        pool.shutdown(wait=True, cancel_futures=True)
+        shutil.rmtree(session, ignore_errors=True)
+    if tree_digest(tree) != before:
+        out("ERROR: the tree changed during the run (edited by something else?): the results are void")
+        for r in results:
+            r.update(outcome="error", detail="the tree changed during the run")
+    return results
+
+
+def main(argv=None, entries=None, tree=TREE):
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("modules", nargs="*", help="only the entries of these test modules")
+    ap.add_argument("--name", action="append", default=[], help="only this entry (repeatable)")
+    ap.add_argument("--json", help="write one JSON line per entry here")
+    ap.add_argument("--timeout", type=float, default=600)
+    ap.add_argument("--jobs", type=int, default=1, help="mutants run at a time (each in its own tree)")
+    ap.add_argument("--tmp", help="where the temporary trees go (default: the system's)")
+    a = ap.parse_args(argv)
+    every = muts if entries is None else entries
+    entries = [e for e in every if (not a.modules or module_of(e) in a.modules)
+               and (not a.name or e[0] in a.name)]
+    unknown = set(a.name) - {e[0] for e in every}
+    if unknown:
+        ap.error(f"no such entries: {sorted(unknown)}")
+
+    def term(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, term)
+    try:
+        results = run(entries, tree=tree, timeout=a.timeout, out=lambda s: print(s, flush=True), tmp=a.tmp, jobs=a.jobs)
+    except KeyboardInterrupt:
+        print("interrupted: the working tree was never written", file=sys.stderr)
+        return 130
+    if a.json:
+        with open(a.json, "w") as f:
+            for r in results:
+                f.write(json.dumps(r) + "\n")
+    counts = {}
+    for r in results:
+        counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
+    print("summary: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    return 0 if set(counts) <= {"killed", "not run here"} else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
