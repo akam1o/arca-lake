@@ -2400,8 +2400,20 @@ H are unchanged. Local unit tests on the operator's machine; no host.
    - "A2: a short schedule taken as done": a second layer (the load says
      `schedule-done` only after its planned seconds).
      `test_a_short_schedule_is_not_done` checks `churn_end` alone.
-4. **Full run** (502 entries, macOS, 6 at a time, 67 min): 498 killed, 4
-   not run here (three need Linux `/proc`; "finish: watching ended with
-   stops unconfirmed" is killed by `test_integration.FinalStops`, whose
-   two tests fail on macOS without a mutant: its real sentinel does not
-   start there). Those four are to be run on Linux.
+4. **After CAP1 (merged from main).** Two entries' text appeared twice
+   (S1's and CAP1's checks share it) and two named S's reruns, which
+   CAP1 removed: the first two now include their refusal, the other two
+   became one entry for the refusal of any S2 or S3 (all killed). "T1r:
+   a closed run's later result ignored" then survived: `check_slot`
+   compares a verdict only with Complete, so a closed outcome read in
+   place of "not known" changes no slot decision; `verdict`'s own
+   contract is now asserted in `test_a_closed_run_whose_result_appears_
+   is_not_known` (killed).
+5. **Full run** on the merged tools (501 entries, macOS, 6 at a time,
+   62 min): 496 killed, 4 not run here, 1 survived (the entry of item 4,
+   killed by its test afterwards; `test_c3`'s entries run again on the
+   final head). The four not run here: three need Linux `/proc`;
+   "finish: watching ended with stops unconfirmed" is killed by
+   `test_integration.FinalStops`, whose two tests fail on macOS without
+   a mutant (its real sentinel does not start there). Those four are to
+   be run on Linux.
