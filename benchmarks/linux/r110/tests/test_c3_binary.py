@@ -170,11 +170,11 @@ class SameBinary(t3.Ledger):
     """M and S run the same binary (commit, sha256, record), unless the
     approval names the §15 change (the attempt budget kept)."""
 
-    def test_s_on_another_binary_is_refused(self):
+    def test_cap1_on_another_binary_is_refused(self):
         m1 = self.cfg("m1")
         self.claim(m1)
         self.finish(m1, c3.COMPLETE)
-        s1 = self.cfg("s1")
+        s1 = self.cfg("cap1")
         for k, v in (("sha256", "e" * 64), ("commit", "e" * 40), ("record_sha256", "e" * 64)):
             other = copy.deepcopy(s1)
             other["binary"][k] = v
