@@ -1,7 +1,9 @@
 """Mutation checks of the R-110 tooling tests: each protection removed in
 turn and the tests run; every entry must end "killed". Run from
 benchmarks/linux: python3 -I r110/tests/mutate.py [test_module ...]
-[--name NAME ...] [--json FILE] [--timeout S] [--jobs N].
+[--name NAME ...] [--linux-only] [--json FILE] [--timeout S] [--jobs N]
+[--accept-not-run-here] [--accept-excluded-tests] [--accept-flaky]
+[--accept-errors] [--accept-broken].
 
 Each mutant runs in a fresh temporary copy of the tools (the working tree
 is only read, so an interrupted run never leaves it mutated), with no
@@ -14,13 +16,22 @@ the mutant's code). Each test module first runs without a mutant (its
 control); tests that fail there are left out of its mutants' verdicts.
 
 Outcomes: killed (a test failed, or errored on the mutant's behaviour,
-or the run ended with an exception raised through the mutated code);
-survived; broken mutant (the mutant does not compile, or a name, syntax
+or the run ended with an exception raised through the mutated code; the
+killing tests must pass when run again on an unmutated tree); flaky
+(every killing test also fails unmutated); survived; broken mutant (the mutant does not compile, or a name, syntax
 or import error in the mutated file); timeout and a test process killed
 by a signal (killed only for the entries in ``TIMEOUT_DETECTS`` and
 ``DIED_DETECTS``, each with its reason); not run here (``LINUX_ONLY`` off
 Linux); error (anything else: no proof of the source, a control that does
-not load, an environment error such as ``OSError``, a crash)."""
+not load, an environment error such as ``OSError`` or, also through the
+mutated code, a limit of the machine such as EMFILE or ENOSPC, a crash).
+The run exits 1 for any outcome but killed, and for tests left out by
+the controls, unless the matching --accept-* option is given.
+
+The processes a test process starts, also in sessions of their own, carry
+a marker in their environment and are killed when it ends (a timeout or
+an interrupt included); a process that clears its environment is not
+found by it."""
 import concurrent.futures, hashlib, json, marshal, os, shutil, signal, subprocess, sys, tempfile, threading
 # (name, file, original, replacement[, test module]): the module defaults
 # to test_load.
@@ -605,6 +616,7 @@ LINUX_ONLY = {
                                                      "start on macOS (both its tests fail there without a mutant)",
 }
 
+ON_LINUX = sys.platform.startswith("linux")
 BENCH = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # What a mutant's tree holds: ``fresh`` copied for each mutant, ``shared``
 # (read by the tests only) copied once per run and linked into each tree.
@@ -618,8 +630,8 @@ IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
 # Runs one test module and writes what it saw, with the sha256 of every
 # source the import system compiled (argv: module, report, target, tree).
 BOOT = r'''
-import hashlib, importlib.machinery, json, os, sys, traceback, unittest
-module, report, target, tree = sys.argv[1:5]
+import errno, hashlib, importlib.machinery, json, os, sys, traceback, unittest
+names, report, target, tree = sys.argv[1:5]
 target, tree = os.path.realpath(target), os.path.realpath(tree)
 compiled = {}
 to_code = importlib.machinery.SourceFileLoader.source_to_code
@@ -633,15 +645,25 @@ def source_to_code(self, data, path, *a, **k):
 
 importlib.machinery.SourceFileLoader.source_to_code = source_to_code
 sys.path.insert(0, ".")
-# The environment's errors: never a test seeing a change.
-ENV = (OSError, MemoryError, RecursionError, SystemExit)
+# The environment's errors: never a test seeing a change. "resource": a
+# limit of the machine (also when raised through the mutated code); "os":
+# any other OSError (a kill only through the mutated code).
+RESOURCE_ERRNOS = {errno.EMFILE, errno.ENFILE, errno.ENOSPC, errno.ENOMEM, errno.EDQUOT, errno.EAGAIN, errno.EIO,
+                   errno.EROFS, errno.EBUSY, errno.ETXTBSY, errno.ENOBUFS}
+
+
+def env_kind(e):
+    if isinstance(e, (MemoryError, SystemExit)) or isinstance(e, OSError) and e.errno in RESOURCE_ERRNOS:
+        return "resource"
+    return "os" if isinstance(e, OSError) else None
 
 
 class Result(unittest.TestResult):
-    def note(self, kind, test, err):
+    def note(self, kind, test, err, case=None):
         frames = [os.path.realpath(f.filename) for f in traceback.extract_tb(err[2])]
-        self.notes.append({"kind": kind, "test": test.id(), "type": err[0].__name__, "in_target": target in frames,
-                           "env": issubclass(err[0], ENV), "text": "".join(traceback.format_exception(*err))[-3000:]})
+        self.notes.append({"kind": kind, "test": test.id(), "case": case or test.id(), "type": err[0].__name__,
+                           "in_target": target in frames, "env": env_kind(err[1]),
+                           "text": "".join(traceback.format_exception(*err))[-3000:]})
 
     def addFailure(self, test, err):
         super().addFailure(test, err)
@@ -654,18 +676,21 @@ class Result(unittest.TestResult):
     def addSubTest(self, test, subtest, err):
         super().addSubTest(test, subtest, err)
         if err is not None:
-            self.note("failure" if issubclass(err[0], test.failureException) else "error", subtest, err)
+            self.note("failure" if issubclass(err[0], test.failureException) else "error", subtest, err, test.id())
 
 
 out = {"run": 0, "skipped": 0, "notes": [], "load_error": None}
 try:
     result = Result()
     result.notes = []
-    unittest.defaultTestLoader.loadTestsFromName(module).run(result)
+    loader = unittest.defaultTestLoader
+    (loader.loadTestsFromNames(json.loads(names)) if names.startswith("[") else loader.loadTestsFromName(names)) \
+        .run(result)
     out.update(run=result.testsRun, skipped=len(result.skipped), notes=result.notes)
 except BaseException as e:  # noqa: BLE001 - recorded, never taken as a test failure
     out["load_error"] = traceback.format_exc()[-3000:]
     out["load_error_type"] = type(e).__name__
+    out["load_error_env"] = env_kind(e)
     out["load_error_in_target"] = target in [os.path.realpath(f.filename) for f in traceback.extract_tb(e.__traceback__)]
 loaded = {}
 for m in list(sys.modules.values()):
@@ -714,8 +739,59 @@ def module_of(entry):
     return entry[4] if len(entry) > 4 else "test_load"
 
 
-# The test processes running (killed when the run is interrupted).
-LIVE, LIVE_LOCK = set(), threading.Lock()
+# The test processes running (killed when the run is interrupted), and
+# set once the run stops: no test process starts after it.
+LIVE, LIVE_LOCK, STOPPING = set(), threading.Lock(), threading.Event()
+# Every test process gets ``MARK=<run>:<n>`` in its environment, which the
+# processes it starts inherit (also in a session of their own): what is
+# left of them is found by it and killed.
+MARK = "R110_MUTATE_MARK"
+COUNTER = iter(range(1 << 62))
+
+
+class Stopped(Exception):
+    pass
+
+
+def marked(pred):
+    """The pids of this user's processes whose environment holds MARK with
+    a value ``pred`` accepts (never this process)."""
+    pids = set()
+    if os.path.isdir("/proc/self"):
+        key = MARK.encode() + b"="
+        for n in os.listdir("/proc"):
+            try:
+                with open(f"/proc/{n}/environ", "rb") as f:
+                    env = f.read().split(b"\0")
+            except (OSError, ValueError):
+                continue
+            if any(kv.startswith(key) and pred(kv[len(key):].decode(errors="replace")) for kv in env):
+                pids.add(int(n))
+    else:
+        r = subprocess.run(["ps", "-AEww", "-o", "pid=,command="], capture_output=True, text=True, timeout=60)
+        for line in r.stdout.splitlines():
+            pid, _, rest = line.strip().partition(" ")
+            if pid.isdigit() and any(w.startswith(MARK + "=") and pred(w[len(MARK) + 1:]) for w in rest.split(" ")):
+                pids.add(int(pid))
+    pids.discard(os.getpid())
+    return pids
+
+
+def sweep(pred):
+    """Kill every process ``marked(pred)`` names (a few rounds: one being
+    killed may have started another); returns how many were found."""
+    found = set()
+    for _ in range(5):
+        pids = marked(pred)
+        if not pids:
+            break
+        found |= pids
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    return len(found)
 
 
 def kill_group(p):
@@ -726,19 +802,24 @@ def kill_group(p):
     p.wait()
 
 
-def execute(tree, root, d, module, target, timeout):
-    """Runs one test module in the tree at ``root``: (report or None, log
-    tail, exit status), or ("timeout", log tail, None)."""
+def execute(tree, root, d, module, target, timeout, run_mark=""):
+    """Runs one test module (or a list of test IDs) in the tree at
+    ``root``: (report or None, log tail, exit status), or ("timeout", log
+    tail, None). Raises ``Stopped`` once the run stops."""
     work = os.path.join(root, tree["workdir"])
     report = os.path.join(d, "report.json")
     log_path = os.path.join(d, "log")
     argv = [sys.executable, "-I", "-B", "--check-hash-based-pycs", "always", "-X",
             f"pycache_prefix={os.path.join(d, 'pyc')}", "-W", "ignore", "-c", BOOT,
-            f"{tree['package']}.{module}", report, target, root]
+            json.dumps(module) if isinstance(module, list) else f"{tree['package']}.{module}", report, target, root]
+    mark = f"{run_mark}:{next(COUNTER)}"
     with open(log_path, "wb") as log:
-        p = subprocess.Popen(argv, cwd=work, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                             start_new_session=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         with LIVE_LOCK:
+            if STOPPING.is_set():
+                raise Stopped()
+            p = subprocess.Popen(argv, cwd=work, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                 start_new_session=True,
+                                 env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1", **{MARK: mark}))
             LIVE.add(p)
         try:
             rc = p.wait(timeout=timeout)
@@ -747,6 +828,7 @@ def execute(tree, root, d, module, target, timeout):
             rc, timed_out = None, True
         finally:
             kill_group(p)
+            sweep(lambda v: v == mark)
             with LIVE_LOCK:
                 LIVE.discard(p)
     with open(log_path, "rb") as f:
@@ -783,63 +865,87 @@ def child_proof(target, mutated):
     return "imported by the tests' own processes only: their bytecode of it is the mutant's"
 
 
+def in_file(text, target):
+    """Whether a traceback's text names ``target`` itself (not a file whose
+    name ends the same, as test_x.py for x.py)."""
+    return any(f'File "{p}"' in text for p in {target, os.path.realpath(target)})
+
+
 def classify(rep, target, want, tail="", baseline=(), elsewhere=None):
-    """(outcome, detail) of one run; ``want`` is the sha256 the mutated
+    """(outcome, detail, the IDs of the tests that killed it) of one run; ``want`` is the sha256 the mutated
     file must have been compiled from (None: a control, no target).
     Failures and errors of the tests in ``baseline`` (those that fail in
     the control too) are not counted. ``elsewhere``: the proof that the
     tests' own processes ran the mutant when the test process did not
     import it (None: none)."""
     if rep is None:
-        return "error", f"no report: the test process crashed ({tail[-300:]!r})"
+        return "error", f"no report: the test process crashed ({tail[-300:]!r})", []
     if rep.get("load_error"):
         last = rep["load_error"].strip().splitlines()[-1]
-        if want is not None and rep.get("load_error_in_target") and rep.get("load_error_type") not in BROKEN:
-            return "killed", f"the test run ended: {rep['load_error_type']} raised through the mutated code"
-        if want is not None and rep.get("load_error_in_target"):
-            return "broken mutant", f"the test run ended: {last}"
-        return "error", "the tests did not load: " + last
+        if want is not None and rep.get("load_error_in_target") and rep.get("load_error_type") in BROKEN:
+            return "broken mutant", f"the test run ended: {last}", []
+        if want is not None and rep.get("load_error_in_target") and rep.get("load_error_env") != "resource":
+            return "killed", f"the test run ended: {rep['load_error_type']} raised through the mutated code", []
+        return "error", "the tests did not load: " + last, []
     cached = sorted(p for p, h in rep["loaded"].items() if h is None)
     if cached:
-        return "error", f"loaded without compiling their source (a cache?): {cached}"
+        return "error", f"loaded without compiling their source (a cache?): {cached}", []
     if want is not None:
         real = os.path.realpath(target)
         if rep["target_sha256"] is None and elsewhere is None:
-            return "error", "the mutated file was not imported by the test process (nor proven in its children)"
+            return "error", "the mutated file was not imported by the test process (nor proven in its children)", []
         if rep["target_sha256"] is not None and rep["target_sha256"] != want:
-            return "error", f"compiled {rep['target_sha256'][:12]}, not the mutant {want[:12]}"
+            return "error", f"compiled {rep['target_sha256'][:12]}, not the mutant {want[:12]}", []
     notes = [n for n in rep["notes"] if n["test"] not in baseline]
-    rel = os.path.basename(target or "")
-    broken = [n for n in notes if n["type"] in BROKEN and want and (n["in_target"] or f"{rel}\"" in n["text"])]
+    broken = [n for n in notes if n["type"] in BROKEN and want and (n["in_target"] or in_file(n["text"], target))]
     if broken:
-        return "broken mutant", f"{broken[0]['type']} in {broken[0]['test']}"
+        return "broken mutant", f"{broken[0]['type']} in {broken[0]['test']}", []
     if want is not None and rep["target_sha256"] is not None and rep["loaded"].get(real) != want:
-        return "error", "the imported module is not the mutant's source"
+        return "error", "the imported module is not the mutant's source", []
     imports = [n for n in notes if n["type"] in BROKEN]
     if imports:
-        return "error", f"{imports[0]['type']} outside the mutated file in {imports[0]['test']}"
+        return "error", f"{imports[0]['type']} outside the mutated file in {imports[0]['test']}", []
     if rep["run"] == 0:
-        return "error", "no test ran"
+        return "error", "no test ran", []
+    cases = lambda ns: sorted({n.get("case", n["test"]) for n in ns})  # noqa: E731
     failures = [n for n in notes if n["kind"] == "failure"]
     if failures:
-        return "killed", f"{len(failures)} failed, e.g. {failures[0]['test']}"
-    through = [n for n in notes if n["kind"] == "error" and n["in_target"]]
+        return "killed", f"{len(failures)} failed, e.g. {failures[0]['test']}", cases(failures)
+    # Raised through the mutated code, unless a limit of the machine.
+    through = [n for n in notes if n["kind"] == "error" and n["in_target"] and n.get("env") != "resource"]
     if through:
         return "killed", f"{len(through)} raised through the mutated code, e.g. {through[0]['test']} " \
-                         f"({through[0]['type']})"
+                         f"({through[0]['type']})", cases(through)
     # A test's own code erring on what the mutant returned or left out (a
     # missing key, None where a record was): seen, as the control passes.
-    seen = [n for n in notes if n["kind"] == "error" and not n.get("env")]
+    seen = [n for n in notes if n["kind"] == "error" and not n["in_target"] and not n.get("env")]
     if seen:
-        return "killed", f"{len(seen)} errored in the test, e.g. {seen[0]['test']} ({seen[0]['type']})"
+        return "killed", f"{len(seen)} errored in the test, e.g. {seen[0]['test']} ({seen[0]['type']})", cases(seen)
     if notes:
-        return "error", f"environment errors only, e.g. {notes[0]['test']} ({notes[0]['type']})"
-    return "survived", f"{rep['run']} ran, {rep['skipped']} skipped"
+        return "error", f"environment errors only, e.g. {notes[0]['test']} ({notes[0]['type']})", []
+    return "survived", f"{rep['run']} ran, {rep['skipped']} skipped", []
 
 
-def run_one(tree, entry, session, shared_dir, timeout, prepare=None, baseline=()):
+def confirm(tree, session, shared_dir, timeout, path, cases, run_mark):
+    """The killing tests ``cases`` run again on a fresh unmutated tree:
+    (those that fail there too, or None when the run gave no report)."""
+    d = tempfile.mkdtemp(prefix="confirm-", dir=session)
+    try:
+        root = make_tree(tree, d, shared_dir)
+        target = os.path.join(root, tree["workdir"], path)
+        rep, _tail, _rc = execute(tree, root, d, list(cases), target, timeout, run_mark)
+        if not isinstance(rep, dict) or rep.get("load_error") or rep["run"] == 0:
+            return None
+        return sorted({n.get("case", n["test"]) for n in rep["notes"]})
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def run_one(tree, entry, session, shared_dir, timeout, prepare=None, baseline=(), run_mark=""):
     """One mutant (``entry`` None: the control of ``module``) in its own
-    fresh tree: a dict with outcome, detail and the mutant's sha256."""
+    fresh tree: a dict with outcome, detail and the mutant's sha256. A
+    kill by tests is confirmed: the killing tests must pass on an
+    unmutated tree (those that fail there are flaky, never a kill)."""
     name, path, old, new = entry[:4]
     module = module_of(entry)
     res = {"name": name, "module": module, "file": path, "sha256": None}
@@ -863,7 +969,7 @@ def run_one(tree, entry, session, shared_dir, timeout, prepare=None, baseline=()
                 f.write(mutated)
         if prepare:
             prepare(d, root, target)
-        rep, tail, rc = execute(tree, root, d, module, target or root, timeout)
+        rep, tail, rc = execute(tree, root, d, module, target or root, timeout, run_mark)
         if rep is None and want is not None and name in DIED_DETECTS and rc is not None and rc < 0:
             return dict(res, outcome="killed", detail=f"the test process died by signal {-rc}, declared: "
                                                       f"{DIED_DETECTS[name]}")
@@ -875,7 +981,20 @@ def run_one(tree, entry, session, shared_dir, timeout, prepare=None, baseline=()
         elsewhere = None
         if isinstance(rep, dict) and want is not None and rep.get("target_sha256") is None:
             elsewhere = child_proof(target, mutated)
-        outcome, detail = classify(rep, target, want, tail, baseline, elsewhere)
+        outcome, detail, cases = classify(rep, target, want, tail, baseline, elsewhere)
+        if outcome == "killed" and cases and want is not None:
+            again = confirm(tree, session, shared_dir, timeout, path, cases, run_mark)
+            if again is None:
+                outcome, detail = "error", f"{detail}; the killing tests did not run again unmutated"
+            else:
+                flaky = sorted(set(cases) & set(again))
+                if flaky:
+                    res["flaky_tests"] = flaky
+                if len(flaky) == len(cases):
+                    outcome, detail = "flaky", f"{detail}; every killing test also fails unmutated: {flaky}"
+                else:
+                    detail += f"; {len(cases) - len(flaky)} of {len(cases)} killing tests pass unmutated" + \
+                        (f" (flaky: {flaky})" if flaky else "")
         if outcome in ("killed", "survived") and elsewhere:
             detail += f"; {elsewhere}"
         failing = sorted({n["test"] for n in rep["notes"]}) if isinstance(rep, dict) else []
@@ -896,7 +1015,9 @@ def run(entries, tree=TREE, timeout=600, out=print, tmp=None, prepare=None, jobs
     uses without a mutant (its control); returns the results in the
     entries' order. The tree at ``tree["root"]`` is only read."""
     before = tree_digest(tree)
+    STOPPING.clear()
     session = tempfile.mkdtemp(prefix="r110-mutate-", dir=tmp)
+    run_mark = os.path.basename(session)
     results = [None] * len(entries)
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs))
     try:
@@ -905,10 +1026,10 @@ def run(entries, tree=TREE, timeout=600, out=print, tmp=None, prepare=None, jobs
             if os.path.isdir(os.path.join(tree["root"], part)):
                 shutil.copytree(os.path.join(tree["root"], part), os.path.join(shared_dir, part), ignore=IGNORE,
                                 symlinks=True)
-        here = sys.platform.startswith("linux")
+        here = ON_LINUX
         modules = sorted({module_of(e) for e in entries if here or e[0] not in LINUX_ONLY})
-        futures = {m: pool.submit(run_one, tree, (f"control {m}", None, None, None, m), session, shared_dir, timeout)
-                   for m in modules}
+        futures = {m: pool.submit(run_one, tree, (f"control {m}", None, None, None, m), session, shared_dir, timeout,
+                                  None, (), run_mark) for m in modules}
         controls = {}
         for m in modules:
             controls[m] = c = futures[m].result()
@@ -922,7 +1043,8 @@ def run(entries, tree=TREE, timeout=600, out=print, tmp=None, prepare=None, jobs
             c = controls[module]
             if c["outcome"] not in ("survived", "baseline"):
                 return dict(base, outcome="error", detail=f"the control of {module} is not clean: {c['outcome']}")
-            return run_one(tree, entry, session, shared_dir, timeout, prepare, c.get("baseline", ()))
+            r = run_one(tree, entry, session, shared_dir, timeout, prepare, c.get("baseline", ()), run_mark)
+            return dict(r, excluded=list(c.get("baseline", ())))
 
         pending = {pool.submit(one, e): i for i, e in enumerate(entries)}
         for f in concurrent.futures.as_completed(pending):
@@ -930,14 +1052,24 @@ def run(entries, tree=TREE, timeout=600, out=print, tmp=None, prepare=None, jobs
             proof = f"; compiled {r['sha256'][:12]}" if r["sha256"] and r["outcome"] in ("killed", "survived") else ""
             out(f"{r['name']}: {r['outcome']} ({r['detail']}) [{r['module']}{proof}]")
     finally:
-        with LIVE_LOCK:
-            for p in list(LIVE):
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-        pool.shutdown(wait=True, cancel_futures=True)
-        shutil.rmtree(session, ignore_errors=True)
+        # The cleanup is not interrupted again (a second Ctrl-C).
+        main_thread = threading.current_thread() is threading.main_thread()
+        old = [(sig, signal.signal(sig, signal.SIG_IGN)) for sig in (signal.SIGINT, signal.SIGTERM)] \
+            if main_thread else []
+        try:
+            with LIVE_LOCK:
+                STOPPING.set()
+                for p in list(LIVE):
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+            pool.shutdown(wait=True, cancel_futures=True)
+            sweep(lambda v: v.startswith(run_mark + ":"))
+            shutil.rmtree(session, ignore_errors=True)
+        finally:
+            for sig, h in old:
+                signal.signal(sig, h)
     if tree_digest(tree) != before:
         out("ERROR: the tree changed during the run (edited by something else?): the results are void")
         for r in results:
@@ -954,22 +1086,29 @@ def main(argv=None, entries=None, tree=TREE):
     ap.add_argument("--timeout", type=float, default=600)
     ap.add_argument("--jobs", type=int, default=1, help="mutants run at a time (each in its own tree)")
     ap.add_argument("--tmp", help="where the temporary trees go (default: the system's)")
+    ap.add_argument("--linux-only", action="store_true", help="only the entries in LINUX_ONLY")
+    # Anything but killed fails the run unless accepted here.
+    for flag in ("not-run-here", "excluded-tests", "flaky", "errors", "broken"):
+        ap.add_argument(f"--accept-{flag}", action="store_true")
     a = ap.parse_args(argv)
     every = muts if entries is None else entries
     entries = [e for e in every if (not a.modules or module_of(e) in a.modules)
-               and (not a.name or e[0] in a.name)]
+               and (not a.name or e[0] in a.name) and (not a.linux_only or e[0] in LINUX_ONLY)]
     unknown = set(a.name) - {e[0] for e in every}
     if unknown:
         ap.error(f"no such entries: {sorted(unknown)}")
 
     def term(*_):
         raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM, term)
+    old = signal.signal(signal.SIGTERM, term)
     try:
         results = run(entries, tree=tree, timeout=a.timeout, out=lambda s: print(s, flush=True), tmp=a.tmp, jobs=a.jobs)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, Stopped):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         print("interrupted: the working tree was never written", file=sys.stderr)
         return 130
+    finally:
+        signal.signal(signal.SIGTERM, old)
     if a.json:
         with open(a.json, "w") as f:
             for r in results:
@@ -978,7 +1117,22 @@ def main(argv=None, entries=None, tree=TREE):
     for r in results:
         counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
     print("summary: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
-    return 0 if set(counts) <= {"killed", "not run here"} else 1
+    excluded = sorted({t for r in results for t in r.get("excluded", [])})
+    flaky = sorted({t for r in results for t in r.get("flaky_tests", [])})
+    if excluded:
+        print(f"excluded (failing without a mutant): {len(excluded)} test(s): {excluded}")
+    if flaky:
+        print(f"flaky (a killing test failing unmutated too): {len(flaky)} test(s): {flaky}")
+    accepted = {"killed"} | {o for o, f in (("not run here", a.accept_not_run_here), ("flaky", a.accept_flaky),
+                                            ("error", a.accept_errors), ("broken mutant", a.accept_broken)) if f}
+    bad = sorted(set(counts) - accepted)
+    if excluded and not a.accept_excluded_tests:
+        bad.append("excluded tests")
+    if flaky and not a.accept_flaky:
+        bad.append("flaky tests")
+    if bad:
+        print(f"not accepted: {sorted(set(bad))}")
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

@@ -2,7 +2,10 @@
 the source it names (never a bytecode cache of another mutant or of the
 tree), outcomes that are not a test seeing the change are never "killed",
 and an interrupted run leaves the tree as it was."""
+import contextlib
+import errno
 import hashlib
+import io
 import importlib.util
 import os
 import py_compile
@@ -261,13 +264,116 @@ class Harness(unittest.TestCase):
         self.assertEqual(res["elsewhere"]["outcome"], "error")
         self.assertIn("not imported", res["elsewhere"]["detail"])
 
+    def test_a_name_ending_like_the_mutated_file_is_not_it(self):
+        # A NameError in test_mod.py is not one in mod.py.
+        self.write("pkg/tests/test_mod.py", TEST.replace("        self.assertFalse(mod.ok(11))\n",
+                                                         "        if mod.ok(11):\n            undefined_r110\n"))
+        res, _ = self.run_new([LOOSE])
+        self.assertEqual(res[LOOSE[0]]["outcome"], "error")
+        self.assertIn("NameError outside the mutated file", res[LOOSE[0]]["detail"])
+
+    def test_an_oserror_through_the_mutated_code_kills_unless_a_resource(self):
+        def raising(code):
+            return ("raises", "pkg/mod.py", "    return x <= LIMIT\n",
+                    f"    if x == 11:\n        raise OSError({code}, 'x')\n    return x <= LIMIT\n", "test_mod")
+        res, _ = self.run_new([raising(errno.EMFILE)])
+        self.assertEqual(res["raises"]["outcome"], "error")
+        res, _ = self.run_new([raising(errno.ENOENT)])
+        self.assertEqual(res["raises"]["outcome"], "killed")
+
+    # -- flaky kills and the exit status ---------------------------------
+
+    def flaky_module(self, name):
+        """A test that passes in the control, then fails every later run
+        (a test that fails whatever the code)."""
+        ctl, bad = os.path.join(self.dir, name + ".ctl"), os.path.join(self.dir, name + ".bad")
+        self.write(f"pkg/tests/{name}.py", "import os, unittest\nfrom pkg import mod  # noqa: F401\n\n\n"
+                   "class T(unittest.TestCase):\n"
+                   "    def test_flaky(self):\n"
+                   f"        if not os.path.exists({ctl!r}):\n            open({ctl!r}, 'w').close()\n"
+                   "        else:\n            self.fail('fails whatever the code')\n")
+        return name
+
+    def test_a_kill_by_a_test_failing_unmutated_is_flaky(self):
+        res, _ = self.run_new([SAME[:4] + (self.flaky_module("test_fl"),)])
+        self.assertEqual(res[SAME[0]]["outcome"], "flaky")
+        self.assertEqual(res[SAME[0]]["flaky_tests"], ["pkg.tests.test_fl.T.test_flaky"])
+        # Beside a killing test that passes unmutated: killed, the flaky
+        # test named.
+        self.write("pkg/tests/test_both.py", TEST + "\n\n" + open(os.path.join(self.root, "pkg/tests/test_fl.py"))
+                   .read().replace("import os, unittest\nfrom pkg import mod  # noqa: F401", "import os")
+                   .replace("class T(", "class F(")
+                   .replace(".ctl", ".ctl2"))
+        res, _ = self.run_new([LOOSE[:4] + ("test_both",)])
+        self.assertEqual(res[LOOSE[0]]["outcome"], "killed")
+        self.assertEqual(res[LOOSE[0]]["flaky_tests"], ["pkg.tests.test_both.F.test_flaky"])
+        self.assertIn("1 of 2 killing tests pass unmutated", res[LOOSE[0]]["detail"])
+
+    def main(self, entries, *flags):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = mutate.main(["--tmp", self.tmp, *flags], entries=entries, tree=self.tree)
+        return rc, out.getvalue()
+
+    def test_anything_but_killed_fails_the_run_unless_accepted(self):
+        self.assertEqual(self.main([LOOSE])[0], 0)
+        self.assertEqual(self.main([SAME])[0], 1)
+        broken = ("syntax", "pkg/mod.py", "LIMIT = 10", "LIMIT = 10)", "test_mod")
+        self.assertEqual(self.main([LOOSE, broken])[0], 1)
+        self.assertEqual(self.main([LOOSE, broken], "--accept-broken")[0], 0)
+        with mock.patch.dict(mutate.LINUX_ONLY, {LOOSE[0]: "a test"}), mock.patch.object(mutate, "ON_LINUX", False):
+            rc, out = self.main([LOOSE])
+            self.assertEqual(rc, 1)
+            self.assertIn("not accepted: ['not run here']", out)
+            self.assertEqual(self.main([LOOSE], "--accept-not-run-here")[0], 0)
+        self.write("pkg/tests/test_ex.py", TEST + "\n    def test_always(self):\n        self.fail('no')\n")
+        rc, out = self.main([LOOSE[:4] + ("test_ex",)])
+        self.assertEqual(rc, 1)
+        self.assertIn("excluded (failing without a mutant): 1 test(s): ['pkg.tests.test_ex.T.test_always']", out)
+        self.assertEqual(self.main([LOOSE[:4] + ("test_ex",)], "--accept-excluded-tests")[0], 0)
+        rc, out = self.main([SAME[:4] + (self.flaky_module("test_fl3"),)])
+        self.assertEqual(rc, 1)
+        self.assertIn("flaky (a killing test failing unmutated too): 1 test(s)", out)
+
+    # -- processes -------------------------------------------------------
+
+    def test_no_test_process_starts_once_stopping(self):
+        mutate.STOPPING.set()
+        self.addCleanup(mutate.STOPPING.clear)
+        d = os.path.join(self.dir, "x")
+        os.makedirs(d)
+        with mock.patch.object(mutate.subprocess, "Popen") as popen, self.assertRaises(mutate.Stopped):
+            mutate.execute(self.tree, self.root, d, "test_mod", os.path.join(self.root, "pkg/mod.py"), 10)
+        popen.assert_not_called()
+
+    def test_a_timeout_leaves_no_process_of_its_own_session(self):
+        pids = os.path.join(self.dir, "pids")
+        self.write("pkg/tests/test_spawn.py", "import subprocess, sys, time\n" + TEST.replace(
+            "        self.assertFalse(mod.ok(11))\n",
+            "        if mod.ok(11):\n"
+            "            s = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], "
+            "start_new_session=True)\n"
+            f"            open({pids!r}, 'w').write(str(s.pid))\n"
+            "            time.sleep(120)\n"))
+        with mock.patch.dict(mutate.TIMEOUT_DETECTS, {LOOSE[0]: "waits"}):
+            res, _ = self.run_new([LOOSE[:4] + ("test_spawn",)], timeout=5)
+        self.assertEqual(res[LOOSE[0]]["outcome"], "killed")
+        with open(pids) as f:
+            sleeper = int(f.read())
+        self.addCleanup(lambda: self.gone(sleeper, 0) or os.kill(sleeper, signal.SIGKILL))
+        self.assertTrue(self.gone(sleeper), "a process of its own session outlived its test")
+
     # -- interruption ----------------------------------------------------
 
     def blocking(self):
         flag = os.path.join(self.dir, "started")
-        self.write("pkg/tests/test_block.py", f"import os, time\nfrom pkg import mod\nimport unittest\n\n\n"
+        # It also starts a process in a session of its own (out of the test
+        # process's group): the run's marker finds it.
+        self.write("pkg/tests/test_block.py", f"import os, subprocess, sys, time\nfrom pkg import mod\nimport unittest\n\n\n"
                    f"class T(unittest.TestCase):\n    def test_wait(self):\n        if mod.ok(11):\n"
-                   f"            with open({flag!r}, 'a') as f:\n                f.write(f'{{os.getpid()}}\\n')\n"
+                   f"            s = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], "
+                   f"start_new_session=True)\n"
+                   f"            with open({flag!r}, 'a') as f:\n                f.write(f'{{os.getpid()}} {{s.pid}}\\n')\n"
                    f"            time.sleep(120)\n")
         return flag, LOOSE[:4] + ("test_block",)
 
@@ -283,18 +389,24 @@ class Harness(unittest.TestCase):
                 with open(flag) as f:
                     pids = [x for x in f.read().split("\n") if x]
                 if pids:
-                    return p, int(pids[0])
+                    test, sleeper = map(int, pids[0].split())
+                    self.addCleanup(lambda: self.gone(sleeper, 0) or os.kill(sleeper, signal.SIGKILL))
+                    return p, test, sleeper
             time.sleep(0.05)
         self.fail("the blocking test never started")
 
-    def gone(self, pid):
-        end = time.monotonic() + 10
+    def gone(self, pid, wait=10):
+        end = time.monotonic() + wait
         while time.monotonic() < end:
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:
                 return True
             time.sleep(0.05)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
         return False
 
     def interrupted(self, sig):
@@ -303,14 +415,19 @@ class Harness(unittest.TestCase):
         code = (f"from r110.tests import mutate; "
                 f"sys.exit(mutate.main(['--tmp', {self.tmp!r}, '--timeout', '300'], entries=[{entry!r}], "
                 f"tree={self.tree!r}))")
-        p, child = self.start(code, flag)
+        p, child, sleeper = self.start(code, flag)
         os.kill(p.pid, sig)
+        if sig != signal.SIGKILL:
+            # A second one during the cleanup is ignored.
+            time.sleep(0.05)
+            p.poll() is None and os.kill(p.pid, sig)
         rc = p.wait(30)
         if sig == signal.SIGKILL:
             os.kill(child, signal.SIGKILL)
         else:
             self.assertEqual(rc, 130)
             self.assertTrue(self.gone(child), "the test process outlived the harness")
+            self.assertTrue(self.gone(sleeper), "a process of its own session outlived the harness")
             self.assertEqual(os.listdir(self.tmp), [])
         self.assertEqual(digest(self.root), before, "the tree changed")
 
@@ -325,8 +442,8 @@ class Harness(unittest.TestCase):
 
     def test_the_old_loop_killed_leaves_a_mutant(self):
         flag, entry = self.blocking()
-        p, child = self.start(f"from r110.tests import test_mutate; test_mutate.legacy([{entry!r}], {self.root!r})",
-                              flag)
+        p, child, _sleeper = self.start(f"from r110.tests import test_mutate; test_mutate.legacy([{entry!r}], "
+                                        f"{self.root!r})", flag)
         p.kill()
         p.wait()
         os.kill(child, signal.SIGKILL)
