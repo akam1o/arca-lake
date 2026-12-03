@@ -2428,3 +2428,106 @@ H are unchanged. Local unit tests on the operator's machine; no host.
    once the run stops. The four Linux-only entries now run in CI (job
    "R-110 mutation checks (Linux-only entries)", after a control that
    `test_integration.FinalStops` passes there).
+
+### 2026-12-04, before CAP1: the tools pin for CAP1, its configuration and its approval (no run)
+
+No run is made by this record, and no value of this plan moves. CAP1's
+approval cites this record (`pin_changes[].record`).
+
+1. **The user's instruction of 2026-12-03.**
+   - Slot 3 of the attempt ledger is CAP1, the reclaim capacity
+     measurement: counted, never judged for R-110, its data never S's.
+   - Slot 4 is S1, run only if CAP1 is valid and all 15 conditions of the
+     gate after M are known and met, from M2's and CAP1's evidence.
+   - No new rehearsal; no host measurement outside the slots; no product
+     change (H is fixed).
+   - The tool changes this needed are §15 "CAP1" (its rules, items 1 to
+     11) and the mutation entries that hold them:
+     - #115 (`6449d427`): kind `cap`, its analysis, the 15-condition gate,
+       S1's claim against a gate computed again;
+     - #116 (`af1d0bc8`): the mutation harness (fresh copies, the mutated
+       code shown to run; §15 "mutation harness fixed");
+     - #117 (`fe99e2e8`): the mutation entries for CAP1's analysis, the
+       gate and S1's claim, all killed. The Linux-only entries are killed
+       in CI's mutation job.
+     - #114 was closed unmerged (the same change, re-signed as #115).
+2. **The tools pin changes from `ceb948e3` to `fe99e2e8`** (binary H
+   unchanged: commit `6fa65b39c304d3590b50c98665cd78bb2b4060b5`, sha256
+   `89b4566364a233433e7a586a6f4dc130b930bf829b43d2a12b62e1453b6cf995`,
+   build record `63d37df4fbd8fcf630105d1508e264e61a3772df79c756e8606f82495bafc46d`).
+   - `tools_sha256` changes from
+     `ad5fe9c61c1e0dadac84bef8794fa8893f22459b948b7778332206000b298389`
+     to `0d7c9ddda1dbe3e167c127131d1d7e22ffac01942c176050408896eca0606e1b`.
+     It was computed in a clean worktree of `fe99e2e8`, and every file's
+     sha256 equals its git object's.
+   - Changed: `campaign.py` (`ae1dff6e…`), `driver.py` (`e7f483cf…`),
+     `judge.py` (`541a356b…`) and `remote.py` (`72ae16d0…`), and the new
+     files `cap.py` (`0106db9c…`) and `gate.py` (`ea7a24ac…`).
+   - Unchanged since `ceb948e3`, the same sha256 as in M2's manifest: the
+     host's tools (`budget.py`, `common.py`, `guard.py`, `ledger.py`,
+     `load.py`, `proc.py`, `s3.py`, `sampler.py`, `watchdog.py`), and
+     `candidate.py`, `evidence.py` and `__init__.py`.
+   - On the host, CAP1 changes only `remote.py`'s sampler configuration,
+     by the nine controller families of §15 "CAP1" item 7.
+   - No tools change after `fe99e2e8` is needed for CAP1.
+3. **CAP1's configuration** (private, the operator's
+   `cap1-config.json`):
+   - kind `cap` (from the run ID's label `cap1`; the configuration has no
+     kind field), run ID `r110-c3-cap1-<UTC>` (a placeholder until the
+     approval is written, which sets its time and changes the
+     configuration's sha256);
+   - S1's values from M2's `R_b` (105,876): L0 63,525; D1 15,881; stage 4
+     at most 63,525; L1 31,762; churn 5 + 5/s for 5,400 s in 600 s
+     windows;
+   - S's limits stated in full: 20/s, burst 5, concurrency 4, 500,000
+     attempts, 1 GiB of bodies, live at most 127,050, 54,000 s;
+   - §9's caps: the private FoundationDB 3,711,503,209 B and the test
+     directories 10,153,954,153 B; `fdb_memory` `3GiB`, cache `1GiB`, as
+     M's;
+   - the hosts, roles, ports and paths as M2's, the run's directories
+     under its own run ID, binary H at its own path;
+   - `driver.py check` (tools `fe99e2e8`): valid, also as for a run, with
+     the placeholder run ID;
+   - collection with `--log-cap 256M`, `--log-total-cap 512M`.
+4. **The attempt ledger, read only.** Seven lines, head seq 7
+   `765e810778947d303734cdf0589b10d0d9fef70991a64e41a9ddf23d88d42eda`
+   (M2's verdict, Complete). `campaign.check_slot` gives CAP1 slot 3 and
+   refuses S1 ("only after a Complete CAP1"). CAP1's approval names:
+   - `ledger_anchor` `{"seq": 7, "sha256": "765e8107…"}` and
+     `campaign_slot` 3;
+   - `campaign_run` `cap1`, `kind` `"cap"` and `judged` `false`;
+   - candidate H and its binary fields; `tools_sha256` `0d7c9ddd…`; the
+     plan's commit; `shard_bytes_per_object` 1536.
+5. **`pin_changes` for CAP1's approval.** The claim compares the tools
+   of every earlier run in the ledger: M1 ran on `672369fd…` and M2 on
+   `ad5fe9c6…`, so two entries are needed (checked read-only with
+   `campaign._pins`: one alone is refused):
+   `[{"item": "tools", "from": "ad5fe9c61c1e0dadac84bef8794fa8893f22459b948b7778332206000b298389", "record": "2026-12-04, before CAP1: the tools pin for CAP1, its configuration and its approval (no run)"},
+   {"item": "tools", "from": "672369fdbf863c0e155d122aedd8e31712570823aaa87581ca221b41e564bad2", "record": "2026-12-04, before CAP1: the tools pin for CAP1, its configuration and its approval (no run)"}]`.
+   There is no `rerun` field (CAP1 is no kind's rerun).
+6. **Scope and window.**
+   - Scope: `preflight`, `run`, `collect`, `teardown`.
+   - The window holds the run at its limit (15 h), the drain (30 min) and
+     the collection (30 min): 16 h. The approval's 24 h window is written
+     when the hosts answer.
+   - The preflight first, under the same approval and slot; then the run;
+     the collection and teardown as M2's.
+7. **CAP1's rules and budget** are §15 "CAP1":
+   - its pre-fixed analysis (items 4 and 5) and the gate (item 11);
+   - 446,170 planned attempts; about 11 to 12 h; S's caps.
+
+   The gate is computed after CAP1 with `python3 -I -m r110.gate`, its
+   record stored outside both evidence directories. Its verdict `MET`
+   also needs rows B1 to B3 (attempts, PUT bytes, evidence) and CAP1's
+   row (Complete, every phase evaluable) to pass: it is stricter than the
+   15 conditions alone.
+8. **No host contact for CAP1 yet.** The hosts did not answer on
+   2026-12-03 and 2026-12-04. Three reachability attempts were each
+   logged before they were made (an ssh `hostname` with a connection
+   timeout), and all three timed out. No CAP1 preflight or run was
+   attempted, and the attempt ledger has no CAP1 line.
+9. **What was tested, and where.** `test_cap` (S's and CAP's stage paths
+   through the driver against a simulated cluster), `test_gate` and the
+   mutation entries are local tests of the tools, never host
+   measurements. What they could not exercise is listed in §15 "CAP1"
+   item 8.
