@@ -1061,3 +1061,21 @@ jobs:
           set -euo pipefail
           sudo docker run --rm -v "$PWD:/input:ro" -w /input lycheeverse/lychee@sha256:eaff3e0a13603c9a701accfcc84f44158bb77bf36ecfa4622b626056c3463892 \
             --no-progress --offline './**/*.md'
+
+  # The mutation entries whose killing tests run only on Linux (/proc, and
+  # the real sentinel of test_integration.FinalStops): tests/mutate.py
+  # reports them "not run here" elsewhere. Local only, no host.
+  r110-mutation-linux:
+    name: R-110 mutation checks (Linux-only entries)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: the control of the FinalStops entry (its tests pass here)
+        working-directory: benchmarks/linux
+        run: >-
+          python3 -I -W ignore::ResourceWarning -c "import sys, unittest; sys.path.insert(0, '.');
+          unittest.main(module='r110.tests.test_integration', argv=['m', '-v', 'FinalStops'])"
+      - name: every Linux-only entry killed (nothing accepted)
+        working-directory: benchmarks/linux
+        run: python3 -I r110/tests/mutate.py --linux-only --jobs 2

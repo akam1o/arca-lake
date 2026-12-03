@@ -2417,3 +2417,14 @@ H are unchanged. Local unit tests on the operator's machine; no host.
    `test_integration.FinalStops`, whose two tests fail on macOS without
    a mutant (its real sentinel does not start there). Those four are to
    be run on Linux.
+6. **After the independent review of the harness.** A kill by tests is
+   confirmed by running its killing tests again on an unmutated tree
+   (a test failing there too is flaky, never a kill); an `OSError` of a
+   machine limit (EMFILE, ENOSPC, ...) is an error even when raised
+   through the mutated code; the run exits 1 for any outcome but killed
+   and for tests left out by the controls unless accepted by an option;
+   the processes a test starts in a session of their own are found by a
+   marker in their environment and killed, and no test process starts
+   once the run stops. The four Linux-only entries now run in CI (job
+   "R-110 mutation checks (Linux-only entries)", after a control that
+   `test_integration.FinalStops` passes there).
