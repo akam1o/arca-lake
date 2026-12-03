@@ -156,7 +156,14 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256):
     rows.append(row("3", "R_b in its band", _ok(None if d is None else r_b is not None
                                                and c3.R_B_BAND[0] <= r_b <= c3.R_B_BAND[1]),
                     value=r_b, limit=list(c3.R_B_BAND)))
-    sv = c3.s_values(r_b) if r_b is not None and rows[-1]["result"] == PASS else None
+    sv = None
+    if r_b is not None and rows[-1]["result"] == PASS:
+        try:
+            sv = c3.s_values(r_b)
+        except ValueError:
+            # Outside the band or above a ceiling: no S values (row 3 says
+            # why; every later row is not evaluable).
+            sv = None
     ok4 = None if sv is None else all(ss.get(x) == sv[x] for x in c3.S_FRACTIONS)
     rows.append(row("4", "S's values by their formula, within their ceilings, S1's configuration's",
                     _ok(ok4), value={x: ss.get(x) for x in c3.S_FRACTIONS}, limit=sv))

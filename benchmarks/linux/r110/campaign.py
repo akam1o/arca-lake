@@ -1164,6 +1164,8 @@ def check_slot(entries, run_id, command):
         m = by.get("m2") or by.get("m1")
         if m is None or verdict(entries, m) != COMPLETE:
             raise Refused("CAP1 needs a Complete M run (§15 \"CAP1\")")
+        # A second layer: S1 needs CAP1, so an S before CAP1 is only in a
+        # ledger written under the rule before CAP1 (§7 as it was).
         if any(x in by for x in ("s1", "s2", "s3")):
             raise Refused("no CAP1 after an S run")
     elif lb == "s1":
