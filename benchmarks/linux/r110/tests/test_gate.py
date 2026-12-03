@@ -28,6 +28,16 @@ def _preflight(root, cfg, free_data=60 << 30, free_root=100 << 30, mem=6 << 30, 
                              {"run_id": cfg["run_id"], "checks": checks})
 
 
+def _manifest(d, complete=True):
+    """The collection's manifest (evidence.collect's shape): the host's
+    run files with their sizes."""
+    files = [{"path": "run/logs/gateway0.log", "size": 1000}, {"path": "run/load/ledger.jsonl", "size": 5000},
+             {"path": "run/samples.jsonl", "size": 3000}, {"path": "fdb/trace.xml", "size": 700}]
+    os.makedirs(os.path.join(d, "private"), exist_ok=True)
+    common.atomic_write_json(os.path.join(d, "private", "manifest.json"),
+                             {"complete": complete, "attempt": 1, "files": files})
+
+
 def _spread(records, stage, op, kind, rate=19.8):
     """M's fake answers every step at one instant: its requests spread at
     the bucket's rate, as a run's are (M4's rates)."""
@@ -64,9 +74,7 @@ class GateBase(unittest.TestCase):
             _spread(recs, *args)
         ev.save("ledger.json", recs)
         ev.save("config.json", {"config": mcfg})
-        os.makedirs(os.path.join(ev.dir, "private", "host", "run", "logs"))
-        with open(os.path.join(ev.dir, "private", "host", "run", "logs", "gateway0.log"), "w") as f:
-            f.write("x" * 1000)
+        _manifest(ev.dir)
         _preflight(root, mcfg)
         cls.m_id = mcfg["run_id"]
         # CAP1: S's stages on the simulated cluster (small counts).
@@ -82,6 +90,7 @@ class GateBase(unittest.TestCase):
         assert res["outcome"] == c3.COMPLETE, res["missing"]
         ev.save("ledger.json", k.ledger_records())
         ev.save("config.json", {"config": kcfg})
+        _manifest(ev.dir)
         _preflight(root, kcfg)
         cls.k_id = kcfg["run_id"]
         # S1's configuration (S's values from the same R_b).
@@ -256,6 +265,25 @@ class Record(GateBase):
         with self.good_p2(), self.assertRaisesRegex(c3.Refused, "computed again"):
             self.claim_check((json.dumps(rec, default=str) + "\n").encode())
 
+    def test_sizes_are_the_collections_not_the_directorys(self):
+        with self.good_p2():
+            before = self.rows(gate.evaluate(self.m, self.k, self.s1_path))
+            # A file added to an evidence directory later (a report, a later
+            # read): no row changes.
+            for d in (self.m, self.k):
+                with open(os.path.join(d, "later-report.json"), "wb") as f:
+                    f.write(b"x" * (64 << 20))
+            after = self.rows(gate.evaluate(self.m, self.k, self.s1_path))
+        self.assertEqual(json.dumps(before, sort_keys=True, default=str), json.dumps(after, sort_keys=True,
+                                                                                    default=str))
+        self.assertAlmostEqual(after["B3"]["inputs"]["cap1_measured"],
+                               9000 * 15 / gate.Run(self.k).span_h())
+        # An incomplete collection: its sizes are not known.
+        _manifest(self.k, complete=False)
+        with self.good_p2():
+            r = self.rows(gate.evaluate(self.m, self.k, self.s1_path))
+        self.assertEqual((r["B3"]["result"], r["8"]["result"]), (gate.UNKNOWN, gate.UNKNOWN))
+
     def test_the_unsampled_processes_allowance(self):
         with self.good_p2():
             r = self.rows(gate.evaluate(self.m, self.k, self.s1_path))["10"]
@@ -268,6 +296,9 @@ class Record(GateBase):
         self.assertEqual(common.read_json(out)["verdict"], gate.MET)
         with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
             self.assertEqual(gate.main([self.m]), 2)
+            for d in (self.m, self.k):
+                self.assertEqual(gate.main([self.m, self.k, self.s1_path, os.path.join(d, "gate.json")]), 2)
+                self.assertFalse(os.path.exists(os.path.join(d, "gate.json")))
 
 
 if __name__ == "__main__":

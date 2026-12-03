@@ -2337,7 +2337,17 @@ made by this record, and no value of this plan moves.
     - Anything unknown is not met. The verdict is `MET` only when every
       row passes. The record is written once
       (`python3 -I -m r110.gate <M evidence> <CAP1 evidence> <S1
-      configuration> <record>`), and S1's approval names its sha256.
+      configuration> <record>`), and S1's approval names its sha256. The
+      record is stored **outside both evidence directories** (the
+      command refuses a path inside either).
+    - Rows 8 and B3 (and the logs in 7's extrapolation) take the sizes
+      of the logs, samples and ledger from each run's collection
+      manifest (`private/manifest.json`), fixed at its collection, never
+      from walking the directory. A file added there later never changes
+      a row. An incomplete manifest leaves them unknown. The operator
+      keeps each run's evidence about twice (its saved copies and the
+      driver's samples and ledger), so row 8 counts twice the
+      collection.
     - At S1's claim the gate is **computed again** from the ledger's M and
       CAP1 evidence directories and S1's configuration. Its rows and
       verdict must equal the record's exactly. An edited record approved

@@ -47,11 +47,22 @@ def _sha_file(p):
         return hashlib.sha256(f.read()).hexdigest()
 
 
-def _tree_bytes(d):
-    n = 0
-    for root, _, files in os.walk(d):
-        n += sum(os.path.getsize(os.path.join(root, f)) for f in files)
-    return n
+def manifest_bytes(d):
+    """The sizes the run's collection recorded (``private/manifest.json``,
+    the host's files as saved; fixed at the collection, so that a file
+    added to the directory later, such as a later report, never changes
+    them): ``(logs, run, all)`` bytes, or ``(None,) * 3`` when the manifest
+    is missing, not complete, or lacks a size."""
+    try:
+        man = common.read_json(os.path.join(d, "private", "manifest.json"))
+    except (OSError, ValueError):
+        return None, None, None
+    files = man.get("files") if isinstance(man, dict) else None
+    if not man.get("complete") or not isinstance(files, list) or not files \
+            or any(not isinstance(f, dict) or not isinstance(f.get("size"), int) for f in files):
+        return None, None, None
+    size = lambda pre: sum(f["size"] for f in files if f["path"].startswith(pre))  # noqa: E731
+    return size("run/logs/"), size("run/"), size("")
 
 
 class Run:
@@ -69,9 +80,12 @@ class Run:
         self.run_id = self.cfg["run_id"]
         p = os.path.join(os.path.dirname(d), f"{self.run_id}.preflight.json")
         self.preflight = common.read_json(p) if os.path.exists(p) else None
-        logs = os.path.join(d, "private", "host", "run", "logs")
-        self.logs_bytes = _tree_bytes(logs) if os.path.isdir(logs) else None
-        self.evidence_bytes = _tree_bytes(d)
+        # The host's logs and run files (logs, samples, ledger: the test
+        # directories' 2 GiB row) as the collection recorded them; on the
+        # operator's machine each is kept twice (its saved copy, and the
+        # driver's samples and ledger), so twice the collection's total.
+        self.logs_bytes, self.run_bytes, total = manifest_bytes(d)
+        self.operator_bytes = None if total is None else 2 * total
         self.ix = cap.Index(self.samples)
 
     def span_h(self):
@@ -193,7 +207,7 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256):
                             m.logs_bytes, m9.get("attempts")) else (
         m9["ledger_bytes_per_attempt"] * att_m + m9["samples_bytes_per_round"] * S_HOURS * 3600 / 15
         + m.logs_bytes * max(S_HOURS / m_h, att_m / m9["attempts"]))
-    k_ev = to15(k.evidence_bytes, k_h)
+    k_ev = to15(k.run_bytes, k_h)
     ev = _max(m_ev, k_ev)
     nodes_k = [f"node{i}-dir" for i in range(k.cfg["settings"]["nodes"])]
     # CAP1's directories at their largest: every sampler round that read
@@ -214,7 +228,8 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256):
                             "their allotments + #6's base) + the evidence (B3)", cap1_peak_dirs=peak_dirs))
     rows.append(row("B3", "the evidence (ledger, samples, logs) within the 2 GiB row", _ok(
         None if ev is None else ev <= c3.TEST_DIR_EXTRA), value=ev, limit=c3.TEST_DIR_EXTRA,
-        formula="max(M: per attempt and per round to S, logs by time or attempts; CAP1's evidence to 15 h)",
+        formula="max(M: per attempt and per round to S, logs by time or attempts; CAP1's run files as its "
+                "collection recorded them, to 15 h)",
         m_extrapolation=m_ev, cap1_measured=k_ev))
 
     # 8, 9: the floors, from both preflights (the smaller free space).
@@ -232,7 +247,7 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256):
         ls = [(p["checks"].get("local_space") or {}).get("evidence") or {} for p in pre]
         lfree = None if any(x.get("free") is None for x in ls) else min(x["free"] for x in ls)
         lfloor = None if any(x.get("floor") is None for x in ls) else max(x["floor"] for x in ls)
-        left = None if None in (lfree, lfloor, ev) else lfree - k.evidence_bytes - ev
+        left = None if None in (lfree, lfloor, ev, k.operator_bytes) else lfree - k.operator_bytes - 2 * ev
         ok8 = None if None in (free, need, left) else free >= need and left >= max(
             lfloor, c3.EVIDENCE_MIN_FREE_GIB * GIB)
         rows.append(row("8", "free floors: HOST_B's data mount and the operator's evidence root", _ok(ok8),
@@ -240,7 +255,7 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256):
                         limit={"host_b_need": need, "evidence_floor": None if lfloor is None else max(
                             lfloor, c3.EVIDENCE_MIN_FREE_GIB * GIB)},
                         formula="HOST_B: S1's test-directory cap + max(10 GiB, 20 %); operator: free less CAP1's "
-                                "evidence and S's (B3) at least its floor and 20 GiB"))
+                                "evidence (twice its collection) and S's (twice B3) at least its floor and 20 GiB"))
         pct = {}
         for h in (roles["HOST_A"], roles["HOST_B"]):
             vals = [p["checks"].get(f"host {h}") or {} for p in pre]
@@ -359,6 +374,11 @@ def main(argv=None):
         print("usage: python3 -I -m r110.gate <M evidence> <CAP1 evidence> <S1 configuration> <record>",
               file=sys.stderr)
         return 2
+    out = os.path.realpath(argv[3])
+    for d in argv[:2]:
+        if os.path.commonpath([out, os.path.realpath(d)]) == os.path.realpath(d):
+            print(f"the record is stored outside both evidence directories, not in {d}", file=sys.stderr)
+            return 2
     rec = evaluate(*argv[:3])
     sha = write(rec, argv[3])
     print(json.dumps({"verdict": rec["verdict"], "record": argv[3], "sha256": sha,
