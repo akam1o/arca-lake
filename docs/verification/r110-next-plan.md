@@ -2439,8 +2439,8 @@ approval cites this record (`pin_changes[].record`).
      measurement: counted, never judged for R-110, its data never S's.
    - Slot 4 is S1, run only if CAP1 is valid and all 15 conditions of the
      gate after M are known and met, from M2's and CAP1's evidence.
-   - No new rehearsal; no host measurement outside the slots; binary H
-     unchanged.
+   - No new rehearsal; no host measurement outside the slots; no product
+     change (H is fixed).
    - The tool changes this needed are §15 "CAP1" (its rules, items 1 to
      11) and the mutation entries that hold them:
      - #115 (`6449d427`): kind `cap`, its analysis, the 15-condition gate,
@@ -2472,7 +2472,8 @@ approval cites this record (`pin_changes[].record`).
    - No tools change after `fe99e2e8` is needed for CAP1.
 3. **CAP1's configuration** (private, the operator's
    `cap1-config.json`):
-   - kind `cap`, run ID `r110-c3-cap1-<UTC>` (a placeholder until the
+   - kind `cap` (from the run ID's label `cap1`; the configuration has no
+     kind field), run ID `r110-c3-cap1-<UTC>` (a placeholder until the
      approval is written, which sets its time and changes the
      configuration's sha256);
    - S1's values from M2's `R_b` (105,876): L0 63,525; D1 15,881; stage 4
@@ -2516,7 +2517,10 @@ approval cites this record (`pin_changes[].record`).
    - 446,170 planned attempts; about 11 to 12 h; S's caps.
 
    The gate is computed after CAP1 with `python3 -I -m r110.gate`, its
-   record stored outside both evidence directories.
+   record stored outside both evidence directories. Its verdict `MET`
+   also needs rows B1 to B3 (attempts, PUT bytes, evidence) and CAP1's
+   row (Complete, every phase evaluable) to pass: it is stricter than the
+   15 conditions alone.
 8. **No host contact for CAP1 yet.** The hosts did not answer on
    2026-12-03 and 2026-12-04. Three reachability attempts were each
    logged before they were made (an ssh `hostname` with a connection
