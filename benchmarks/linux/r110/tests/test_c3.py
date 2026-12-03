@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from r110 import budget, campaign as c3, candidate, common, driver, evidence, judge, remote
+from r110 import budget, campaign as c3, candidate, common, driver, evidence, gate, judge, remote
 from r110.tests import fakes
 from r110.tests import test_driver as td
 from r110.tests import test_load as tl_
@@ -390,7 +390,17 @@ class Ledger(unittest.TestCase):
                        f"r110-c3-{c3.PREVIOUS[lb]}-20270101T000000Z")
             a["rerun"] = self.record(pid)
         c3.check_approval(a, cfg, tools or self.tools)
-        return c3.claim(cfg, command, a, tools or self.tools, ZERO, "2027-01-01T00:00:00+00:00", root or self.root)
+        # The gate computed again at the claim (check_gate): here, from the
+        # record these tests write (test_gate recomputes it from evidence).
+        rec = None
+        try:
+            with open(a.get("gate_record") or "", "rb") as f:
+                rec = json.loads(f.read())
+        except (OSError, ValueError):
+            pass
+        with mock.patch.object(gate, "evaluate_cfg", lambda *x, **k: rec if isinstance(rec, dict) else {}):
+            return c3.claim(cfg, command, a, tools or self.tools, ZERO, "2027-01-01T00:00:00+00:00",
+                            root or self.root)
 
     def record(self, rid):
         rr = {"previous_run_id": rid, "cause": "c", "change": "none", "hypothesis": "h"}

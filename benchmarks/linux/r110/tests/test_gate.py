@@ -176,7 +176,7 @@ class Record(GateBase):
         self.edit(self.m, "proc-node0", "rss_bytes", 2 << 30)
         with self.good_p2():
             r = self.rows(gate.evaluate(self.m, self.k, self.s1_path))
-        self.assertEqual(r["10"]["value"], r["10"]["inputs"]["m_extrapolation"])
+        self.assertEqual(r["10"]["value"], r["10"]["inputs"]["m_extrapolation"] + gate.UNSAMPLED_ALLOWANCE)
         self.assertEqual(r["10"]["result"], gate.FAIL)
 
     def test_an_input_not_known_is_not_met(self):
@@ -209,6 +209,57 @@ class Record(GateBase):
         res = common.read_json(os.path.join(self.m, "result.json"))
         common.atomic_write_json(os.path.join(self.m, "result.json"), dict(res, outcome=c3.INCOMPLETE))
         self.assertEqual(self.rows(gate.evaluate(self.m, self.k, self.s1_path))["1"]["result"], gate.FAIL)
+
+    def claim_check(self, rec_raw, approve_sha=None):
+        """``campaign.check_gate`` against a ledger naming this M and CAP1
+        (their evidence directories and recorded result digests)."""
+        entries = []
+        for rid, d in ((self.m_id, self.m), (self.k_id, self.k)):
+            entries += [{"event": "contact", "run_id": rid, "command": "run", "evidence_dir": d},
+                        {"event": "verdict", "run_id": rid, "outcome": c3.COMPLETE,
+                         "result_sha256": gate._sha_file(os.path.join(d, "result.json"))}]
+        p = os.path.join(self.t.name, f"gate-{len(os.listdir(self.t.name))}.json")
+        with open(p, "wb") as f:
+            f.write(rec_raw)
+        a = {"cap_result_sha256": gate._sha_file(os.path.join(self.k, "result.json")), "gate_record": p,
+             "gate_record_sha256": approve_sha or gate._sha_file(p),
+             "config_sha256": gate._sha_file(self.s1_path)}
+        cfg = driver.validate(json.loads(open(self.s1_path).read()))
+        c3.check_gate(entries, a, self.s1["run_id"], cfg)
+
+    def test_the_claim_computes_the_gate_again(self):
+        with self.good_p2():
+            rec = gate.evaluate(self.m, self.k, self.s1_path)
+            raw = (json.dumps(rec, indent=1, sort_keys=True, default=str) + "\n").encode()
+            self.claim_check(raw)  # consistent: passes
+            # An edited record approved under its new sha256: a budget row's
+            # value changed, still PASS and MET.
+            for n, change in (("B1", {"value": 1}), ("CAP1", {"value": "edited"}), ("10", {"limit": 1 << 40})):
+                bad = json.loads(raw)
+                for r in bad["rows"]:
+                    if r["n"] == n:
+                        r.update(change)
+                with self.subTest(row=n), self.assertRaisesRegex(c3.Refused, "computed again"):
+                    self.claim_check((json.dumps(bad) + "\n").encode())
+        # A record made NOT MET, edited to MET: refused at the recomputation.
+        nm = gate.evaluate(self.m, self.k, self.s1_path)
+        self.assertEqual(nm["verdict"], gate.NOT_MET)
+        for r in nm["rows"]:
+            r["result"] = gate.PASS
+        nm["verdict"] = gate.MET
+        with self.assertRaisesRegex(c3.Refused, "computed again"):
+            self.claim_check((json.dumps(nm, default=str) + "\n").encode())
+        # The evidence changed since the record (CAP1's samples): refused.
+        with self.good_p2():
+            rec = gate.evaluate(self.m, self.k, self.s1_path)
+        self.edit(self.k, "fdb-data", "allocated_bytes", 4 << 30)
+        with self.good_p2(), self.assertRaisesRegex(c3.Refused, "computed again"):
+            self.claim_check((json.dumps(rec, default=str) + "\n").encode())
+
+    def test_the_unsampled_processes_allowance(self):
+        with self.good_p2():
+            r = self.rows(gate.evaluate(self.m, self.k, self.s1_path))["10"]
+        self.assertEqual(r["value"], max(r["inputs"]["m_extrapolation"], r["inputs"]["cap1_measured"]) + (256 << 20))
 
     def test_the_command_line(self):
         out = os.path.join(self.t.name, "g.json")

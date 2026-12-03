@@ -2323,7 +2323,9 @@ made by this record, and no value of this plan moves.
         evidence root; both preflights' smaller free space);
       - 9, the roots of HOST_A and HOST_B;
       - 10, memory at `R_b` against HOST_B's available memory less
-        2 GiB;
+        2 GiB; the processes no target samples (the guards, the
+        sentinel, sshd: tens of MB) count as a fixed **256 MiB**
+        allowance added to the value;
       - 11, each stage's time and S's total;
       - 12, stage 7;
       - 15, the churn, M4's and CAP1's 5,400 s with the reclaim
@@ -2336,5 +2338,11 @@ made by this record, and no value of this plan moves.
       row passes. The record is written once
       (`python3 -I -m r110.gate <M evidence> <CAP1 evidence> <S1
       configuration> <record>`), and S1's approval names its sha256.
+    - At S1's claim the gate is **computed again** from the ledger's M and
+      CAP1 evidence directories and S1's configuration. Its rows and
+      verdict must equal the record's exactly. An edited record approved
+      under its new sha256 never passes, and the rows B1 to B3 and
+      CAP1's row are enforced as computed. Evidence changed after the
+      record also fails the claim.
     - This use of CAP1's data is for the gate only. S's results never
       take it.

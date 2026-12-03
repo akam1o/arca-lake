@@ -37,6 +37,9 @@ PASS, FAIL, UNKNOWN = "PASS", "FAIL", "NOT EVALUABLE"
 MET, NOT_MET = "MET", "NOT MET"
 S_HOURS = 15
 TRANSITIONS_S = 3000  # M's extrapolation: the stages' transitions (§6.4)
+# Memory of the processes no target samples (the guards, the sentinel,
+# sshd; tens of MB), added to condition 10's value.
+UNSAMPLED_ALLOWANCE = 256 << 20
 
 
 def _sha_file(p):
@@ -106,10 +109,15 @@ def _max(*xs):
 
 def evaluate(m_dir, cap_dir, s1_cfg_path):
     """The record of the gate (rows, inputs and verdict)."""
-    m, k = Run(m_dir), Run(cap_dir)
     with open(s1_cfg_path, "rb") as f:
         s1_raw = f.read()
-    s1 = json.loads(s1_raw)
+    return evaluate_cfg(m_dir, cap_dir, json.loads(s1_raw), hashlib.sha256(s1_raw).hexdigest())
+
+
+def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256):
+    """``evaluate`` of S1's configuration as read (``s1``) with its file's
+    sha256: also the claim's recomputation (``campaign.check_gate``)."""
+    m, k = Run(m_dir), Run(cap_dir)
     ss, sr = s1["settings"], s1["stop_rules"]
     # S's limits: the campaign's, or the configuration's where tighter.
     lim = {x: min(v, s1["limits"].get(x, v)) for x, v in budget.CEILINGS[c3.ceilings_name(s1["run_id"])].items()}
@@ -142,7 +150,7 @@ def evaluate(m_dir, cap_dir, s1_cfg_path):
     rows.append(row("5", "C2's unit within 1 % (M1)", _ok(sb.get("within_1pct")), value=sb.get("measured"),
                     limit=sb.get("expected")))
     if sv is None:
-        return _record(m, k, s1_raw, s1, rows + [row(x, "needs S's values", UNKNOWN) for x in
+        return _record(m, k, s1_sha256, s1, rows + [row(x, "needs S's values", UNKNOWN) for x in
                                                  ("6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
                                                   "B1", "B2", "B3", "CAP1")])
     L0, D1, S4, L1 = sv["l0"], sv["d1"], sv["stage4_max_new"], sv["l1"]
@@ -258,7 +266,9 @@ def evaluate(m_dir, cap_dir, s1_cfg_path):
     kparts = [rss(k, p) for p in [f"node{i}" for i in range(k.cfg["settings"]["nodes"])]
               + ["load", "controller", "gateway0", "fdb", "sampler"]]
     k_mem = None if None in kparts else sum(kparts)
-    mem = _max(m_mem, k_mem)
+    # The processes not sampled (the guards, the sentinel, sshd: tens of MB)
+    # as a fixed allowance on top.
+    mem = None if None in (m_mem, k_mem) else max(m_mem, k_mem) + UNSAMPLED_ALLOWANCE
     avail = [run.ix.series("host", "mem_available_bytes")[:1] for run in (m, k)]
     avail = [a[0][1] for a in avail if a] + [((p["checks"].get(f"host {roles['HOST_B']}") or {}).get(
         "mem_available")) for p in pre]
@@ -266,7 +276,8 @@ def evaluate(m_dir, cap_dir, s1_cfg_path):
     rows.append(row("10", "memory at R_b within HOST_B's available memory less 2 GiB", _ok(
         None if None in (mem, limit10) else mem <= limit10), value=mem, limit=limit10,
         formula="max(M: each process linear from zero by its driver, FoundationDB with its 1 GiB cache; CAP1: the "
-                "sum of the processes' peaks)", m_extrapolation=m_mem, cap1_measured=k_mem))
+                "sum of the processes' peaks) + 256 MiB for the processes not sampled (the guards, the sentinel, "
+                "sshd)", m_extrapolation=m_mem, cap1_measured=k_mem, unsampled_allowance=UNSAMPLED_ALLOWANCE))
 
     # 11, 12: the stages' times.
     r3, rd, rg = m.rate("3", "PUT"), m.rate("5", "DELETE"), m.rate("7", "GET", "verify")
@@ -317,16 +328,16 @@ def evaluate(m_dir, cap_dir, s1_cfg_path):
     rows.append(row("B2", "PUT bytes within S's limit", _ok(pb <= lim.get("max_body_bytes", 0)), value=pb,
                     limit=lim.get("max_body_bytes"), m_extrapolation=puts_m * ss["object_size"],
                     cap1_measured=k.intents("PUT") * ss["object_size"]))
-    return _record(m, k, s1_raw, s1, rows)
+    return _record(m, k, s1_sha256, s1, rows)
 
 
-def _record(m, k, s1_raw, s1, rows):
+def _record(m, k, s1_sha256, s1, rows):
     order = [str(i) for i in range(1, 16)] + ["B1", "B2", "B3", "CAP1"]
     rows = sorted(rows, key=lambda r: order.index(r["n"]))
     return {"gate": "after M and CAP1 (r110-next-plan.md §6.4, §15 \"CAP1\")", "campaign": c3.CAMPAIGN,
             "m_run_id": m.run_id, "m_result_sha256": m.result_sha256,
             "cap_run_id": k.run_id, "cap_result_sha256": k.result_sha256,
-            "s1_run_id": s1["run_id"], "s1_config_sha256": hashlib.sha256(s1_raw).hexdigest(),
+            "s1_run_id": s1["run_id"], "s1_config_sha256": s1_sha256,
             "rows": rows, "verdict": MET if all(r["result"] == PASS for r in rows) and len(rows) == len(order)
             else NOT_MET,
             "note": "CAP1's data is used for this gate only, never for S's results"}

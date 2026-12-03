@@ -1088,12 +1088,15 @@ def verdict(entries, run_id):
 GATE_FIELDS = ("cap_result_sha256", "gate_record", "gate_record_sha256")
 
 
-def check_gate(entries, approval, run_id):
+def check_gate(entries, approval, run_id, cfg):
     """S1's gate (§15 "CAP1"): the approval's record of the gate after M and
     CAP1 (``gate.py``) read again, its sha256 the approval's, its verdict
     ``MET`` with every row passed, naming this run, its configuration, the
     ledger's M and CAP1 and their recorded result digests; CAP1's result
-    digest the approval's. Raises ``Refused``."""
+    digest the approval's; and its rows and verdict exactly those of the
+    gate computed again now from the ledger's M and CAP1 evidence
+    directories and S1's configuration (an edited record approved under
+    its new sha256 never passes). Raises ``Refused``."""
     rs = runs(entries)
     by = {r["label"]: rid for rid, r in rs.items()}
     last = {}
@@ -1123,6 +1126,16 @@ def check_gate(entries, approval, run_id):
                  ("m_result_sha256", last.get(m, {}).get("result_sha256"))):
         if v is None or rec.get(k) != v:
             raise Refused(f"the gate's record: {k} is not this run's, its configuration's or the ledger's")
+    from . import gate
+    dirs = [rs.get(x, {}).get("evidence_dir") for x in (m, cap1)]
+    try:
+        again = gate.evaluate_cfg(dirs[0], dirs[1], cfg, approval["config_sha256"])
+    except Exception as e:  # noqa: BLE001 - anything not recomputed is not met
+        raise Refused(f"the gate not computed again from the ledger's evidence: {type(e).__name__}: {e}"[:300]) \
+            from None
+    norm = lambda x: json.loads(json.dumps(x, sort_keys=True, default=str))  # noqa: E731
+    if norm(again["rows"]) != norm(rows) or again["verdict"] != rec.get("verdict"):
+        raise Refused("the gate's record differs from the gate computed again from the ledger's evidence")
 
 
 def check_slot(entries, run_id, command):
@@ -1207,7 +1220,7 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
               binary_pin(cfg["binary"]))
         lb = label(rid)
         if lb == "s1":
-            check_gate(entries, approval, rid)
+            check_gate(entries, approval, rid, cfg)
         if lb in PREVIOUS:
             r = approval["rerun"]
             by = {x["label"]: k for k, x in rs.items()}
