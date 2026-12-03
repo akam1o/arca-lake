@@ -333,6 +333,12 @@ class Analysis(unittest.TestCase):
         self.assertLessEqual(p["end_ms"], p["window_start_ms"])
         self.assertIn("drained before the chain's floor: other records in the reclaimed count", p["problems"])
 
+    def test_a_base_sample_too_old_is_not_a_base(self):
+        s = Synthetic()
+        s.drop("controller", 40, 100)  # the last before the first delete (100 s) at 30 s
+        p = s.p1()
+        self.assertEqual(p["problems"], ["the reclaimed count not sampled before the first delete"])
+
     def test_a_refused_delete_is_not_in_the_cohort_and_an_unknown_one_is(self):
         s = Synthetic()
         s.ledger.op_("4", "op", "DELETE", "r", s.ms(120), result="refused")
@@ -358,7 +364,7 @@ class Analysis(unittest.TestCase):
 class Gate(unittest.TestCase):
     """R8: T13 includes the 60 s and the 15 s; no further margin."""
 
-    def g(self, window_s, last_ack_gap_s=900, p2=None, stages=None, trend=True):
+    def g(self, window_s, last_ack_gap_s=900, p2=None, stages=None, trend=True, gap_s=0):
         p1 = {"evaluable": True, "window_s": window_s, "end_ms": 10_000_000, "last_ack_ms": 10_000_000
               - last_ack_gap_s * 1000}
         p2 = p2 or {"evaluable": True, "drain_rate_records_per_s": 50.0, "first_reclaim_after_first_delete_s": 1220,
@@ -367,7 +373,7 @@ class Gate(unittest.TestCase):
         tl, t = {}, 0
         for st, d in (stages or {"1": 100, "2": 100, "3": 3300, "4": 9000, "5": 7000, "6": 5600, "7": 9000}).items():
             tl[st] = {"start_ms": t * 1000, "end_ms": (t + d) * 1000}
-            t += d
+            t += d + gap_s
         tl["6"]["completed"] = True
         return cap.gate({"P1": p1, "P2": p2, "P3": p3}, tl, cap_cfg())
 
@@ -394,6 +400,18 @@ class Gate(unittest.TestCase):
         self.assertEqual(self.g(900, p2=slow)["11"]["result"], "FAIL")
         self.assertEqual(self.g(900, stages={"1": 100, "2": 100, "3": 9000, "4": 12000, "5": 8000, "6": 6000,
                                              "7": 14400})["11"]["result"], "FAIL")  # above 15 h
+
+    def test_11_each_stage_and_the_run(self):
+        # A stage over its maximum, stage 5 and the run within theirs.
+        g = self.g(900, stages={"1": 100, "2": 100, "3": 3300, "4": 12_001, "5": 7000, "6": 5600, "7": 9000})["11"]
+        self.assertEqual((g["result"], g["over"]), ("FAIL", ["4"]))
+        # Every stage within its maximum, the run above 15 h (time between
+        # the stages counts).
+        at_max = {"1": 1800, "2": 1800, "3": 9000, "4": 11_925, "5": 8925, "6": 6000, "7": 14_400}
+        self.assertEqual(self.g(900, stages=at_max)["11"]["result"], "PASS")
+        g = self.g(900, stages=at_max, gap_s=200)["11"]
+        self.assertEqual((g["result"], g["over"]), ("FAIL", []))
+        self.assertGreater(g["run_s"], g["run_limit_s"])
 
     def test_the_churn(self):
         self.assertEqual(self.g(900)["churn"]["result"], "PASS")
@@ -508,7 +526,7 @@ class CapLedger(unittest.TestCase):
         with self.assertRaisesRegex(c3.Refused, "no s3"):
             self.claim(self.cfg("s3"))
 
-    def test_no_cap1_after_an_s_and_never_twice(self):
+    def test_cap1_never_twice(self):
         m1 = self.cfg("m1")
         self.claim(m1)
         self.finish(m1, c3.COMPLETE)
@@ -519,6 +537,17 @@ class CapLedger(unittest.TestCase):
             self.cap_claim(self.cfg("cap1", day=2))
         with self.assertRaisesRegex(c3.Refused, "never repeated"):
             self.cap_claim(cap1)
+
+    def test_no_cap1_after_an_s_in_a_ledger_of_the_earlier_rule(self):
+        # A second layer: under today's rule S1 needs CAP1, so an S before
+        # CAP1 is only in a ledger written under the rule before it.
+        m1 = self.cfg("m1")
+        self.claim(m1)
+        self.finish(m1, c3.COMPLETE)
+        entries = c3.read(self.path)[0] + [{"event": "contact", "run_id": "r110-c3-s1-20270101T000000Z",
+                                            "command": "run", "evidence_dir": None}]
+        with self.assertRaisesRegex(c3.Refused, "no CAP1 after an S run"):
+            c3.check_slot(entries, "r110-c3-cap1-20270101T000000Z", "run")
 
     def test_s1_needs_the_gates_record_met_and_naming_the_ledgers_runs(self):
         m1 = self.cfg("m1")
@@ -803,6 +832,100 @@ class StagePaths(td.EngineBase):
         self.assertEqual(res["outcome"], c3.INCOMPLETE)
         self.assertNotEqual(res["outcome"], judge.PASSED)
         self.assertIn("stopped: disk-free", res["missing"])
+
+
+
+class JudgeCap(unittest.TestCase):
+    """CAP1's outcome (``cap.judge_cap``): a run Complete on the simulated
+    cluster, then each finding or missing part on its own."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        clock = common.FakeClock()
+        cfg = cap_cfg()
+        cfg["local_dir"] = os.path.join(cls.tmp.name, "op")
+        cfg["fdb_memory"] = "3GiB"
+        cfg = driver.validate(cfg)
+        cfg["settings"].update(StagePaths.SMALL)
+        c = SimCluster(cfg, clock)
+        c.tools_transferred = {"verified": True}
+        ev = driver.Evidence(os.path.join(cls.tmp.name, "ev"), cfg["run_id"])
+        res = driver.Run(cfg, c, ev, clock, poll_s=15).execute()
+        assert res["outcome"] == c3.COMPLETE, res["missing"]
+        cls.cfg, cls.records = cfg, c.ledger_records()
+        cls.samples = common.read_json(os.path.join(ev.dir, "samples.json"))
+        cls.tl = common.read_json(os.path.join(ev.dir, "timeline.json"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def judge(self, samples=None, tl=None, stop=None, records=None):
+        return cap.judge_cap(copy.deepcopy(self.samples) if samples is None else samples,
+                             self.records if records is None else records,
+                             copy.deepcopy(self.tl) if tl is None else tl, stop, self.cfg, NODES)
+
+    def set_value(self, target, key, value, at=None):
+        s = copy.deepcopy(self.samples)
+        for x in s:
+            if x["target"] == target and (at is None or x is [y for y in s if y["target"] == target][at]):
+                x["values"][key] = {"value": value, "unit": "count"}
+        return s
+
+    def incomplete(self, res, where, text):
+        self.assertEqual(res["outcome"], c3.INCOMPLETE)
+        self.assertTrue(any(text in x for x in res[where]), (text, res[where]))
+
+    def test_complete(self):
+        res = self.judge()
+        self.assertEqual((res["outcome"], res["findings"], res["missing"]), (c3.COMPLETE, [], []))
+
+    def test_each_finding(self):
+        self.incomplete(self.judge(self.set_value("controller", "arca_controller_gc_skipped_referenced_total", 1,
+                                                  at=-1)), "findings", "gc_skipped_referenced_total")
+        self.incomplete(self.judge(self.set_value("node2", "arca_node_reclaim_damaged", 1, at=-1)), "findings",
+                        "node2 arca_node_reclaim_damaged")
+        mid = len([x for x in self.samples if x["target"] == "node1"]) // 2
+        self.incomplete(self.judge(self.set_value("node1", "arca_node_write_ownership_strict", 0, at=mid)),
+                        "findings", "node1 arca_node_write_ownership_strict not 1")
+        tl = copy.deepcopy(self.tl)
+        tl["7"]["verify"]["violations"] = [{"key": "b00001"}]
+        self.incomplete(self.judge(tl=tl), "findings", "1 keys differ from every candidate")
+        tl = copy.deepcopy(self.tl)
+        tl["7"]["scrub_by_class"] = [0, 1, 0, 0, 0, 0, 0, 0]
+        self.incomplete(self.judge(tl=tl), "findings", "scrub findings [0, 1")
+        tl = copy.deepcopy(self.tl)
+        tl["7"]["manifest_findings"] = 2
+        self.incomplete(self.judge(tl=tl), "findings", "manifest findings 2")
+        res = self.judge(stop={"reason": "protection-violation", "stage": "6"})
+        self.assertEqual(common.reason_class("protection-violation"), "integrity")
+        self.incomplete(res, "findings", "an integrity stop: protection-violation")
+
+    def test_each_missing_part(self):
+        tl = copy.deepcopy(self.tl)
+        tl["7"]["verify"]["complete"] = False
+        self.incomplete(self.judge(tl=tl), "missing", "stage 7's verification not complete")
+        tl = copy.deepcopy(self.tl)
+        tl["7"]["scrub_findings"] = None
+        self.incomplete(self.judge(tl=tl), "missing", "the scrub incomplete")
+        tl = copy.deepcopy(self.tl)
+        tl["6"]["completed"] = False
+        self.incomplete(self.judge(tl=tl), "missing", "the churn not established")
+        tl = copy.deepcopy(self.tl)
+        tl["binary_end"] = {"sha256": "e" * 64}
+        self.incomplete(self.judge(tl=tl), "missing", "the binary file at the run's end is not the approved one")
+        tl = copy.deepcopy(self.tl)
+        tl["baseline_probe"]["observed"]["state"] = "failed"
+        self.incomplete(self.judge(tl=tl), "missing", "the baseline probe failed")
+        res = cap.judge_cap(None, self.records, copy.deepcopy(self.tl), None, self.cfg, NODES)
+        self.incomplete(res, "missing", "the samples or the ledger not read")
+
+    def test_a_stop_is_incomplete(self):
+        res = self.judge(stop={"reason": "disk-free", "stage": "7"})
+        self.assertEqual(common.reason_class("disk-free"), "resource")
+        self.assertEqual((res["outcome"], res["findings"]), (c3.INCOMPLETE, []))
+        self.assertEqual([x for x in res["missing"] if not x.startswith("stopped")], [])
 
 
 if __name__ == "__main__":

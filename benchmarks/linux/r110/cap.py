@@ -371,10 +371,13 @@ def phase(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v):
     bound, parts = judge.d1_reclaimed_bound(samples, t_s, t_end, v, queue=True)
     out["counter_parts"] = parts
     for k in ("reconcile_deleted", "node_capacity_refusals", "commit_queue_refusals"):
-        if parts.get(k) is None:
+        x = parts.get(k)
+        # Each its own rule: a part not sampled is not evaluable, never read
+        # as none.
+        if x is None:
             probs.append(f"{k} not sampled over the window")
-        elif parts[k] > 0:
-            probs.append(f"{k} rose by {parts[k]} before the drain ended: other records in the reclaimed count")
+        if x is not None and x > 0:
+            probs.append(f"{k} rose by {x} before the drain ended: other records in the reclaimed count")
     for g in gateways:
         if any(x >= 3 for _, x in ix.series(g, "arca_gateway_admission_state", t_s, t_end)):
             probs.append(f"{g}: writes refused (admission state 3 or more) before the drain ended")
@@ -473,8 +476,9 @@ def gate(analysis, tl, cfg):
             a = p2["first_reclaim_after_first_delete_s"] + p2["records_expected"] / p2["drain_rate_records_per_s"] \
                 + STAGE5_TAIL_S
         over = [k for k, s in stages.items() if s > mx[k]]
-        ok = None if a is None else (not over and stages["5"] <= LIMITS["stage5"] and run_s <= LIMITS["run"]
-                                     and a <= LIMITS["stage5"])
+        # Stage 5's own maximum is in ``over`` (its maximum is at most
+        # LIMITS["stage5"]); reading A against the same 9,000 s.
+        ok = None if a is None else (not over and run_s <= LIMITS["run"] and a <= LIMITS["stage5"])
         out["11"] = _verdict(ok, stages_s=stages, stage_max_s=mx, over=over, run_s=run_s, run_limit_s=LIMITS["run"],
                              stage5_reading_a_s=a, stage5_limit_s=LIMITS["stage5"])
     s6 = tl.get("6") or {}

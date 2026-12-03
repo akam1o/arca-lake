@@ -333,5 +333,166 @@ class Record(GateBase):
                 self.assertFalse(os.path.exists(os.path.join(d, "gate.json")))
 
 
+
+class Rows(GateBase):
+    """Each row's own comparison, on the evidence that passes but for it."""
+
+    def gate(self, **patches):
+        with self.good_p2():
+            return self.rows(gate.evaluate(self.m, self.k, self.s1_path))
+
+    def json_edit(self, path, f):
+        x = common.read_json(path)
+        f(x)
+        common.atomic_write_json(path, x)
+
+    def s1_edit(self, f):
+        s1 = json.loads(open(self.s1_path).read())
+        f(s1)
+        with open(self.s1_path, "w") as fh:
+            json.dump(s1, fh)
+
+    def test_1_to_5_are_ms(self):
+        self.json_edit(os.path.join(self.m, "result.json"), lambda r: r["measurements"]["M7"].update(measured=False))
+        self.assertEqual(self.gate()["1"]["result"], gate.FAIL)
+
+    def test_2_and_3_r_b(self):
+        with mock.patch.object(c3, "derive_r_b", mock.Mock(side_effect=c3.Underived("no"))):
+            r = self.gate()
+        self.assertEqual((r["2"]["result"], r["3"]["result"], r["4"]["result"]), (gate.FAIL, gate.UNKNOWN,
+                                                                                   gate.UNKNOWN))
+        out = {"r_b": 70_000, "nodes": {"node0": {"2": {"records": 20_000}}}}
+        with mock.patch.object(c3, "derive_r_b", lambda *a, **k: out):
+            r = self.gate()
+        self.assertEqual((r["2"]["result"], r["3"]["result"], r["4"]["result"]), (gate.PASS, gate.FAIL,
+                                                                                   gate.UNKNOWN))
+        self.assertEqual(r["6"]["result"], gate.UNKNOWN)
+
+    def test_4_s_values(self):
+        self.s1_edit(lambda c: c["settings"].update(l0=c["settings"]["l0"] - 1))
+        self.assertEqual(self.gate()["4"]["result"], gate.FAIL)
+
+    def test_5_c2s_unit(self):
+        self.json_edit(os.path.join(self.m, "result.json"),
+                       lambda r: r["measurements"]["M1"]["shard_bytes"].update(within_1pct=False))
+        self.assertEqual(self.gate()["5"]["result"], gate.FAIL)
+
+    def test_7_the_rows_and_the_use(self):
+        self.edit(self.k, "fdb-data", "allocated_bytes", 4 << 30)
+        r = self.gate()["7"]
+        self.assertGreater(r["value"]["rows"], r["limit"]["rows"])
+        self.assertLessEqual(r["value"]["projected_use"], r["limit"]["s1_cap"])
+        self.assertEqual(r["result"], gate.FAIL)
+
+    def test_7_the_use_above_s1s_cap(self):
+        self.s1_edit(lambda c: c["stop_rules"].update(max_test_dir_bytes=1 << 30))
+        r = self.gate()["7"]
+        self.assertLessEqual(r["value"]["rows"], r["limit"]["rows"])
+        self.assertEqual(r["result"], gate.FAIL)
+
+    def test_8_the_evidence_floor(self):
+        cfg = common.read_json(os.path.join(self.k, "config.json"))["config"]
+        _preflight(self.root, cfg, ev_free=(200 << 30) + 1000)
+        r = self.gate()["8"]
+        self.assertGreaterEqual(r["value"]["host_b_free"], r["limit"]["host_b_need"])
+        self.assertEqual(r["result"], gate.FAIL)
+
+    def test_10_the_limit_and_its_inputs(self):
+        cfg = common.read_json(os.path.join(self.k, "config.json"))["config"]
+        _preflight(self.root, cfg, mem=(2 << 30) + (100 << 20))
+        r = self.gate()["10"]
+        self.assertGreater(r["value"], r["limit"])
+        self.assertEqual(r["result"], gate.FAIL)
+        _preflight(self.root, cfg)
+        p = os.path.join(self.k, "samples.json")
+        common.atomic_write_json(p, [x for x in common.read_json(p) if x.get("target") != "host"])
+        r = self.gate()["10"]
+        self.assertEqual((r["result"], r["limit"]), (gate.UNKNOWN, None))
+
+    def test_11_a_stage_the_total_and_the_reclaim(self):
+        self.json_edit(os.path.join(self.m, "timeline.json"),
+                       lambda t: t["2"].update(end_ms=t["2"]["start_ms"] + 1801 * 1000))
+        r = self.gate()["11"]
+        self.assertLessEqual(r["value"]["total_s"], r["limit"]["total_s"])
+        self.assertEqual(r["result"], gate.FAIL)
+
+    def test_11_the_total(self):
+        self.json_edit(os.path.join(self.k, "timeline.json"),
+                       lambda t: t["1"].update(start_ms=t["1"]["start_ms"] - 15 * 3600 * 1000,
+                                               end_ms=t["1"]["end_ms"] - 15 * 3600 * 1000))
+        r = self.gate()["11"]
+        self.assertTrue(all(v <= r["limit"]["stages_s"][s] for s, v in r["value"]["stages_s"].items()))
+        self.assertEqual(r["result"], gate.FAIL)
+
+    def test_11_the_total_by_ms_extrapolation(self):
+        # Every stage within its maximum by M's rates, their sum above 15 h:
+        # stage 2 at its 1,800 s, the fill at 7.25/s, the deletes at 11.85/s,
+        # stage 7 near its 240 min by the scrub (CAP1's own run short).
+        recs = common.read_json(os.path.join(self.m, "ledger.json"))
+        _spread(recs, "3", "PUT", "op", rate=7.25)
+        _spread(recs, "5", "DELETE", "op", rate=11.85)
+        common.atomic_write_json(os.path.join(self.m, "ledger.json"), recs)
+        self.json_edit(os.path.join(self.m, "timeline.json"),
+                       lambda t: t["2"].update(end_ms=t["2"]["start_ms"] + 1_800_000))
+        m = gate.Run(self.m)
+        ss = self.s1["settings"]
+        ver = ss["l1"] + ss["d1"] + ss["stage4_max_new"] + (ss["l0"] - ss["l1"] - ss["d1"]) + 27_000
+        scrub = (14_300 - 1500 - 60 - ver / m.rate("7", "GET", "verify")) * 20_000 / ss["r_b"]
+        self.json_edit(os.path.join(self.m, "result.json"),
+                       lambda r: r["measurements"]["M6"].update(manifests_s=0, scrub_s=scrub))
+        r = self.gate()["11"]
+        self.assertTrue(all(v <= r["limit"]["stages_s"][s] for s, v in r["value"]["stages_s"].items()),
+                        r["value"]["stages_s"])
+        self.assertEqual(r["inputs"]["cap_gate_11"]["result"], gate.PASS)
+        self.assertGreater(r["value"]["total_s"], r["limit"]["total_s"])
+        self.assertEqual(r["result"], gate.FAIL)
+
+    def test_11_the_reclaims_own(self):
+        real = cap.gate
+
+        def failing(*a, **k):
+            out = real(*a, **k)
+            out["11"] = dict(out["11"], result=gate.FAIL)
+            return out
+        with mock.patch.object(gate.cap, "gate", failing):
+            r = self.gate()["11"]
+        self.assertLessEqual(r["value"]["total_s"], r["limit"]["total_s"])
+        self.assertEqual(r["result"], gate.FAIL)
+
+    def test_12_stage_7(self):
+        self.json_edit(os.path.join(self.m, "result.json"), lambda r: r["measurements"]["M6"].update(scrub_s=3000))
+        r = self.gate()["12"]
+        self.assertGreater(r["value"], r["limit"])
+        self.assertEqual(r["result"], gate.FAIL)
+
+    def test_b1_b2_b3(self):
+        self.s1_edit(lambda c: c["limits"].update(max_attempts=100_000, max_body_bytes=1 << 20))
+        r = self.gate()
+        self.assertEqual((r["B1"]["result"], r["B2"]["result"]), (gate.FAIL, gate.FAIL))
+        files = [{"path": "run/samples.jsonl", "size": 3 << 30}]
+        common.atomic_write_json(os.path.join(self.k, "private", "manifest.json"), {"complete": True,
+                                                                                    "files": files})
+        r = self.gate()["B3"]
+        self.assertGreater(r["value"], r["limit"])
+        self.assertEqual(r["result"], gate.FAIL)
+
+    def test_cap1s_row(self):
+        res = os.path.join(self.k, "result.json")
+        base = common.read_json(res)
+        for change in ({"kind": "s"}, {"judged": True}):
+            common.atomic_write_json(res, dict(base, **change))
+            self.assertEqual(self.gate()["CAP1"]["result"], gate.FAIL, change)
+        common.atomic_write_json(res, base)
+        real = cap.analyse
+
+        def p1_not(*a, **k):
+            out = real(*a, **k)
+            out["P1"]["evaluable"] = False
+            return out
+        with mock.patch.object(gate.cap, "analyse", p1_not):
+            r = self.rows(gate.evaluate(self.m, self.k, self.s1_path))
+        self.assertEqual(r["CAP1"]["result"], gate.FAIL)
+
+
 if __name__ == "__main__":
     unittest.main()
