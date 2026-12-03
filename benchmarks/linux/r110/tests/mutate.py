@@ -341,7 +341,7 @@ muts = [
  # out: the four-run count and M2 taking S3's slot each refuse the fifth
  # run the other refuses.
  ('T1: a second run ID for the same run', 'r110/campaign.py', '        raise Refused(f"run {lb} took its slot as {by[lb]}: a new run ID adds none")', '        pass', 'test_c3'),
- ('T1: S1 without a Complete M', 'r110/campaign.py', '        if m is None or verdict(entries, m) != COMPLETE:', '        if m is None:', 'test_c3'),
+ ('T1: S1 without a Complete M', 'r110/campaign.py', '        if m is None or verdict(entries, m) != COMPLETE:\n            raise Refused("S1 needs', '        if m is None:\n            raise Refused("S1 needs', 'test_c3'),
  ('T1: M2 after a Complete M1', 'r110/campaign.py', '        if verdict(entries, by["m1"]) == COMPLETE:', '        if False:', 'test_c3'),
  ('T1: a run repeated', 'r110/campaign.py', '        if "run" in rs[run_id]["commands"]:', '        if False:', 'test_c3'),
  ('T1: a broken chain read', 'r110/campaign.py', '        if not isinstance(e, dict) or e.get("seq") != n or e.get("prev") != prev:', '        if not isinstance(e, dict):', 'test_c3'),
@@ -416,10 +416,12 @@ muts = [
  ('T1r: init over an existing ledger', 'r110/campaign.py', '        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)', '        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)', 'test_c3'),
  ("T1r: the approval's anchor not checked", 'r110/campaign.py', '        check_anchor(entries, shas, approval.get("ledger_anchor"), rid, slot, approval.get("campaign_slot"))', '        pass', 'test_c3'),
  ("T1r: the anchor's line not compared", 'r110/campaign.py', '    if a["seq"] > len(shas) or shas[a["seq"] - 1] != a["sha256"]:', '    if a["seq"] > len(shas):', 'test_c3'),
- ('T1r: another S after a Passed one', 'r110/campaign.py', '        if v is None or v == judge.PASSED:', '        if v is None:', 'test_c3'),
- ('T1r: an S without a recorded verdict passed over', 'r110/campaign.py', '        if v is None or v == judge.PASSED:', '        if v == judge.PASSED:', 'test_c3'),
+ # CAP1 took S2's slot: no S2 or S3 at all (the two entries of S's reruns,
+ # "another S after a Passed one" and "an S without a recorded verdict
+ # passed over", went with the reruns).
+ ('T1r: an S2 or S3 taken', 'r110/campaign.py', '    elif lb in ("s2", "s3"):\n        raise Refused', '    elif False:\n        raise Refused', 'test_c3'),
  ("T1r: a closed run's later result ignored", 'r110/campaign.py', '        return v.get("outcome") if not os.path.exists(p) and', '        return v.get("outcome") if True and', 'test_c3'),
- ('T1r: an M after an S', 'r110/campaign.py', '        if any(x in by for x in ("s1", "s2", "s3")):', '        if False:', 'test_c3'),
+ ('T1r: an M after an S', 'r110/campaign.py', '        if any(x in by for x in ("s1", "s2", "s3")):\n            raise Refused("no M after', '        if False:\n            raise Refused("no M after', 'test_c3'),
  ('T1r: the line not synced', 'r110/campaign.py', '            raise OSError("short write")\n        os.fsync(fd)', '            raise OSError("short write")', 'test_c3'),
  ('T1r: the directory not synced', 'r110/campaign.py', '    common.fsync_dir(os.path.dirname(path))\n\n\ndef check_anchor', '\n\ndef check_anchor', 'test_c3'),
  ('T1r: no lock', 'r110/campaign.py', '        fcntl.flock(fd, fcntl.LOCK_EX)\n        yield', '        yield', 'test_c3'),
