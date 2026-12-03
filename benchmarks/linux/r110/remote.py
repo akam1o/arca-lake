@@ -237,6 +237,14 @@ FENCE_FAMILIES = {
                    "arca_controller_cleanup_left_total", "arca_controller_cleanup_refused_total"),
     "gateway": ("arca_gateway_cache_cleanup_left_total", "arca_gateway_cache_cleanup_refused_total"),
 }
+# The controller's leadership, task errors and passes skipped for the
+# cluster's state, sampled in the third campaign (CAP1 and S1 alike, one
+# tools pin): ``cap`` reads a leadership change, a reset or a skipped pass
+# in a window as not evaluable (r110-next-plan.md §15 "CAP1").
+LEADER_FAMILIES = ("arca_controller_leader", "arca_controller_leader_token", "arca_controller_leader_acquired_total",
+                   "arca_controller_leader_lost_total", "arca_controller_task_errors_total",
+                   "arca_controller_guard_refusals_total", "arca_controller_passes_skipped_by_state_total",
+                   "arca_controller_gc_passes_total", "arca_controller_nodes_not_deferring")
 
 
 def ssh_runner(target, command, stdin=None, timeout=120):
@@ -770,6 +778,7 @@ class SshCluster:
             # deletes. The refusals' reasons are in the nodes' logs.
             node_fams = node_fams + list(FENCE_FAMILIES["node"])
             ctl_fams = ctl_fams + list(FENCE_FAMILIES["controller"])
+            ctl_fams = ctl_fams + list(LEADER_FAMILIES)
             gw_fams = gw_fams + list(FENCE_FAMILIES["gateway"])
         t = [{"name": f"node{i}", "kind": "metrics", "url": f"http://127.0.0.1:{p['node_metrics'] + i}/metrics",
               "families": node_fams} for i in range(n)]
