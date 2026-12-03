@@ -146,6 +146,19 @@ class Configuration(Base):
         self.refused(lambda c: c.pop("retained_record"))
         self.refused(lambda c: c.update(retained_record={"/x": "not-a-digest"}))
 
+    def test_the_limit_check_refuses_on_its_own(self):
+        # driver's own check of the 0.2.0 limits, without budget.allocate
+        # (validate's second layer, which refuses the same limits).
+        for k, v in (("rate_per_s", 25), ("max_attempts", 80_000), ("rate_per_s", float("nan")),
+                     ("max_live", float("inf")), ("concurrency", -1), ("no_such_limit", 1)):
+            cfg = copy.deepcopy(self.cfg)
+            cfg["limits"][k] = v
+            with self.subTest(k=k, v=v), self.assertRaisesRegex(driver.ConfigError, f"limit {k}=.* above the plan's"):
+                driver._values_020(cfg)
+        cfg = copy.deepcopy(self.cfg)
+        cfg["limits"].update(rate_per_s=10, max_attempts=5000)
+        driver._values_020(cfg)
+
     def test_tighter_values_are_accepted(self):
         cfg = copy.deepcopy(self.cfg)
         cfg["limits"].update(rate_per_s=10, max_attempts=5000)
@@ -196,6 +209,22 @@ class Approval(Base):
             with open(bad, "w") as f:
                 json.dump(dict(base, **a), f)
             self.assertEqual(self.invoke(["preflight", p, "--execute", "--approval", bad]), (2, []), a)
+
+    def test_the_scope_check_refuses_on_its_own(self):
+        # Every other field as in an approval that reaches the cluster (the
+        # last call below, on the same state): only the scope's check is
+        # left to refuse these. A string would be matched as a substring.
+        p, sha = self.write(self.cfg)
+        good = self.approval(sha, ("preflight",))
+        with open(good) as f:
+            a = json.load(f)
+        bad = os.path.join(self.dir, "bad-scope.json")
+        for scope in ("preflight", "preflight-run", ["preflight", "everything"], ["preflight", 1], None):
+            with open(bad, "w") as f:
+                json.dump(dict(a, scope=scope), f)
+            self.assertEqual(self.invoke(["preflight", p, "--execute", "--approval", bad]), (2, []), scope)
+        rc, made = self.invoke(["preflight", p, "--execute", "--approval", good])
+        self.assertEqual((rc, len(made)), (0, 1))
 
     def test_a_run_must_end_inside_the_window(self):
         p, sha = self.write(self.cfg)
@@ -1048,6 +1077,13 @@ class ReviewFindingsJudge(unittest.TestCase):
             self.assertFalse(driver.churn_end({"end_reason": "schedule-done", "iterations": 5400, "seconds": bad},
                                               5400, 1.0)["done"])
 
+    def test_a_short_schedule_is_not_done(self):
+        # churn_end's own seconds check: the load says schedule-done only
+        # after the planned seconds, and the iteration floor is met here.
+        short = {"end_reason": "schedule-done", "iterations": 5400, "seconds": 5399.5}
+        self.assertFalse(driver.churn_end(short, 5400, 1.0)["done"])
+        self.assertTrue(driver.churn_end(dict(short, seconds=5400), 5400, 1.0)["done"])
+
     def test_the_churn_floor_is_exact(self):
         """Re-review of #89: ceil(9 * s * r / 10) in exact arithmetic."""
         for s_, r, want in ((5400, 1.0, 4860), (5400, 1, 4860), (50, 0.2, 9), (10, 0.3, 3), (1, 1.0, 1),
@@ -1078,6 +1114,10 @@ class ReviewFindingsEngine(EngineBase):
         self.assertEqual((engine.result["stop"]["reason"], engine.result["stop"]["stage"]), ("memory", "7"))
         self.assertNotEqual(engine.result["outcome"], judge.PASSED)
         self.assertEqual(c.integrity_calls, [], "a scrub started after the stop")
+        # Stage 7 ends at the stop seen after its verification: no settle is
+        # planned in its timeline (the later checks would also stop it before
+        # the manifests, but with a settle recorded that never ran).
+        self.assertNotIn("settle_after_ms", engine.tl["7"])
 
     def test_a_stop_seen_only_at_the_end_is_recorded(self):
         c = FakeCluster(self.cfg, self.clock)

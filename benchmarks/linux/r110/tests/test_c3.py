@@ -800,6 +800,9 @@ class Ledger(unittest.TestCase):
         os.makedirs(d, exist_ok=True)
         common.atomic_write_json(os.path.join(d, "result.json"), {"outcome": c3.COMPLETE})
         self.refused(self.cfg("s1"), text="a Complete CAP1")
+        # Not known, never the closed outcome (check_slot only compares it
+        # with Complete, so the slot decision alone would not tell).
+        self.assertIsNone(c3.verdict(c3.read(self.path)[0], cap1["run_id"]))
 
     def test_no_m_after_an_s(self):
         """m1 Complete, CAP1 and S1 made, then m1's result changed (not
