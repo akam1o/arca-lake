@@ -977,6 +977,9 @@ def binary_unverified(tl):
 def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1", "node2", "node3"),
           gateways=("gateway0",)):
     """Every criterion and the run's outcome (see the module's order)."""
+    if tl.get("kind") == "cap":
+        # CAP1 (r110-next-plan.md §15 "CAP1") is never judged for R-110.
+        raise ValueError("a CAP run is never judged against C1 to C5 (cap.judge_cap)")
     v = dict(VALUES, **(values or {}))
     res = [c1a(samples, records, tl, v, nodes), c1b(samples, records, tl, v, nodes),
            c2(samples, records, tl, v, nodes),

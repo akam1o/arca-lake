@@ -2,9 +2,12 @@
 IDs, its values, its approvals and its attempt ledger (T1, T2, T6, T7).
 
 Run IDs (§7): ``r110-c3-m<n>-<UTC time>`` for the pre-measurement M (n 1
-or 2) and ``r110-c3-s<n>-<UTC time>`` for the small-object stage S (n 1 to
-3). The label (``m1``, ``m2``, ``s1``, ``s2``, ``s3``) names the run; the
-time only tells attempts apart.
+or 2), ``r110-c3-s<n>-<UTC time>`` for the small-object stage S (n 1 to
+3) and ``r110-c3-cap1-<UTC time>`` for CAP1, the reclaim capacity
+measurement (§15 "CAP1"; kind ``cap``: S's stages at S1's values, never
+judged for R-110, its data never S's). The label (``m1``, ``m2``,
+``cap1``, ``s1``, ``s2``, ``s3``) names the run; the time only tells
+attempts apart.
 
 The attempt ledger (§7): one file at the path the approved configuration
 names (``attempt_ledger``), the same for every run of the campaign and
@@ -25,15 +28,18 @@ operator failure). A run's preflight and the run itself share one slot
 new time in the run ID or a new evidence root adds none. A ledger that
 cannot be read, whose chain is broken, or that misses a run found in the
 evidence root refuses everything. Order: M1 first; M2 only when M1 is not
-Complete, and it takes S3's slot; S1 only after a Complete M; S2 after S1
-and S3 after S2, each only when the previous S run's verdict is recorded
-and is not Passed (one Passed S ends the campaign's S runs).
+Complete, and it takes S3's slot; CAP1 only after a Complete M and before
+any S, and it takes S2's slot; S1 only after CAP1's verdict is recorded
+(whether S1 runs at all is the maintainer's gate after M and CAP1, in
+S1's approval); never S2 or S3 (CAP1 took S2's slot, M2 or S1 the last
+one, and S has no rerun: §15 "CAP1").
 
 A run's outcome for these rules is the ledger's ``verdict`` line whose
 saved ``result.json`` still has its recorded sha256 and outcome, or a
 ``close`` line for a run that left no result (never Passed or Complete).
 M's outcome (§6.3) is ``Complete`` or ``Incomplete`` (or ``Not run``),
-never ``Passed``.
+never ``Passed``; so is CAP1's (``cap.judge_cap``: never judged for
+R-110).
 """
 
 import contextlib
@@ -49,7 +55,7 @@ import re
 from . import budget, candidate, common, judge
 
 CAMPAIGN = "r110-c3"
-RUN_ID = re.compile(r"r110-c3-(m[12]|s[123])-([0-9]{8}T[0-9]{6}Z)")
+RUN_ID = re.compile(r"r110-c3-(m[12]|s[123]|cap1)-([0-9]{8}T[0-9]{6}Z)")
 MAX_RUNS = 4
 GENESIS = "0" * 64
 COMPLETE, INCOMPLETE, NOT_RUN = "Complete", "Incomplete", "Not run"
@@ -60,7 +66,8 @@ PIN_ITEMS = ("archive", "tools", "binary")
 
 
 def label(run_id):
-    """``m1`` … ``s3`` for a run ID of this campaign, else None."""
+    """``m1`` … ``s3`` or ``cap1`` for a run ID of this campaign, else
+    None."""
     m = RUN_ID.fullmatch(run_id) if isinstance(run_id, str) else None
     if not m:
         return None
@@ -99,16 +106,27 @@ def third(run_id):
     return label(run_id) or ("rh-m" if rehearsal(run_id) else None)
 
 
+# CAP1's kind: S's stages and values, its own run ID, approval, ledger
+# rules and outcome; never judged for R-110 (§15 "CAP1").
+CAP = "cap"
+# The kinds that run S's stages at S's values.
+S_KINDS = ("s", CAP)
+
+
 def kind(run_id):
-    """``m`` or ``s`` (None: not this campaign's); a rehearsal is M's."""
+    """``m``, ``s`` or ``cap`` (None: not this campaign's); a rehearsal is
+    M's."""
     lb = label(run_id)
     if lb:
-        return lb[0]
+        return CAP if lb.startswith(CAP) else lb[0]
     return "m" if rehearsal(run_id) else None
 
 
 def ceilings_name(run_id):
     """The name of this run's limits in ``budget.CEILINGS``."""
+    if kind(run_id) == CAP:
+        # CAP1 runs within S's limits (§15 "CAP1"), on the host as S does.
+        return f"{CAMPAIGN}-s"
     return f"{REHEARSAL}-m" if rehearsal(run_id) else f"{CAMPAIGN}-{kind(run_id)}"
 
 
@@ -157,7 +175,7 @@ M_SETTINGS = {"m_fill1": 9_999, "m_fill2": 10_000, "m_delete": 7_000, "churn_sec
 M_MAX_OBJECTS, M_MAX_DELETES, M_MAX_LIVE = 20_000, 10_000, 20_000
 
 STAGE_MAX_S = {"1": 1800, "2": 1800, "3": 9000, "4": 12000, "5": 9000, "6": 6000, "7": 14400}
-RUN_MAX_S = {"m": 4 * 3600, "s": 15 * 3600}
+RUN_MAX_S = {"m": 4 * 3600, "s": 15 * 3600, CAP: 15 * 3600}
 
 # A rehearsal's values (§15 "Rehearsal of M's stages"), fixed: the host-smoke
 # envelope (budget.CEILINGS["r110-rh-m"]: 2,000 attempts, 128 MiB, 500 live,
@@ -611,7 +629,7 @@ def validate(cfg, error):
             error(f"setting {name}={got!r}: the plan's is {v}")
     if s["object_size"] > s["chunk_bytes"]:
         error("object_size above chunk_bytes: not one chunk (§12.1)")
-    if k == "s":
+    if k in S_KINDS:
         try:
             want = s_values(s.get("r_b"))
         except ValueError as e:
@@ -652,7 +670,7 @@ def validate(cfg, error):
     for name, v in ceil.items():
         lim.setdefault(name, v)
     if lim["max_live"] > live_max:
-        error(f"limit max_live={lim['max_live']} above {live_max} (2 x L0, §5.1)" if k == "s"
+        error(f"limit max_live={lim['max_live']} above {live_max} (2 x L0, §5.1)" if k in S_KINDS
               else f"limit max_live={lim['max_live']} above M's {live_max}")
     mx = cfg["stage_max_s"]
     for st, v in (REHEARSAL_STAGE_MAX_S if rh else STAGE_MAX_S).items():
@@ -750,6 +768,13 @@ def check_approval(a, cfg, tools_tree):
         raise Refused(f"the approval is not for run {lb} of the {CAMPAIGN} campaign")
     if "rehearsal" in a:
         raise Refused("rehearsal: a rehearsal's approval never approves a run of the campaign")
+    # CAP1's approval (§15 "CAP1") is its own: never an M's or an S's, and
+    # an M's or an S's is never CAP1's.
+    if kind(cfg["run_id"]) == CAP:
+        if a.get("kind") != CAP or a.get("judged") is not False:
+            raise Refused(f'kind: "{CAP}" and judged: false (CAP1 is never judged for R-110)')
+    elif "kind" in a or "judged" in a:
+        raise Refused("kind, judged: CAP1's approval fields, never an M's or an S's")
     b = cfg["binary"]
     if b.get("kind") == candidate.KIND:
         # Candidate H (§3, §15): the approval names the same binary and its
@@ -1067,21 +1092,25 @@ def check_slot(entries, run_id, command):
             raise Refused("m2 follows m1")
         if any(x in by for x in ("s1", "s2", "s3")):
             raise Refused("no M after an S run")
+        if "cap1" in by:
+            raise Refused("no M after CAP1")
         if verdict(entries, by["m1"]) == COMPLETE:
             raise Refused("m1 is Complete: no second M")
+    elif lb == "cap1":
+        m = by.get("m2") or by.get("m1")
+        if m is None or verdict(entries, m) != COMPLETE:
+            raise Refused("CAP1 needs a Complete M run (§15 \"CAP1\")")
+        if any(x in by for x in ("s1", "s2", "s3")):
+            raise Refused("no CAP1 after an S run")
     elif lb == "s1":
         m = by.get("m2") or by.get("m1")
         if m is None or verdict(entries, m) != COMPLETE:
             raise Refused("S1 needs a Complete M run (§6.3, §7)")
+        if "cap1" not in by or verdict(entries, by["cap1"]) is None:
+            raise Refused("S1 only after CAP1's verdict is recorded (§15 \"CAP1\"; the gate after M and CAP1 is "
+                          "the approval's)")
     elif lb in ("s2", "s3"):
-        if PREVIOUS[lb] not in by:
-            raise Refused(f"{lb} follows {PREVIOUS[lb]}")
-        if lb == "s3" and "m2" in by:
-            raise Refused("m2 took S3's slot (§7)")
-        v = verdict(entries, by[PREVIOUS[lb]])
-        if v is None or v == judge.PASSED:
-            raise Refused(f"{PREVIOUS[lb]}'s verdict is {v or 'not recorded'}: no further S run after a Passed one, "
-                          "nor before the previous one's outcome is recorded (`driver.py close`)")
+        raise Refused(f"no {lb}: CAP1 took S2's slot, and S has no rerun (§15 \"CAP1\")")
     elif lb == "m1" and rs:
         raise Refused("m1 is the campaign's first run")
     return len(rs) + 1
@@ -1163,7 +1192,7 @@ def record_verdict(cfg, outcome, result_path):
 
 def close(cfg):
     """A run whose verdict was not recorded (the driver ended first):
-    Inconclusive (S) or Incomplete (M) with no result (§12: a run without
+    Inconclusive (S) or Incomplete (M, CAP1) with no result (§12: a run without
     result.json). Refused when a verdict is already recorded, and when a
     ``result.json`` is there: the driver records its digest at the run's
     end, and one it did not record is not trusted (a §15 repair)."""
@@ -1178,7 +1207,7 @@ def close(cfg):
         p = os.path.join(r["evidence_dir"], "result.json")
         if os.path.lexists(p):
             raise Refused(f"{p} exists without the driver's recorded digest: not trusted; a §15 repair decides")
-        outcome, sha = (INCOMPLETE if kind(run_id) == "m" else judge.INCONCLUSIVE), None
+        outcome, sha = (INCOMPLETE if kind(run_id) in ("m", CAP) else judge.INCONCLUSIVE), None
         rec = {"event": "verdict", "run_id": run_id, "outcome": outcome, "result_sha256": sha, "closed": True}
         _append(path, entries, shas, rec)
         return rec
