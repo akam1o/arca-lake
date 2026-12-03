@@ -191,7 +191,9 @@ Results are written by criterion to `target/criterion/`.
   stopped.
   `example-run.json` is an unapproved example with placeholders.
   `tests/mutate.py` removes each protection in turn; every removal must
-  fail a test.
+  fail a test. Each mutant runs in a fresh temporary copy of the tools
+  without bytecode caches, and counts only when the tests compiled the
+  mutated text (the working tree is never written).
 
 ## Reports
 

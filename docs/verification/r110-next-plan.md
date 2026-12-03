@@ -2110,3 +2110,52 @@ leaves a choice, the conservative one is taken and named.
    own deletes' reclaim (about 1,290 s later) fell outside it. In S, the
    churn's own deletes are reclaimed during its 5,400 s.
 
+
+### 2026-12-03: mutation harness fixed, the five survivors killed (no run)
+
+Tooling tests only (`r110/tests/`): the tools' sha256 (`r110/*.py`) and
+H are unchanged. Local unit tests on the operator's machine; no host.
+
+1. **Harness.** `tests/mutate.py` edited the tools in place and ran the
+   tests with bytecode caches on: a mutant written in the same second as
+   an earlier one of the same size could run from the earlier mutant's
+   bytecode (a false survivor; seen once for "0.2.0: groups without
+   classes not recorded"), and an interrupted run left the tree mutated.
+   Each mutant now runs in a fresh temporary copy without caches; the
+   test process records the sha256 of every source it compiles, and a
+   mutant counts only when the mutated text was compiled (or, imported
+   only by the tests' own processes, when their bytecode is the
+   mutant's code). Outcomes are classified (killed, survived, broken
+   mutant, timeout, not run here, error); a timeout or a test process
+   killed by a signal is a kill only for an entry declared with its
+   reason. `test_mutate` reproduces the old mix-up and the tree left
+   mutated by a killed run, and checks each outcome on a small package.
+2. **Two former false kills.** "load: probe failures ignored" and
+   "finish: unconfirmed services pass" did not compile (their import
+   failure was counted as a kill). Their text now removes what they
+   name; both are killed by tests.
+3. **The five survivors of §15 "Target changed", item 7**, each killed
+   by a test of its own layer (before: survived with the same mutant,
+   by its sha256; after: killed):
+   - "driver: looser limits accepted", "driver: NaN limits accepted":
+     a second layer (`budget.allocate`, called by `validate`, refuses the
+     same limits). `Configuration.test_the_limit_check_refuses_on_its_own`
+     calls the 0.2.0 check alone.
+   - "driver: approval scope unchecked": the old tests' malformed scopes
+     were also refused for their missing campaign fields.
+     `Approval.test_the_scope_check_refuses_on_its_own` changes only the
+     scope of an approval that reaches the cluster (the same approval,
+     unchanged, is accepted last, on the same state).
+   - "driver: stage 7 stop unseen": the stop is still seen by the next
+     check before the manifests and the scrub, but stage 7's timeline
+     then records a settle that never ran (`settle_after_ms`): not
+     equivalent. `test_a_stop_during_stage_7_is_recorded` now requires
+     no settle in the timeline of a stage stopped in its verification.
+   - "A2: a short schedule taken as done": a second layer (the load says
+     `schedule-done` only after its planned seconds).
+     `test_a_short_schedule_is_not_done` checks `churn_end` alone.
+4. **Full run** (502 entries, macOS, 6 at a time, 67 min): 498 killed, 4
+   not run here (three need Linux `/proc`; "finish: watching ended with
+   stops unconfirmed" is killed by `test_integration.FinalStops`, whose
+   two tests fail on macOS without a mutant: its real sentinel does not
+   start there). Those four are to be run on Linux.
