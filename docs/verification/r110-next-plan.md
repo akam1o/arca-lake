@@ -2581,12 +2581,20 @@ and binary H is unchanged.
      Complete CAP1").
    - `tools_sha256` computed on HOST_C by `evidence.tools_sha256` over a
      `git archive` of `fe99e2e8`: `0d7c9ddd…`, every file's digest equal.
-5. **The laptop's copies are frozen.** `attempts.jsonl` and
-   `attempts.jsonl.heads/` are `chmod a-w` and are never written again;
-   a note beside them points to HOST_C. The laptop's evidence copies
-   stay as they are.
-6. **The operator's key** (no agent forwarding: the run does not depend
-   on the laptop).
+5. **The ledger of record is HOST_C's from 2026-12-04.**
+   - The laptop's copy is a superseded snapshot at seq 7. It was
+     renamed so the tools refuse it as missing:
+     `attempts.jsonl.superseded-seq7` and
+     `attempts.jsonl.heads.superseded-seq7`, read-only. The pinned
+     tools on the laptop now refuse with "no attempt ledger".
+   - A note beside it points to HOST_C and says never to rename it back
+     or run `init-ledger` there. The laptop's evidence copies stay as
+     they are.
+   - When the evidence is copied back after the campaign, it is copied
+     without macOS metadata (`COPYFILE_DISABLE=1`, no AppleDouble files)
+     and verified against a manifest again.
+6. **The operator's key** (the user's decision of 2026-12-04; no agent
+   forwarding, so the run does not depend on the laptop).
    - On HOST_C, a dedicated ED25519 key without a passphrase, mode 600,
      fingerprint `SHA256:U2ykGbHlm6EiB8RfoOfv0CevOOF+6N+FGuVuAlI1kmY`,
      comment "arca-lake r110-c3 operator on HOST_C, 2026-12-04, remove
@@ -2618,6 +2626,17 @@ and binary H is unchanged.
      tmux on HOST_C; the laptop only starts and reads it.
    - If the driver ends unexpectedly, HOST_B's sentinel and guards stop
      the test on the lost heartbeat (120 s), as before.
+   - HOST_C is itself a watched host. The driver, the operator watchdog
+     and the evidence collection use its memory, root and load, so their
+     use can trigger an R-110 stop. Their expected footprint:
+     - the evidence about 0.5 GB on HOST_C's `/`;
+     - the driver's memory: there are no operator samples from M2, so it
+       is estimated from loading M2's `samples.json` and `ledger.json`
+       in Python (76 MB and 143 MB) scaled to CAP1's rounds and
+       attempts: about 0.5 GB of samples and 1.2 GB of ledger, so about
+       2 to 2.5 GB at the run's end, against HOST_C's 7.5 GB and its
+       1 GiB floor;
+     - its load is small, except for the collection at the end.
    - The operator watchdog now shares the virtualisation host with
      HOST_B. All three hosts are one hypervisor's VMs (they
      rebooted together on 2026-11-23 and 2026-12-04), so a host-level failure takes
