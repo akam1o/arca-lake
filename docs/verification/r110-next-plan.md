@@ -2531,3 +2531,133 @@ approval cites this record (`pin_changes[].record`).
    mutation entries are local tests of the tools, never host
    measurements. What they could not exercise is listed in §15 "CAP1"
    item 8.
+
+### 2026-12-04, before CAP1: Operator moved to HOST_C (no run)
+
+No run, no claim and no preflight is made by this record, and no value
+of this plan moves. The tools stay pinned at `fe99e2e8` (`tools_sha256`
+`0d7c9ddda1dbe3e167c127131d1d7e22ffac01942c176050408896eca0606e1b`),
+and binary H is unchanged.
+
+1. **The user's decisions (2026-12-04).**
+   - The operator side moves from the operator's laptop to HOST_C: the
+     driver, the operator watchdog, the evidence root, `local_dir` and
+     the attempt ledger.
+   - The laptop fell below its free-space floor (by 10.9 GiB on
+     2026-12-04), and the 16 h run must not depend on a laptop session.
+   - HOST_C is the operator only. It runs no test process and no load;
+     HOST_B still carries every test process.
+   - No tools change, no product change, no rehearsal.
+2. **The ledger's recorded paths.** The ledger's contact lines record
+   each run's evidence directory as an absolute path on the laptop (a
+   home-directory path). The pinned tools read a run's `result.json`
+   from that recorded path (`campaign.verdict`, `check_gate`), and the
+   chained lines cannot be edited.
+   - The user decided to create the same path on HOST_C. Under
+     `/Users` (absent before), the laptop's path to the campaign's
+     directory was made with `sudo mkdir -p` and owned by `ubuntu`;
+     nothing else under `/Users`. `ls -ld` before (absent) and after is
+     in the operator's host-contact log.
+   - The attempt ledger, its `.heads` and the evidence root live there
+     at the identical paths. `local_dir` is under HOST_C's operator area
+     (`~/r110-dev/r110-c3-operator/operator/<run ID>`, with `.owner`).
+   - This is removed after the campaign.
+3. **The ledger and evidence moved, with hashes.**
+   - Copied to HOST_C: 213 files (`attempts.jsonl`, `attempts.jsonl.heads/00000001` to `00000007`, M1's and M2's evidence directories with their `.preflight.json`, and M1's `rerun-record.json`).
+   - A sha256 manifest was computed on the laptop before the copy
+     (manifest sha256
+     `90bba9420cda7cf4120fa4d45e81cab6cd4133707b9b67266486967841d503b7`)
+     and verified on HOST_C after it.
+   - The laptop's tar also wrote 213 AppleDouble files (`._<name>`). The
+     pinned tools refused the ledger because of them (a sidecar naming
+     lines the ledger does not hold). Exactly those 213 files were
+     removed by explicit list, and the manifest was verified again.
+4. **Ledger continuity (the pinned tools on HOST_C).**
+   - `campaign.read` (chain, sidecars, evidence root): 7 lines, head seq
+     7 `765e810778947d303734cdf0589b10d0d9fef70991a64e41a9ddf23d88d42eda`.
+   - M1's verdict is Not run and M2's is Complete, read from the
+     recorded paths.
+   - `check_slot` gives CAP1 slot 3 and refuses S1 ("only after a
+     Complete CAP1").
+   - `tools_sha256` computed on HOST_C by `evidence.tools_sha256` over a
+     `git archive` of `fe99e2e8`: `0d7c9ddd…`, every file's digest equal.
+5. **The ledger of record is HOST_C's from 2026-12-04.**
+   - The laptop's copy is a superseded snapshot at seq 7. It was
+     renamed so the tools refuse it as missing:
+     `attempts.jsonl.superseded-seq7` and
+     `attempts.jsonl.heads.superseded-seq7`, read-only. The pinned
+     tools on the laptop now refuse with "no attempt ledger".
+   - A note beside it points to HOST_C and says never to rename it back
+     or run `init-ledger` there. The laptop's evidence copies stay as
+     they are.
+   - When the evidence is copied back after the campaign, it is copied
+     without macOS metadata (`COPYFILE_DISABLE=1`, no AppleDouble files)
+     and verified against a manifest again.
+6. **The operator's key** (the user's decision of 2026-12-04; no agent
+   forwarding, so the run does not depend on the laptop).
+   - On HOST_C, a dedicated ED25519 key without a passphrase, mode 600,
+     fingerprint `SHA256:U2ykGbHlm6EiB8RfoOfv0CevOOF+6N+FGuVuAlI1kmY`,
+     comment "arca-lake r110-c3 operator on HOST_C, 2026-12-04, remove
+     after campaign". The private key never left HOST_C.
+   - Its public key was appended to `~/.ssh/authorized_keys` of
+     `ubuntu` on HOST_A, HOST_B and HOST_C. HOST_C is included because
+     the driver contacts HOST_C itself (host3).
+   - On each host the file was backed up first
+     (`authorized_keys.bak-r110-c3-20261204`). It went from 2 lines to
+     3, the first 2 unchanged by sha256 (`5d04a99f…`, the same on all
+     three), the third the operator's key.
+7. **Host keys, unchanged and strict.**
+   - HOST_C's operator area holds a known_hosts file of the laptop's
+     verified entries for the three hosts, verbatim (9 lines, sha256
+     `d99f6bdd20ae1cd899d86aca83e1f2d2ff8a50cadcce3fb3c2971528935d5030`).
+     No new host key was accepted.
+   - The pinned tools' ssh calls take no key or known_hosts option. So
+     HOST_C's `~/.ssh/config` (absent before) holds one block for
+     exactly the three hosts' addresses: `IdentityFile` the operator's
+     key, `IdentitiesOnly yes`, `UserKnownHostsFile` that file,
+     `StrictHostKeyChecking yes`.
+   - Checked from HOST_C with no agent, by the tools' own ssh form
+     (`BatchMode=yes`, `ConnectTimeout=10`): HOST_A, HOST_B and HOST_C
+     each answered `hostname` and its boot ID with the operator's key
+     and the host key matched. The boot IDs, all booted 2026-12-04
+     12:36Z, are `80795b55`, `52ca9481` and `2d24a790`.
+8. **What the operator move changes.**
+   - The operator no longer depends on the laptop. The driver runs in
+     tmux on HOST_C; the laptop only starts and reads it.
+   - If the driver ends unexpectedly, HOST_B's sentinel and guards stop
+     the test on the lost heartbeat (120 s), as before.
+   - HOST_C is itself a watched host. The driver, the operator watchdog
+     and the evidence collection use its memory, root and load, so their
+     use can trigger an R-110 stop. Their expected footprint:
+     - the evidence about 0.5 GB on HOST_C's `/`;
+     - the driver's memory: there are no operator samples from M2, so it
+       is estimated from loading M2's `samples.json` and `ledger.json`
+       in Python (76 MB and 143 MB) scaled to CAP1's rounds and
+       attempts: about 0.5 GB of samples and 1.2 GB of ledger, so about
+       2 to 2.5 GB at the run's end, against HOST_C's 7.5 GB and its
+       1 GiB floor;
+     - its load is small, except for the collection at the end.
+   - The operator watchdog now shares the virtualisation host with
+     HOST_B. All three hosts are one hypervisor's VMs (they
+     rebooted together on 2026-11-23 and 2026-12-04), so a host-level failure takes
+     the test and its operator together. The guards' and the sentinel's
+     own stops are unaffected.
+9. **CAP1's configuration (changed fields only).**
+   - `run_id` `r110-c3-cap1-20261204T130923Z`, with the remote
+     directories under it.
+   - `local_dir` on HOST_C (item 2).
+   - `attempt_ledger` and `evidence_root` unchanged: the identical
+     paths, now on HOST_C.
+   - Everything else is as in §15 "before CAP1". `driver.py check` on
+     HOST_C: valid for a run, `config_sha256`
+     `3c0959160f9445d2e836a4e5be3f0f172ac37b805efb5d9f252dffdc2010e3d1`.
+   - HOST_C's `/` has 92.2 GB free, above its floor (25.5 GB:
+     max(10 GiB, 20 %)) and above 20 GiB for the evidence root.
+10. **Removal after the campaign:**
+    - the operator's key line from the three `authorized_keys` (checked
+      against the backups' hashes);
+    - HOST_C's `~/.ssh/config` block, its known_hosts file and the key
+      pair;
+    - the `/Users` tree on HOST_C, after its evidence is copied back and
+      verified;
+    - the operator area.
