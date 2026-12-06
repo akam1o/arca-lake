@@ -2715,7 +2715,9 @@ moves.
    `gate.py` for the record. Its S1 configuration is documentation only
    (run ID `r110-c3-s1-20261204T230131Z`, sha256
    `0850d887d8a744b5d02b70e419e73fa175121b3084946782a2648127e353c0d8`):
-   never approved, preflighted or claimed. The record is stored outside
+   never approved, preflighted or claimed. **`s1-config-doc.json` is
+   never to be claimed: any future S1 needs a fresh configuration, a
+   fresh approval and a fresh gate record.** The record is stored outside
    both evidence directories, sha256
    `1edf0232658764583e2c6321c7d5c7880500a6a329ae29ecd486360b92cac158`.
    **Verdict `NOT MET`.**
@@ -2727,7 +2729,7 @@ moves.
    | 3 R_b band | PASS | 105,876 | 74,000 to 115,000 |
    | 4 S's values | PASS | L0 63,525, D1 15,881, S4 63,525, L1 31,762 | the formula's |
    | 5 C2's unit | PASS | 1,536 | 1,536 |
-   | 6 FoundationDB × 1.5 | PASS | 3,706,746,319 B (M's; CAP1's 462,580,752 B) | 3,711,503,209 B |
+   | 6 FoundationDB × 1.5 | PASS | ⌈1.5 × M's 2,471,164,212 B⌉ = 3,706,746,319 B (CAP1's 462,580,752 B, the smaller) | 3,711,503,209 B |
    | 7 test directories | PASS | rows 10,149,197,263 B; use 7,445,529,654 B | 12 GiB; 10,153,954,153 B |
    | 8 free floors | **FAIL** | HOST_B 31,027,310,592 B; evidence left 89,918,765,075 B | 20,891,372,393 B; 198,922,031,104 B |
    | 9 roots | PASS | 91.8 %, 81.4 % | 10 % |
@@ -2752,7 +2754,19 @@ moves.
    - S1 is not started: the claim refuses it (no Complete CAP1), and the
      gate is not met. Slot 4 stays unused.
    - The campaign goes back to the maintainer. Any further run needs the
-     maintainer's decision and its own record.
+     maintainer's decision and its own record. **The maintainer's
+     options** (listed as options; none is chosen here):
+     1. Accept the outcome: CAP1 `Incomplete`, the gate not met, S1 not
+        run; the campaign ends without a judged S.
+     2. Keep this record of the two flaws (items 4 and 5) as information
+        only. It is already added, and CAP1's outcome is unchanged by it.
+     3. A new plan and a new approval (a new campaign, or slots
+        explicitly added), with the refusal rule corrected (P1 only) and
+        row 8 fixed (each machine's free space against its own floor),
+        both reviewed before any new run. CAP1's data never counts for
+        that gate.
+     4. A maintainer exception to the rules, recorded plainly as a
+        change made after the run. It is not an analysis option.
    - Kept pending the user's decision: CAP1's run directory on HOST_B
      (collection verified), and the operator setup on HOST_C (the
      operator key in three `authorized_keys`, HOST_C's `~/.ssh/config`
