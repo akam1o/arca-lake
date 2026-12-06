@@ -2661,3 +2661,118 @@ and binary H is unchanged.
     - the `/Users` tree on HOST_C, after its evidence is copied back and
       verified;
     - the operator area.
+
+### 2026-12-05, after CAP1: Incomplete (P2 not evaluable), the gate not met, S1 not run
+
+CAP1 ran once in slot 3. Its outcome is `Incomplete`; the gate after M2
+and CAP1 is `NOT MET`; S1 is not started and slot 4 stays unused. The
+campaign goes back to the maintainer (§6.3, §7). No value of this plan
+moves.
+
+1. **The run.** `r110-c3-cap1-20261204T130923Z`, binary H, tools
+   `fe99e2e8` (`tools_sha256` `0d7c9ddd…`, checked before every driver
+   command), configuration `3c0959160f9445d2e836a4e5be3f0f172ac37b805efb5d9f252dffdc2010e3d1`,
+   approval `f76b8fb2ef78595892eb61a9b71261a22ad51d52d4a4c07a82a40454a8c25215`,
+   operator on HOST_C (§15 "Operator moved to HOST_C").
+   - Preflight 2026-12-04 13:38Z: every check passed (ledger seq 8,
+     `75b9bd1d…`). The hosts had been cold-booted together at 12:36Z.
+   - Run 13:41:15Z to 21:35:22Z (ledger seq 9, `08d7c804…`); no stop, no
+     finding; the collection complete (119 files, 0 errors) and its saved
+     copies verified.
+   - **Verdict line seq 10**
+     `2a36a4e423f88278cbe9d305869a8229da4760b16f541048efd0a1fe353f1f4c`:
+     `Incomplete`, `result.json` sha256
+     `d929f728b089a51391e6fa8d786248a729216b04f1fe2a79385075aa5b64f6c3`.
+   - The only missing item: "P2: not evaluable: gateway0: writes refused
+     (admission state 3 or more) before the drain ended".
+2. **Stage times** (each within its maximum): 1, 5.6 s; 2, 154 s; 3,
+   3,312 s; 4, 6,268 s; 5, 5,889 s; 6, 5,405 s; 7, 7,410 s. The run took
+   about 7.9 h.
+3. **The phases** (the pinned analyser, `cap.py`):
+
+   | Phase | Deletes | Records (3n) | Window | Drain rate | Evaluable |
+   | --- | --- | --- | --- | --- | --- |
+   | P1 (D1 under stage 4's fill) | 15,881 | 47,643 | 875.8 s | 54.4/s | yes |
+   | P2 (stage 5) | 69,897 | 209,691 | (3,605.3 s) | (58.2/s) | **NOT EVALUABLE** |
+   | P3 (the churn) | 27,447 | 82,341 | 5,482.8 s | 15.0/s | yes |
+
+   P2's window and rate are shown in brackets: they come from a phase
+   the pinned rules make not evaluable, and they are **not usable for
+   the gate**. None of the measured values is usable for the gate except
+   as the gate record below takes them.
+4. **The flaw in the pinned analyser.** R5's refusal rule ("writes
+   refused, admission state 3 or more, before the drain ended") is
+   applied to every phase. Stage 4 ends at the designed write refusal,
+   and that refusal carries into stage 5: gateway0's admission state was
+   3 from 6,231 s into stage 4 (37 s before stage 5) until 1,388 s into
+   stage 5, when stage 5's own deletes had been reclaimed. P2's window
+   starts at its first delete, so under S's stage order P2 could never
+   be evaluable. The rule was meant for P1 (a refusal of the fill
+   before D1's drain ended); applying it to P2 is a flaw of the pinned
+   analyser, not a product finding. **No re-analysis after the run
+   (a changed rule, a different window) is used as gate evidence.**
+5. **The gate after M2 and CAP1**, computed on HOST_C with the pinned
+   `gate.py` for the record. Its S1 configuration is documentation only
+   (run ID `r110-c3-s1-20261204T230131Z`, sha256
+   `0850d887d8a744b5d02b70e419e73fa175121b3084946782a2648127e353c0d8`):
+   never approved, preflighted or claimed. **`s1-config-doc.json` is
+   never to be claimed: any future S1 needs a fresh configuration, a
+   fresh approval and a fresh gate record.** The record is stored outside
+   both evidence directories, sha256
+   `1edf0232658764583e2c6321c7d5c7880500a6a329ae29ecd486360b92cac158`.
+   **Verdict `NOT MET`.**
+
+   | Row | Result | Value | Limit |
+   | --- | --- | --- | --- |
+   | 1 M Complete | PASS | Complete | |
+   | 2 R_b derived | PASS | 105,876 | |
+   | 3 R_b band | PASS | 105,876 | 74,000 to 115,000 |
+   | 4 S's values | PASS | L0 63,525, D1 15,881, S4 63,525, L1 31,762 | the formula's |
+   | 5 C2's unit | PASS | 1,536 | 1,536 |
+   | 6 FoundationDB × 1.5 | PASS | ⌈1.5 × M's 2,471,164,212 B⌉ = 3,706,746,319 B (CAP1's 462,580,752 B, the smaller) | 3,711,503,209 B |
+   | 7 test directories | PASS | rows 10,149,197,263 B; use 7,445,529,654 B | 12 GiB; 10,153,954,153 B |
+   | 8 free floors | **FAIL** | HOST_B 31,027,310,592 B; evidence left 89,918,765,075 B | 20,891,372,393 B; 198,922,031,104 B |
+   | 9 roots | PASS | 91.8 %, 81.4 % | 10 % |
+   | 10 memory | PASS | 4,451,222,068 B (M's + 256 MiB; CAP1's 1,491,730,432 B) | 5,337,255,936 B |
+   | 11 stage times, S total | **NOT EVALUABLE** | P2 not evaluable | |
+   | 12 stage 7 | **NOT EVALUABLE** | needs 11's extrapolation | 14,400 s |
+   | 13 D1 within 1,200 s | PASS | T13 950.8 s | 1,200 s |
+   | 14 C1b | PASS | 1,349.0 s | 3,000 s |
+   | 15 the churn | PASS | trend holds (68 passes), completed; M4's | |
+   | B1 attempts | PASS | 446,170 (CAP1's 408,791) | 500,000 |
+   | B2 PUT bytes | PASS | 162,847,744 B | 1 GiB |
+   | B3 evidence | PASS | 679,398,146 B (CAP1's) | 2 GiB |
+   | CAP1 | **FAIL** | Incomplete | Complete, every phase evaluable |
+
+   **Row 8 is a second flaw of the pinned gate.** It takes the smaller
+   free space and the larger floor across M2's and CAP1's preflights.
+   M2's operator was the laptop (floor 198,922,031,104 B: 20 % of its
+   disk); CAP1's is HOST_C (92.2 GB free). After the operator moved, the
+   row compares one machine's free space with the other's floor. The
+   result stands as computed; it is not re-evaluated.
+6. **What follows.**
+   - S1 is not started: the claim refuses it (no Complete CAP1), and the
+     gate is not met. Slot 4 stays unused.
+   - The campaign goes back to the maintainer. Any further run needs the
+     maintainer's decision and its own record. **The maintainer's
+     options** (listed as options; none is chosen here):
+     1. Accept the outcome: CAP1 `Incomplete`, the gate not met, S1 not
+        run; the campaign ends without a judged S.
+     2. Keep this record of the two flaws (items 4 and 5) as information
+        only. It is already added, and CAP1's outcome is unchanged by it.
+     3. A new plan and a new approval (a new campaign, or slots
+        explicitly added), with the refusal rule corrected (P1 only) and
+        row 8 fixed (each machine's free space against its own floor),
+        both reviewed before any new run. CAP1's data never counts for
+        that gate.
+     4. A maintainer exception to the rules, recorded plainly as a
+        change made after the run. It is not an analysis option.
+   - Kept pending the user's decision: CAP1's run directory on HOST_B
+     (collection verified), and the operator setup on HOST_C (the
+     operator key in three `authorized_keys`, HOST_C's `~/.ssh/config`
+     block, the `/Users` tree).
+   - Backup: CAP1's evidence, the gate record, the documentation-only
+     S1 configuration and HOST_C's ledger (10 lines, with its sidecars)
+     were copied to the laptop without macOS metadata, a 143-file
+     sha256 manifest verified on both sides, and the ledger read back
+     with the pinned tools. HOST_C's ledger stays the ledger of record.
