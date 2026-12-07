@@ -76,6 +76,9 @@ break compatibility).
 
 ### Changed
 
+- Dependency `serde_json` 1.0.154 → 1.0.157 (RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650; both need its `raw_value` feature, which nothing in
+  the workspace enables); lock file only, no code change.
 - Dependency `pin-project-lite` 0.2.17 → 0.2.19 (0.2.14–0.2.18 were
   yanked upstream); lock file only, no code change.
 - A storage node's delete-fence refusal now says why, after the
