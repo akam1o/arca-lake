@@ -362,7 +362,8 @@ class Analysis(unittest.TestCase):
 
 
 class CarriedRefusal(unittest.TestCase):
-    """R5a (§15 "after CAP1: corrected rules"): stage 4 ends at its designed
+    """R5a (§15 "2026-12-07, after CAP1: corrected rules, CAP2 (slot 4) and
+    S1 (slot 5)"; from CAP2 on): stage 4 ends at its designed
     refusal, which stays in force into stage 5 until stage 5's own records
     are reclaimed (CAP1: admission 3 from 37 s before stage 5 to 1,388 s
     into it). P2 begins under it: not by itself a reason for not
@@ -453,6 +454,24 @@ class CarriedRefusal(unittest.TestCase):
                 p = self.phase(self.carried(**kw))
                 self.assertFalse(p["evaluable"])
                 self.assertTrue(any(want in x for x in p["problems"]), p["problems"])
+
+    def test_the_carried_state_never_rises(self):
+        # Another refusal replacing the carried one (a worse state is
+        # entered at once): a rise from its start, before the base or inside
+        # the window's refused part, is not evaluable.
+        hold = lambda t, v: v if self.REFUSAL <= t < self.CLEAR else 0  # noqa: E731
+        for when in (75, 600):
+            with self.subTest(rise_at=when):
+                p = self.phase(self.carried(admission=lambda t, w=when: hold(t, 4 if t >= w else 3)))
+                self.assertFalse(p["evaluable"])
+                self.assertIn("gateway0: the carried refusal's state rose (3 to 4): another refusal replaced it",
+                              p["problems"])
+        # The same value throughout (3 or 4), or the controller's one-step
+        # recovery 4 to 3 (backpressure.rs step_inner): carried.
+        for adm in (lambda t: hold(t, 4), lambda t: hold(t, 4 if t < 75 else 3),
+                    lambda t: hold(t, 4 if t < 600 else 3)):
+            p = self.phase(self.carried(admission=adm))
+            self.assertTrue(p["evaluable"], p["problems"])
 
     def test_the_admission_state_not_sampled_is_not_evaluable(self):
         for name, stage in (("P1", "4"), ("P2", "5")):
@@ -984,9 +1003,10 @@ class StagePaths(td.EngineBase):
             self.assertEqual(a[name]["records"], 3 * n, name)
         # P1 ended before stage 4's refusal; the churn kept pace.
         self.assertLess(a["P1"]["end_ms"], tl["4"]["refusal_start_ms"])
-        # S's order as H runs it (CAP1's transition, §15 "after CAP1:
-        # corrected rules"): stage 4's designed refusal is still in force at
-        # P2's base and after its first delete, and ends inside P2's window.
+        # S's order as H runs it (CAP1's transition, §15 "2026-12-07, after
+        # CAP1: corrected rules, CAP2 (slot 4) and S1 (slot 5)"): stage 4's
+        # designed refusal is still in force at P2's base and after its first
+        # delete, and ends inside P2's window.
         adm = [(x["ended_wall_ms"], x["values"]["arca_gateway_admission_state"]["value"])
                for x in c.samples() if x["target"] == "gateway0"]
         p2 = a["P2"]

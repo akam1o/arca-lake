@@ -47,8 +47,9 @@ R5. Validity of the window [the base sample, ``t_end``]: not evaluable on
     counted from the base); and on R5a's write refusals.
 R5a. Write refusals (a gateway's admission state 3 or more; a stage's
     recorded refusal start), by the phase's place in S's order (§15
-    "after CAP1: corrected rules"). A gateway's admission state not sampled
-    over the window is not evaluable (a refusal would not be seen).
+    "2026-12-07, after CAP1: corrected rules, CAP2 (slot 4) and S1 (slot
+    5)"; from CAP2 on). A gateway's admission state not sampled over the
+    window is not evaluable (a refusal would not be seen).
     - ``REFUSAL_FREE`` (P1: D1's drain *before* the fill's refusal): any
       admission state 3 or more in the window, or its stage's refusal
       start at or before ``t_end``, is not evaluable.
@@ -62,6 +63,17 @@ R5a. Write refusals (a gateway's admission state 3 or more; a stage's
       without such a recorded start, any return to 3 or more after the
       state fell below it, a refusal beginning inside the window, or the
       phase's own stage's refusal start at or before ``t_end``.
+    - The carried state never rises from its recorded start to the end of
+      the refusal in the window: a rise is another, worse refusal replacing
+      it (a worse state is entered at once). It may fall one step, 4 to 3:
+      the controller leaves a refusal one state at a time
+      (``crates/controller/src/backpressure.rs``, ``step_inner``).
+    - Limitation: a refusal beginning while the carried one is still 3 or
+      more at the same value (a gateway's stale record is escalated to 3
+      too, ``crates/gateway/src/cluster/admission.rs``) cannot be told apart
+      in these samples. A gateway's refusal leaves no shard; the effects
+      that leave records to reclaim are caught by R5's counters of shards
+      the nodes refused and PUTs the commit queue refused.
 R6. Each reclaim pass (one rise of ``arca_controller_reclaimed_total``,
     which a pass adds at its end) is a backlog-continuous interval: its
     records ``N_i`` over its time ``d_i``
@@ -302,6 +314,11 @@ def refusal_problems(ix, tl, gateways, name, stages, base_ms, t_end, iv, gap):
         if not src or not judge.covered(held, src[-1], base_t, iv, gap) or any(x < 3 for _, x in held):
             out.append(f"{g}: writes refused at the window's start, not carried in from an earlier stage's "
                        "recorded refusal")
+            continue
+        vals = [x for _, x in held] + [x for _, x in pts[:k]]
+        if any(b > a for a, b in zip(vals, vals[1:])):
+            out.append(f"{g}: the carried refusal's state rose ({vals[0]} to {max(vals)}): another refusal "
+                       "replaced it")
     return out
 
 
