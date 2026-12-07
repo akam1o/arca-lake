@@ -351,6 +351,15 @@ class Preflight(td.Base):
             self.assertIsNone(mid)  # never a guess: the gate reads it as not known
         self.assertEqual(remote.fs_identity("/")["mount"], "/")
 
+    def test_the_mount_is_the_highest_directory_on_the_device(self):
+        # A device map of its own (on macOS a temporary directory and / have
+        # one st_dev, so the real tree cannot show it).
+        devs = {"/": 1, "/srv": 1, "/srv/data": 2, "/srv/data/arca": 2, "/srv/data/arca/ev": 2}
+        with mock.patch.object(remote.os, "stat", lambda p: mock.Mock(st_dev=devs[p])):
+            self.assertEqual(remote.fs_identity("/srv/data/arca/ev")["mount"], "/srv/data")
+            self.assertEqual(remote.fs_identity("/srv/data")["mount"], "/srv/data")
+            self.assertEqual(remote.fs_identity("/srv")["mount"], "/")
+
     @unittest.skipUnless(os.path.exists("/proc/meminfo"), "the host check reads /proc (Linux)")
     def test_the_host_check_names_its_machine_and_devices(self):
         out = subprocess.run([sys.executable, "-I", "-", self.dir], input=remote.HOST_CHECK, capture_output=True,
