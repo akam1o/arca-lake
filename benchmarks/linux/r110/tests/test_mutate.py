@@ -451,10 +451,6 @@ class Harness(unittest.TestCase):
             self.assertEqual(f.read(), MOD.replace(LOOSE[2], LOOSE[3]), "the old loop restored the file")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Entries(unittest.TestCase):
     """Every entry still names text its file holds exactly once, so an edit
     to the tools cannot silently stop an entry from mutating anything (a
@@ -472,3 +468,7 @@ class Entries(unittest.TestCase):
             if n != 1:
                 stale.append(f"{name}: the original text found {n} times in {path}")
         self.assertEqual(stale, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
