@@ -1158,7 +1158,7 @@ def check_gate(entries, approval, run_id, cfg):
     want = {str(i) for i in range(1, 16)}
     if not isinstance(rows, list) or not want <= {r.get("n") for r in rows if isinstance(r, dict)} \
             or any(r.get("result") != "PASS" for r in rows) or rec.get("verdict") != "MET":
-        raise Refused("the gate after M and CAP1 is not met (every one of the 15 conditions, and the budget's rows, "
+        raise Refused("the gate after M and CAP2 is not met (every one of the 15 conditions, and the budget's rows, "
                       "PASS)")
     for k, v in (("s1_run_id", run_id), ("s1_config_sha256", approval.get("config_sha256")), ("cap_run_id", cap),
                  ("cap_result_sha256", approval.get("cap_result_sha256")), ("m_run_id", m),
@@ -1171,14 +1171,17 @@ def check_gate(entries, approval, run_id, cfg):
         raise Refused("the gate's record names no capacity identity mapping (its path and sha256)")
     try:
         with open(ident["path"], "rb") as f:
-            if _sha(f.read()) != ident["sha256"]:
-                raise Refused("the capacity identity mapping differs from the one the gate's record names")
+            ident_raw = f.read()
     except OSError as e:
         raise Refused(f"the capacity identity mapping not read: {e}") from None
+    if _sha(ident_raw) != ident["sha256"]:
+        raise Refused("the capacity identity mapping differs from the one the gate's record names")
     from . import gate
     dirs = [rs.get(x, {}).get("evidence_dir") for x in (m, cap)]
     try:
-        again = gate.evaluate_cfg(dirs[0], dirs[1], cfg, approval["config_sha256"], ident["path"])
+        # The bytes just hashed, never the path read again (a file swapped
+        # after the check is not used).
+        again = gate.evaluate_cfg(dirs[0], dirs[1], cfg, approval["config_sha256"], ident["path"], ident_raw)
     except Exception as e:  # noqa: BLE001 - anything not recomputed is not met
         raise Refused(f"the gate not computed again from the ledger's evidence: {type(e).__name__}: {e}"[:300]) \
             from None

@@ -278,6 +278,42 @@ class Record(GateBase):
             r = self.rows(gate.evaluate(self.m, self.k, self.s1_path, self.ident))
         self.assertEqual((r["8"]["result"], r["9"]["result"]), (gate.PASS, gate.FAIL))
 
+    def test_9_the_same_machines_asserted_or_recorded(self):
+        mc = common.read_json(os.path.join(self.m, "config.json"))["config"]
+        with self.good_p2():
+            r = self.rows(gate.evaluate(self.m, self.k, self.s1_path, self.ident))["9"]
+        roles = self.s1["host_roles"]
+        for role in ("HOST_A", "HOST_B"):
+            x = r["inputs"]["same_machines"][roles[role]]
+            # M2's preflight records no machine ID: the plan's assertion.
+            self.assertEqual(x["machine_ids"], {self.m_id: None, self.k_id: MID[role]})
+            self.assertEqual(x["basis"], "asserted by the plan, not recorded in every preflight")
+        self.assertEqual(r["result"], gate.PASS)
+        # Both recorded and equal: recorded; different: not known.
+        for mid, want, basis in ((MID["HOST_B"], gate.PASS, "recorded in both preflights"),
+                                 ("e" * 32, gate.UNKNOWN, "contradictory: two machine IDs")):
+            with self.subTest(mid=mid):
+                _preflight(self.root, mc, identity=False, hosts={"HOST_B": {"machine_id": mid}})
+                _identity(self.ident, self.m)
+                with self.good_p2():
+                    r = self.rows(gate.evaluate(self.m, self.k, self.s1_path, self.ident))["9"]
+                self.assertEqual((r["result"], r["inputs"]["same_machines"][roles["HOST_B"]]["basis"]), (want, basis))
+
+    def test_9_cap2s_machines_recorded_and_distinct(self):
+        kc = common.read_json(os.path.join(self.k, "config.json"))["config"]
+        with self.good_p2():
+            r = self.rows(gate.evaluate(self.m, self.k, self.s1_path, self.ident))["9"]
+        self.assertEqual((r["result"], r["inputs"]["cap_machines"]["result"]), (gate.PASS, gate.PASS))
+        # CAP2's HOST_A without a machine ID, or HOST_A and HOST_B (or
+        # HOST_C) one machine: not known, whatever the roots' free space.
+        for hosts in ({"HOST_A": {"machine_id": None}}, {"HOST_A": {"machine_id": MID["HOST_B"]}},
+                      {"HOST_B": {"machine_id": MID["HOST_C"]}}):
+            with self.subTest(hosts=hosts):
+                _preflight(self.root, kc, hosts=hosts)
+                with self.good_p2():
+                    r = self.rows(gate.evaluate(self.m, self.k, self.s1_path, self.ident))["9"]
+                self.assertEqual((r["result"], r["inputs"]["cap_machines"]["result"]), (gate.UNKNOWN, gate.FAIL))
+
     def test_s1s_own_foundationdb_cap(self):
         s1 = json.loads(open(self.s1_path).read())
         s1["stop_rules"]["fdb_dir_cap_bytes"] = 1 << 20
@@ -638,7 +674,13 @@ class Floors(GateBase):
         self.assertEqual(self.parts(self.r8())["s1_headroom"], gate.FAIL)
         # HOST_C's root apart from both: checked against its own floor.
         _preflight(self.root, self.kcfg(), hosts={"HOST_C": {"root_dev": OP_DEV + 7, "free_root": (24 << 30) - 1}})
-        self.assertEqual(self.parts(self.r8())["s1_headroom"], gate.FAIL)
+        r = self.r8()
+        self.assertEqual(self.parts(r)["s1_headroom"], gate.FAIL)
+        c = next(c for c in r["inputs"]["s1_headroom"]["operator"] if c["readings"][0].get("purpose") == "HOST_C's root")
+        # No floor recorded for it: S1's guard floor applied, and named so
+        # (never shown as 0).
+        self.assertEqual((c["floor"], c["floor_from"], c["floor_inputs"]["recorded"]), (C_FLOOR, ["s1_guard"], None))
+        self.assertEqual(c["added_after"], {"cap2_evidence": 0, "s1_evidence": 0})
         _preflight(self.root, self.kcfg(), hosts={"HOST_C": {"root_dev": OP_DEV + 7, "free_root": 24 << 30}})
         self.assertEqual(self.parts(self.r8())["s1_headroom"], gate.PASS)
 

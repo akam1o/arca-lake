@@ -2871,7 +2871,10 @@ rules below apply **from CAP2 on**. Nothing earlier is rewritten.
      - It subtracts what S1 will add: its evidence (twice B3), and its
        test-directory cap above the floor on HOST_B.
      - The floor is never below the recorded one or the guard's:
-       max(10 GiB, 20 %), and 20 GiB for the evidence root.
+       max(10 GiB, 20 %), and 20 GiB for the evidence root. Each check
+       records the floor applied and where it came from (recorded, S1's
+       guard, evidence root). HOST_C's root on a device of its own has no
+       recorded floor; S1's guard floor is applied and named, never 0.
      - S1 must write where CAP2 read: the same hosts and roles, operator
        paths and data mount. Nothing is ever reserved on the retired
        laptop.
@@ -2890,7 +2893,16 @@ rules below apply **from CAP2 on**. Nothing earlier is rewritten.
        explicit capacity identity mapping. The mapping is private, tied
        to M2's preflight by sha256, and built from §15 "Operator moved to
        HOST_C" and M2's configuration, never from current data. The gate
-       record names its path and sha256, and the claim reads it again.
+       record names its path and sha256. The claim reads it once, checks
+       the sha256, and recomputes the gate from those same bytes (a file
+       swapped after the check is never used).
+     - **Row 9** (the roots of HOST_A and HOST_B). That they are the same
+       two machines in M2's preflight and CAP2's is asserted by this plan
+       (§15 "Operator moved to HOST_C": only the operator moved). M2's
+       records do not prove it, because they carry no machine ID. The row
+       records each host's machine IDs and this basis. Where both
+       preflights record a machine ID, the two must agree; two different
+       IDs are a contradiction, and row 9 is then `NOT EVALUABLE`.
      - A value without an identity, a contradiction, or a value that is
        not a whole number of bytes is not known, and row 8 is then `NOT
        EVALUABLE`.

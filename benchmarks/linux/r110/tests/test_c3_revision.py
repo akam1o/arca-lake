@@ -208,6 +208,24 @@ class Revision(unittest.TestCase):
         # A record naming no mapping: refused.
         self.refused(s1, text="no capacity identity mapping", **self.gate_extra(s1, capacity_identity=None))
 
+    def test_the_mapping_swapped_after_its_check_is_never_used(self):
+        self.cap2_done(c3.COMPLETE)
+        s1 = self.cfg("s1")
+        extra = self.gate_extra(s1)
+        a = self.approval(s1, **extra)
+        rec = json.loads(open(extra["gate_record"]).read())
+        seen = {}
+
+        def swap_then_evaluate(m_dir, cap_dir, cfg, sha, path, raw=None):
+            # Another mapping put at the path after the claim hashed it.
+            with open(path, "w") as f:
+                json.dump({"kind": gate.IDENTITY_KIND, "record": "swapped", "runs": {}}, f)
+            seen["sha"] = gate.load_identity(path, raw)[1]
+            return rec
+        with mock.patch.object(gate, "evaluate_cfg", swap_then_evaluate):
+            c3.claim(s1, "run", a, self.tools, ZERO, "t", self.root)
+        self.assertEqual(seen["sha"], rec["capacity_identity"]["sha256"])
+
     def test_pin_changes_come_from_the_ledgers_history(self):
         t = {n: f"{n}" * 64 for n in "1234"}
         m1 = self.cfg("m1")

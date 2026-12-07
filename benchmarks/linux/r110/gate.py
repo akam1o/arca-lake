@@ -158,15 +158,17 @@ IDENTITY_KIND = "r110-c3 capacity identity"
 NOT_RECORDED = "not recorded"
 
 
-def load_identity(path):
-    """The capacity identity mapping at ``path``: ``(mapping, sha256)``, or
+def load_identity(path, raw=None):
+    """The capacity identity mapping at ``path`` (or its bytes ``raw``, as
+    already read and hashed: never read again): ``(mapping, sha256)``, or
     ``(None, None)`` when it cannot be read or is malformed. Its shape:
     ``{"kind": IDENTITY_KIND, "record": <the §15 record>, "runs": {<run ID>:
     {"preflight_sha256": ..., "readings": {"local_space.<name>": {"host",
     "filesystem", "purpose", "source"}}}}}``: labels only, never a value."""
     try:
-        with open(path, "rb") as f:
-            raw = f.read()
+        if raw is None:
+            with open(path, "rb") as f:
+                raw = f.read()
         x = json.loads(raw)
     except (OSError, ValueError, TypeError):
         return None, None
@@ -319,10 +321,11 @@ def headroom(k, s1, ev):
     ev_fs = [r["fs"] for r in rs if r["name"] == "evidence"]
     root = ("dev", hc["machine_id"], hc.get("root_dev"))
     if _bytes(hc.get("root_dev")) is not None and root not in groups:
-        # HOST_C's root, apart from the operator's paths: nothing S1 adds.
+        # HOST_C's root, apart from the operator's paths: nothing S1 adds; no
+        # floor recorded for it, so S1's guard floor (applied below).
         if None in (_bytes(hc.get("free_root")), _bytes(hc.get("total_root"))):
             return {"result": UNKNOWN, "reason": "HOST_C's root not known"}
-        groups[root] = {"free": hc["free_root"], "floor": 0, "total": hc["total_root"], "readings": [
+        groups[root] = {"free": hc["free_root"], "floor": None, "total": hc["total_root"], "readings": [
             {"run": k.run_id, "host": {"machine_id": hc["machine_id"]}, "filesystem": {"device": hc["root_dev"],
                                                                                        "mount": "/"},
              "path": "/", "at": hc.get("at_ms"), "purpose": "HOST_C's root"}]}
@@ -335,13 +338,15 @@ def headroom(k, s1, ev):
         ev_here = fs in ev_fs
         # Never below the recorded floor; S1's guard and the evidence root's
         # 20 GiB as S1's preflight will ask them.
-        floor = max(g["floor"], _guard_floor(g["total"], s1),
-                    c3.EVIDENCE_MIN_FREE_GIB << 30 if ev_here else 0)
+        bases = {"recorded": g["floor"], "s1_guard": _guard_floor(g["total"], s1),
+                 "evidence_root": c3.EVIDENCE_MIN_FREE_GIB << 30 if ev_here else None}
+        floor = max(v for v in bases.values() if v is not None)
         added = {"cap2_evidence": k.operator_bytes if ev_here else 0, "s1_evidence": 2 * math.ceil(ev) if ev_here
                  else 0}
         left = g["free"] - sum(added.values())
         checks.append({"readings": g["readings"], "free": g["free"], "added_after": added, "left": left,
-                       "floor": floor, "result": _ok(left >= floor)})
+                       "floor": floor, "floor_from": sorted(x for x, v in bases.items() if v == floor),
+                       "floor_inputs": bases, "result": _ok(left >= floor)})
         ok = ok and left >= floor
     hb = _data_reading(k, roles["HOST_B"])
     if isinstance(hb, str):
@@ -376,14 +381,15 @@ def evaluate(m_dir, cap_dir, s1_cfg_path, identity_path):
     return evaluate_cfg(m_dir, cap_dir, json.loads(s1_raw), hashlib.sha256(s1_raw).hexdigest(), identity_path)
 
 
-def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path):
+def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None):
     """``evaluate`` of S1's configuration as read (``s1``) with its file's
-    sha256: also the claim's recomputation (``campaign.check_gate``)."""
+    sha256: also the claim's recomputation (``campaign.check_gate``, which
+    passes the mapping's bytes it hashed as ``identity_raw``)."""
     m, k = Run(m_dir), Run(cap_dir)
     if c3.label(m.run_id) not in ("m1", "m2") or c3.label(k.run_id) != "cap2" or c3.label(s1.get("run_id")) != "s1":
         raise ValueError(f"the gate after M and CAP2 takes an M, CAP2 and S1 ({m.run_id}, {k.run_id}, "
                          f"{s1.get('run_id')})")
-    identity, identity_sha = load_identity(identity_path)
+    identity, identity_sha = load_identity(identity_path, identity_raw)
     ident = {"path": os.path.abspath(identity_path), "sha256": identity_sha}
     ss, sr = s1["settings"], s1["stop_rules"]
     # S's limits: the campaign's, or the configuration's where tighter.
@@ -509,14 +515,34 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path):
     if len(pre) < 2:
         rows.append(row("9", "the roots of HOST_A and HOST_B", UNKNOWN, reason="a preflight record missing"))
     else:
-        pct = {}
+        # That HOST_A and HOST_B are the same two machines in M2's preflight
+        # and CAP2's is asserted by the plan (§15 "Operator moved to HOST_C":
+        # only the operator moved), not proven by M2's records, which carry
+        # no machine ID. Where both preflights record one, they must agree;
+        # two that differ are a contradiction (not known). CAP2's tools
+        # record them: there HOST_A and HOST_B each carry one, and the roles
+        # are different machines.
+        k_ids = {r: (k.preflight["checks"].get(f"host {roles[r]}") or {}).get("machine_id") for r in sorted(roles)}
+        k_known = [x for x in k_ids.values() if isinstance(x, str) and x]
+        cap_ok = all(isinstance(k_ids.get(r), str) and k_ids[r] for r in ("HOST_A", "HOST_B")) \
+            and len(set(k_known)) == len(k_known)
+        pct, same = {}, {}
         for h in (roles["HOST_A"], roles["HOST_B"]):
             vals = [p["checks"].get(f"host {h}") or {} for p in pre]
-            pct[h] = None if any(v.get("free_root") is None or not v.get("total_root") for v in vals) else min(
+            ids = {run.run_id: v.get("machine_id") if isinstance(v.get("machine_id"), str) else None
+                   for run, v in zip((m, k), vals)}
+            known = {x for x in ids.values() if x is not None}
+            same[h] = {"machine_ids": ids, "basis": "recorded in both preflights" if None not in ids.values()
+                       else "asserted by the plan, not recorded in every preflight"}
+            pct[h] = None if len(known) > 1 or any(v.get("free_root") is None or not v.get("total_root")
+                                                   for v in vals) else min(
                 100 * v["free_root"] / v["total_root"] for v in vals)
+            if len(known) > 1:
+                same[h]["basis"] = "contradictory: two machine IDs"
         rows.append(row("9", "the roots of HOST_A and HOST_B at least 10 % free", _ok(
-            None if None in pct.values() else all(v >= c3.ROOT_PREFLIGHT_PCT for v in pct.values())), value=pct,
-            limit=c3.ROOT_PREFLIGHT_PCT))
+            None if None in pct.values() or not cap_ok else all(v >= c3.ROOT_PREFLIGHT_PCT for v in pct.values())),
+            value=pct, limit=c3.ROOT_PREFLIGHT_PCT, same_machines=same,
+            cap_machines={"machine_ids": k_ids, "result": _ok(cap_ok)}))
 
     # 10: memory at R_b against HOST_B's available memory less 2 GiB.
     def rss(run, p):
