@@ -43,9 +43,25 @@ R5. Validity of the window [the base sample, ``t_end``]: not evaluable on
     pending on a node), a DELETE of another stage requested early enough
     to be reclaimed by the end, orphans reconciliation removed, shard writes
     a node refused for capacity, PUTs the commit queue refused (their
-    aborted generations are retired too, ``judge.d1_reclaimed_bound``), or
-    a write refusal (a gateway's admission state 3 or more, stage 4's
-    recorded refusal start) at or before ``t_end``.
+    aborted generations are retired too, ``judge.d1_reclaimed_bound``; each
+    counted from the base); and on R5a's write refusals.
+R5a. Write refusals (a gateway's admission state 3 or more; a stage's
+    recorded refusal start), by the phase's place in S's order (§15
+    "after CAP1: corrected rules"). A gateway's admission state not sampled
+    over the window is not evaluable (a refusal would not be seen).
+    - ``REFUSAL_FREE`` (P1: D1's drain *before* the fill's refusal): any
+      admission state 3 or more in the window, or its stage's refusal
+      start at or before ``t_end``, is not evaluable.
+    - Every other phase: a refusal already in force at the phase's base,
+      carried in from an earlier stage's recorded designed refusal (its
+      ``refusal_start_ms`` at or before the base and the state 3 or more
+      at every sample from that start to the base), is not by itself a
+      reason: the gateway refuses such writes before any shard exists
+      (no record to reclaim), and the shards the nodes or the commit queue
+      refused stay R5's own checks. Not evaluable: a refusal at the base
+      without such a recorded start, any return to 3 or more after the
+      state fell below it, a refusal beginning inside the window, or the
+      phase's own stage's refusal start at or before ``t_end``.
 R6. Each reclaim pass (one rise of ``arca_controller_reclaimed_total``,
     which a pass adds at its end) is a backlog-continuous interval: its
     records ``N_i`` over its time ``d_i``
@@ -106,6 +122,11 @@ LIMITS = {"13": 1200, "14": 3000, "stage5": 9000, "run": 15 * 3600}
 # Each phase's stages: P3's cohort also has the probe keys stage 5 deletes
 # after C3a (stage "5-tail"), just before the churn.
 PHASES = {"P1": ("4",), "P2": ("5",), "P3": ("5-tail", "6")}
+# R5a: the phases measured before their stage's designed refusal (no
+# refusal at all in their window); every other phase may begin under a
+# refusal carried in from an earlier stage's recorded one.
+REFUSAL_FREE = ("P1",)
+ADMISSION = "arca_gateway_admission_state"
 
 CONTROLLER = "controller"
 RECLAIMED = "arca_controller_reclaimed_total"
@@ -249,6 +270,41 @@ def window_problems(ix, nodes, t0, t1, iv, gap):
     return out
 
 
+def refusal_problems(ix, tl, gateways, name, stages, base_ms, t_end, iv, gap):
+    """R5a: why the write refusals in [base_ms, t_end] leave the phase not
+    evaluable, as a list (empty: none does)."""
+    out = []
+    for st in stages:
+        rs = (tl.get(st) or {}).get("refusal_start_ms")
+        if rs is not None and rs <= t_end:
+            out.append(f"stage {st}'s refusal began at {rs}, before the drain ended at {t_end}")
+    for g in gateways:
+        pts = ix.series(g, ADMISSION, base_ms, t_end)
+        if not judge.covered(pts, base_ms, t_end, iv, gap):
+            out.append(f"{g}: its admission state not sampled over the window (a refusal would not be seen)")
+            continue
+        refused = [x >= 3 for _, x in pts]
+        if not any(refused):
+            continue
+        if name in REFUSAL_FREE:
+            out.append(f"{g}: writes refused (admission state 3 or more) before the drain ended")
+            continue
+        k = refused.index(False) if False in refused else len(refused)
+        if any(refused[k:]):
+            out.append(f"{g}: writes refused (admission state 3 or more) beginning inside the window, not a "
+                       "refusal carried in")
+        if k == 0:
+            continue
+        base_t = pts[0][0]
+        src = sorted(x["refusal_start_ms"] for st, x in tl.items() if st not in stages and isinstance(x, dict)
+                     and isinstance(x.get("refusal_start_ms"), (int, float)) and x["refusal_start_ms"] <= base_t)
+        held = ix.series(g, ADMISSION, src[-1], base_t) if src else []
+        if not src or not judge.covered(held, src[-1], base_t, iv, gap) or any(x < 3 for _, x in held):
+            out.append(f"{g}: writes refused at the window's start, not carried in from an earlier stage's "
+                       "recorded refusal")
+    return out
+
+
 def _passes(ix, nodes, t0, t1):
     """R6: each rise of the reclaimed count in (t0, t1] with its pass's time
     and each node's lower bound."""
@@ -368,7 +424,7 @@ def phase(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v):
                 and r.get("stage") not in stages and base_ms <= r["wall_ms"] <= t_end - floor_s * 1000)
     if other:
         probs.append(f"{other} DELETE requests of other stages could be reclaimed by the end")
-    bound, parts = judge.d1_reclaimed_bound(samples, t_s, t_end, v, queue=True)
+    bound, parts = judge.d1_reclaimed_bound(samples, t_s, t_end, v, sub_from=base_ms, queue=True)
     out["counter_parts"] = parts
     for k in ("reconcile_deleted", "node_capacity_refusals", "commit_queue_refusals"):
         x = parts.get(k)
@@ -378,13 +434,7 @@ def phase(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v):
             probs.append(f"{k} not sampled over the window")
         if x is not None and x > 0:
             probs.append(f"{k} rose by {x} before the drain ended: other records in the reclaimed count")
-    for g in gateways:
-        if any(x >= 3 for _, x in ix.series(g, "arca_gateway_admission_state", t_s, t_end)):
-            probs.append(f"{g}: writes refused (admission state 3 or more) before the drain ended")
-    for st in stages:
-        rs = (tl.get(st) or {}).get("refusal_start_ms")
-        if rs is not None and rs <= t_end:
-            probs.append(f"stage {st}'s refusal began at {rs}, before the drain ended at {t_end}")
+    probs += refusal_problems(ix, tl, gateways, name, stages, base_ms, t_end, iv, gap)
     if t_end <= t_e:
         probs.append("drained before the chain's floor: other records in the reclaimed count")
     for k in ("arca_controller_reclaim_refused_total", "arca_controller_reclaim_errors_total"):
