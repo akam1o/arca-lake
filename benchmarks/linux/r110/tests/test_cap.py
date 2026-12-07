@@ -151,18 +151,18 @@ class Synthetic:
     """A run's evidence at the plan's chain: stage 4's D1 deletes at the
     bucket's rate from t = 100 s, sampled every 15 s to ``end``."""
 
-    def __init__(self, d1=600, rate=19.8, end=4000, refusal_at=None):
+    def __init__(self, d1=600, rate=19.8, end=4000, refusal_at=None, stage="4", admission=None):
         self.chain, self.ledger = Chain(0), Ledger()
         self.ms = lambda t: WALL0 + int(t * 1000)  # noqa: E731
         for i in range(d1):
             t = 100 + i / rate
             self.chain.delete(t)
-            self.ledger.op_("4", "op", "DELETE", f"b{i:05d}", self.ms(t))
+            self.ledger.op_(stage, "op", "DELETE", f"b{i:05d}", self.ms(t))
         self.d1_done = 100 + d1 / rate
         self.samples = []
         t = 0
         while t <= end:
-            adm = 3 if refusal_at is not None and t >= refusal_at else 0
+            adm = admission(t) if admission else 3 if refusal_at is not None and t >= refusal_at else 0
             self.samples += metrics_round(self.chain, t, self.ms(t), admission=adm)
             t += 15
         self.tl = {"4": {"start_ms": self.ms(50), "end_ms": self.ms(end), "d1_done_ms": self.ms(self.d1_done)}}
@@ -360,6 +360,193 @@ class Analysis(unittest.TestCase):
         self.assertEqual(p["compaction_tail"]["max_s"], 45.0)
         s.edit("node1", e, 4000, arca_node_compaction_backlog_bytes=1 << 20)
         self.assertIsNone(s.p1()["compaction_tail"]["max_s"])
+
+
+class CarriedRefusal(unittest.TestCase):
+    """R5a (§15 "2026-12-07, after CAP1: corrected rules, CAP2 (slot 4) and
+    S1 (slot 5)"; from CAP2 on): stage 4 ends at its designed
+    refusal, which stays in force into stage 5 until stage 5's own records
+    are reclaimed (CAP1: admission 3 from 37 s before stage 5 to 1,388 s
+    into it). P2 begins under it: not by itself a reason for not
+    evaluable. P1 keeps the refusal rule, and every phase keeps its other
+    checks."""
+
+    REFUSAL, CLEAR = 60, 1200
+
+    def carried(self, stage="5", admission=None, refusal_start=REFUSAL, own=False, **kw):
+        adm = admission or (lambda t: 3 if self.REFUSAL <= t < self.CLEAR else 0)
+        s = Synthetic(stage=stage, admission=adm, **kw)
+        s.tl = {"4": {"start_ms": s.ms(-3000), "end_ms": s.ms(95)},
+                "5": {"start_ms": s.ms(95), "end_ms": s.ms(4000)}}
+        if refusal_start is not None:
+            s.tl["5" if own else "4"]["refusal_start_ms"] = s.ms(refusal_start)
+        return s
+
+    def phase(self, s, name="P2"):
+        st = cap.PHASES[name]
+        return cap.phase(cap.Index(s.samples), s.samples, s.ledger.records, s.tl, s.cfg, NODES, ("gateway0",), name,
+                         st, judge.VALUES)
+
+    def test_p2_under_the_carried_refusal_is_evaluable(self):
+        # Fails on 9bfe4c73: "gateway0: writes refused (admission state 3 or
+        # more) before the drain ended".
+        s = self.carried()
+        p = self.phase(s)
+        self.assertTrue(p["evaluable"], p["problems"])
+        self.assertEqual((p["deletes"], p["records"]), (600, 1800))
+        adm = dict(cap.Index(s.samples).series("gateway0", cap.ADMISSION))
+        self.assertEqual(adm[p["base_ms"]], 3)
+        self.assertEqual(adm[s.ms(105)], 3)  # after the first delete
+        self.assertGreater(p["end_ms"], s.ms(self.CLEAR))
+        # The carried refusal is the latest recorded at or before the base;
+        # one a later stage records is not it.
+        s.tl["6"] = {"start_ms": s.ms(5000), "end_ms": s.ms(6000), "refusal_start_ms": s.ms(5500)}
+        self.assertTrue(self.phase(s)["evaluable"], self.phase(s)["problems"])
+        # The same for P3 (stages 5-tail and 6): the rule is the phase's place.
+        s = self.carried(stage="6")
+        s.tl["6"] = s.tl.pop("5")
+        self.assertTrue(self.phase(s, "P3")["evaluable"], self.phase(s, "P3")["problems"])
+
+    def test_p1_keeps_the_refusal_rule(self):
+        # The same carried state inside P1's window (stage 4's deletes): not
+        # evaluable, whether it began before the base or after it.
+        s = self.carried(stage="4")
+        s.tl["3"] = dict(s.tl["4"])
+        s.tl["4"] = {"start_ms": s.ms(95), "end_ms": s.ms(4000)}
+        p = self.phase(s, "P1")
+        self.assertFalse(p["evaluable"])
+        self.assertIn("gateway0: writes refused (admission state 3 or more) before the drain ended", p["problems"])
+        s = Synthetic(admission=lambda t: 3 if 500 <= t < 520 else 0)
+        self.assertIn("gateway0: writes refused (admission state 3 or more) before the drain ended",
+                      self.phase(s, "P1")["problems"])
+
+    def test_the_refusal_start_before_at_and_after_the_drains_end(self):
+        end = Synthetic().p1()["end_ms"]
+        for name, stage in (("P1", "4"), ("P2", "5")):
+            for dt, ok in ((-1, False), (0, False), (1, True)):
+                s = Synthetic(stage=stage)
+                s.tl = {stage: {"start_ms": s.ms(50), "end_ms": s.ms(4000), "refusal_start_ms": end + dt}}
+                p = self.phase(s, name)
+                self.assertEqual(p["end_ms"], end)
+                self.assertEqual(p["evaluable"], ok, (name, dt, p["problems"]))
+                if not ok:
+                    self.assertIn(f"stage {stage}'s refusal began at {end + dt}, before the drain ended at {end}",
+                                  p["problems"])
+
+    def test_a_refusal_not_carried_in_is_not_evaluable(self):
+        cases = [
+            # No earlier stage recorded the refusal in force at the base.
+            (dict(refusal_start=None), "not carried in from an earlier stage's recorded refusal"),
+            # Recorded, but the state not refused from that start to the base.
+            (dict(admission=lambda t: 3 if t >= self.REFUSAL and not 70 <= t < 80 and t < self.CLEAR else 0),
+             "not carried in from an earlier stage's recorded refusal"),
+            # Recorded by the phase's own stage, not an earlier one.
+            (dict(own=True), "not carried in from an earlier stage's recorded refusal"),
+            # Recorded after the base.
+            (dict(refusal_start=92), "not carried in from an earlier stage's recorded refusal"),
+            # Back to 3 after it fell below.
+            (dict(admission=lambda t: 3 if self.REFUSAL <= t < self.CLEAR or 1250 <= t < 1270 else 0),
+             "beginning inside the window"),
+            # A refusal beginning inside the window.
+            (dict(admission=lambda t: 3 if 600 <= t < 700 else 0), "beginning inside the window"),
+        ]
+        for kw, want in cases:
+            with self.subTest(want=want, kw=sorted(kw)):
+                p = self.phase(self.carried(**kw))
+                self.assertFalse(p["evaluable"])
+                self.assertTrue(any(want in x for x in p["problems"]), p["problems"])
+
+    def test_the_carried_state_never_rises(self):
+        # Another refusal replacing the carried one (a worse state is
+        # entered at once): a rise from its start, before the base or inside
+        # the window's refused part, is not evaluable.
+        hold = lambda t, v: v if self.REFUSAL <= t < self.CLEAR else 0  # noqa: E731
+        for when in (75, 600):
+            with self.subTest(rise_at=when):
+                p = self.phase(self.carried(admission=lambda t, w=when: hold(t, 4 if t >= w else 3)))
+                self.assertFalse(p["evaluable"])
+                self.assertIn("gateway0: the carried refusal's state rose (3 to 4): another refusal replaced it",
+                              p["problems"])
+        # The same value throughout (3 or 4), or the controller's one-step
+        # recovery 4 to 3 (backpressure.rs step_inner): carried.
+        for adm in (lambda t: hold(t, 4), lambda t: hold(t, 4 if t < 75 else 3),
+                    lambda t: hold(t, 4 if t < 600 else 3)):
+            p = self.phase(self.carried(admission=adm))
+            self.assertTrue(p["evaluable"], p["problems"])
+
+    def test_the_admission_state_not_sampled_is_not_evaluable(self):
+        for name, stage in (("P1", "4"), ("P2", "5")):
+            s = self.carried(stage=stage) if name == "P2" else Synthetic()
+            for x in s.samples:
+                if x["target"] == "gateway0" and s.ms(600) <= x["ended_wall_ms"] <= s.ms(640):
+                    x["values"].pop(cap.ADMISSION)
+            p = self.phase(s, name)
+            self.assertIn("gateway0: its admission state not sampled over the window (a refusal would not be seen)",
+                          p["problems"])
+        # The refusal's course before the base not sampled: not carried.
+        s = self.carried()
+        s.drop("gateway0", 60, 91)
+        self.assertTrue(any("not carried in" in x or "not sampled" in x for x in self.phase(s)["problems"]))
+
+    def test_every_contamination_check_still_holds_under_the_carried_refusal(self):
+        for target, key in (("gateway0", "arca_gateway_node_capacity_refusals_total"),
+                            ("gateway0", judge.QUEUE_REFUSALS[0]), ("gateway0", judge.QUEUE_REFUSALS[1]),
+                            ("controller-log", "reconcile_deleted")):
+            with self.subTest(key=key):
+                s = self.carried()
+                s.edit(target, 600, 4000, **{key: 2})
+                p = self.phase(s)
+                self.assertFalse(p["evaluable"])
+                self.assertTrue(any("other records in the reclaimed count" in x for x in p["problems"]), p["problems"])
+        s = self.carried()
+        s.ledger.op_("4", "op", "DELETE", "x", s.ms(200))
+        self.assertIn("1 DELETE requests of other stages could be reclaimed by the end", self.phase(s)["problems"])
+        s = self.carried()
+        s.edit("node1", 0, 95, **{cap.PENDING: 5})
+        self.assertTrue(any("the base not quiet" in x for x in self.phase(s)["problems"]))
+        s = self.carried()
+        s.drop("controller-log", 0, 4000)
+        self.assertIn("reconcile_deleted not sampled over the window", self.phase(s)["problems"])
+        # A shard write refused between the base and the first delete counts
+        # too (from the base, not from the first delete): a gateway sample
+        # at 95 s, between the base's (90 s) and the first delete (100 s).
+        for key in ("arca_gateway_node_capacity_refusals_total",) + judge.QUEUE_REFUSALS:
+            with self.subTest(between=key):
+                s = self.carried()
+                at90 = [x for x in s.samples if x["target"] == "gateway0" and x["ended_wall_ms"] == s.ms(90)][0]
+                x95 = copy.deepcopy(at90)
+                x95["ended_wall_ms"] = x95["started_wall_ms"] = s.ms(95)
+                s.samples.insert(s.samples.index(at90) + 1, x95)
+                s.edit("gateway0", 95, 4000, **{key: 1})
+                p = self.phase(s)
+                self.assertEqual(p["base_ms"], s.ms(90))
+                self.assertFalse(p["evaluable"])
+                self.assertTrue(any("rose by 1" in x for x in p["problems"]), p["problems"])
+
+    def test_gaps_resets_restarts_leader_and_fence_under_the_carried_refusal(self):
+        cases = [
+            (lambda s: s.drop("controller", 1000, 1035), "controller: a sample gap"),
+            (lambda s: s.drop("node3", 1000, 1035), "node3: a sample gap"),
+            (lambda s: s.edit("node1", 1000, 4000, **{c3.COMPACTION_KEYS[1]: -1}), "node1"),
+            (lambda s: s.edit("proc-controller", 1020, 4000, cpu_seconds=0.5), "proc-controller"),
+            (lambda s: s.drop("proc-gateway0", 0, 4000), "proc-gateway0"),
+            (lambda s: s.edit("controller", 1000, 4000, arca_controller_leader_token=8), "leader_token changed"),
+            (lambda s: s.edit("controller", 1005, 1005, arca_controller_leader=0), "not the leader"),
+            (lambda s: s.edit("controller", 1000, 4000, arca_controller_delete_fence_generation=3),
+             "delete_fence_generation changed"),
+            (lambda s: s.edit("node0", 1005, 1005, arca_node_delete_fence_open=0), "node0"),
+            (lambda s: s.edit("controller", 1000, 4000, arca_controller_passes_skipped_by_state_total=1),
+             "passes_skipped_by_state_total"),
+        ]
+        for f, want in cases:
+            with self.subTest(want=want):
+                s = self.carried()
+                f(s)
+                p = self.phase(s)
+                self.assertFalse(p["evaluable"])
+                self.assertTrue(any(want in x for x in p["problems"]), p["problems"])
+        s = self.carried(end=1350)
+        self.assertTrue(any("not drained" in x for x in self.phase(s)["problems"]))
 
 
 class Gate(unittest.TestCase):
@@ -621,6 +808,12 @@ class SimCluster(td.FakeCluster):
     5's probes and deletes and C3a's window, the churn's 600 s windows, the
     verification, the manifests and the scrub, the collection."""
 
+    # The fill's refusal as H ends it (CAP1's evidence: admission 3 from
+    # 37 s before stage 5 until 1,388 s into it): stage 5's deletes free no
+    # room until their records are reclaimed, so the state stays 3 until the
+    # first reclaim pass that reclaims them, then 2 for a minute, then 0.
+    THROTTLED_S = 60
+
     def __init__(self, cfg, clock, fill_s=2400):
         super().__init__(cfg, clock)
         self.chain = Chain(clock.monotonic())
@@ -630,6 +823,8 @@ class SimCluster(td.FakeCluster):
         self.p_keys = []
         self.probe = dict(td.FakeCluster.probe)
         self.sent = {}
+        self.release_base = self.release_at = None
+        self.churn_fault = None
 
     def nodes(self):
         return list(NODES)
@@ -643,7 +838,13 @@ class SimCluster(td.FakeCluster):
         while self.next_round <= now:
             t = self.next_round
             ms = self.clock.wall_ms() - int((now - t) * 1000)
-            self._samples += metrics_round(self.chain, t, ms, admission=self.admission)
+            adm = self.admission
+            if self.release_at is None and self.release_base is not None \
+                    and self.chain.state(t)["reclaimed"] > self.release_base:
+                self.release_at = t
+            if self.release_at is not None and t >= self.release_at:
+                adm = 2 if t < self.release_at + self.THROTTLED_S else 0
+            self._samples += metrics_round(self.chain, t, ms, admission=adm)
             self.next_round += 15
 
     def _advance(self, s):
@@ -673,8 +874,8 @@ class SimCluster(td.FakeCluster):
             self._advance(len(step["keys"]) / 19.8)
             return {"ok": True, "counts": {"op-PUT-ack": len(step["keys"])}}
         if k == "delete":
-            if st == "5":
-                self.admission = 0  # stage 5's deletes free the room
+            if st == "5" and self.release_base is None:
+                self.release_base = self.chain.state(self.clock.monotonic())["reclaimed"]
             return self._deletes(step["keys"], st)
         if k == "put-until-refused":
             self._advance(self.fill_s)
@@ -685,11 +886,20 @@ class SimCluster(td.FakeCluster):
         if k == "churn":
             start, n = self.clock.wall_ms(), int(step["seconds"] * step["rate"])
             t0 = self.clock.monotonic()
+            # A churn short in one 600 s window only (400 of its 3,000 not
+            # sent: the overall floor held, the window's not).
+            skip = range(3000, 3400) if self.churn_fault == "window" else ()
             for i in range(n):
+                if i in skip:
+                    continue
                 self.led.op_(st, "op", "PUT", f"c{i:06d}", start + i * 200)
                 self.led.op_(st, "op", "DELETE", f"c{i:06d}", start + i * 200 + 100)
                 self.chain.delete(t0 + i * 0.2 + 0.1)
             self._advance(step["seconds"])
+            if self.churn_fault == "early":
+                return {"iterations": n // 2, "end_reason": "error", "seconds": step["seconds"] / 2,
+                        "planned_seconds": step["seconds"], "start_wall_ms": start,
+                        "end_wall_ms": self.clock.wall_ms(), "monotonic_s": step["seconds"] / 2}
             return {"iterations": n, "end_reason": "schedule-done", "seconds": float(step["seconds"]),
                     "planned_seconds": step["seconds"], "start_wall_ms": start, "end_wall_ms": self.clock.wall_ms(),
                     "monotonic_s": float(step["seconds"])}
@@ -801,6 +1011,18 @@ class StagePaths(td.EngineBase):
             self.assertEqual(a[name]["records"], 3 * n, name)
         # P1 ended before stage 4's refusal; the churn kept pace.
         self.assertLess(a["P1"]["end_ms"], tl["4"]["refusal_start_ms"])
+        # S's order as H runs it (CAP1's transition, §15 "2026-12-07, after
+        # CAP1: corrected rules, CAP2 (slot 4) and S1 (slot 5)"): stage 4's
+        # designed refusal is still in force at P2's base and after its first
+        # delete, and ends inside P2's window.
+        adm = [(x["ended_wall_ms"], x["values"]["arca_gateway_admission_state"]["value"])
+               for x in c.samples() if x["target"] == "gateway0"]
+        p2 = a["P2"]
+        self.assertLess(tl["4"]["refusal_start_ms"], p2["first_request_ms"])
+        self.assertTrue(all(v >= 3 for t, v in adm if tl["4"]["refusal_start_ms"] <= t <= p2["base_ms"]))
+        inside = [v for t, v in adm if p2["first_request_ms"] <= t <= p2["end_ms"]]
+        self.assertGreaterEqual(inside[0], 3)
+        self.assertLess(inside[-1], 3)
         self.assertTrue(a["P3"]["churn_trend"]["holds"], a["P3"]["churn_trend"])
         g = res["gate"]
         self.assertEqual((g["13"]["result"], g["14"]["result"], g["churn"]["result"]), ("PASS",) * 3)
@@ -826,6 +1048,31 @@ class StagePaths(td.EngineBase):
         self.assertFalse(res["capacity"]["P1"]["evaluable"])
         self.assertEqual(res["gate"]["13"]["result"], "NOT EVALUABLE")
         self.assertTrue(any(m.startswith("P1: not evaluable") for m in res["missing"]), res["missing"])
+
+    def test_a_churn_short_or_ended_early_leaves_cap_incomplete(self):
+        # Under the carried refusal (P2 evaluable), the churn's own rules
+        # still hold: a window below its floor, or a churn ended early.
+        for fault in ("window", "early"):
+            with self.subTest(fault=fault):
+                cfg = cap_cfg()
+                cfg["local_dir"] = self.cfg["local_dir"]
+                cfg["fdb_memory"] = "3GiB"
+                cfg = driver.validate(cfg)
+                cfg["settings"].update(self.SMALL)
+                c = SimCluster(cfg, self.clock)
+                c.churn_fault = fault
+                c.tools_transferred = {"verified": True}
+                ev = driver.Evidence(os.path.join(self.dir, f"evidence-{fault}"), cfg["run_id"])
+                res = driver.Run(cfg, c, ev, self.clock, poll_s=15).execute()
+                tl = common.read_json(os.path.join(ev.dir, "timeline.json"))
+                self.assertEqual(res["outcome"], c3.INCOMPLETE)
+                self.assertFalse(tl["6"]["completed"])
+                if fault == "window":
+                    w = tl["6"]["churn"]["windows"]
+                    self.assertFalse(w["established"], w)
+                self.assertTrue(any("the churn not established" in m for m in res["missing"]), res["missing"])
+                self.assertTrue(res["capacity"]["P2"]["evaluable"], res["capacity"]["P2"]["problems"])
+                self.assertNotEqual(res["gate"]["churn"]["result"], "PASS")
 
     def test_a_stopped_cap_is_incomplete_never_passed(self):
         cfg = cap_cfg()
