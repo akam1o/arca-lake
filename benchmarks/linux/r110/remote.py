@@ -247,6 +247,25 @@ LEADER_FAMILIES = ("arca_controller_leader", "arca_controller_leader_token", "ar
                    "arca_controller_gc_passes_total", "arca_controller_nodes_not_deferring")
 
 
+def fs_identity(path):
+    """The operator's machine and the file system of ``path`` (an existing
+    directory): ``machine_id`` (``/etc/machine-id``; None where there is
+    none), ``device`` (``st_dev``) and ``mount`` (the highest directory above
+    it on the same device). A path string alone never names a file system:
+    the same path on two machines, or two paths on one, are told apart by
+    these (the gate after M and CAP2)."""
+    try:
+        with open("/etc/machine-id") as f:
+            mid = f.read().strip() or None
+    except OSError:
+        mid = None
+    dev = os.stat(path).st_dev
+    mount = os.path.abspath(path)
+    while os.path.dirname(mount) != mount and os.stat(os.path.dirname(mount)).st_dev == dev:
+        mount = os.path.dirname(mount)
+    return {"machine_id": mid, "device": dev, "mount": mount}
+
+
 def ssh_runner(target, command, stdin=None, timeout=120):
     r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
                         target, command], input=stdin, capture_output=True, text=True, timeout=timeout)
@@ -254,7 +273,7 @@ def ssh_runner(target, command, stdin=None, timeout=120):
 
 
 HOST_CHECK = r'''
-import json, os, sys
+import json, os, sys, time
 out = {"cpus": os.cpu_count()}
 for l in open("/proc/meminfo"):
     if l.startswith("MemAvailable:"):
@@ -263,11 +282,22 @@ out["load1"] = float(open("/proc/loadavg").read().split()[0])
 s = os.statvfs("/")
 out["free_root"] = s.f_bavail * s.f_frsize
 out["total_root"] = s.f_blocks * s.f_frsize
+# Which machine and file system each value is (the gate after M and CAP2,
+# r110-next-plan.md §15 "after CAP1: corrected rules"): the machine's ID and
+# each file system's device, with the time read.
+try:
+    out["machine_id"] = open("/etc/machine-id").read().strip() or None
+except OSError:
+    out["machine_id"] = None
+out["root_dev"] = os.stat("/").st_dev
+out["at_ms"] = int(time.time() * 1000)
 # The data mount's free space where the host has it (null: not there).
 if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]):
     s = os.statvfs(sys.argv[1])
     out["free_data"] = s.f_bavail * s.f_frsize
     out["total_data"] = s.f_blocks * s.f_frsize
+    out["data_path"] = sys.argv[1]
+    out["data_dev"] = os.stat(sys.argv[1]).st_dev
 else:
     out["free_data"] = None
 out["boot_id"] = open("/proc/sys/kernel/random/boot_id").read().strip()
@@ -493,7 +523,8 @@ class SshCluster:
             s = os.statvfs(q)
             free, total = s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize
             floor = max(common.free_floor(total, g["min_free_gib"], g["min_free_pct"]), extra)
-            res[name] = {"ok": free >= floor, "free": free, "floor": floor}
+            res[name] = dict({"ok": free >= floor, "free": free, "floor": floor, "total": total, "path": p,
+                              "measured": q, "at_ms": int(time.time() * 1000)}, **fs_identity(q))
             ok = ok and free >= floor
         return dict(res, ok=ok)
 

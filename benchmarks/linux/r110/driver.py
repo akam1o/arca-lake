@@ -151,7 +151,7 @@ def validate(cfg, execute=False, legacy=False):
     third = c3.third(cfg["run_id"])
     if n is None and third is None and not (
             legacy and isinstance(cfg["run_id"], str) and LEGACY_RUN_ID.fullmatch(cfg["run_id"])):
-        raise ConfigError("run_id: r110-c3-<m1|m2|cap1|s1|s2|s3>-YYYYMMDDTHHMMSSZ (the third campaign), "
+        raise ConfigError("run_id: r110-c3-<m1|m2|cap1|cap2|s1|s2|s3>-YYYYMMDDTHHMMSSZ (the third campaign), "
                           "r110-rh-m-YYYYMMDDTHHMMSSZ (a rehearsal of its M), or "
                           "r110-020-<n>-YYYYMMDDTHHMMSSZ (the 0.2.0 campaign's main run n)")
     if n is not None:
