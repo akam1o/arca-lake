@@ -340,6 +340,10 @@ class Ledger(unittest.TestCase):
         cfg = m_cfg(rid) if lb[0] == "m" else s_cfg(rid)
         cfg["attempt_ledger"] = self.path
         cfg["evidence_root"] = self.root
+        if lb in c3.REVISION["slots"]:
+            # CAP2 and S1 only under the revision (§15 "after CAP1:
+            # corrected rules").
+            cfg["campaign_revision"] = copy.deepcopy(c3.REVISION)
         return driver.validate(cfg)
 
     def head(self):
@@ -353,6 +357,9 @@ class Ledger(unittest.TestCase):
         a = {"campaign": c3.CAMPAIGN, "campaign_run": c3.label(cfg["run_id"]), **binary_approval(cfg),
              "tools_sha256": self.tools, "plan_commit": PLAN_COMMIT,
              "shard_bytes_per_object": 1536, "ledger_anchor": self.head(), "campaign_slot": min(4, self.slot(cfg))}
+        if "campaign_revision" in cfg:
+            a.update(campaign_revision=copy.deepcopy(c3.REVISION),
+                     campaign_slot=c3.REVISION["slots"][c3.label(cfg["run_id"])])
         a.update(extra)
         return a
 
@@ -362,12 +369,16 @@ class Ledger(unittest.TestCase):
         entries = c3.read(self.path)[0]
         by = {r["label"]: k for k, r in c3.runs(entries).items()}
         last = {e["run_id"]: e for e in entries if e["event"] == "verdict"}
-        m, cap1 = by.get("m2") or by.get("m1"), by.get("cap1")
+        m, cap1 = by.get("m2") or by.get("m1"), by.get("cap2")
+        ident = os.path.join(self.tmp.name, "capacity-identity.json")
+        with open(ident, "w") as f:
+            json.dump({"kind": "r110-c3 capacity identity", "record": "r", "runs": {}}, f)
         rec = {"rows": [{"n": n, "result": "PASS"} for n in [str(i) for i in range(1, 16)] + ["B1", "B2", "B3",
-                                                                                           "CAP1"]],
+                                                                                           "CAP"]],
                "verdict": "MET", "s1_run_id": cfg["run_id"], "s1_config_sha256": "c" * 64, "cap_run_id": cap1,
                "cap_result_sha256": last.get(cap1, {}).get("result_sha256"), "m_run_id": m,
-               "m_result_sha256": last.get(m, {}).get("result_sha256")}
+               "m_result_sha256": last.get(m, {}).get("result_sha256"),
+               "capacity_identity": {"path": ident, "sha256": hashlib.sha256(open(ident, "rb").read()).hexdigest()}}
         rec.update(change)
         raw = json.dumps(rec).encode()
         p = os.path.join(self.tmp.name, f"gate-{hashlib.sha256(raw).hexdigest()}.json")
@@ -422,7 +433,7 @@ class Ledger(unittest.TestCase):
         with self.assertRaisesRegex(c3.Refused, text or ""):
             self.claim(cfg, command, **kw)
 
-    def test_m_complete_then_cap1_then_s1_and_no_more(self):
+    def test_m_complete_then_cap1_and_no_s1_outside_the_revisions_slots(self):
         m1 = self.cfg("m1")
         self.assertEqual(self.claim(m1, "preflight")["slot"], 1)
         self.assertEqual(self.claim(m1, "preflight")["slot"], 1)  # its preflight again: the same slot
@@ -431,19 +442,20 @@ class Ledger(unittest.TestCase):
         self.refused(self.cfg("cap1"), text="Complete M")
         self.finish(m1, c3.COMPLETE)
         self.refused(self.cfg("m2"), text="no second M")
-        self.refused(self.cfg("s1"), text="a Complete CAP1")
+        self.refused(self.cfg("s1"), text="a Complete CAP2")
         cap1 = self.cfg("cap1")
         self.assertEqual(self.claim(cap1, "preflight")["slot"], 2)
         self.refused(self.cfg("s3"), text="no s3")
         self.claim(cap1, "run")
-        self.refused(self.cfg("s1"), text="a Complete CAP1")
+        self.refused(self.cfg("s1"), text="a Complete CAP2")
         self.finish(cap1, c3.COMPLETE)
-        s1 = self.cfg("s1")
-        self.assertEqual(self.claim(s1)["slot"], 3)
-        self.finish(s1, judge.FAILED)
+        # §15 "after CAP1: corrected rules": S1 only after a Complete CAP2 in
+        # slot 5, CAP2 only after a CAP1 not Complete in slot 4.
+        self.refused(self.cfg("s1"), text="a Complete CAP2")
+        self.refused(self.cfg("cap2"), text="not Complete")
         self.refused(self.cfg("s2"), text="no s2: CAP1 took S2's slot")
         self.refused(self.cfg("s3"), text="no s3")
-        self.assertEqual(len(c3.runs(c3.read(self.path)[0])), 3)
+        self.assertEqual(len(c3.runs(c3.read(self.path)[0])), 2)
 
     def test_m1_incomplete_m2_takes_s3s_slot(self):
         m1 = self.cfg("m1")
@@ -455,9 +467,13 @@ class Ledger(unittest.TestCase):
         self.finish(m2, c3.COMPLETE)
         cap1 = self.cfg("cap1")
         self.assertEqual(self.claim(cap1)["slot"], 3)
-        self.finish(cap1, c3.COMPLETE)
+        self.finish(cap1, c3.INCOMPLETE)
+        self.refused(self.cfg("s1"), text="a Complete CAP2")
+        cap2 = self.cfg("cap2")
+        self.assertEqual(self.claim(cap2)["slot"], 4)
+        self.finish(cap2, c3.COMPLETE)
         s1 = self.cfg("s1")
-        self.assertEqual(self.claim(s1)["slot"], 4)
+        self.assertEqual(self.claim(s1)["slot"], 5)
         self.finish(s1, judge.INCONCLUSIVE)
         self.refused(self.cfg("s2"), text="runs are used|no s2")
         self.refused(self.cfg("s3"), text="runs are used|no s3")
@@ -750,68 +766,86 @@ class Ledger(unittest.TestCase):
             self.finish(cap1, outcome)
         return cap1
 
-    def test_s1_ends_the_s_runs_whatever_its_outcome(self):
-        self.cap1_done(c3.COMPLETE)
-        s1 = self.cfg("s1")
-        self.claim(s1)
-        self.finish(s1, judge.PASSED)
-        self.refused(self.cfg("s2"), text="no s2")
-        self.refused(self.cfg("m2"), text="no M after an S|no second M")
+    def cap2_done(self, outcome):
+        """The campaign's own path to CAP2 (§15 "after CAP1: corrected
+        rules"): M1 Incomplete, M2 Complete, CAP1 Incomplete, CAP2 claimed
+        (and its verdict, unless None)."""
+        for lb, out in (("m1", c3.INCOMPLETE), ("m2", c3.COMPLETE), ("cap1", c3.INCOMPLETE)):
+            cfg = self.cfg(lb)
+            self.claim(cfg)
+            self.finish(cfg, out)
+        cap2 = self.cfg("cap2")
+        self.assertEqual(self.claim(cap2)["slot"], 4)
+        if outcome is not None:
+            self.finish(cap2, outcome)
+        return cap2
 
-    def test_s1_only_after_a_complete_cap1(self):
-        cap1 = self.cap1_done(None)  # the driver ended before its verdict
-        self.refused(self.cfg("s1"), text="a Complete CAP1")
+    def test_s1_ends_the_s_runs_whatever_its_outcome(self):
+        self.cap2_done(c3.COMPLETE)
+        s1 = self.cfg("s1")
+        self.assertEqual(self.claim(s1)["slot"], 5)
+        self.finish(s1, judge.PASSED)
+        self.refused(self.cfg("s2"), text="no s2|runs are used")
+        self.refused(self.cfg("m2", day=2), text="took its slot")
+        self.refused(self.cfg("cap2", day=2), text="took its slot")
+
+    def test_s1_only_after_a_complete_cap2(self):
+        cap2 = self.cap2_done(None)  # the driver ended before its verdict
+        self.refused(self.cfg("s1"), text="a Complete CAP2")
         # Closed with no result: Incomplete (never Complete), and S1 is not
-        # run on an Incomplete CAP1 (§15 "CAP1").
-        rec = c3.close(cap1)
+        # run on an Incomplete CAP2.
+        rec = c3.close(cap2)
         self.assertEqual((rec["outcome"], rec["result_sha256"]), (c3.INCOMPLETE, None))
         with self.assertRaisesRegex(c3.Refused, "recorded already"):
-            c3.close(cap1)
-        self.refused(self.cfg("s1"), text="a Complete CAP1")
+            c3.close(cap2)
+        self.refused(self.cfg("s1"), text="a Complete CAP2")
         for outcome in (c3.INCOMPLETE, c3.NOT_RUN):
             with self.subTest(outcome=outcome):
                 self.tearDown()
                 self.setUp()
-                self.cap1_done(outcome)
-                self.refused(self.cfg("s1"), text="a Complete CAP1")
+                self.cap2_done(outcome)
+                self.refused(self.cfg("s1"), text="a Complete CAP2")
         # Complete, then its result.json changed: no longer Complete.
         self.tearDown()
         self.setUp()
-        cap1 = self.cap1_done(c3.COMPLETE)
-        common.atomic_write_json(os.path.join(self.root, cap1["run_id"], "result.json"),
+        cap2 = self.cap2_done(c3.COMPLETE)
+        common.atomic_write_json(os.path.join(self.root, cap2["run_id"], "result.json"),
                                  {"outcome": c3.COMPLETE, "edited": True})
-        self.refused(self.cfg("s1"), text="a Complete CAP1")
+        self.refused(self.cfg("s1"), text="a Complete CAP2")
 
     def test_close_never_takes_a_result_the_driver_did_not_record(self):
-        cap1 = self.cap1_done(None)
-        d = os.path.join(self.root, cap1["run_id"])
+        cap2 = self.cap2_done(None)
+        d = os.path.join(self.root, cap2["run_id"])
         os.makedirs(d, exist_ok=True)
         for outcome in (c3.COMPLETE, c3.INCOMPLETE):
             common.atomic_write_json(os.path.join(d, "result.json"), {"outcome": outcome})
             with self.assertRaisesRegex(c3.Refused, "not trusted"):
-                c3.close(cap1)
+                c3.close(cap2)
         # The campaign holds (fail closed) until a §15 repair.
-        self.refused(self.cfg("s1"), text="a Complete CAP1")
+        self.refused(self.cfg("s1"), text="a Complete CAP2")
 
     def test_a_closed_run_whose_result_appears_is_not_known(self):
-        cap1 = self.cap1_done(None)
-        c3.close(cap1)
-        d = os.path.join(self.root, cap1["run_id"])
+        cap2 = self.cap2_done(None)
+        c3.close(cap2)
+        d = os.path.join(self.root, cap2["run_id"])
         os.makedirs(d, exist_ok=True)
         common.atomic_write_json(os.path.join(d, "result.json"), {"outcome": c3.COMPLETE})
-        self.refused(self.cfg("s1"), text="a Complete CAP1")
+        self.refused(self.cfg("s1"), text="a Complete CAP2")
         # Not known, never the closed outcome (check_slot only compares it
         # with Complete, so the slot decision alone would not tell).
-        self.assertIsNone(c3.verdict(c3.read(self.path)[0], cap1["run_id"]))
+        self.assertIsNone(c3.verdict(c3.read(self.path)[0], cap2["run_id"]))
 
     def test_no_m_after_an_s(self):
-        """m1 Complete, CAP1 and S1 made, then m1's result changed (not
-        Complete any more): no M after an S all the same."""
+        """m1 Complete, CAP1 and an S1 of the earlier rule (a ledger written
+        before the revision), then m1's result changed (not Complete any
+        more): no M after an S all the same."""
         self.cap1_done(c3.COMPLETE)
         m1 = self.cfg("m1")
-        self.claim(self.cfg("s1"), "preflight")
         os.remove(os.path.join(self.root, m1["run_id"], "result.json"))
-        self.refused(self.cfg("m2"), text="no M after an S")
+        entries = c3.read(self.path)[0] + [{"event": "contact", "run_id": "r110-c3-s1-20270101T000000Z",
+                                            "command": "preflight", "evidence_dir": None}]
+        with self.assertRaisesRegex(c3.Refused, "no M after an S"):
+            c3.check_slot(entries, "r110-c3-m2-20270101T000000Z", "run")
 
     def test_pinned_tools_and_archive_across_runs(self):
         m1 = self.cfg("m1")

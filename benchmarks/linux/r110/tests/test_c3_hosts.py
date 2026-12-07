@@ -8,6 +8,8 @@ connects to a host: /proc is a tree of the test's own."""
 import copy
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -324,6 +326,40 @@ class Preflight(td.Base):
         c, _ = self.cluster(20 * GIB, 30 * GIB, 32 * GIB, evidence=False)
         self.assertFalse(c.preflight()["local_space"]["ok"])
         self.assertIn("local_space", c.required_checks())
+
+    def test_each_operator_value_names_its_machine_and_file_system(self):
+        # §15 "after CAP1: corrected rules" (fix B): a path string never
+        # names a file system; each reading carries the machine, the device
+        # and its mount, its size and the time read.
+        c, cfg = self.cluster(20 * GIB, 30 * GIB, 32 * GIB)
+        r = c.preflight()["local_space"]
+        for name, path in (("local_dir", cfg["local_dir"]), ("evidence", self.dir)):
+            x = r[name]
+            self.assertEqual((x["path"], x["device"]), (path, os.stat(x["measured"]).st_dev), name)
+            self.assertTrue(x["measured"] == path or path.startswith(x["measured"].rstrip("/") + "/"), x)
+            self.assertTrue(x["measured"].startswith(x["mount"].rstrip("/") + "/") or x["measured"] == x["mount"])
+            self.assertEqual(os.stat(x["mount"]).st_dev, x["device"])
+            parent = os.path.dirname(x["mount"])
+            self.assertTrue(x["mount"] == "/" or os.stat(parent).st_dev != x["device"], x)
+            self.assertIsInstance(x["total"], int)
+            self.assertIsInstance(x["at_ms"], int)
+            self.assertIn("machine_id", x)
+        mid = remote.fs_identity("/")["machine_id"]
+        if os.path.exists("/etc/machine-id"):
+            self.assertEqual(mid, open("/etc/machine-id").read().strip())
+        else:
+            self.assertIsNone(mid)  # never a guess: the gate reads it as not known
+        self.assertEqual(remote.fs_identity("/")["mount"], "/")
+
+    @unittest.skipUnless(os.path.exists("/proc/meminfo"), "the host check reads /proc (Linux)")
+    def test_the_host_check_names_its_machine_and_devices(self):
+        out = subprocess.run([sys.executable, "-I", "-", self.dir], input=remote.HOST_CHECK, capture_output=True,
+                             text=True, check=True).stdout
+        r = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual((r["root_dev"], r["data_dev"], r["data_path"]), (os.stat("/").st_dev,
+                                                                          os.stat(self.dir).st_dev, self.dir))
+        self.assertIsInstance(r["at_ms"], int)
+        self.assertIn("machine_id", r)
 
     def test_the_watchdog_and_the_host_tools_get_the_floors(self):
         c, cfg = self.cluster(20 * GIB, 30 * GIB, 32 * GIB)

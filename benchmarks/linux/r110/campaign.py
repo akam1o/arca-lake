@@ -5,9 +5,10 @@ Run IDs (§7): ``r110-c3-m<n>-<UTC time>`` for the pre-measurement M (n 1
 or 2), ``r110-c3-s<n>-<UTC time>`` for the small-object stage S (n 1 to
 3) and ``r110-c3-cap1-<UTC time>`` for CAP1, the reclaim capacity
 measurement (§15 "CAP1"; kind ``cap``: S's stages at S1's values, never
-judged for R-110, its data never S's). The label (``m1``, ``m2``,
-``cap1``, ``s1``, ``s2``, ``s3``) names the run; the time only tells
-attempts apart.
+judged for R-110, its data never S's), and ``r110-c3-cap2-<UTC time>`` for
+CAP2, its one re-measurement under the corrected rules (§15 "after CAP1:
+corrected rules"). The label (``m1``, ``m2``, ``cap1``, ``cap2``, ``s1``,
+``s2``, ``s3``) names the run; the time only tells attempts apart.
 
 The attempt ledger (§7): one file at the path the approved configuration
 names (``attempt_ledger``), the same for every run of the campaign and
@@ -29,11 +30,12 @@ new time in the run ID or a new evidence root adds none. A ledger that
 cannot be read, whose chain is broken, or that misses a run found in the
 evidence root refuses everything. Order: M1 first; M2 only when M1 is not
 Complete, and it takes S3's slot; CAP1 only after a Complete M and before
-any S, and it takes S2's slot; S1 only after a Complete CAP1 (its
-result.json as recorded) and with the gate after M and CAP1 met
-(``check_gate``: S1's approval names CAP1's result and the gate's record);
-never S2 or S3 (CAP1 took S2's slot, M2 or S1 the last
-one, and S has no rerun: §15 "CAP1").
+any S, and it takes S2's slot; under the revision (``REVISION``) CAP2
+only after a CAP1 that is not Complete, in slot 4, and S1 only after a
+Complete CAP2 (its result.json as recorded) and with the gate after M and
+CAP2 met (``check_gate``: S1's approval names CAP2's result and the gate's
+record), in slot 5; never S2 or S3 (CAP1 took S2's slot, and S has no
+rerun: §15 "CAP1").
 
 A run's outcome for these rules is the ledger's ``verdict`` line whose
 saved ``result.json`` still has its recorded sha256 and outcome, or a
@@ -56,8 +58,22 @@ import re
 from . import budget, candidate, common, judge
 
 CAMPAIGN = "r110-c3"
-RUN_ID = re.compile(r"r110-c3-(m[12]|s[123]|cap1)-([0-9]{8}T[0-9]{6}Z)")
+RUN_ID = re.compile(r"r110-c3-(m[12]|s[123]|cap[12])-([0-9]{8}T[0-9]{6}Z)")
 MAX_RUNS = 4
+# The one revision of §7's slots (§15 "2026-12-07, after CAP1: corrected
+# rules, CAP2 (slot 4) and S1 (slot 5)"; the user's instruction of
+# 2026-12-07): after an Incomplete CAP1, slot 4 is CAP2 (S1's, reallocated)
+# and one slot is added, slot 5, for S1 only, after a Complete CAP2 and with
+# the gate after M and CAP2 met. Five slots at most, in the same campaign;
+# no CAP3, no S2 or S3, no other M; slot 5 never for a CAP2 retry; a
+# consumed slot never returns. CAP2's and S1's approvals and configurations
+# name it (``campaign_revision``), exactly; an approval of the earlier rule
+# (four slots) never takes slot 5.
+REVISION_RECORD = "2026-12-07, after CAP1: corrected rules, CAP2 (slot 4) and S1 (slot 5)"
+REVISION = {"record": REVISION_RECORD, "max_runs": 5, "slots": {"cap2": 4, "s1": 5}}
+# Never claimed: the documentation-only S1 configuration of §15 "after CAP1:
+# Incomplete" item 5 (its run ID and sha256).
+RETIRED = {"r110-c3-s1-20261204T230131Z", "0850d887d8a744b5d02b70e419e73fa175121b3084946782a2648127e353c0d8"}
 GENESIS = "0" * 64
 COMPLETE, INCOMPLETE, NOT_RUN = "Complete", "Incomplete", "Not run"
 # Each run after the first names the run it follows (its rerun record).
@@ -619,6 +635,11 @@ def validate(cfg, error):
         for name in ("evidence_root", "attempt_ledger"):
             if any(part.startswith(REHEARSAL) for part in str(cfg.get(name, "")).split("/")):
                 error(f"{name}: a rehearsal's ({REHEARSAL}-*), never the campaign's")
+        # The revision (§15 "after CAP1: corrected rules"): CAP2's always,
+        # S1's at its claim; exactly as the tools state it, never another run's.
+        if label(rid) == "cap2" or "campaign_revision" in cfg:
+            if cfg.get("campaign_revision") != REVISION or label(rid) not in REVISION["slots"]:
+                error(f"campaign_revision: {REVISION} (CAP2's and S1's only)")
     # The binary under test (§3): a published archive, or the unpublished
     # candidate H with its build record (§15).
     if cfg["binary"].get("kind") not in candidate.KINDS:
@@ -756,6 +777,13 @@ class Refused(Exception):
     pass
 
 
+def revision(a, cfg):
+    """Whether the approval ``a`` and the configuration ``cfg`` both name the
+    revision exactly, for a run it has a slot for (CAP2, S1)."""
+    return a.get("campaign_revision") == REVISION and cfg.get("campaign_revision") == REVISION \
+        and label(cfg.get("run_id")) in REVISION["slots"]
+
+
 def check_approval(a, cfg, tools_tree):
     """The campaign's part of an approval: this campaign and run, the
     configuration's archive, the final candidate, the tools' tree as
@@ -776,14 +804,15 @@ def check_approval(a, cfg, tools_tree):
             raise Refused(f'kind: "{CAP}" and judged: false (CAP1 is never judged for R-110)')
     elif "kind" in a or "judged" in a:
         raise Refused("kind, judged: CAP1's approval fields, never an M's or an S's")
-    # S1's approval names CAP1's result and the gate's record (§15 "CAP1";
-    # checked against the ledger and the record by ``check_gate``).
+    # S1's approval names CAP2's result and the gate's record (§15 "after
+    # CAP1: corrected rules"; checked against the ledger and the record by
+    # ``check_gate``).
     if lb == "s1":
         if not (re.fullmatch(r"[0-9a-f]{64}", str(a.get("cap_result_sha256", "")))
                 and re.fullmatch(r"[0-9a-f]{64}", str(a.get("gate_record_sha256", "")))
                 and isinstance(a.get("gate_record"), str) and os.path.isabs(a["gate_record"])):
             raise Refused("cap_result_sha256, gate_record (absolute path), gate_record_sha256: S1's approval names "
-                          "CAP1's result and the gate's record")
+                          "CAP2's result and the gate's record")
     elif any(x in a for x in GATE_FIELDS):
         raise Refused(f"{', '.join(GATE_FIELDS)}: S1's approval fields only")
     b = cfg["binary"]
@@ -800,8 +829,16 @@ def check_approval(a, cfg, tools_tree):
             raise Refused("archive_sha256: the approval names another archive")
         if a.get("candidate") != "final":
             raise Refused("candidate: \"final\" (the published archive, §3)")
-    if type(a.get("campaign_slot")) is not int or not 1 <= a["campaign_slot"] <= MAX_RUNS:
-        raise Refused(f"campaign_slot: the slot (1 to {MAX_RUNS}) the run takes in the attempt ledger (§7)")
+    revised = revision(a, cfg)
+    if lb == "cap2" or "campaign_revision" in a:
+        if not revised:
+            raise Refused(f"campaign_revision: {REVISION}, in the approval and the configuration alike (CAP2 and S1 "
+                          "only; §15 \"after CAP1: corrected rules\")")
+    top = REVISION["max_runs"] if revised else MAX_RUNS
+    if type(a.get("campaign_slot")) is not int or not 1 <= a["campaign_slot"] <= top:
+        raise Refused(f"campaign_slot: the slot (1 to {top}) the run takes in the attempt ledger (§7)")
+    if revised and a["campaign_slot"] != REVISION["slots"][lb]:
+        raise Refused(f"campaign_slot: under the revision {lb} takes slot {REVISION['slots'][lb]}")
     la = a.get("ledger_anchor")
     if not (isinstance(la, dict) and type(la.get("seq")) is int and la["seq"] >= 1
             and re.fullmatch(r"[0-9a-f]{64}", str(la.get("sha256", "")))):
@@ -1089,14 +1126,16 @@ GATE_FIELDS = ("cap_result_sha256", "gate_record", "gate_record_sha256")
 
 
 def check_gate(entries, approval, run_id, cfg):
-    """S1's gate (§15 "CAP1"): the approval's record of the gate after M and
-    CAP1 (``gate.py``) read again, its sha256 the approval's, its verdict
-    ``MET`` with every row passed, naming this run, its configuration, the
-    ledger's M and CAP1 and their recorded result digests; CAP1's result
-    digest the approval's; and its rows and verdict exactly those of the
-    gate computed again now from the ledger's M and CAP1 evidence
-    directories and S1's configuration (an edited record approved under
-    its new sha256 never passes). Raises ``Refused``."""
+    """S1's gate (§15 "CAP1", §15 "after CAP1: corrected rules"): the
+    approval's record of the gate after M and CAP2 (``gate.py``) read again,
+    its sha256 the approval's, its verdict ``MET`` with every row passed,
+    naming this run, its configuration, the ledger's M and CAP2 and their
+    recorded result digests and the capacity identity mapping (path and
+    sha256, read again); CAP2's result digest the approval's; and its rows
+    and verdict exactly those of the gate computed again now from the
+    ledger's M and CAP2 evidence directories, S1's configuration and that
+    mapping (an edited record approved under its new sha256 never passes).
+    CAP1's evidence is never an input. Raises ``Refused``."""
     rs = runs(entries)
     by = {r["label"]: rid for rid, r in rs.items()}
     last = {}
@@ -1104,9 +1143,9 @@ def check_gate(entries, approval, run_id, cfg):
         if e["event"] == "verdict":
             last[e["run_id"]] = e
     m = by.get("m2") or by.get("m1")
-    cap1 = by.get("cap1")
-    if cap1 is None or last.get(cap1, {}).get("result_sha256") != approval.get("cap_result_sha256"):
-        raise Refused("cap_result_sha256: not CAP1's result as the attempt ledger recorded it")
+    cap = by.get("cap2")
+    if cap is None or last.get(cap, {}).get("result_sha256") != approval.get("cap_result_sha256"):
+        raise Refused("cap_result_sha256: not CAP2's result as the attempt ledger recorded it")
     try:
         with open(approval["gate_record"], "rb") as f:
             raw = f.read()
@@ -1121,15 +1160,25 @@ def check_gate(entries, approval, run_id, cfg):
             or any(r.get("result") != "PASS" for r in rows) or rec.get("verdict") != "MET":
         raise Refused("the gate after M and CAP1 is not met (every one of the 15 conditions, and the budget's rows, "
                       "PASS)")
-    for k, v in (("s1_run_id", run_id), ("s1_config_sha256", approval.get("config_sha256")), ("cap_run_id", cap1),
+    for k, v in (("s1_run_id", run_id), ("s1_config_sha256", approval.get("config_sha256")), ("cap_run_id", cap),
                  ("cap_result_sha256", approval.get("cap_result_sha256")), ("m_run_id", m),
                  ("m_result_sha256", last.get(m, {}).get("result_sha256"))):
         if v is None or rec.get(k) != v:
             raise Refused(f"the gate's record: {k} is not this run's, its configuration's or the ledger's")
-    from . import gate
-    dirs = [rs.get(x, {}).get("evidence_dir") for x in (m, cap1)]
+    ident = rec.get("capacity_identity")
+    if not isinstance(ident, dict) or not isinstance(ident.get("path"), str) or not os.path.isabs(ident["path"]) \
+            or not re.fullmatch(r"[0-9a-f]{64}", str(ident.get("sha256", ""))):
+        raise Refused("the gate's record names no capacity identity mapping (its path and sha256)")
     try:
-        again = gate.evaluate_cfg(dirs[0], dirs[1], cfg, approval["config_sha256"])
+        with open(ident["path"], "rb") as f:
+            if _sha(f.read()) != ident["sha256"]:
+                raise Refused("the capacity identity mapping differs from the one the gate's record names")
+    except OSError as e:
+        raise Refused(f"the capacity identity mapping not read: {e}") from None
+    from . import gate
+    dirs = [rs.get(x, {}).get("evidence_dir") for x in (m, cap)]
+    try:
+        again = gate.evaluate_cfg(dirs[0], dirs[1], cfg, approval["config_sha256"], ident["path"])
     except Exception as e:  # noqa: BLE001 - anything not recomputed is not met
         raise Refused(f"the gate not computed again from the ledger's evidence: {type(e).__name__}: {e}"[:300]) \
             from None
@@ -1138,19 +1187,26 @@ def check_gate(entries, approval, run_id, cfg):
         raise Refused("the gate's record differs from the gate computed again from the ledger's evidence")
 
 
-def check_slot(entries, run_id, command):
-    """The slot ``run_id`` takes (an int), or ``Refused`` (§7)."""
+def check_slot(entries, run_id, command, revised=False):
+    """The slot ``run_id`` takes (an int), or ``Refused`` (§7; ``revised``:
+    its approval and configuration name ``REVISION``)."""
     lb = label(run_id)
     rs = runs(entries)
     if run_id in rs:
         if "run" in rs[run_id]["commands"]:
             raise Refused(f"{run_id} was run already: a run is never repeated")
         return rs[run_id]["slot"]
+    if run_id in RETIRED:
+        raise Refused(f"{run_id}: documentation only, never claimed (§15 \"after CAP1: Incomplete\")")
     by = {r["label"]: rid for rid, r in rs.items()}
     if lb in by:
         raise Refused(f"run {lb} took its slot as {by[lb]}: a new run ID adds none")
-    if len(rs) >= MAX_RUNS:
-        raise Refused(f"the campaign's {MAX_RUNS} runs are used")
+    top = REVISION["max_runs"] if revised else MAX_RUNS
+    if len(rs) >= top:
+        raise Refused(f"the campaign's {top} runs are used")
+    if not revised and (lb in ("cap2", "s1") or "cap2" in by):
+        raise Refused(f"{lb}: only under the revision (§15 \"{REVISION_RECORD}\"), named by its approval and "
+                      "configuration")
     if lb == "m2":
         if "m1" not in by:
             raise Refused("m2 follows m1")
@@ -1168,17 +1224,28 @@ def check_slot(entries, run_id, command):
         # ledger written under the rule before CAP1 (§7 as it was).
         if any(x in by for x in ("s1", "s2", "s3")):
             raise Refused("no CAP1 after an S run")
+    elif lb == "cap2":
+        m = by.get("m2") or by.get("m1")
+        if m is None or verdict(entries, m) != COMPLETE:
+            raise Refused("CAP2 needs a Complete M run")
+        if "cap1" not in by or verdict(entries, by["cap1"]) not in (INCOMPLETE, NOT_RUN):
+            raise Refused("CAP2 only after a CAP1 recorded as not Complete (§15 \"after CAP1: corrected rules\")")
+        if any(x in by for x in ("s1", "s2", "s3")):
+            raise Refused("no CAP2 after an S run")
     elif lb == "s1":
         m = by.get("m2") or by.get("m1")
         if m is None or verdict(entries, m) != COMPLETE:
             raise Refused("S1 needs a Complete M run (§6.3, §7)")
-        if "cap1" not in by or verdict(entries, by["cap1"]) != COMPLETE:
-            raise Refused("S1 only after a Complete CAP1, its result.json as recorded (§15 \"CAP1\"; and only "
-                          "with the gate after M and CAP1 met, check_gate)")
+        if "cap2" not in by or verdict(entries, by["cap2"]) != COMPLETE:
+            raise Refused("S1 only after a Complete CAP2, its result.json as recorded (§15 \"after CAP1: corrected "
+                          "rules\"; and only with the gate after M and CAP2 met, check_gate); never on CAP1's")
     elif lb in ("s2", "s3"):
         raise Refused(f"no {lb}: CAP1 took S2's slot, and S has no rerun (§15 \"CAP1\")")
     elif lb == "m1" and rs:
         raise Refused("m1 is the campaign's first run")
+    if revised and REVISION["slots"].get(lb) != len(rs) + 1:
+        # The revision's two slots, each for its one run only.
+        raise Refused(f"under the revision {lb} takes slot {REVISION['slots'].get(lb)}, not slot {len(rs) + 1}")
     return len(rs) + 1
 
 
@@ -1190,17 +1257,29 @@ def binary_pin(binary):
     return hashlib.sha256(json.dumps(ident).encode()).hexdigest()
 
 
+def required_pin_changes(rs, cfg_archive, tools_tree, cfg_binary):
+    """The ``pin_changes`` an approval needs, derived from the ledger's
+    history (§3: a pinned item changed is a §15 record): one ``{item, from,
+    runs}`` for each archive, tools or binary digest an earlier run in the
+    ledger ran on that differs from this run's."""
+    out = {}
+    for rid, r in rs.items():
+        for item, now in (("archive", cfg_archive), ("tools", tools_tree), ("binary", cfg_binary)):
+            was = r.get(f"{item}_sha256")
+            if was != now:
+                out.setdefault((item, was), []).append(rid)
+    return [{"item": i, "from": f, "runs": v} for (i, f), v in out.items()]
+
+
 def _pins(rs, approval, cfg_archive, tools_tree, cfg_binary):
     """Every earlier run on the same archive, binary and tools, unless the
     approval records the change (§3: a pinned item changed is a §15 record;
     it keeps the attempt budget)."""
     changes = {(x["item"], x["from"]) for x in approval.get("pin_changes", [])}
-    for rid, r in rs.items():
-        for item, now in (("archive", cfg_archive), ("tools", tools_tree), ("binary", cfg_binary)):
-            was = r.get(f"{item}_sha256")
-            if was != now and (item, was) not in changes:
-                raise Refused(f"{rid} ran on another {item} ({was}): a changed pin needs its §15 record in the "
-                              "approval's pin_changes")
+    for x in required_pin_changes(rs, cfg_archive, tools_tree, cfg_binary):
+        if (x["item"], x["from"]) not in changes:
+            raise Refused(f"{x['runs'][0]} ran on another {x['item']} ({x['from']}): a changed pin needs its §15 "
+                          "record in the approval's pin_changes")
 
 
 def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence_root):
@@ -1215,7 +1294,9 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
     evidence_root = os.path.abspath(evidence_root)
     with locked(path):
         entries, shas = read(path, evidence_root)
-        slot = check_slot(entries, rid, command)
+        if approval.get("config_sha256") in RETIRED:
+            raise Refused("the documentation-only S1 configuration is never claimed (§15 \"after CAP1: Incomplete\")")
+        slot = check_slot(entries, rid, command, revision(approval, cfg))
         check_anchor(entries, shas, approval.get("ledger_anchor"), rid, slot, approval.get("campaign_slot"))
         rs = runs(entries)
         _pins({k: v for k, v in rs.items() if k != rid}, approval, cfg["binary"].get("archive_sha256"), tools_tree,

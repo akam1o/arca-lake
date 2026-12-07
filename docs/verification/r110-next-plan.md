@@ -2776,3 +2776,166 @@ moves.
      were copied to the laptop without macOS metadata, a 143-file
      sha256 manifest verified on both sides, and the ledger read back
      with the pinned tools. HOST_C's ledger stays the ledger of record.
+
+### 2026-12-07, after CAP1: corrected rules, CAP2 (slot 4) and S1 (slot 5)
+
+No run, no claim and no preflight is made by this record. Binary H is
+unchanged. The tools change (fix A, fix B and the slot revision), so they
+are pinned again; the pin is set in a later "before CAP2" record. The
+rules below apply **from CAP2 on**. Nothing earlier is rewritten.
+
+1. **The user's instruction of 2026-12-07.**
+   - Two flaws of the pinned tools are to be fixed: fix A (CAP's refusal
+     rule) and fix B (row 8 of the gate). The instruction also covers the
+     tests, analyser, gate, claim, approval and ledger checks they need,
+     and this record.
+   - Slot 4, reserved for S1 by §15 "CAP1", is **CAP2**.
+   - One slot is added: **slot 5, S1**. S1 runs only if CAP2 is Complete
+     and the whole gate after M and CAP2 is `MET`.
+   - The campaign stays the same: at most **5 slots**, no new campaign and
+     no reset.
+   - Not allowed: CAP3, S2, S3, any further M, or the same run under
+     another name. Slot 5 is never used to retry CAP2. A consumed slot is
+     never returned.
+2. **CAP1 stays as it is.** `r110-c3-cap1-20261204T130923Z` keeps its
+   verdict, `Incomplete` (ledger seq 10, `2a36a4e4…`). Its gate record
+   keeps `NOT MET` (`1edf0232…`). Its result, configuration, approval,
+   evidence and ledger lines are not changed.
+   - Its two flaws are recorded in §15 "after CAP1: Incomplete", items 4
+     and 5. P2's refusal rule applied to every phase; row 8 compared one
+     machine's free space with another machine's floor.
+   - CAP1's data is used for nothing that follows: not as CAP2's
+     substitute, not as S1's basis, and not for any gate. A re-analysis of
+     its evidence with the fixed analyser is kept privately, labelled
+     "diagnostic / non-admissible", and changes no verdict.
+3. **Fix A: R5a, the refusal rule by the phase's place in S's order**
+   (`cap.py`).
+   - **P1** (D1's drain *before* the fill's refusal) keeps the rule. Any
+     admission state of 3 or more in its window, or its stage's recorded
+     refusal start at or before the drain's end, makes P1 not evaluable.
+   - **P2 and P3** may begin under a refusal carried in from an earlier
+     stage's recorded refusal: one in force at every sample from its
+     recorded start to the phase's base. That alone does not make the
+     phase not evaluable.
+     - Stage 4 ends at the designed refusal, and the refusal lasts until
+       stage 5's own records are reclaimed. Under S's order, P2 always
+       begins under it.
+     - At H, the gateway refuses such a write before any shard exists, so
+       it leaves no record to reclaim.
+   - A phase is still not evaluable if:
+     - a refusal begins inside its window;
+     - the state returns to 3 after it fell below 3;
+     - there is a refusal at the base without such a recorded start;
+     - the phase's own stage records a refusal start at or before the
+       drain's end;
+     - the admission state is not sampled over the window.
+   - **Every phase keeps** all the other checks:
+     - the contamination checks (orphans removed, shard writes the nodes
+       refused for capacity, PUTs the commit queue refused), now counted
+       from the phase's base rather than its first delete;
+     - other stages' DELETEs, a base that is not quiet;
+     - gaps, counter resets, process restarts, leadership and fence
+       changes, skipped passes, required samples;
+     - the drain's end (3n records and every node back to its base);
+     - P3's churn rules and per-window floors.
+   - The rule is a property of the phase, never of a run ID or a value.
+4. **Fix B: row 8 of the gate after M and CAP2** (`gate.py`). Every free
+   space is compared only with the floor of the file system it was read
+   on, at the time it was read. Three things are kept apart:
+   - **Each past run's fitness.**
+     - M2 is judged on its own operator (the laptop) and HOST_B at M2's
+       preflight. CAP2 is judged on HOST_C and HOST_B at CAP2's preflight.
+     - Each operator file system's free space, less the run's own
+       evidence (twice its collection), must be at least its own floor.
+     - HOST_B's data mount must hold the run's own test-directory cap
+       above its floor.
+   - **S1's headroom**, only on the file systems S1 writes: HOST_C, the
+     operator, whose root holds the evidence, and HOST_B's data mount.
+     - It is read from CAP2's preflight, the latest reading there.
+     - It subtracts what CAP2 added after that preflight: its evidence on
+       HOST_C, and its run directories on HOST_B, counted as kept because
+       their removal is not in the evidence.
+     - It subtracts what S1 will add: its evidence (twice B3), and its
+       test-directory cap above the floor on HOST_B.
+     - The floor is never below the recorded one or the guard's:
+       max(10 GiB, 20 %), and 20 GiB for the evidence root.
+     - S1 must write where CAP2 read: the same hosts and roles, operator
+       paths and data mount. Nothing is ever reserved on the retired
+       laptop.
+   - **S1's own preflight** reads the live space again. That check is
+     separate from the gate's data.
+   - **Identity.**
+     - From CAP2 on, every preflight value records its machine
+       (`/etc/machine-id`), its file system (device and mount), the path,
+       the size and the time.
+     - A file system is a machine plus a device. The same path on two
+       machines is two file systems. Two paths on one device are one file
+       system: its free space is counted once, and what is added to it is
+       summed. One device read with two sizes is a contradiction.
+     - M2's preflight lacks these fields. Its operator values take labels
+       (machine, file system "not recorded", purpose, source) from an
+       explicit capacity identity mapping. The mapping is private, tied
+       to M2's preflight by sha256, and built from §15 "Operator moved to
+       HOST_C" and M2's configuration, never from current data. The gate
+       record names its path and sha256, and the claim reads it again.
+     - A value without an identity, a contradiction, or a value that is
+       not a whole number of bytes is not known, and row 8 is then `NOT
+       EVALUABLE`.
+5. **The slot revision** (`campaign.py`).
+   - CAP2's and S1's configurations and approvals name the revision
+     exactly in `campaign_revision`: this record's title, five runs at
+     most, slots `{"cap2": 4, "s1": 5}`.
+   - CAP2 (`r110-c3-cap2-<UTC>`, kind `cap`, `judged: false`) takes slot
+     4 only after a Complete M and a CAP1 recorded as not Complete.
+   - S1 takes slot 5 only after a Complete CAP2, with its `result.json`
+     as recorded. Its approval names CAP2's result and the record of the
+     gate after M and CAP2. At the claim, the gate is computed again from
+     the ledger's M and CAP2 evidence, S1's configuration and the mapping.
+     CAP1's evidence is never an input, and an edited record never passes.
+   - Refused:
+     - an approval of the earlier (four-slot) rule for slot 5, or for CAP2
+       or S1;
+     - slot 5 for anything but S1;
+     - CAP1's result passed as CAP2's;
+     - the documentation-only S1 configuration (§15 "after CAP1:
+       Incomplete" item 5: its run ID and sha256);
+     - stale anchors, superseded ledgers and duplicate claims, as before.
+   - `pin_changes` comes from the ledger's history
+     (`campaign.required_pin_changes`). For CAP2 that is three tools
+     entries: M1 `672369fd…`, M2 `ad5fe9c6…` and CAP1 `0d7c9ddd…`.
+6. **CAP2 and S1: limits, start and stop.** Both are as §15 "CAP1" and
+   "before CAP1", with S1's values from M2's `R_b` 105,876 (L0 63,525,
+   D1 15,881, stage 4 at most 63,525, L1 31,762). The limits are
+   unchanged:
+   - live run at most 15 h; drain and collection 30 min each; approval
+     window at most 24 h;
+   - at most 500,000 attempts and 1 GiB of PUT bodies;
+   - 20/s, burst 5, concurrency 4, with the probe's slot kept;
+   - the private FoundationDB's cap 3,711,503,209 B; the test
+     directories' cap 10,153,954,153 B;
+   - the churn 5,400 s, with its overall and per-window floors;
+   - condition 13: window + 75 s ≤ 1,200 s; stage 5 ≤ 9,000 s; C1b ≤
+     3,000 s.
+
+   Start conditions:
+   - HOST_C's ledger of record is read again and verified at seq 10
+     `2a36a4e4…` before any claim;
+   - the tools pinned at this change's merge commit;
+   - a fresh configuration and approval for each run;
+   - a formal preflight.
+
+   S1 also needs a fresh `MET` gate record from M2 and CAP2. **If CAP2 is
+   not Complete, or the gate is not met, S1 is not run, CAP2 is not
+   retried, and the campaign ends without a judged S.**
+7. **HOST_C stays the operator** (§15 "Operator moved to HOST_C"), and
+   it is the capacity basis for S1's evidence. HOST_B carries every test
+   process.
+8. **Tested locally only** (never a host measurement):
+   - `test_cap`: the carried refusal, and the whole S program on the
+     simulated cluster with the refusal ending as H ends it;
+   - `test_gate.Floors`: each machine against its own floor, one host
+     with two file systems, one path on two machines, several paths on
+     one file system, unknowns, floors never lowered, HOST_B's headroom;
+   - `test_c3_revision`: every refusal of the revision;
+   - `test_c3_hosts`: the identity fields;
+   - the mutation entries for each of these.
