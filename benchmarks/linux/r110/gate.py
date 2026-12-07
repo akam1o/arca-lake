@@ -1,33 +1,43 @@
-"""The gate after M and CAP1 (docs/verification/r110-next-plan.md §6.4;
-§15 "CAP1" and its review): all 15 conditions, computed from M's evidence,
-CAP1's evidence and S1's configuration, as one record.
+"""The gate after M and CAP2 (docs/verification/r110-next-plan.md §6.4;
+§15 "CAP1", and §15 "after CAP1: corrected rules"): all 15 conditions,
+computed from M's evidence, CAP2's evidence and S1's configuration, as one
+record.
 
-Rules fixed before CAP1 runs (this file is pinned by the tools' sha256):
+Rules fixed before CAP2 runs (this file is pinned by the tools' sha256):
 
 - ``R_b``, S's values and condition 5 (C2's unit) stay M's.
 - Every resource and time condition (6 FoundationDB, 7 test directories,
-  8 free floors, 9 the roots, 10 memory, 11 stage times and S's total,
-  12 stage 7, 15 the churn with the reclaim under it, and the attempts,
-  PUT bytes and evidence size) takes the **larger** of CAP1's
-  measurement at S's scale and M's extrapolation, against the plan's
-  limits, unchanged.
-- 11, 13, 14 / C1b take the reclaim from CAP1 with the one cohort-drain
-  model (``cap.gate``); 11's stage 5 from M's extrapolation uses CAP1's
+  10 memory, 11 stage times and S's total, 12 stage 7, 15 the churn with
+  the reclaim under it, and the attempts, PUT bytes and evidence size)
+  takes the **larger** of CAP2's measurement at S's scale and M's
+  extrapolation, against the plan's limits, unchanged. 9 (the roots of
+  HOST_A and HOST_B, the same two machines in both runs) takes the smaller
+  free share of both preflights.
+- 8, the free floors: every free space only against the floor of its own
+  machine and file system at the time read (``floors``): each past run's
+  fitness on its own machines, and S1's headroom only where S1 writes
+  (HOST_C as the operator, HOST_B's data mount), never on a machine S1 does
+  not write. A preflight record without the machine and file system of a
+  value takes its labels from the capacity identity mapping, which the
+  record names by sha256; a value with neither is not known.
+- 11, 13, 14 / C1b take the reclaim from CAP2 with the one cohort-drain
+  model (``cap.gate``); 11's stage 5 from M's extrapolation uses CAP2's
   P2 rate (reading A), which only makes the check stricter (both must
   pass).
 - Anything unknown is not met. The record's verdict is ``MET`` only when
-  every row passes. This use of CAP1's data is for the gate only: S's
-  results never take it.
+  every row passes. This use of CAP2's data is for the gate only: S's
+  results never take it. CAP1's evidence is never an input.
 
-The record names M's and CAP1's ``result.json`` sha256 and S1's
-configuration sha256; S1's approval names the record's sha256 and CAP1's
-``result.json`` sha256 (``campaign.check_gate``).
+The record names M's and CAP2's ``result.json`` sha256, S1's configuration
+sha256 and the capacity identity mapping's; S1's approval names the
+record's sha256 and CAP2's ``result.json`` sha256 (``campaign.check_gate``).
 """
 
 import hashlib
 import json
 import math
 import os
+import re
 import sys
 
 from . import budget, campaign as c3, cap, common, judge
@@ -80,6 +90,7 @@ class Run:
         self.run_id = self.cfg["run_id"]
         p = os.path.join(os.path.dirname(d), f"{self.run_id}.preflight.json")
         self.preflight = common.read_json(p) if os.path.exists(p) else None
+        self.preflight_sha256 = _sha_file(p) if os.path.exists(p) else None
         # The host's logs and run files (logs, samples, ledger: the test
         # directories' 2 GiB row) as the collection recorded them; on the
         # operator's machine each is kept twice (its saved copy, and the
@@ -121,17 +132,265 @@ def _max(*xs):
     return None if any(x is None for x in xs) else max(xs)
 
 
-def evaluate(m_dir, cap_dir, s1_cfg_path):
+# -- 8: the free floors, each on its own machine and file system ----------------
+#
+# §15 "after CAP1: corrected rules" (fix B). A free space is only ever
+# compared with the floor of the file system it was read on, at the time it
+# was read. Three things apart:
+# - a past run's fitness (M, CAP2): its own preflight's readings, less what
+#   the run itself wrote afterwards (its evidence on the operator, twice its
+#   collection), against their own floors; HOST_B's data mount against the
+#   run's own test-directory cap above its floor;
+# - S1's headroom: only on the machines S1 writes (the operator HOST_C, and
+#   HOST_B's data mount), from CAP2's preflight (the latest reading there),
+#   less what CAP2 added after it (its evidence; its run directories, kept
+#   unless shown removed) and what S1 will add (its evidence, twice B3; its
+#   test-directory cap); never on a machine S1 does not write;
+# - S1's own preflight reads the live space again (not the gate's).
+# A file system is a machine (``machine_id``) and a device: the same path on
+# two machines is two file systems, two paths on one device one (its free
+# counted once, what is added to it summed). A preflight record without
+# these fields takes its labels from the capacity identity mapping (a
+# reviewable file the record names by sha256); a value without an identity,
+# a contradiction, or a value not a whole number of bytes is not known.
+
+IDENTITY_KIND = "r110-c3 capacity identity"
+NOT_RECORDED = "not recorded"
+
+
+def load_identity(path, raw=None):
+    """The capacity identity mapping at ``path`` (or its bytes ``raw``, as
+    already read and hashed: never read again): ``(mapping, sha256)``, or
+    ``(None, None)`` when it cannot be read or is malformed. Its shape:
+    ``{"kind": IDENTITY_KIND, "record": <the §15 record>, "runs": {<run ID>:
+    {"preflight_sha256": ..., "readings": {"local_space.<name>": {"host",
+    "filesystem", "purpose", "source"}}}}}``: labels only, never a value."""
+    try:
+        if raw is None:
+            with open(path, "rb") as f:
+                raw = f.read()
+        x = json.loads(raw)
+    except (OSError, ValueError, TypeError):
+        return None, None
+    ok = isinstance(x, dict) and x.get("kind") == IDENTITY_KIND and isinstance(x.get("record"), str) \
+        and x["record"].strip() and isinstance(x.get("runs"), dict)
+    for r in (x.get("runs") or {}).values() if ok else ():
+        ok = ok and isinstance(r, dict) and re.fullmatch(r"[0-9a-f]{64}", str(r.get("preflight_sha256", ""))) \
+            and isinstance(r.get("readings"), dict) and all(
+                isinstance(e, dict) and set(e) == {"host", "filesystem", "purpose", "source"}
+                and all(isinstance(v, str) and v.strip() for v in e.values()) for e in r["readings"].values())
+    return (x, hashlib.sha256(raw).hexdigest()) if ok else (None, None)
+
+
+def _bytes(v):
+    """A count of bytes (an int, not a bool, not negative), else None."""
+    return v if type(v) is int and v >= 0 else None
+
+
+def _recorded(x):
+    """Whether a reading carries its own identity (a preflight of the tools
+    after fix B)."""
+    return isinstance(x.get("machine_id"), str) and bool(x["machine_id"]) and _bytes(x.get("device")) is not None \
+        and isinstance(x.get("mount"), str)
+
+
+def operator_readings(run, identity, own_only=False):
+    """The run's operator readings (its preflight's ``local_space``):
+    ``[{name, run, host, machine_id, filesystem, path, at, purpose, free,
+    floor, total, fs}]`` (``fs``: the file system's key), or a reason
+    string when one is not known."""
+    pre = run.preflight
+    if not isinstance(pre, dict):
+        return f"{run.run_id}: no preflight record"
+    ls = (pre.get("checks") or {}).get("local_space")
+    if not isinstance(ls, dict):
+        return f"{run.run_id}: the preflight has no operator readings"
+    mapped = ((identity or {}).get("runs") or {}).get(run.run_id)
+    if mapped is not None and (own_only or mapped.get("preflight_sha256") != run.preflight_sha256):
+        return f"{run.run_id}: the identity mapping names another preflight, or a run that records its own"
+    out = []
+    for name in ("evidence", "local_dir"):
+        x = ls.get(name)
+        if not isinstance(x, dict) or None in (_bytes(x.get("free")), _bytes(x.get("floor"))):
+            return f"{run.run_id}: local_space.{name} free or floor not a whole number of bytes"
+        r = {"name": name, "run": run.run_id, "free": x["free"], "floor": x["floor"], "total": _bytes(x.get("total")),
+             "path": x.get("path") or run.cfg.get("evidence_root" if name == "evidence" else "local_dir"),
+             "at": x.get("at_ms") or pre.get("at"), "purpose": f"{run.run_id}'s {name.replace('_', ' ')}"}
+        if _recorded(x):
+            if mapped is not None:
+                return f"{run.run_id}: the identity mapping labels a reading that records its own"
+            r.update(host={"machine_id": x["machine_id"]}, machine_id=x["machine_id"],
+                     filesystem={"device": x["device"], "mount": x["mount"]}, fs=("dev", x["machine_id"], x["device"]))
+        elif own_only:
+            return f"{run.run_id}: local_space.{name} without its machine and file system"
+        else:
+            e = ((mapped or {}).get("readings") or {}).get(f"local_space.{name}")
+            if e is None:
+                return f"{run.run_id}: local_space.{name} has no identity (none recorded, none in the mapping)"
+            fs = ("unknown", run.run_id, name) if e["filesystem"] == NOT_RECORDED else ("label", e["host"],
+                                                                                         e["filesystem"])
+            r.update(host={"label": e["host"]}, machine_id=None, filesystem={"label": e["filesystem"]},
+                     purpose=e["purpose"], source=e["source"], fs=fs)
+        out.append(r)
+    return out
+
+
+def _by_fs(readings):
+    """The readings grouped by file system: ``{fs: {free, floor, total,
+    readings}}`` (free: the least read, floor: the largest), or a reason
+    string when two readings of one file system contradict (another size)."""
+    out = {}
+    for r in readings:
+        g = out.setdefault(r["fs"], {"free": r["free"], "floor": r["floor"], "total": r["total"], "readings": []})
+        if g["total"] != r["total"]:
+            return f"{r['path']} and another path on one file system with different sizes: contradictory"
+        g["free"], g["floor"] = min(g["free"], r["free"]), max(g["floor"], r["floor"])
+        g["readings"].append({k: v for k, v in r.items() if k != "fs"})
+    return out
+
+
+def _data_reading(run, host):
+    """HOST_B's data mount at the run's preflight, or a reason string."""
+    x = ((run.preflight or {}).get("checks") or {}).get(f"host {host}")
+    if not isinstance(x, dict):
+        return f"{run.run_id}: no reading of {host}"
+    free, total = _bytes(x.get("free_data")), _bytes(x.get("total_data"))
+    if None in (free, total) or total == 0:
+        return f"{run.run_id}: {host}'s data mount free or size not a whole number of bytes"
+    return {"run": run.run_id, "host": {"address": host, "role": "HOST_B", "machine_id": x.get("machine_id")},
+            "filesystem": {"device": x.get("data_dev"), "path": x.get("data_path") or run.cfg["remote"]["data_mount"]},
+            "path": run.cfg["remote"]["data_mount"], "at": x.get("at_ms") or run.preflight.get("at"),
+            "purpose": f"{run.run_id}'s test directories", "free": free, "total": total}
+
+
+def _guard_floor(total, cfg):
+    g = cfg["stop_rules"]["guard"]
+    return common.free_floor(total, max(g["min_free_gib"], c3.FREE_FLOOR_GIB), max(g["min_free_pct"], c3.FREE_FLOOR_PCT))
+
+
+def fitness(run):
+    """A past run on its own machines (``run.identity`` set by ``floors``)."""
+    rs = operator_readings(run, run.identity, own_only=c3.label(run.run_id) not in ("m1", "m2"))
+    if isinstance(rs, str):
+        return {"result": UNKNOWN, "reason": rs}
+    own = run.operator_bytes
+    if own is None:
+        return {"result": UNKNOWN, "reason": f"{run.run_id}: its collection's size not known"}
+    ev_fs = [r["fs"] for r in rs if r["name"] == "evidence"]
+    checks, ok = [], True
+    groups = _by_fs(rs)
+    if isinstance(groups, str):
+        return {"result": UNKNOWN, "reason": groups}
+    for fs, g in groups.items():
+        # The run's own evidence on the evidence root's file system; where a
+        # file system is not recorded, on every one it could be.
+        added = own if fs in ev_fs or fs[0] == "unknown" else 0
+        left = g["free"] - added
+        checks.append({"readings": g["readings"], "free": g["free"], "added_after": {"own_evidence": added},
+                       "left": left, "floor": g["floor"], "result": _ok(left >= g["floor"])})
+        ok = ok and left >= g["floor"]
+    hb = _data_reading(run, run.cfg["host_roles"]["HOST_B"])
+    if isinstance(hb, str):
+        return {"result": UNKNOWN, "reason": hb, "operator": checks}
+    need = run.cfg["stop_rules"]["max_test_dir_bytes"] + _guard_floor(hb["total"], run.cfg)
+    hb.update(need=need, result=_ok(hb["free"] >= need))
+    ok = ok and hb["free"] >= need
+    return {"result": _ok(ok), "operator": checks, "host_b_data": hb}
+
+
+def headroom(k, s1, ev):
+    """S1's headroom from CAP2's preflight, on the machines S1 writes: the
+    operator (HOST_C) and HOST_B's data mount."""
+    rs = operator_readings(k, None, own_only=True)
+    if isinstance(rs, str):
+        return {"result": UNKNOWN, "reason": rs}
+    roles, kc = k.cfg["host_roles"], k.cfg
+    hc = ((k.preflight.get("checks") or {}).get(f"host {roles['HOST_C']}") or {})
+    if s1.get("host_roles") != roles or any(s1.get(x) != kc.get(x) for x in ("evidence_root", "local_dir",
+                                                                            "attempt_ledger", "load_host")) \
+            or s1["remote"].get("data_mount") != kc["remote"].get("data_mount"):
+        return {"result": UNKNOWN, "reason": "S1 writes elsewhere than CAP2 read (hosts, roles, operator paths, data "
+                                             "mount): its headroom not known from CAP2's preflight"}
+    if not isinstance(hc.get("machine_id"), str) or any(r["machine_id"] != hc["machine_id"] for r in rs):
+        return {"result": UNKNOWN, "reason": "CAP2's operator readings are not shown to be HOST_C's"}
+    if None in (ev, k.operator_bytes):
+        return {"result": UNKNOWN, "reason": "CAP2's or S1's evidence size not known"}
+    groups = _by_fs(rs)
+    if isinstance(groups, str):
+        return {"result": UNKNOWN, "reason": groups}
+    ev_fs = [r["fs"] for r in rs if r["name"] == "evidence"]
+    root = ("dev", hc["machine_id"], hc.get("root_dev"))
+    if _bytes(hc.get("root_dev")) is not None and root not in groups:
+        # HOST_C's root, apart from the operator's paths: nothing S1 adds; no
+        # floor recorded for it, so S1's guard floor (applied below).
+        if None in (_bytes(hc.get("free_root")), _bytes(hc.get("total_root"))):
+            return {"result": UNKNOWN, "reason": "HOST_C's root not known"}
+        groups[root] = {"free": hc["free_root"], "floor": None, "total": hc["total_root"], "readings": [
+            {"run": k.run_id, "host": {"machine_id": hc["machine_id"]}, "filesystem": {"device": hc["root_dev"],
+                                                                                       "mount": "/"},
+             "path": "/", "at": hc.get("at_ms"), "purpose": "HOST_C's root"}]}
+    elif _bytes(hc.get("root_dev")) is None:
+        return {"result": UNKNOWN, "reason": "HOST_C's root device not recorded"}
+    checks, ok = [], True
+    for fs, g in groups.items():
+        if g["total"] is None:
+            return {"result": UNKNOWN, "reason": "an operator file system's size not recorded"}
+        ev_here = fs in ev_fs
+        # Never below the recorded floor; S1's guard and the evidence root's
+        # 20 GiB as S1's preflight will ask them.
+        bases = {"recorded": g["floor"], "s1_guard": _guard_floor(g["total"], s1),
+                 "evidence_root": c3.EVIDENCE_MIN_FREE_GIB << 30 if ev_here else None}
+        floor = max(v for v in bases.values() if v is not None)
+        added = {"cap2_evidence": k.operator_bytes if ev_here else 0, "s1_evidence": 2 * math.ceil(ev) if ev_here
+                 else 0}
+        left = g["free"] - sum(added.values())
+        checks.append({"readings": g["readings"], "free": g["free"], "added_after": added, "left": left,
+                       "floor": floor, "floor_from": sorted(x for x, v in bases.items() if v == floor),
+                       "floor_inputs": bases, "result": _ok(left >= floor)})
+        ok = ok and left >= floor
+    hb = _data_reading(k, roles["HOST_B"])
+    if isinstance(hb, str):
+        return {"result": UNKNOWN, "reason": hb, "operator": checks}
+    if not isinstance(hb["host"]["machine_id"], str) or _bytes(hb["filesystem"]["device"]) is None \
+            or hb["filesystem"]["path"] != kc["remote"]["data_mount"]:
+        return {"result": UNKNOWN, "reason": "HOST_B's data mount without its machine and device", "operator": checks}
+    dirs = [k.ix.series(x, "allocated_bytes") for x in [f"node{i}-dir" for i in range(kc["settings"]["nodes"])]
+            + ["fdb-data", "fdb-trace"]]
+    kept = None if any(not x for x in dirs) or k.run_bytes is None else sum(x[-1][1] for x in dirs) + k.run_bytes
+    if kept is None or not all(math.isfinite(x[-1][1]) for x in dirs):
+        return {"result": UNKNOWN, "reason": "CAP2's run directories not known", "operator": checks}
+    need = s1["stop_rules"]["max_test_dir_bytes"] + _guard_floor(hb["total"], s1)
+    left = hb["free"] - math.ceil(kept)
+    hb.update(added_after={"cap2_run_directories_kept": math.ceil(kept)}, left=left, need=need, result=_ok(left >= need))
+    return {"result": _ok(ok and left >= need), "operator": checks, "host_b_data": hb}
+
+
+def floors(m, k, s1, identity, ev):
+    """Row 8's three parts and its result (PASS only when each passes)."""
+    m.identity = k.identity = identity
+    out = {"m_fitness": fitness(m), "cap_fitness": fitness(k), "s1_headroom": headroom(k, s1, ev)}
+    res = [out[x]["result"] for x in out]
+    out["result"] = UNKNOWN if UNKNOWN in res else PASS if all(x == PASS for x in res) else FAIL
+    return out
+
+
+def evaluate(m_dir, cap_dir, s1_cfg_path, identity_path):
     """The record of the gate (rows, inputs and verdict)."""
     with open(s1_cfg_path, "rb") as f:
         s1_raw = f.read()
-    return evaluate_cfg(m_dir, cap_dir, json.loads(s1_raw), hashlib.sha256(s1_raw).hexdigest())
+    return evaluate_cfg(m_dir, cap_dir, json.loads(s1_raw), hashlib.sha256(s1_raw).hexdigest(), identity_path)
 
 
-def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256):
+def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None):
     """``evaluate`` of S1's configuration as read (``s1``) with its file's
-    sha256: also the claim's recomputation (``campaign.check_gate``)."""
+    sha256: also the claim's recomputation (``campaign.check_gate``, which
+    passes the mapping's bytes it hashed as ``identity_raw``)."""
     m, k = Run(m_dir), Run(cap_dir)
+    if c3.label(m.run_id) not in ("m1", "m2") or c3.label(k.run_id) != "cap2" or c3.label(s1.get("run_id")) != "s1":
+        raise ValueError(f"the gate after M and CAP2 takes an M, CAP2 and S1 ({m.run_id}, {k.run_id}, "
+                         f"{s1.get('run_id')})")
+    identity, identity_sha = load_identity(identity_path, identity_raw)
+    ident = {"path": os.path.abspath(identity_path), "sha256": identity_sha}
     ss, sr = s1["settings"], s1["stop_rules"]
     # S's limits: the campaign's, or the configuration's where tighter.
     lim = {x: min(v, s1["limits"].get(x, v)) for x, v in budget.CEILINGS[c3.ceilings_name(s1["run_id"])].items()}
@@ -171,9 +430,9 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256):
     rows.append(row("5", "C2's unit within 1 % (M1)", _ok(sb.get("within_1pct")), value=sb.get("measured"),
                     limit=sb.get("expected")))
     if sv is None:
-        return _record(m, k, s1_sha256, s1, rows + [row(x, "needs S's values", UNKNOWN) for x in
+        return _record(m, k, s1_sha256, s1, ident, rows + [row(x, "needs S's values", UNKNOWN) for x in
                                                  ("6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
-                                                  "B1", "B2", "B3", "CAP1")])
+                                                  "B1", "B2", "B3", "CAP")])
     L0, D1, S4, L1 = sv["l0"], sv["d1"], sv["stage4_max_new"], sv["l1"]
     churn_n = ss["churn_seconds"] * ss["churn_rate"]
     st5_del = S4 + (L0 - L1 - D1)
@@ -184,14 +443,14 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256):
     m_h, k_h = m.span_h(), k.span_h()
     to15 = lambda x, h: None if x is None else x * S_HOURS / h  # noqa: E731
 
-    # CAP1's own validity and its reclaim conditions (one model).
+    # CAP2's own validity and its reclaim conditions (one model).
     rep = cap.analyse(k.samples, k.records, k.tl, k.cfg,
                       tuple(f"node{i}" for i in range(k.cfg["settings"]["nodes"])))
     cg = cap.gate(rep, k.tl, k.cfg)
     kres = k.result
     valid = kres.get("outcome") == c3.COMPLETE and kres.get("kind") == c3.CAP and kres.get("judged") is False \
         and all(rep[p]["evaluable"] for p in cap.PHASES)
-    rows.append(row("CAP1", "CAP1 Complete (a valid measurement), every phase evaluable", _ok(valid),
+    rows.append(row("CAP", "CAP2 Complete (a valid measurement), every phase evaluable", _ok(valid),
                     value=kres.get("outcome"), cap_result_sha256=k.result_sha256,
                     problems={p: rep[p]["problems"] for p in cap.PHASES}))
 
@@ -205,8 +464,8 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256):
     rows.append(row("6", "the private FoundationDB x 1.5 within 6 GiB and S1's cap", _ok(
         None if fdb15 is None else fdb15 <= c3.FDB_DIR_CAP_MAX and fdb15 <= sr["fdb_dir_cap_bytes"]),
         value=fdb15, limit=min(c3.FDB_DIR_CAP_MAX, sr["fdb_dir_cap_bytes"]),
-        formula="ceil(1.5 x max(M: data x distinct keys / 20,000 + traces to 15 h; CAP1: data + traces to 15 h))",
-        m_extrapolation=m_fdb, cap1_measured=k_fdb))
+        formula="ceil(1.5 x max(M: data x distinct keys / 20,000 + traces to 15 h; CAP2: data + traces to 15 h))",
+        m_extrapolation=m_fdb, cap_measured=k_fdb))
 
     # 7 and B3: the test directories and the evidence (logs, samples, ledger).
     m9 = m.tl.get("m9") or {}
@@ -217,7 +476,7 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256):
     k_ev = to15(k.run_bytes, k_h)
     ev = _max(m_ev, k_ev)
     nodes_k = [f"node{i}-dir" for i in range(k.cfg["settings"]["nodes"])]
-    # CAP1's directories at their largest: every sampler round that read
+    # CAP2's directories at their largest: every sampler round that read
     # them all (a round missing one is left out, never read as 0).
     peak_dirs = None
     for t, _ in k.ix.rows("controller"):
@@ -231,46 +490,59 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256):
                     _ok(None if None in (form, use) else form <= 12 * GIB and use <= sr["max_test_dir_bytes"]),
                     value={"rows": form, "projected_use": use}, limit={"rows": 12 * GIB,
                                                                        "s1_cap": sr["max_test_dir_bytes"]},
-                    formula="rows: nodes x allotment + #6 + 2 GiB; use: max(CAP1's peak directories, the nodes at "
-                            "their allotments + #6's base) + the evidence (B3)", cap1_peak_dirs=peak_dirs))
+                    formula="rows: nodes x allotment + #6 + 2 GiB; use: max(CAP2's peak directories, the nodes at "
+                            "their allotments + #6's base) + the evidence (B3)", cap_peak_dirs=peak_dirs))
     rows.append(row("B3", "the evidence (ledger, samples, logs) within the 2 GiB row", _ok(
         None if ev is None else ev <= c3.TEST_DIR_EXTRA), value=ev, limit=c3.TEST_DIR_EXTRA,
-        formula="max(M: per attempt and per round to S, logs by time or attempts; CAP1's run files as its "
+        formula="max(M: per attempt and per round to S, logs by time or attempts; CAP2's run files as its "
                 "collection recorded them, to 15 h)",
-        m_extrapolation=m_ev, cap1_measured=k_ev))
+        m_extrapolation=m_ev, cap_measured=k_ev))
 
-    # 8, 9: the floors, from both preflights (the smaller free space).
+    # 8: the free floors, each value on its own machine and file system
+    # (§15 "after CAP1: corrected rules", fix B); 9: the roots of HOST_A
+    # and HOST_B (the same two machines in both preflights).
     roles = s1["host_roles"]
     pre = [p for p in (m.preflight, k.preflight) if p]
+    r8 = floors(m, k, s1, identity, ev)
+    rows.append(row("8", "free floors: each past run on its own machines, S1's headroom on the machines it writes",
+                    r8["result"], value={x: r8[x]["result"] for x in ("m_fitness", "cap_fitness", "s1_headroom")},
+                    formula="past runs: each operator file system's free at the run's preflight less the run's own "
+                            "evidence (twice its collection) at least its own floor, HOST_B's data mount the run's "
+                            "test-directory cap above its floor; S1: CAP2's preflight on HOST_C and HOST_B less what "
+                            "CAP2 added after it (its evidence, its run directories) less S1's (its test-directory "
+                            "cap; its evidence, twice B3) at least each file system's floor",
+                    **{x: r8[x] for x in ("m_fitness", "cap_fitness", "s1_headroom")}))
     if len(pre) < 2:
-        rows.append(row("8", "free floors (both preflights)", UNKNOWN, reason="a preflight record missing"))
         rows.append(row("9", "the roots of HOST_A and HOST_B", UNKNOWN, reason="a preflight record missing"))
     else:
-        hb = [p["checks"].get(f"host {roles['HOST_B']}") or {} for p in pre]
-        free = None if any(x.get("free_data") is None for x in hb) else min(x["free_data"] for x in hb)
-        total = hb[0].get("total_data")
-        need = None if total is None else sr["max_test_dir_bytes"] + max(c3.FREE_FLOOR_GIB * GIB,
-                                                                          total * c3.FREE_FLOOR_PCT / 100)
-        ls = [(p["checks"].get("local_space") or {}).get("evidence") or {} for p in pre]
-        lfree = None if any(x.get("free") is None for x in ls) else min(x["free"] for x in ls)
-        lfloor = None if any(x.get("floor") is None for x in ls) else max(x["floor"] for x in ls)
-        left = None if None in (lfree, lfloor, ev, k.operator_bytes) else lfree - k.operator_bytes - 2 * ev
-        ok8 = None if None in (free, need, left) else free >= need and left >= max(
-            lfloor, c3.EVIDENCE_MIN_FREE_GIB * GIB)
-        rows.append(row("8", "free floors: HOST_B's data mount and the operator's evidence root", _ok(ok8),
-                        value={"host_b_free": free, "evidence_left": left},
-                        limit={"host_b_need": need, "evidence_floor": None if lfloor is None else max(
-                            lfloor, c3.EVIDENCE_MIN_FREE_GIB * GIB)},
-                        formula="HOST_B: S1's test-directory cap + max(10 GiB, 20 %); operator: free less CAP1's "
-                                "evidence (twice its collection) and S's (twice B3) at least its floor and 20 GiB"))
-        pct = {}
+        # That HOST_A and HOST_B are the same two machines in M2's preflight
+        # and CAP2's is asserted by the plan (§15 "Operator moved to HOST_C":
+        # only the operator moved), not proven by M2's records, which carry
+        # no machine ID. Where both preflights record one, they must agree;
+        # two that differ are a contradiction (not known). CAP2's tools
+        # record them: there HOST_A and HOST_B each carry one, and the roles
+        # are different machines.
+        k_ids = {r: (k.preflight["checks"].get(f"host {roles[r]}") or {}).get("machine_id") for r in sorted(roles)}
+        k_known = [x for x in k_ids.values() if isinstance(x, str) and x]
+        cap_ok = all(isinstance(k_ids.get(r), str) and k_ids[r] for r in ("HOST_A", "HOST_B")) \
+            and len(set(k_known)) == len(k_known)
+        pct, same = {}, {}
         for h in (roles["HOST_A"], roles["HOST_B"]):
             vals = [p["checks"].get(f"host {h}") or {} for p in pre]
-            pct[h] = None if any(v.get("free_root") is None or not v.get("total_root") for v in vals) else min(
+            ids = {run.run_id: v.get("machine_id") if isinstance(v.get("machine_id"), str) else None
+                   for run, v in zip((m, k), vals)}
+            known = {x for x in ids.values() if x is not None}
+            same[h] = {"machine_ids": ids, "basis": "recorded in both preflights" if None not in ids.values()
+                       else "asserted by the plan, not recorded in every preflight"}
+            pct[h] = None if len(known) > 1 or any(v.get("free_root") is None or not v.get("total_root")
+                                                   for v in vals) else min(
                 100 * v["free_root"] / v["total_root"] for v in vals)
+            if len(known) > 1:
+                same[h]["basis"] = "contradictory: two machine IDs"
         rows.append(row("9", "the roots of HOST_A and HOST_B at least 10 % free", _ok(
-            None if None in pct.values() else all(v >= c3.ROOT_PREFLIGHT_PCT for v in pct.values())), value=pct,
-            limit=c3.ROOT_PREFLIGHT_PCT))
+            None if None in pct.values() or not cap_ok else all(v >= c3.ROOT_PREFLIGHT_PCT for v in pct.values())),
+            value=pct, limit=c3.ROOT_PREFLIGHT_PCT, same_machines=same,
+            cap_machines={"machine_ids": k_ids, "result": _ok(cap_ok)}))
 
     # 10: memory at R_b against HOST_B's available memory less 2 GiB.
     def rss(run, p):
@@ -297,9 +569,9 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256):
     limit10 = None if len(avail) < 4 or None in avail else min(avail) - 2 * GIB
     rows.append(row("10", "memory at R_b within HOST_B's available memory less 2 GiB", _ok(
         None if None in (mem, limit10) else mem <= limit10), value=mem, limit=limit10,
-        formula="max(M: each process linear from zero by its driver, FoundationDB with its 1 GiB cache; CAP1: the "
+        formula="max(M: each process linear from zero by its driver, FoundationDB with its 1 GiB cache; CAP2: the "
                 "sum of the processes' peaks) + 256 MiB for the processes not sampled (the guards, the sentinel, "
-                "sshd)", m_extrapolation=m_mem, cap1_measured=k_mem, unsampled_allowance=UNSAMPLED_ALLOWANCE))
+                "sshd)", m_extrapolation=m_mem, cap_measured=k_mem, unsampled_allowance=UNSAMPLED_ALLOWANCE))
 
     # 11, 12: the stages' times.
     r3, rd, rg = m.rate("3", "PUT"), m.rate("5", "DELETE"), m.rate("7", "GET", "verify")
@@ -326,43 +598,43 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256):
         all(stages[s] <= mx[s] for s in stages) and total <= S_HOURS * 3600 and reclaim11 == PASS)
     rows.append(row("11", "S within 15 h; each stage within its maximum; stage 5 by the cohort-drain model", _ok(ok11),
                     value={"stages_s": stages, "total_s": total}, limit={"stages_s": mx, "total_s": S_HOURS * 3600},
-                    formula="each stage max(M at M4's rates with CAP1's P2 rate for stage 5 (reading A), CAP1 as "
-                            "run + 75 s for stages 4 and 5); total max(M's sum + 3,000 s, CAP1's run + 150 s); and "
+                    formula="each stage max(M at M4's rates with CAP2's P2 rate for stage 5 (reading A), CAP2 as "
+                            "run + 75 s for stages 4 and 5); total max(M's sum + 3,000 s, CAP2's run + 150 s); and "
                             "cap.gate's 11",
-                    m_extrapolation=t_m, cap1_measured=t_k, cap_gate_11=cg.get("11")))
+                    m_extrapolation=t_m, cap_measured=t_k, cap_gate_11=cg.get("11")))
     rows.append(row("12", "stage 7 within 240 min", _ok(None if stages is None else stages["7"] <= 240 * 60),
                     value=None if stages is None else stages["7"], limit=240 * 60))
-    for n, cond in (("13", "D1's records reclaimed within 1,200 s (CAP1 P1)"),
-                    ("14", "C1b's 3,000 s from D1's last acknowledgement (CAP1 P1)")):
+    for n, cond in (("13", "D1's records reclaimed within 1,200 s (CAP2 P1)"),
+                    ("14", "C1b's 3,000 s from D1's last acknowledgement (CAP2 P1)")):
         rows.append(row(n, cond, (cg.get(n) or {}).get("result", UNKNOWN), value=cg.get(n)))
-    # 15: the churn, M's (M4) and CAP1's at S's length with the reclaim under it.
+    # 15: the churn, M's (M4) and CAP2's at S's length with the reclaim under it.
     m_churn = (meas.get("M4") or {}).get("measured") and ((m.tl.get("6") or {}).get("churn") or {}).get("done")
     k_churn = (cg.get("churn") or {}).get("result")
-    rows.append(row("15", "the churn 5 + 5/s sustained (M4 and CAP1's 5,400 s, the reclaim keeping pace)",
+    rows.append(row("15", "the churn 5 + 5/s sustained (M4 and CAP2's 5,400 s, the reclaim keeping pace)",
                     UNKNOWN if k_churn not in (PASS, FAIL) or m_churn is None else
-                    PASS if (k_churn == PASS and m_churn) else FAIL, value={"m": m_churn, "cap1": cg.get("churn")}))
+                    PASS if (k_churn == PASS and m_churn) else FAIL, value={"m": m_churn, "cap": cg.get("churn")}))
 
     # B1, B2: the attempts and the PUT bytes.
     att = _max(att_m, k.intents())
     rows.append(row("B1", "attempts within S's limit", _ok(att <= lim.get("max_attempts", 0)), value=att,
-                    limit=lim.get("max_attempts"), m_extrapolation=att_m, cap1_measured=k.intents()))
+                    limit=lim.get("max_attempts"), m_extrapolation=att_m, cap_measured=k.intents()))
     pb = _max(puts_m * ss["object_size"], k.intents("PUT") * ss["object_size"])
     rows.append(row("B2", "PUT bytes within S's limit", _ok(pb <= lim.get("max_body_bytes", 0)), value=pb,
                     limit=lim.get("max_body_bytes"), m_extrapolation=puts_m * ss["object_size"],
-                    cap1_measured=k.intents("PUT") * ss["object_size"]))
-    return _record(m, k, s1_sha256, s1, rows)
+                    cap_measured=k.intents("PUT") * ss["object_size"]))
+    return _record(m, k, s1_sha256, s1, ident, rows)
 
 
-def _record(m, k, s1_sha256, s1, rows):
-    order = [str(i) for i in range(1, 16)] + ["B1", "B2", "B3", "CAP1"]
+def _record(m, k, s1_sha256, s1, ident, rows):
+    order = [str(i) for i in range(1, 16)] + ["B1", "B2", "B3", "CAP"]
     rows = sorted(rows, key=lambda r: order.index(r["n"]))
-    return {"gate": "after M and CAP1 (r110-next-plan.md §6.4, §15 \"CAP1\")", "campaign": c3.CAMPAIGN,
-            "m_run_id": m.run_id, "m_result_sha256": m.result_sha256,
+    return {"gate": "after M and CAP2 (r110-next-plan.md §6.4, §15 \"after CAP1: corrected rules\")",
+            "campaign": c3.CAMPAIGN, "m_run_id": m.run_id, "m_result_sha256": m.result_sha256,
             "cap_run_id": k.run_id, "cap_result_sha256": k.result_sha256,
-            "s1_run_id": s1["run_id"], "s1_config_sha256": s1_sha256,
+            "s1_run_id": s1["run_id"], "s1_config_sha256": s1_sha256, "capacity_identity": ident,
             "rows": rows, "verdict": MET if all(r["result"] == PASS for r in rows) and len(rows) == len(order)
             else NOT_MET,
-            "note": "CAP1's data is used for this gate only, never for S's results"}
+            "note": "CAP2's data is used for this gate only, never for S's results"}
 
 
 def write(record, path):
@@ -374,21 +646,26 @@ def write(record, path):
 
 
 def main(argv=None):
-    """``<M evidence dir> <CAP1 evidence dir> <S1 configuration> <record path>``
-    (offline; the record is never overwritten)."""
+    """``<M evidence dir> <CAP2 evidence dir> <S1 configuration> <capacity
+    identity mapping> <record path>`` (offline; the record is never
+    overwritten)."""
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 4:
-        print("usage: python3 -I -m r110.gate <M evidence> <CAP1 evidence> <S1 configuration> <record>",
-              file=sys.stderr)
+    if len(argv) != 5:
+        print("usage: python3 -I -m r110.gate <M evidence> <CAP2 evidence> <S1 configuration> <capacity identity> "
+              "<record>", file=sys.stderr)
         return 2
-    out = os.path.realpath(argv[3])
+    out = os.path.realpath(argv[4])
     for d in argv[:2]:
         if os.path.commonpath([out, os.path.realpath(d)]) == os.path.realpath(d):
             print(f"the record is stored outside both evidence directories, not in {d}", file=sys.stderr)
             return 2
-    rec = evaluate(*argv[:3])
-    sha = write(rec, argv[3])
-    print(json.dumps({"verdict": rec["verdict"], "record": argv[3], "sha256": sha,
+    try:
+        rec = evaluate(*argv[:4])
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    sha = write(rec, argv[4])
+    print(json.dumps({"verdict": rec["verdict"], "record": argv[4], "sha256": sha,
                       "rows": {r["n"]: r["result"] for r in rec["rows"]}}, indent=1))
     return 0 if rec["verdict"] == MET else 1
 

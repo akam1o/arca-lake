@@ -22,6 +22,7 @@ from r110.tests import test_c3 as t3
 from r110.tests import test_driver as td
 
 CAP_ID = "r110-c3-cap1-20270101T000000Z"
+CAP2_ID = "r110-c3-cap2-20270101T000000Z"
 NODES = ("node0", "node1", "node2", "node3")
 PROCS = ("fdb", "controller", "gateway0", "load", "sampler") + NODES
 IV = 15_000
@@ -612,7 +613,8 @@ class Kind(unittest.TestCase):
     def test_the_run_id_and_kind(self):
         self.assertEqual((c3.label(CAP_ID), c3.kind(CAP_ID), c3.third(CAP_ID)), ("cap1", "cap", "cap1"))
         self.assertEqual(c3.ceilings_name(CAP_ID), "r110-c3-s")
-        for bad in ("r110-c3-cap2-20270101T000000Z", "r110-c3-cap-20270101T000000Z", "r110-c3-c1-20270101T000000Z"):
+        self.assertEqual((c3.label(CAP2_ID), c3.kind(CAP2_ID)), ("cap2", "cap"))
+        for bad in ("r110-c3-cap3-20270101T000000Z", "r110-c3-cap-20270101T000000Z", "r110-c3-c1-20270101T000000Z"):
             self.assertIsNone(c3.label(bad), bad)
         cfg = driver.validate(cap_cfg())
         self.assertEqual(c3.run_max_s(cfg), 15 * 3600)
@@ -665,9 +667,9 @@ class CapLedger(unittest.TestCase):
     the slot it takes; S1 only after a Complete CAP1 and with the gate's
     record met (``campaign.check_gate``); no S2 or S3."""
 
-    setUp, tearDown, cfg, head, slot, approval, claim, record, finish, gate_extra = (
+    setUp, tearDown, cfg, head, slot, approval, claim, record, finish, gate_extra, cap2_done = (
         t3.Ledger.setUp, t3.Ledger.tearDown, t3.Ledger.cfg, t3.Ledger.head, t3.Ledger.slot, t3.Ledger.approval,
-        t3.Ledger.claim, t3.Ledger.record, t3.Ledger.finish, t3.Ledger.gate_extra)
+        t3.Ledger.claim, t3.Ledger.record, t3.Ledger.finish, t3.Ledger.gate_extra, t3.Ledger.cap2_done)
 
     def cap_claim(self, cfg, command="run", **extra):
         return self.claim(cfg, command, **dict({"kind": "cap", "judged": False}, **extra))
@@ -681,19 +683,26 @@ class CapLedger(unittest.TestCase):
         m2 = self.cfg("m2")
         self.claim(m2)
         self.finish(m2, c3.COMPLETE)
-        with self.assertRaisesRegex(c3.Refused, "a Complete CAP1"):
+        with self.assertRaisesRegex(c3.Refused, "a Complete CAP2"):
             self.claim(self.cfg("s1"))
         cap1 = self.cfg("cap1")
         self.assertEqual(self.cap_claim(cap1, "preflight")["slot"], 3)
         self.assertEqual(self.cap_claim(cap1)["slot"], 3)
-        with self.assertRaisesRegex(c3.Refused, "a Complete CAP1"):
+        with self.assertRaisesRegex(c3.Refused, "a Complete CAP2"):
             self.claim(self.cfg("s1"))
-        self.finish(cap1, c3.COMPLETE)
+        self.finish(cap1, c3.INCOMPLETE)
+        with self.assertRaisesRegex(c3.Refused, "a Complete CAP2"):
+            self.claim(self.cfg("s1"))
+        cap2 = self.cfg("cap2")
+        self.assertEqual(self.cap_claim(cap2, "preflight")["slot"], 4)
+        self.assertEqual(self.cap_claim(cap2)["slot"], 4)
+        self.finish(cap2, c3.COMPLETE)
         s1 = self.cfg("s1")
-        self.assertEqual(self.claim(s1)["slot"], 4)
+        self.assertEqual(self.claim(s1)["slot"], 5)
         self.finish(s1, judge.FAILED)
         for lb in ("s2", "s3"):
-            with self.assertRaisesRegex(c3.Refused, "the campaign's 4 runs are used|no s"):
+            with self.assertRaisesRegex(c3.Refused, "the campaign's 5 runs are used|the campaign's 4 runs are "
+                                                    "used|no s"):
                 self.claim(self.cfg(lb))
 
     def test_after_a_complete_m1_cap1_then_s1_and_no_rerun(self):
@@ -704,10 +713,13 @@ class CapLedger(unittest.TestCase):
         self.assertEqual(self.cap_claim(cap1)["slot"], 2)
         with self.assertRaisesRegex(c3.Refused, "no M after CAP1"):
             self.claim(self.cfg("m2"))
-        # A CAP1 closed without a result is Incomplete: never S1 after it.
+        # A CAP1 closed without a result is Incomplete: never S1 after it,
+        # and no CAP2 outside the revision's slot 4.
         self.assertEqual(c3.close(cap1)["outcome"], c3.INCOMPLETE)
-        with self.assertRaisesRegex(c3.Refused, "a Complete CAP1"):
+        with self.assertRaisesRegex(c3.Refused, "a Complete CAP2"):
             self.claim(self.cfg("s1"))
+        with self.assertRaisesRegex(c3.Refused, "takes slot 4, not slot 3"):
+            self.cap_claim(self.cfg("cap2"))
         with self.assertRaisesRegex(c3.Refused, "no s2: CAP1 took S2's slot"):
             self.claim(self.cfg("s2"))
         with self.assertRaisesRegex(c3.Refused, "no s3"):
@@ -737,12 +749,8 @@ class CapLedger(unittest.TestCase):
             c3.check_slot(entries, "r110-c3-cap1-20270101T000000Z", "run")
 
     def test_s1_needs_the_gates_record_met_and_naming_the_ledgers_runs(self):
-        m1 = self.cfg("m1")
-        self.claim(m1)
-        self.finish(m1, c3.COMPLETE)
+        self.cap2_done(c3.COMPLETE)
         cap1 = self.cfg("cap1")
-        self.cap_claim(cap1)
-        self.finish(cap1, c3.COMPLETE)
         s1 = self.cfg("s1")
         good = self.gate_extra(s1)
         cases = [
@@ -754,7 +762,7 @@ class CapLedger(unittest.TestCase):
             (self.gate_extra(s1, m_result_sha256="e" * 64), "m_result_sha256 is not"),
             (self.gate_extra(s1, s1_run_id="r110-c3-s1-20270102T000000Z"), "s1_run_id is not"),
             (self.gate_extra(s1, s1_config_sha256="e" * 64), "s1_config_sha256 is not"),
-            (dict(good, cap_result_sha256="e" * 64), "not CAP1's result"),
+            (dict(good, cap_result_sha256="e" * 64), "not CAP2's result"),
             (dict(good, gate_record_sha256="e" * 64), "differs from the approved one"),
             (dict(good, gate_record="/nowhere/gate.json"), "not read"),
         ]
@@ -768,7 +776,7 @@ class CapLedger(unittest.TestCase):
                 c3.check_approval(self.approval(s1, **bad), s1, self.tools)
         with self.assertRaisesRegex(c3.Refused, "S1's approval fields only"):
             c3.check_approval(self.approval(cap1, kind="cap", judged=False, gate_record="/x"), cap1, self.tools)
-        self.assertEqual(self.claim(s1, **good)["slot"], 3)
+        self.assertEqual(self.claim(s1, **good)["slot"], 5)
 
     def test_caps_approval_is_its_own(self):
         m1 = self.cfg("m1")
