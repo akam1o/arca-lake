@@ -2809,7 +2809,8 @@ rules below apply **from CAP2 on**. Nothing earlier is rewritten.
      its evidence with the fixed analyser is kept privately, labelled
      "diagnostic / non-admissible", and changes no verdict.
 3. **Fix A: R5a, the refusal rule by the phase's place in S's order**
-   (`cap.py`).
+   (`cap.py`). It applies only to a new CAP run, CAP2. It is never applied
+   to CAP1's evidence and never changes CAP1's verdict.
    - **P1** (D1's drain *before* the fill's refusal) keeps the rule. Any
      admission state of 3 or more in its window, or its stage's recorded
      refusal start at or before the drain's end, makes P1 not evaluable.
@@ -2828,7 +2829,19 @@ rules below apply **from CAP2 on**. Nothing earlier is rewritten.
      - there is a refusal at the base without such a recorded start;
      - the phase's own stage records a refusal start at or before the
        drain's end;
-     - the admission state is not sampled over the window.
+     - the admission state is not sampled over the window;
+     - the carried state rises at any sample from its recorded start
+       through the refused part of the window. A worse state is entered
+       at once, so a rise is another refusal replacing the carried one.
+       A fall from 4 to 3 is allowed, because the controller leaves a
+       refusal one state at a time (`backpressure.rs`, `step_inner`).
+   - **Limitation.** A refusal that begins while the carried one is still
+     3 or more, at the same value, cannot be told apart in the samples. A
+     gateway's stale admission record is also escalated to 3
+     (`crates/gateway/src/cluster/admission.rs`). A gateway's refusal
+     leaves no shard. Refusals that leave records to reclaim are caught by
+     the counters of shards the nodes refused and PUTs the commit queue
+     refused, which every phase keeps.
    - **Every phase keeps** all the other checks:
      - the contamination checks (orphans removed, shard writes the nodes
        refused for capacity, PUTs the commit queue refused), now counted
