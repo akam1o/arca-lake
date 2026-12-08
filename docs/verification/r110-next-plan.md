@@ -2964,3 +2964,81 @@ rules below apply **from CAP2 on**. Nothing earlier is rewritten.
    - `test_c3_revision`: every refusal of the revision;
    - `test_c3_hosts`: the identity fields;
    - the mutation entries for each of these.
+
+### 2026-12-08, before CAP2: the tools pin for CAP2 and S1, CAP2's configuration and its approval (no run)
+
+No run, no claim and no preflight is made by this record, and no value of
+this plan moves. CAP2's approval cites this record (`pin_changes[].record`).
+
+1. **Basis.** The user's instruction of 2026-12-07 and §15 "2026-12-07,
+   after CAP1: corrected rules, CAP2 (slot 4) and S1 (slot 5)". Binary H
+   is unchanged: commit `6fa65b39c304d3590b50c98665cd78bb2b4060b5`,
+   sha256 `89b4566364a233433e7a586a6f4dc130b930bf829b43d2a12b62e1453b6cf995`,
+   build record `63d37df4fbd8fcf630105d1508e264e61a3772df79c756e8606f82495bafc46d`.
+2. **The tools pin for CAP2 and S1** is `db5ab0e67cfd21f5effb5e375139dc2c72a53ac3`,
+   `tools_sha256` `ab53896df7d02a4883901f9f95d30cd0ebb927101890da582ecf616462723914`,
+   computed in a clean worktree of that commit; every file's sha256 equals
+   its git object's:
+
+   | file | sha256 |
+   | --- | --- |
+   | `__init__.py` | `cb992947532206865a02a2469ca06ab860d4b63f15bea7adc0b97efdda292564` |
+   | `budget.py` | `8f13c6e4b957d6f256887302be71a10affe5957c3d2cd630c53e9edb337685ef` |
+   | `campaign.py` | `57b7d04168a08a09c700dd4887b847021b61b2c513f72f7234bf1be7df69925d` |
+   | `candidate.py` | `fc471432c596ce0f730af7ab31c890f09ab98ec582be7187f9f297b9aeb1ee10` |
+   | `cap.py` | `3e7acee8949e6169f8a0ebe27c631ff075eeb468bc452c01319fb35b91465cd1` |
+   | `common.py` | `735d1458b230913cefaf35a299326ff51664899cfc2c498899e4407d25cea1e9` |
+   | `driver.py` | `fbe39a1d2d09a75fa427d1ad54e73fd2bcfc3906574140322abd2c4820bd87ad` |
+   | `evidence.py` | `cbc6f37f0c356f0eb2d827dff92f2ab47ffc86501d935709a5b43c053e3119ac` |
+   | `gate.py` | `d606d90d2ab4c10b45164f26b74661485f75ff7a601f6da2818c90bc7794ad88` |
+   | `guard.py` | `8fdb6e3a4ca6d5011d59813e3350979ef67e611591834ec56780470cad4c6c6e` |
+   | `judge.py` | `541a356bd6dff5fbfab12b6f039544012603d09206aa4580e9c4b0201d0c1f4d` |
+   | `ledger.py` | `506d0bfe19aebc442800736d07db7fe88064e238157d69406655fa90a05f78ef` |
+   | `load.py` | `227a690dec32b376173fda60cf510d2b896518c52d65412b7b0e454620976d6b` |
+   | `proc.py` | `e99b83c44b14dbe0c93a6457385c2fddbee19b844e965cf22d264a02222981a4` |
+   | `remote.py` | `a0f64233721fc4f0ebc800e07ac0c91541f5303bd2ab5373fad0e81036322ed0` |
+   | `s3.py` | `6c5dfbfa736c76ff9ee1d6bb03587bcd65fcd4705e6ec91f434172a06e9b8a34` |
+   | `sampler.py` | `d91f395355883748bc1b653527570cf7236fe0cd1e4d7fbed85697674574db52` |
+   | `watchdog.py` | `f43bb731ae583ac6d6abb2cd309b7b853e1e5791c6501c74cd5ad0f69d008b9f` |
+
+   Merged since CAP1's pin (`fe99e2e8`):
+   - #121: fix A;
+   - #122: fix B, the slot revision and the record "after CAP1: corrected
+     rules";
+   - #123: serde_json 1.0.157 (`Cargo.lock` and `CHANGELOG` only, not
+     the tools). H is not affected: `raw_value` is not enabled in H's
+     dependency graph;
+   - #124: mutation entries (tests only).
+3. **`pin_changes` for CAP2's approval**, derived by the tools from the
+   ledger's history (`campaign.required_pin_changes`), three entries:
+   `[{"item": "tools", "from": "672369fdbf863c0e155d122aedd8e31712570823aaa87581ca221b41e564bad2", "record": "2026-12-08, before CAP2: the tools pin for CAP2 and S1, CAP2's configuration and its approval (no run)"},
+   {"item": "tools", "from": "ad5fe9c61c1e0dadac84bef8794fa8893f22459b948b7778332206000b298389", "record": "2026-12-08, before CAP2: the tools pin for CAP2 and S1, CAP2's configuration and its approval (no run)"},
+   {"item": "tools", "from": "0d7c9ddda1dbe3e167c127131d1d7e22ffac01942c176050408896eca0606e1b", "record": "2026-12-08, before CAP2: the tools pin for CAP2 and S1, CAP2's configuration and its approval (no run)"}]`
+   (M1, M2 and CAP1 respectively).
+4. **CAP2.**
+   - Kind `cap`, `judged: false`, slot 4, `campaign_revision` naming
+     the record "2026-12-07, after CAP1: corrected rules, CAP2 (slot 4)
+     and S1 (slot 5)" (five runs at most, slots `{"cap2": 4, "s1": 5}`).
+   - S1's values and the limits are unchanged: §15 "before CAP1" item 3
+     and "after CAP1: corrected rules" item 6. Roles as CAP1's: HOST_C the
+     operator, HOST_B every test process.
+   - Approval scope: `preflight`, `run`, `collect`, `teardown`. The
+     window is at most 24 h and covers the run's 15 h, the 30 min drain and
+     the 30 min collection.
+   - The run ID, the configuration's sha256 and the window are fixed in
+     the approval, not here.
+5. **The attempt ledger.**
+   - Expected head: seq 10 `2a36a4e4…` on HOST_C, read again and verified
+     there before the claim.
+   - The claim reads CAP1's verdict from the evidence path the ledger
+     records. That path exists only on the operator (HOST_C), so a check
+     run off the operator refuses CAP2. This was seen in an offline
+     precheck on a copy of the ledger.
+   - The same precheck, with CAP1's result read from a verified backup,
+     gave CAP2 slot 4 and refused S1. That is an offline check, not a
+     claim.
+6. **No host contact for CAP2.** The hosts were unreachable on 2026-12-07
+   and 2026-12-08; nothing has contacted them for CAP2. CAP1's verdict,
+   its `NOT MET` gate record and its evidence are unchanged. If CAP2 is
+   not Complete or the gate is not `MET`, S1 is not run and nothing is
+   retried.
