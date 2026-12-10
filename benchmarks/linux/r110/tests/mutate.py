@@ -719,7 +719,7 @@ muts = [
  ("gate: the guard's floor below a recorded one taken", 'r110/gate.py', '"s1_guard": _guard_floor(g["total"], s1),', '"s1_guard": 0,', 'test_gate'),
  ("gate: HOST_C's root shown without the floor applied", 'r110/gate.py', '"floor": floor, "floor_from": sorted(x for x, v in bases.items() if v == floor),', '"floor": g["floor"] or 0, "floor_from": sorted(x for x, v in bases.items() if v == floor),', 'test_gate'),
  ('gate: row 9 two machine IDs of one host taken', 'r110/gate.py', '            pct[h] = None if len(known) > 1 or any(', '            pct[h] = None if any(', 'test_gate'),
- ('revision: the mapping read again by its path for the recomputation', 'r110/campaign.py', 'ident["path"], ident_raw)', 'ident["path"])', 'test_c3_revision'),
+ ('revision: the mapping read again by its path for the recomputation', 'r110/campaign.py', 'ident["path"], ident_raw,\n', 'ident["path"],\n', 'test_c3_revision'),
  ("gate: CAP2's run directories not counted on HOST_B", 'r110/gate.py', '    left = hb["free"] - math.ceil(kept)\n', '    left = hb["free"]\n', 'test_gate'),
  ("gate: CAP2's operator not shown to be HOST_C", 'r110/gate.py', '    if not isinstance(hc.get("machine_id"), str) or any(r["machine_id"] != hc["machine_id"] for r in rs):', '    if False:', 'test_gate'),
  ('gate: S1 writing elsewhere than CAP2 read', 'r110/gate.py', '    if s1.get("host_roles") != roles or any(s1.get(x) != kc.get(x) for x in ("evidence_root", "local_dir",', '    if False and any(s1.get(x) != kc.get(x) for x in ("evidence_root", "local_dir",', 'test_gate'),
@@ -763,7 +763,7 @@ muts = [
  ("c4: another campaign's name in a configuration", 'r110/campaign.py', '        if cfg.get("campaign") != camp:', '        if cfg.get("campaign") not in (CAMPAIGN, CAMPAIGN4):', 'test_c4'),
  ("c4: r110-c3's revision in an r110-c4 configuration", 'r110/campaign.py', '            if "campaign_revision" in cfg:\n                error(f"campaign_revision: {CAMPAIGN}\'s only', '            if False:\n                error(f"campaign_revision: {CAMPAIGN}\'s only', 'test_c4'),
  ('c4: the inherited M not checked in a configuration', 'r110/campaign.py', '            why = inherited_m_problem(cfg)\n            if why:\n                error(why)', '            why = None\n            if why:\n                error(why)', 'test_c4'),
- ('c4: an inherited M in an r110-c3 configuration', 'r110/campaign.py', '        elif "inherited_m" in cfg:', '        elif False:', 'test_c4'),
+ ('c4: an inherited M in an r110-c3 configuration', 'r110/campaign.py', '        if camp == CAMPAIGN and "inherited_m" in cfg:', '        if False:', 'test_c4'),
  ("c4: the inherited M's fields not all required", 'r110/campaign.py', '    if not isinstance(im, dict) or set(im) != set(INHERITED_M) - {"r_b"} | set(INHERITED_PATHS):', '    if not isinstance(im, dict):', 'test_c4'),
  ('c4: a pinned value of the inherited M not compared', 'r110/campaign.py', '        if k != "r_b" and im[k] != v:', '        if False:', 'test_c4'),
  ("c4: the inherited M's paths not absolute", 'r110/campaign.py', '        if not (isinstance(p, str) and os.path.isabs(p) and os.path.normpath(p) == p):\n            return f"inherited_m.{k}', '        if not isinstance(p, str):\n            return f"inherited_m.{k}', 'test_c4'),
@@ -800,6 +800,11 @@ muts = [
  ('c4: not judged as amended', 'r110/judge.py', 'AMENDED = (CAMPAIGN, "r110-c3", "r110-rh", "r110-c4")', 'AMENDED = (CAMPAIGN, "r110-c3", "r110-rh")', 'test_c4'),
  ('c4: the timeline names r110-c3', 'r110/driver.py', '            self.tl["campaign"] = c3.campaign_of(cfg["run_id"])', '            self.tl["campaign"] = c3.CAMPAIGN', 'test_c4'),
  ("c4: the busy check reads r110-c3's ledger", 'r110/candidate.py', 'campaign=c3.campaign_of(cfg.get("run_id")) or c3.CAMPAIGN)', 'campaign=c3.CAMPAIGN)', 'test_c4'),
+ ('gate: an S or a CAP taken as M', 'r110/gate.py', '        if c3.label(m.run_id) not in ("m1", "m2"):', '        if False:', 'test_gate'),
+ ("c4: the gate on another CAP than the claim's", 'r110/gate.py', '    if cap_run_id is not None and k.run_id != cap_run_id:', '    if False:', 'test_c4'),
+ ("c4: the claim's CAP not passed to the gate", 'r110/campaign.py', '                                  cap_run_id=cap)', '                                  cap_run_id=None)', 'test_c4'),
+ ("c4: the recomputed gate's M and CAP not compared", 'r110/campaign.py', '        if again.get(k) != v:', '        if False:', 'test_c4'),
+ ("c4: the recomputed gate's M digest not compared", 'r110/campaign.py', '    if c4:\n        want["m_manifest_sha256"]', '    if False:\n        want["m_manifest_sha256"]', 'test_c4'),
 ]
 
 # Entries whose removal makes the code under test wait for ever: their

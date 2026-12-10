@@ -3124,7 +3124,8 @@ are set in a later "before c4 CAP1" record. The rules below apply to
    - CAP1 `Incomplete` (seq 10, `2a36a4e4…`; the analyser's flaw, fixed
      since by #121 and #122, item 4 of §15 "after CAP1: Incomplete");
    - CAP2 `Incomplete`, closed with no result (seq 13): the shared
-     virtualisation host went down during its stage 3;
+     virtualisation host went down during its stage 3 (§15 "2026-12-10,
+     after CAP2: interrupted by a host outage (Incomplete; S1 not run)");
    - slot 5 unused, and never used. S was never run in `r110-c3`.
 
    Its ledger, evidence, approvals, configurations and gate records are
@@ -3235,6 +3236,10 @@ are set in a later "before c4 CAP1" record. The rules below apply to
    - the approval's campaign and record;
    - `inherited_m` (configuration) and `check_inherited_m` (claim);
    - the gate's pinned M and its digest of the bytes read (`gate.Run`);
+   - the claim's recomputation of the gate takes the exact CAP the ledger
+     gives (its evidence naming another run is refused), and its M and
+     CAP (run IDs, result digests, and M2's file digest) must be the
+     ledger's and the pin's;
    - `init-ledger` and the timeline naming the run's campaign.
 
    `r110-c3`'s rules and records are unchanged.

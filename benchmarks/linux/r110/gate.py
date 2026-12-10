@@ -412,11 +412,14 @@ def evaluate(m_dir, cap_dir, s1_cfg_path, identity_path):
     return evaluate_cfg(m_dir, cap_dir, json.loads(s1_raw), hashlib.sha256(s1_raw).hexdigest(), identity_path)
 
 
-def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None):
+def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None, cap_run_id=None):
     """``evaluate`` of S1's configuration as read (``s1``) with its file's
     sha256: also the claim's recomputation (``campaign.check_gate``, which
-    passes the mapping's bytes it hashed as ``identity_raw``)."""
+    passes the mapping's bytes it hashed as ``identity_raw`` and the CAP it
+    chose as ``cap_run_id``: another run's evidence there is refused)."""
     m, k = Run(m_dir), Run(cap_dir)
+    if cap_run_id is not None and k.run_id != cap_run_id:
+        raise ValueError(f"the CAP's evidence is {k.run_id}'s, not {cap_run_id}'s")
     camp = c3.campaign_of(s1.get("run_id"))
     if camp == c3.CAMPAIGN4:
         # r110-c4 (§15 "2026-12-10, a new campaign r110-c4"): M is r110-c3's

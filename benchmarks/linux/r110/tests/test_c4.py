@@ -178,8 +178,8 @@ class Base(unittest.TestCase):
         seen = []
 
         def again(*x, **k):
-            seen.append(x[:2])
-            return rec if isinstance(rec, dict) else {}
+            seen.append(x[:2] + (k.get("cap_run_id"),))
+            return dict(rec, **getattr(self, "again_change", {})) if isinstance(rec, dict) else {}
         with mock.patch.object(gate, "evaluate_cfg", again):
             out = c3.claim(cfg, command, a, self.tools, t3.ZERO, NOW, self.root)
         self.recomputed = seen
@@ -349,7 +349,7 @@ class Slots(Base):
         s1 = self.cfg("s1")
         self.assertEqual(self.claim(s1)["slot"], 2)
         # The gate computed again from the inherited M2 and CAP1.
-        self.assertEqual(self.recomputed, [(self.m_dir, os.path.join(self.root, cap1["run_id"]))])
+        self.assertEqual(self.recomputed, [(self.m_dir, os.path.join(self.root, cap1["run_id"]), cap1["run_id"])])
         self.finish(s1, judge.PASSED)
         self.refused(self.cfg("cap2"), text="no CAP after a Complete CAP")
         self.refused(self.cfg("s1", day=2), text="took its slot")
@@ -364,7 +364,7 @@ class Slots(Base):
         self.finish(cap2, c3.COMPLETE)
         s1 = self.cfg("s1")
         self.assertEqual(self.claim(s1)["slot"], 3)
-        self.assertEqual(self.recomputed, [(self.m_dir, os.path.join(self.root, cap2["run_id"]))])
+        self.assertEqual(self.recomputed, [(self.m_dir, os.path.join(self.root, cap2["run_id"]), cap2["run_id"])])
         for lb in ("cap1", "cap2", "s1"):
             with self.assertRaisesRegex(c3.Refused, "took its slot"):
                 c3.check_slot(self.entries(), c4_id(lb, day=2), "run")
@@ -406,6 +406,16 @@ class Slots(Base):
         self.claim(self.cfg("cap1"), "preflight")
         self.refused(self.cfg("cap1", day=2), text="took its slot")
         self.refused(self.cfg("cap2"), text="not Complete")
+
+    def test_the_recomputed_gate_names_the_ledgers_cap_and_the_pinned_m(self):
+        self.done("cap1", c3.COMPLETE)
+        s1 = self.cfg("s1")
+        for k in ("cap_run_id", "cap_result_sha256", "m_run_id", "m_result_sha256", "m_manifest_sha256"):
+            with self.subTest(k=k):
+                self.again_change = {k: "e" * 64}
+                self.refused(s1, text=f"computed again: its {k} is not")
+        self.again_change = {}
+        self.assertEqual(self.claim(s1)["slot"], 2)
 
     def test_s1_with_the_gate_not_met_or_another_m(self):
         self.done("cap1", c3.COMPLETE)
@@ -630,6 +640,13 @@ class Gate(tg.GateBase):
         os.remove(os.path.join(os.path.dirname(self.m), f"{self.m_id}.preflight.json"))
         with self.assertRaisesRegex(ValueError, "as pinned"):
             gate.evaluate(self.m, self.k4, self.s1_4_path, self.ident)
+
+    def test_the_cap_chosen_by_the_claim_only(self):
+        with self.good_p2():
+            self.assertEqual(gate.evaluate_cfg(self.m, self.k4, self.s1_4, "0" * 64, self.ident,
+                                               cap_run_id=self.k4_id)["cap_run_id"], self.k4_id)
+            with self.assertRaisesRegex(ValueError, "not r110-c4-cap2"):
+                gate.evaluate_cfg(self.m, self.k4, self.s1_4, "0" * 64, self.ident, cap_run_id=c4_id("cap2"))
 
     def test_the_cap_of_the_s1s_campaign_only(self):
         # r110-c3's CAP2 with r110-c4's S1, r110-c4's CAP1 with r110-c3's S1.

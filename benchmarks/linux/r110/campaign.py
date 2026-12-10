@@ -736,11 +736,13 @@ def validate(cfg, error):
             why = inherited_m_problem(cfg)
             if why:
                 error(why)
-        elif "inherited_m" in cfg:
+        # Each check of r110-c3's own, whatever the configuration holds.
+        if camp == CAMPAIGN and "inherited_m" in cfg:
             error(f"inherited_m: {CAMPAIGN4}'s only")
         # The revision (§15 "after CAP1: corrected rules"): CAP2's always,
-        # S1's at its claim; exactly as the tools state it, never another run's.
-        elif label(rid) == "cap2" or "campaign_revision" in cfg:
+        # S1's at its claim; exactly as the tools state it, never another run's
+        # (r110-c4's refuses it above).
+        if camp == CAMPAIGN and (label(rid) == "cap2" or "campaign_revision" in cfg):
             if cfg.get("campaign_revision") != REVISION or label(rid) not in REVISION["slots"]:
                 error(f"campaign_revision: {REVISION} (CAP2's and S1's only)")
     # The binary under test (§3): a published archive, or the unpublished
@@ -1307,13 +1309,21 @@ def check_gate(entries, approval, run_id, cfg):
     try:
         # The bytes just hashed, never the path read again (a file swapped
         # after the check is not used).
-        again = gate.evaluate_cfg(m_dir, rs[cap]["evidence_dir"], cfg, approval["config_sha256"], ident["path"], ident_raw)
+        again = gate.evaluate_cfg(m_dir, rs[cap]["evidence_dir"], cfg, approval["config_sha256"], ident["path"], ident_raw,
+                                  cap_run_id=cap)
     except Exception as e:  # noqa: BLE001 - anything not recomputed is not met
         raise Refused(f"the gate not computed again from the ledger's evidence: {type(e).__name__}: {e}"[:300]) \
             from None
     norm = lambda x: json.loads(json.dumps(x, sort_keys=True, default=str))  # noqa: E731
     if norm(again["rows"]) != norm(rows) or again["verdict"] != rec.get("verdict"):
         raise Refused("the gate's record differs from the gate computed again from the ledger's evidence")
+    want = {"cap_run_id": cap, "cap_result_sha256": approval.get("cap_result_sha256"), "m_run_id": m,
+            "m_result_sha256": m_sha}
+    if c4:
+        want["m_manifest_sha256"] = INHERITED_M["manifest_sha256"]
+    for k, v in want.items():
+        if again.get(k) != v:
+            raise Refused(f"the gate computed again: its {k} is not the ledger's or the pin's")
 
 
 def check_slot(entries, run_id, command, revised=False):
