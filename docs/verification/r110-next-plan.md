@@ -3068,7 +3068,8 @@ this plan moves. CAP2's approval cites this record (`pin_changes[].record`).
    `aa58eccb858c96795353740282ea73322ffdf3d3c5cd8d471f49697d0783232d`
    (run contact). The run started at 2026-12-08T16:10:34Z.
 3. **The outage.** The whole virtualisation host went down during stage 3
-   (the L0 fill), about 29 minutes in. The last records on HOST_B (load
+   (the L0 fill), about 29 minutes into stage 3 (stage 3 began at
+   16:13:14Z). The last records on HOST_B (load
    ledger, segments, gateway log, FoundationDB) are at 16:42:14Z, the last
    heartbeat at 16:42:03Z. There is no guard or sentinel stop record and no
    alarm: this is consistent with the host going down, not with a run
@@ -3077,7 +3078,7 @@ this plan moves. CAP2's approval cites this record (`pin_changes[].record`).
    P1–P3 was made.
 4. **Closing.** Recorded with the driver's `close` (no `result.json`):
    ledger seq 13 `4b08b50175c7a82c75060824f2ca9eeb9c7b4dbbfaa0eb8fc1caddefb55c1dcf`,
-   verdict Incomplete, closed. The ledger reads whole (13 lines). The
+   verdict Incomplete, closed, written 2026-12-09T23:45:13Z. The ledger reads whole (13 lines). The
    run's directory on HOST_B is kept uncollected: the approval window had
    ended, and nothing is collected outside it. The operator's files are
    backed up on HOST_C.
@@ -3088,10 +3089,14 @@ this plan moves. CAP2's approval cites this record (`pin_changes[].record`).
    anything further under the approvals in force. CAP1's verdict and its
    gate record are unchanged.
 6. **Lessons.** The three VMs share one virtualisation host, which failed
-   three times during the campaign (2026-12-03, before 2026-12-08, and
-   2026-12-08). A host outage cannot be stopped by the on-host guard or
+   three times during the campaign (unreachable from 2026-12-03 until the
+   VMs came back rebooted on 2026-12-04; unreachable on 2026-12-07/08
+   until a host restart; and during CAP2 on 2026-12-08). A host outage cannot be stopped by the on-host guard or
    sentinel. The maintainer's options (none chosen here):
    - (a) end the campaign as it stands;
    - (b) a new explicit approval of an additional CAP slot (slot 5 stays
      S1), after the host is judged stable;
    - (c) a new campaign plan.
+
+   The maintainer has since chosen (c): a new campaign, r110-c4, recorded
+   separately.
