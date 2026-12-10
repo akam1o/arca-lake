@@ -43,6 +43,18 @@ saved ``result.json`` still has its recorded sha256 and outcome, or a
 M's outcome (§6.3) is ``Complete`` or ``Incomplete`` (or ``Not run``),
 never ``Passed``; so is CAP1's (``cap.judge_cap``: never judged for
 R-110).
+
+The fourth campaign, ``r110-c4`` (§15 "2026-12-10, a new campaign r110-c4:
+CAP up to twice and S1, M2's values inherited"): run IDs
+``r110-c4-<cap1|cap2|s1>-<UTC time>``, the same stages, values and limits,
+its own attempt ledger (its ``init`` line names ``r110-c4``) and its own
+approvals (naming the campaign and that record). No M: every run names
+r110-c3's M2 as ``inherited_m``, pinned here (``INHERITED_M``) and verified
+at every claim against r110-c3's final ledger and M2's evidence, read only
+(``check_inherited_m``). At most three slots: CAP1 first; CAP2 only after a
+CAP1 recorded as not Complete; S1 only after a Complete CAP of the campaign
+with the gate after M2 and that CAP met. A campaign's ledger, configuration
+or approval never claims another campaign's slot.
 """
 
 import contextlib
@@ -81,18 +93,70 @@ PREVIOUS = {"m2": "m1", "s2": "s1", "s3": "s2"}
 RERUN_FIELDS = ("previous_run_id", "cause", "change", "hypothesis")
 PIN_ITEMS = ("archive", "tools", "binary")
 
+# The fourth campaign (§15 "2026-12-10, a new campaign r110-c4: CAP up to
+# twice and S1, M2's values inherited"; the user's decisions of 2026-12-10).
+CAMPAIGN4 = "r110-c4"
+C4_RECORD = "2026-12-10, a new campaign r110-c4: CAP up to twice and S1, M2's values inherited"
+RUN_ID4 = re.compile(r"r110-c4-(cap[12]|s1)-([0-9]{8}T[0-9]{6}Z)")
+C4_MAX_RUNS = 3
+RUN_IDS = {CAMPAIGN: RUN_ID, CAMPAIGN4: RUN_ID4}
+# r110-c3's M2, inherited by r110-c4 and never re-judged: its run ID, its
+# result.json's sha256 (r110-c3's ledger, seq 7), the digest of the files
+# the gate reads (``inherited_digest``), its R_b (S's values follow by
+# ``s_values``) and r110-c3's final ledger head (seq 13, CAP2's close) as
+# provenance. The paths are the configuration's (``inherited_m``).
+INHERITED_M = {"run_id": "r110-c3-m2-20261202T201102Z",
+               "result_sha256": "354074d640ed5ca54b4d3a452282f109fb7d4d4c22e6c4e3ce8f06d8a600bdb8",
+               "manifest_sha256": "5472357f8e349e6741879ada062ba5273a90465cfba9c15a57293d4cb45e9186",
+               "r_b": 105_876,
+               "c3_ledger_head": {"seq": 13,
+                                  "sha256": "4b08b50175c7a82c75060824f2ca9eeb9c7b4dbbfaa0eb8fc1caddefb55c1dcf"}}
+INHERITED_PATHS = ("evidence_dir", "c3_ledger")
+# The files of M's evidence the gate reads (``gate.Run``), and its preflight
+# record beside the evidence directory.
+INHERITED_FILES = ("config.json", "timeline.json", "samples.json", "ledger.json", "result.json",
+                   "private/manifest.json")
+PREFLIGHT_FILE = "{run_id}.preflight.json"
+
+
+def _parse(run_id):
+    """``(campaign, label)`` of a run ID of r110-c3 or r110-c4, else
+    ``(None, None)``."""
+    for camp, rx in RUN_IDS.items():
+        m = rx.fullmatch(run_id) if isinstance(run_id, str) else None
+        if not m:
+            continue
+        try:
+            datetime.datetime.strptime(m.group(2), "%Y%m%dT%H%M%SZ")
+        except ValueError:
+            return None, None
+        return camp, m.group(1)
+    return None, None
+
 
 def label(run_id):
-    """``m1`` … ``s3`` or ``cap1`` for a run ID of this campaign, else
-    None."""
-    m = RUN_ID.fullmatch(run_id) if isinstance(run_id, str) else None
-    if not m:
-        return None
-    try:
-        datetime.datetime.strptime(m.group(2), "%Y%m%dT%H%M%SZ")
-    except ValueError:
-        return None
-    return m.group(1)
+    """``m1`` … ``s3`` or ``cap1`` for a run ID of r110-c3 (``cap1``,
+    ``cap2`` or ``s1`` of r110-c4), else None."""
+    return _parse(run_id)[1]
+
+
+def campaign_of(run_id):
+    """``r110-c3`` or ``r110-c4`` for a run ID of that campaign, else None."""
+    return _parse(run_id)[0]
+
+
+def inherited_digest(digests):
+    """The digest of M's files as the gate reads them: the sha256 of the
+    canonical JSON of ``{file: sha256}`` over ``INHERITED_FILES`` and the
+    preflight record (``PREFLIGHT_FILE``)."""
+    return hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
+
+
+def inherited_files(d, run_id):
+    """``{file: path}`` of the files ``inherited_digest`` covers."""
+    out = {n: os.path.join(d, n) for n in INHERITED_FILES}
+    out[PREFLIGHT_FILE.format(run_id=run_id)] = os.path.join(os.path.dirname(d), f"{run_id}.preflight.json")
+    return out
 
 
 # A rehearsal of M's stages at the host-smoke scale (r110-next-plan.md
@@ -563,6 +627,36 @@ def rehearsal_paths_problem(cfg):
     return None
 
 
+def inherited_m_problem(cfg):
+    """Why an r110-c4 configuration does not name the pinned M
+    (``INHERITED_M``) as ``inherited_m``, or None: every pinned value
+    exactly, M's evidence directory and r110-c3's ledger as absolute paths,
+    S's R_b the pinned one, and the campaign's own ledger, evidence root and
+    operator directory apart from r110-c3's (read only, never written)."""
+    im = cfg.get("inherited_m")
+    if not isinstance(im, dict) or set(im) != set(INHERITED_M) - {"r_b"} | set(INHERITED_PATHS):
+        return (f"inherited_m: {sorted(set(INHERITED_M) - {'r_b'} | set(INHERITED_PATHS))} (r110-c3's M2, never a "
+                "new M)")
+    for k, v in INHERITED_M.items():
+        if k != "r_b" and im[k] != v:
+            return f"inherited_m.{k}: {v!r}, pinned by the tools"
+    for k in INHERITED_PATHS:
+        p = im[k]
+        if not (isinstance(p, str) and os.path.isabs(p) and os.path.normpath(p) == p):
+            return f"inherited_m.{k}: an absolute, normalised path"
+    if os.path.basename(im["evidence_dir"]) != INHERITED_M["run_id"]:
+        return f"inherited_m.evidence_dir: M's evidence directory, named {INHERITED_M['run_id']}"
+    if (cfg.get("settings") or {}).get("r_b") != INHERITED_M["r_b"]:
+        return f"settings.r_b: {INHERITED_M['r_b']}, M2's, inherited"
+    theirs = (os.path.dirname(im["c3_ledger"]), os.path.dirname(im["evidence_dir"]))
+    al = cfg.get("attempt_ledger")
+    for name, p in (("attempt_ledger", os.path.dirname(al) if isinstance(al, str) else None),
+                    ("evidence_root", cfg.get("evidence_root")), ("local_dir", cfg.get("local_dir"))):
+        if isinstance(p, str) and p and any(_within(p, t) or _within(t, p) for t in theirs):
+            return f"{name}: apart from {CAMPAIGN}'s ledger and evidence (read only)"
+    return None
+
+
 SMOKE_ROW = re.compile(r"\|\s*(\d+)\s*\|")
 
 
@@ -627,17 +721,26 @@ def validate(cfg, error):
         if why:
             error(why if why.startswith(("campaign_config", "smoke_ledger")) else f"evidence_root: {why}")
     else:
-        if cfg.get("campaign") != CAMPAIGN:
-            error(f"campaign: {CAMPAIGN!r} for a run ID of the third campaign")
+        camp = campaign_of(rid)
+        if cfg.get("campaign") != camp:
+            error(f"campaign: {camp!r} for a run ID of that campaign")
         for name in ("rehearsal_times", "campaign_config", "smoke_ledger"):
             if name in cfg:
                 error(f"{name}: a rehearsal's only, never a run of the campaign")
         for name in ("evidence_root", "attempt_ledger"):
             if any(part.startswith(REHEARSAL) for part in str(cfg.get(name, "")).split("/")):
                 error(f"{name}: a rehearsal's ({REHEARSAL}-*), never the campaign's")
+        if camp == CAMPAIGN4:
+            if "campaign_revision" in cfg:
+                error(f"campaign_revision: {CAMPAIGN}'s only, never {CAMPAIGN4}'s")
+            why = inherited_m_problem(cfg)
+            if why:
+                error(why)
+        elif "inherited_m" in cfg:
+            error(f"inherited_m: {CAMPAIGN4}'s only")
         # The revision (§15 "after CAP1: corrected rules"): CAP2's always,
         # S1's at its claim; exactly as the tools state it, never another run's.
-        if label(rid) == "cap2" or "campaign_revision" in cfg:
+        elif label(rid) == "cap2" or "campaign_revision" in cfg:
             if cfg.get("campaign_revision") != REVISION or label(rid) not in REVISION["slots"]:
                 error(f"campaign_revision: {REVISION} (CAP2's and S1's only)")
     # The binary under test (§3): a published archive, or the unpublished
@@ -790,11 +893,17 @@ def check_approval(a, cfg, tools_tree):
     computed now (T6), the plan's commit, C2's shard bytes, and a rerun
     record from the second run of a kind on. The ledger's rules are
     ``claim``'s."""
-    lb = label(cfg["run_id"])
+    lb, camp = label(cfg["run_id"]), campaign_of(cfg["run_id"])
     if lb is None:
-        raise Refused(f"{cfg['run_id']} is not a run of the {CAMPAIGN} campaign")
-    if a.get("campaign") != CAMPAIGN or a.get("campaign_run") != lb:
-        raise Refused(f"the approval is not for run {lb} of the {CAMPAIGN} campaign")
+        raise Refused(f"{cfg['run_id']} is not a run of the {CAMPAIGN} or {CAMPAIGN4} campaign")
+    if a.get("campaign") != camp or a.get("campaign_run") != lb:
+        raise Refused(f"the approval is not for run {lb} of the {camp} campaign")
+    c4 = camp == CAMPAIGN4
+    # r110-c4's approvals name its plan record; r110-c3's never do.
+    if c4 and a.get("campaign_record") != C4_RECORD:
+        raise Refused(f"campaign_record: {C4_RECORD!r} ({CAMPAIGN4}'s approvals)")
+    if not c4 and "campaign_record" in a:
+        raise Refused(f"campaign_record: {CAMPAIGN4}'s approvals only")
     if "rehearsal" in a:
         raise Refused("rehearsal: a rehearsal's approval never approves a run of the campaign")
     # CAP1's approval (§15 "CAP1") is its own: never an M's or an S's, and
@@ -830,11 +939,14 @@ def check_approval(a, cfg, tools_tree):
         if a.get("candidate") != "final":
             raise Refused("candidate: \"final\" (the published archive, §3)")
     revised = revision(a, cfg)
-    if lb == "cap2" or "campaign_revision" in a:
+    if c4:
+        if "campaign_revision" in a:
+            raise Refused(f"campaign_revision: {CAMPAIGN}'s only, never {CAMPAIGN4}'s")
+    elif lb == "cap2" or "campaign_revision" in a:
         if not revised:
             raise Refused(f"campaign_revision: {REVISION}, in the approval and the configuration alike (CAP2 and S1 "
                           "only; §15 \"after CAP1: corrected rules\")")
-    top = REVISION["max_runs"] if revised else MAX_RUNS
+    top = C4_MAX_RUNS if c4 else REVISION["max_runs"] if revised else MAX_RUNS
     if type(a.get("campaign_slot")) is not int or not 1 <= a["campaign_slot"] <= top:
         raise Refused(f"campaign_slot: the slot (1 to {top}) the run takes in the attempt ledger (§7)")
     if revised and a["campaign_slot"] != REVISION["slots"][lb]:
@@ -898,11 +1010,13 @@ def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def read(path, evidence_root=None, heads=True):
-    """``(entries, shas)`` of the ledger at ``path`` (``shas[i]``: line
-    i + 1's sha256); raises ``Refused`` when it is missing, cannot be read,
-    its chain is broken or its last line torn, or (``evidence_root``) an
-    ``r110-c3-*`` entry of that evidence root is not in it."""
+def read(path, evidence_root=None, heads=True, campaign=CAMPAIGN):
+    """``(entries, shas)`` of ``campaign``'s ledger at ``path``
+    (``shas[i]``: line i + 1's sha256); raises ``Refused`` when it is
+    missing, cannot be read, its chain is broken or its last line torn, it
+    is another campaign's (its ``init`` line, a run ID of its lines), or
+    (``evidence_root``) a run's entry of that evidence root is not in
+    it."""
     try:
         with open(path, "rb") as f:
             data = f.read()
@@ -922,9 +1036,9 @@ def read(path, evidence_root=None, heads=True):
         if not isinstance(e, dict) or e.get("seq") != n or e.get("prev") != prev:
             raise Refused(f"the attempt ledger's line {n} breaks its chain")
         if n == 1:
-            if e.get("event") != "init" or e.get("campaign") != CAMPAIGN:
-                raise Refused("the attempt ledger's first line is not this campaign's init")
-        elif e.get("event") not in ("contact", "verdict") or label(e.get("run_id")) is None:
+            if e.get("event") != "init" or e.get("campaign") != campaign:
+                raise Refused(f"the attempt ledger's first line is not the {campaign} campaign's init")
+        elif e.get("event") not in ("contact", "verdict") or campaign_of(e.get("run_id")) != campaign:
             raise Refused(f"the attempt ledger's line {n} is not an event of this campaign")
         entries.append(e)
         prev = _sha(raw)
@@ -995,9 +1109,9 @@ def anchor(shas):
     return {"seq": len(shas), "sha256": shas[-1]}
 
 
-def init(path, now_iso):
-    """Create the ledger (its ``init`` line), only if no file is there;
-    returns its anchor. Refuses an existing one: a ledger is never
+def init(path, now_iso, campaign=CAMPAIGN):
+    """Create ``campaign``'s ledger (its ``init`` line), only if no file is
+    there; returns its anchor. Refuses an existing one: a ledger is never
     re-created."""
     d = os.path.dirname(path)
     if not os.path.isdir(d):
@@ -1008,7 +1122,7 @@ def init(path, now_iso):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     except FileExistsError:
         raise Refused(f"{path} exists: the attempt ledger is created once") from None
-    rec = {"event": "init", "campaign": CAMPAIGN, "at": now_iso, "nonce": os.urandom(16).hex(), "seq": 1,
+    rec = {"event": "init", "campaign": campaign, "at": now_iso, "nonce": os.urandom(16).hex(), "seq": 1,
            "prev": GENESIS}
     line = (json.dumps(rec, sort_keys=True) + "\n").encode()
     try:
@@ -1135,17 +1249,29 @@ def check_gate(entries, approval, run_id, cfg):
     and verdict exactly those of the gate computed again now from the
     ledger's M and CAP2 evidence directories, S1's configuration and that
     mapping (an edited record approved under its new sha256 never passes).
-    CAP1's evidence is never an input. Raises ``Refused``."""
+    CAP1's evidence is never an input. For r110-c4: M is the pinned M2
+    (``INHERITED_M``; the record names its digest and r110-c3's final
+    head), the CAP the campaign's Complete CAP1 or CAP2. Raises
+    ``Refused``."""
     rs = runs(entries)
     by = {r["label"]: rid for rid, r in rs.items()}
     last = {}
     for e in entries:
         if e["event"] == "verdict":
             last[e["run_id"]] = e
-    m = by.get("m2") or by.get("m1")
-    cap = by.get("cap2")
+    c4 = campaign_of(run_id) == CAMPAIGN4
+    if c4:
+        # r110-c4: M is the pinned M2 (``check_inherited_m``), never a line
+        # of this ledger; the CAP is the campaign's Complete one.
+        m, m_sha, m_dir = INHERITED_M["run_id"], INHERITED_M["result_sha256"], cfg["inherited_m"]["evidence_dir"]
+        cap = next((by[x] for x in ("cap1", "cap2") if x in by and verdict(entries, by[x]) == COMPLETE), None)
+    else:
+        m = by.get("m2") or by.get("m1")
+        m_sha, m_dir = last.get(m, {}).get("result_sha256"), rs.get(m, {}).get("evidence_dir")
+        cap = by.get("cap2")
     if cap is None or last.get(cap, {}).get("result_sha256") != approval.get("cap_result_sha256"):
-        raise Refused("cap_result_sha256: not CAP2's result as the attempt ledger recorded it")
+        raise Refused(f"cap_result_sha256: not {'the Complete CAP' if c4 else 'CAP2'}'s result as the attempt ledger "
+                      "recorded it")
     try:
         with open(approval["gate_record"], "rb") as f:
             raw = f.read()
@@ -1162,7 +1288,8 @@ def check_gate(entries, approval, run_id, cfg):
                       "PASS)")
     for k, v in (("s1_run_id", run_id), ("s1_config_sha256", approval.get("config_sha256")), ("cap_run_id", cap),
                  ("cap_result_sha256", approval.get("cap_result_sha256")), ("m_run_id", m),
-                 ("m_result_sha256", last.get(m, {}).get("result_sha256"))):
+                 ("m_result_sha256", m_sha)) + ((("m_manifest_sha256", INHERITED_M["manifest_sha256"]),
+                                                 ("c3_ledger_head", INHERITED_M["c3_ledger_head"])) if c4 else ()):
         if v is None or rec.get(k) != v:
             raise Refused(f"the gate's record: {k} is not this run's, its configuration's or the ledger's")
     ident = rec.get("capacity_identity")
@@ -1177,11 +1304,10 @@ def check_gate(entries, approval, run_id, cfg):
     if _sha(ident_raw) != ident["sha256"]:
         raise Refused("the capacity identity mapping differs from the one the gate's record names")
     from . import gate
-    dirs = [rs.get(x, {}).get("evidence_dir") for x in (m, cap)]
     try:
         # The bytes just hashed, never the path read again (a file swapped
         # after the check is not used).
-        again = gate.evaluate_cfg(dirs[0], dirs[1], cfg, approval["config_sha256"], ident["path"], ident_raw)
+        again = gate.evaluate_cfg(m_dir, rs[cap]["evidence_dir"], cfg, approval["config_sha256"], ident["path"], ident_raw)
     except Exception as e:  # noqa: BLE001 - anything not recomputed is not met
         raise Refused(f"the gate not computed again from the ledger's evidence: {type(e).__name__}: {e}"[:300]) \
             from None
@@ -1199,6 +1325,8 @@ def check_slot(entries, run_id, command, revised=False):
         if "run" in rs[run_id]["commands"]:
             raise Refused(f"{run_id} was run already: a run is never repeated")
         return rs[run_id]["slot"]
+    if campaign_of(run_id) == CAMPAIGN4:
+        return _slot_c4(entries, rs, lb)
     if run_id in RETIRED:
         raise Refused(f"{run_id}: documentation only, never claimed (§15 \"after CAP1: Incomplete\")")
     by = {r["label"]: rid for rid, r in rs.items()}
@@ -1252,6 +1380,63 @@ def check_slot(entries, run_id, command, revised=False):
     return len(rs) + 1
 
 
+def check_inherited_m(cfg):
+    """The pinned M of an r110-c4 run (``INHERITED_M``), verified at every
+    claim, never re-judged: r110-c3's ledger reads whole and ends exactly at
+    the pinned head (it is final); its M2 run contact names the
+    configuration's evidence directory; M2's verdict is Complete with the
+    pinned result digest, its ``result.json`` still that; and the files the
+    gate reads hash to the pinned digest. Raises ``Refused``."""
+    why = inherited_m_problem(cfg)
+    if why:
+        raise Refused(why)
+    im, pin = cfg["inherited_m"], INHERITED_M
+    entries, shas = read(im["c3_ledger"], campaign=CAMPAIGN)
+    if anchor(shas) != pin["c3_ledger_head"]:
+        raise Refused(f"{CAMPAIGN}'s ledger does not end at the pinned head {pin['c3_ledger_head']}: not its final "
+                      "ledger")
+    r = runs(entries).get(pin["run_id"]) or {}
+    if r.get("evidence_dir") != im["evidence_dir"]:
+        raise Refused(f"inherited_m.evidence_dir: not the evidence directory {CAMPAIGN}'s ledger records for "
+                      f"{pin['run_id']}")
+    vs = [e for e in entries if e["event"] == "verdict" and e["run_id"] == pin["run_id"]]
+    if not vs or vs[-1].get("result_sha256") != pin["result_sha256"] \
+            or verdict(entries, pin["run_id"]) != COMPLETE:
+        raise Refused(f"{pin['run_id']}: not Complete with the pinned result.json in {CAMPAIGN}'s ledger and evidence")
+    digests = {}
+    for name, p in inherited_files(im["evidence_dir"], pin["run_id"]).items():
+        try:
+            with open(p, "rb") as f:
+                digests[name] = _sha(f.read())
+        except OSError as e:
+            raise Refused(f"M's evidence not read ({name}): {e}") from None
+    if inherited_digest(digests) != pin["manifest_sha256"]:
+        raise Refused("M's evidence differs from the pinned digest of the files the gate reads")
+
+
+def _slot_c4(entries, rs, lb):
+    """r110-c4's slot for a new run ``lb`` (§15 "2026-12-10, a new campaign
+    r110-c4"): CAP2 only after a CAP1 recorded as not Complete; S1 only
+    after a Complete CAP (its gate is ``check_gate``'s); so CAP1 is the
+    first. Three at most, a consumed slot never returned."""
+    by = {r["label"]: rid for rid, r in rs.items()}
+    if lb in by:
+        raise Refused(f"{CAMPAIGN4}'s run {lb} took its slot as {by[lb]}: a new run ID adds none")
+    if len(rs) >= C4_MAX_RUNS:
+        raise Refused(f"the {CAMPAIGN4} campaign's {C4_MAX_RUNS} runs are used")
+    if lb == "cap2":
+        v = verdict(entries, by["cap1"]) if "cap1" in by else None
+        if v is None or v == COMPLETE:
+            raise Refused("CAP2 only after a CAP1 recorded as not Complete (no CAP after a Complete CAP)")
+    elif lb == "s1":
+        if not any(verdict(entries, by[x]) == COMPLETE for x in ("cap1", "cap2") if x in by):
+            raise Refused("S1 only after a Complete CAP of the campaign, its result.json as recorded (and only with "
+                          "the gate after M2 and that CAP met, check_gate)")
+    elif lb != "cap1":
+        raise Refused(f"{lb}: not a run of the {CAMPAIGN4} campaign")
+    return len(rs) + 1
+
+
 def binary_pin(binary):
     """One digest of the binary under test: its kind, commit, sha256 and
     its build record's or archive's sha256 (M and S must name the same)."""
@@ -1296,7 +1481,7 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
         raise Refused(f"{rid} is not a run of the {CAMPAIGN} campaign: no slot")
     evidence_root = os.path.abspath(evidence_root)
     with locked(path):
-        entries, shas = read(path, evidence_root)
+        entries, shas = read(path, evidence_root, campaign=campaign_of(rid))
         if approval.get("config_sha256") in RETIRED:
             raise Refused("the documentation-only S1 configuration is never claimed (§15 \"after CAP1: Incomplete\")")
         slot = check_slot(entries, rid, command, revision(approval, cfg))
@@ -1305,6 +1490,8 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
         _pins({k: v for k, v in rs.items() if k != rid}, approval, cfg["binary"].get("archive_sha256"), tools_tree,
               binary_pin(cfg["binary"]))
         lb = label(rid)
+        if campaign_of(rid) == CAMPAIGN4:
+            check_inherited_m(cfg)
         if lb == "s1":
             check_gate(entries, approval, rid, cfg)
         if lb in PREVIOUS:
@@ -1324,7 +1511,7 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
              "binary_pin": binary_pin(cfg["binary"]), "binary_label": candidate.label(cfg["binary"]),
              "approval_sha256": approval_sha256, "evidence_dir": os.path.join(evidence_root, rid)}
         _append(path, entries, shas, e)
-        return dict(e, ledger_head={"seq": len(entries) + 1, "sha256": read(path)[1][-1]})
+        return dict(e, ledger_head={"seq": len(entries) + 1, "sha256": read(path, campaign=campaign_of(rid))[1][-1]})
 
 
 def record_verdict(cfg, outcome, result_path):
@@ -1335,7 +1522,7 @@ def record_verdict(cfg, outcome, result_path):
     with open(result_path, "rb") as f:
         sha = _sha(f.read())
     with locked(path):
-        entries, shas = read(path)
+        entries, shas = read(path, campaign=campaign_of(run_id))
         if "run" not in runs(entries).get(run_id, {}).get("commands", []):
             raise Refused(f"{run_id} has no run contact in the attempt ledger")
         _append(path, entries, shas, {"event": "verdict", "run_id": run_id, "outcome": outcome,
@@ -1350,7 +1537,7 @@ def close(cfg):
     end, and one it did not record is not trusted (a §15 repair)."""
     path, run_id = cfg["attempt_ledger"], cfg["run_id"]
     with locked(path):
-        entries, shas = read(path)
+        entries, shas = read(path, campaign=campaign_of(run_id))
         r = runs(entries).get(run_id)
         if not r or "run" not in r["commands"]:
             raise Refused(f"{run_id} has no run contact in the attempt ledger")
@@ -1368,7 +1555,7 @@ def close(cfg):
 def known(cfg, run_id):
     """Whether ``run_id`` made contact (collect and teardown are only for
     those)."""
-    entries, _ = read(cfg["attempt_ledger"])
+    entries, _ = read(cfg["attempt_ledger"], campaign=campaign_of(run_id))
     return run_id in runs(entries)
 
 
@@ -1384,7 +1571,7 @@ def repair_orphan_sidecar(cfg):
     record and the coordinator's)."""
     path = cfg["attempt_ledger"]
     with locked(path):
-        entries, shas = read(path, heads=False)
+        entries, shas = read(path, heads=False, campaign=campaign_of(cfg["run_id"]))
         d = heads_dir(path)
         names = sorted(os.listdir(d))
         want = [f"{n:08d}" for n in range(1, len(shas) + 1)]
