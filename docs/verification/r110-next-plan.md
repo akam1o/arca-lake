@@ -3043,6 +3043,64 @@ this plan moves. CAP2's approval cites this record (`pin_changes[].record`).
    not Complete or the gate is not `MET`, S1 is not run and nothing is
    retried.
 
+### 2026-12-10, after CAP2: interrupted by a host outage (Incomplete; S1 not run)
+
+1. **The run.** CAP2, run ID `r110-c3-cap2-20261208T160651Z`, slot 4,
+   under §15 "2026-12-07, after CAP1: corrected rules, CAP2 (slot 4) and
+   S1 (slot 5)" and "2026-12-08, before CAP2: the tools pin for CAP2 and
+   S1, CAP2's configuration and its approval (no run)". Pins:
+   - H `6fa65b39c304d3590b50c98665cd78bb2b4060b5` (binary
+     `89b4566364a233433e7a586a6f4dc130b930bf829b43d2a12b62e1453b6cf995`,
+     build record `63d37df4fbd8fcf630105d1508e264e61a3772df79c756e8606f82495bafc46d`);
+   - tools `db5ab0e67cfd21f5effb5e375139dc2c72a53ac3` (`tools_sha256`
+     `ab53896df7d02a4883901f9f95d30cd0ebb927101890da582ecf616462723914`);
+   - plan `61015f604c98997cd95b2a3ff9221e035abb2958`;
+   - configuration sha256 `53f0025fdfd73c56bf56b29713de3b9122d786ecef5140006d2275ded6486d44`;
+   - approval sha256 `71dc9a724b8f7cf23bba4ef9fcdddf29810cc99211ca4b56acc2fdb06f610c21`,
+     window 2026-12-08T16:08:03Z–2026-12-09T15:08:03Z.
+2. **Preflight and start.** The hosts had been rebooted by a host restart
+   before the run; the boot baseline was recorded at the preflight. The
+   formal preflight passed all 23 checks, including the corrected
+   per-machine free-space rules (HOST_B's data mount 29.93 GB free against
+   20.89 GB needed; HOST_C 91.4 GB against its own 25.5 GB floor). Ledger
+   seq 11 `5bafbc1bb9b88e139b966edc4e0f98aa79e9b4b5a392dca35c263bdcbc582129`
+   (preflight contact), seq 12
+   `aa58eccb858c96795353740282ea73322ffdf3d3c5cd8d471f49697d0783232d`
+   (run contact). The run started at 2026-12-08T16:10:34Z.
+3. **The outage.** The whole virtualisation host went down during stage 3
+   (the L0 fill), about 29 minutes into stage 3 (stage 3 began at
+   16:13:14Z). The last records on HOST_B (load
+   ledger, segments, gateway log, FoundationDB) are at 16:42:14Z, the last
+   heartbeat at 16:42:03Z. There is no guard or sentinel stop record and no
+   alarm: this is consistent with the host going down, not with a run
+   failure. All three VMs came back rebooted (2026-12-09 01:04Z) after the
+   maintainer restarted the host and updated its BIOS. No measurement of
+   P1–P3 was made.
+4. **Closing.** Recorded with the driver's `close` (no `result.json`):
+   ledger seq 13 `4b08b50175c7a82c75060824f2ca9eeb9c7b4dbbfaa0eb8fc1caddefb55c1dcf`,
+   verdict Incomplete, closed, written 2026-12-09T23:45:13Z. The ledger reads whole (13 lines). The
+   run's directory on HOST_B is kept uncollected: the approval window had
+   ended, and nothing is collected outside it. The operator's files are
+   backed up on HOST_C.
+5. **No retry, S1 not run.** Per the user's instruction of 2026-12-07,
+   CAP2 is not retried, slot 5 is not used for a retry, and S1 is not run
+   (the claim refuses S1 without a Complete CAP2). Slots 1–4 are spent and
+   slot 5 can only be S1 after a Complete CAP2, so the campaign cannot run
+   anything further under the approvals in force. CAP1's verdict and its
+   gate record are unchanged.
+6. **Lessons.** The three VMs share one virtualisation host, which failed
+   three times during the campaign (unreachable from 2026-12-03 until the
+   VMs came back rebooted on 2026-12-04; unreachable on 2026-12-07/08
+   until a host restart; and during CAP2 on 2026-12-08). A host outage cannot be stopped by the on-host guard or
+   sentinel. The maintainer's options (none chosen here):
+   - (a) end the campaign as it stands;
+   - (b) a new explicit approval of an additional CAP slot (slot 5 stays
+     S1), after the host is judged stable;
+   - (c) a new campaign plan.
+
+   The maintainer has since chosen (c): a new campaign, r110-c4, recorded
+   separately.
+
 ### 2026-12-10, a new campaign r110-c4: CAP up to twice and S1, M2's values inherited
 
 No run, no claim and no preflight is made by this record, and no host was
