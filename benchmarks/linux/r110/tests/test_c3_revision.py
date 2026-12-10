@@ -216,7 +216,8 @@ class Revision(unittest.TestCase):
         rec = json.loads(open(extra["gate_record"]).read())
         seen = {}
 
-        def swap_then_evaluate(m_dir, cap_dir, cfg, sha, path, raw=None):
+        def swap_then_evaluate(m_dir, cap_dir, cfg, sha, path, raw=None, cap_run_id=None):
+            seen["cap"] = cap_run_id
             # Another mapping put at the path after the claim hashed it.
             with open(path, "w") as f:
                 json.dump({"kind": gate.IDENTITY_KIND, "record": "swapped", "runs": {}}, f)
@@ -225,6 +226,7 @@ class Revision(unittest.TestCase):
         with mock.patch.object(gate, "evaluate_cfg", swap_then_evaluate):
             c3.claim(s1, "run", a, self.tools, ZERO, "t", self.root)
         self.assertEqual(seen["sha"], rec["capacity_identity"]["sha256"])
+        self.assertEqual(seen["cap"], rec["cap_run_id"])
 
     def test_pin_changes_come_from_the_ledgers_history(self):
         t = {n: f"{n}" * 64 for n in "1234"}
