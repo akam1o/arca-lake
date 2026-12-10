@@ -76,6 +76,9 @@ break compatibility).
 
 ### Changed
 
+- Dependencies `serde`/`serde_core`/`serde_derive` 1.0.229 → 1.0.230 and
+  `ecdsa` 0.17.0 → 0.17.1 (the earlier versions were yanked upstream);
+  lock file only, no code change.
 - Dependency `serde_json` 1.0.154 → 1.0.157 (RUSTSEC-2026-0649,
   RUSTSEC-2026-0650; both need its `raw_value` feature, which nothing in
   the workspace enables); lock file only, no code change.
