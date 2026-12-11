@@ -3460,60 +3460,67 @@ campaign is closed.
    - **What H 6fa65b39 shows.** The load records `refused` only for a 503
      whose body is `SlowDown` (`s3.py`, `load.py`). A 503
      `ServiceUnavailable` is recorded as `unknown` (none in CAP1). H's
-     SlowDown sources fall into three groups:
+     SlowDown sources fall into two groups:
      - **shard-free:** admission (`backend.rs` `put_object`: before
        `begin_put`), `reserve_chunk` (before a chunk's shards: H's own
        comment says the write "fails before its shards exist"), and
        placement's `capacity_exhausted` (a 1 KiB object is one chunk);
-     - **shard-bearing, but counted:** a node's capacity refusal after
-       other shards were stored (`arca_gateway_node_capacity_refusals_total`)
-       and the commit queue's refusal (its two counters);
-     - **shard-bearing and not counted:** `MetaError::TooManyRetries`,
-       which `meta_err` (`backend.rs`) turns into SlowDown "metadata
-       transaction conflicts; retry". It can be raised after the shards
-       are placed (append or commit). The generation is then retired by a
-       best-effort `abort_put`, and an abort that fails leaves it pending
-       until its lease expires. No exported counter shows this path, and
-       none shows a failed abort.
-   - **Why it cannot be excluded.** A refused PUT could be shown
-     shard-free only by showing that the gateway's state was 3 or more
-     when it arrived, because `admit_data` then refuses before
-     `begin_put`. The state is sampled every 15 s. CAP1 itself showed it
-     leaving 3 and returning (item 2), so a shorter change between two
-     samples cannot be excluded. The backlog gauge's freshness is not
-     exported either: it keeps its last value when its read fails, and it
-     is what would show a retired generation before the base.
-   - **The conservative bound kills P2.** A provably conservative P2 bound
-     must count every SlowDown-refused PUT (3 records each) that could be
-     reclaimed in the window. In CAP1, stage 5's own probe PUTs were
-     refused 145 times, up to about 1,500 s into stage 5, inside P2's
+     - **possibly shard-bearing, each with a counter H exports:**
+       - a node's capacity refusal after other shards were stored
+         (`arca_gateway_node_capacity_refusals_total`);
+       - the commit queue's refusal (its two counters);
+       - `MetaError::TooManyRetries`, which `meta_err` (`backend.rs`)
+         turns into SlowDown "metadata transaction conflicts; retry". It
+         can be raised after placement (append, lease renewal or commit),
+         and is followed by a best-effort `abort_put`.
+         `arca_gateway_meta_txn_exhausted_total` (`kv.rs`
+         `transact_inner`, process-wide) is an upper bound of it. It is
+         exported by H but **not sampled by the tools**, and CAP1 has no
+         values for it.
+   - **A ledger-only bound kills P2.** A bound that cannot tell these
+     apart must count every SlowDown-refused PUT (3 records each) that
+     could be reclaimed in the window. In CAP1, stage 5's own probe PUTs
+     were refused 145 times, up to about 1,500 s into stage 5, inside P2's
      window. Stage 4 ended with 74 refused PUTs and 146 refused retries in
      its last 34 s. P2's count reached exactly 3n, so such a bound is
-     never met: P2 would not be evaluable, under CAP2's and S1's order
-     alike.
-   - **Narrower bounds rest on unexported behaviour.** A bound that relies
-     on the sampled admission state, or on the backlog gauge, depends on
-     behaviour H does not export. Three review rounds of the revision
-     found a new gap each time; the second round's two Mediums are still
-     open on the unmerged branch:
-     - H renders `arca_controller_reclaimed_total` before
-       `pass_running_since`, a race at the base sample;
-     - the reconcile bound's sample is chosen by its end time.
-   - **The user's pre-approved closure applies.** These closure conditions
-     of the instruction hold:
-     - the cohort's conservative count for P2 is not identifiable from H's
-       exported evidence without assumptions about unexported behaviour;
-     - a measurement procedure within the limits could not be completed
-       and independently verified offline;
-     - a valid measurement needs a change to H's observability or to S's
-       order.
+     never met.
+   - **What a counter-based P2 bound would need, and what is missing.**
+     A bound from the counters above plus the ledger's `unknown` and
+     no-outcome PUTs, overwrites and other DELETEs is plausible, but it
+     was not built, tested or reviewed. Four things are missing:
+     - the tools would have to sample `meta_txn_exhausted`. CAP1 gives no
+       evidence of its value under S's load, and it also counts the
+       gateway's other metadata transactions;
+     - P2 needs a proof that the generations retired before its base
+       (stage 4's 15,881 D1 deletes, and any aborted write) were all
+       reclaimed before it. That proof must not rest on the backlog
+       gauge, whose freshness H does not export (it keeps its last value
+       when its read fails), nor on `gc_collected_total`, which
+       undercounts deferred finishes and batches with an error;
+     - P2 keeps the reconciliation rule, so orphans of writes aborted
+       near stage 4's end, removed during P2's window, would leave P2 not
+       evaluable. This is a viability risk for the last CAP slot;
+     - the second round's two Mediums are still open on the unmerged
+       branch: H renders `arca_controller_reclaimed_total` before
+       `pass_running_since` (a race at the base sample), and the
+       reconcile bound's sample is chosen by its end time.
 
-     So CAP2 is not run, and slot 2 is not used.
-   - **The earlier rules' unstated gaps.** They had the same unstated
-     gaps for every phase:
+     Three review rounds of the revision each found a new gap. The third,
+     on this record, also found the counter above, so the routes are not
+     exhausted.
+   - **The user's pre-approved closure applies.** This condition of the
+     instruction holds: a measurement procedure within the limits could
+     not be completed and independently verified offline within the
+     bounded revision. Running CAP2, the last CAP slot, on an unverified
+     procedure is what the instruction excludes. So CAP2 is not run, and
+     slot 2 is not used. This record does **not** claim that a valid P2
+     bound is impossible from H's exports.
+   - **The earlier rules' unstated gaps.** They had these unstated gaps
+     for every phase:
      - shard-bearing refusals before the base (counted only over the
        window);
-     - a SlowDown after placement with no counter;
+     - metadata conflicts after placement (exported by H, not sampled by
+       the tools);
      - a reclaim pass across the base.
 
      No CAP or S verdict relied on them: neither r110-c3 nor r110-c4 had a
@@ -3537,19 +3544,20 @@ campaign is closed.
      - any S run.
    - **R-110 remains unresolved.** No R-110 status changes.
 8. **For a next design** (proposals only; no campaign is started).
-   - **H's observability.** Export, by reason:
-     - per PUT, the shard-bearing failures (capacity, commit queue,
-       metadata conflicts after placement, other);
-     - SlowDown refusals before and after `begin_put`;
-     - `abort_put` failures;
+   - **The tools.** Sample `arca_gateway_meta_txn_exhausted_total` with
+     the capacity and commit-queue counters, then build and review the
+     counter-based P2 bound of item 5, with its proof for the generations
+     retired before the base.
+   - **H's observability.** Export what H lacks today:
+     - failed aborts;
      - pending generations, or the oldest pending lease;
      - GC deferrals;
      - the time of the backlog gauge's last successful read.
 
-     With these, a P2 bound could be proved from H's evidence.
+     With these, the bound's proof would not need the gauge.
    - **S's order.** Measure stage 5's drain without a write refusal just
      before it, for example with a recovery stage and its own clean base
      between stage 4's refusal and stage 5's deletes. That is a new plan
      with its own M and approval.
-   - Either is a new campaign under a new plan and the maintainer's
+   - Each is a new campaign under a new plan and the maintainer's
      approval, not part of r110-c4.
