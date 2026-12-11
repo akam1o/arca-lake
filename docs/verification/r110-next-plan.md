@@ -3255,3 +3255,126 @@ are set in a later "before c4 CAP1" record. The rules below apply to
     commit, the M2 digest as verified on HOST_C, the new ledger's path
     and init anchor, CAP1's configuration and its approval. Nothing is
     claimed before it.
+
+### 2026-12-11, before c4 CAP1: the tools pin, the c4 ledger, CAP1's configuration and its approval (no run)
+
+No run, no claim and no preflight is made by this record, and no value of
+this plan moves. Only HOST_C was contacted, to install the tools, verify
+the inherited M2, write CAP1's configuration and create `r110-c4`'s
+ledger. HOST_A and HOST_B were not contacted. CAP1's approval cites this
+record.
+
+1. **Basis.** The user's decisions of 2026-12-10 and §15 "2026-12-10, a
+   new campaign r110-c4: CAP up to twice and S1, M2's values inherited".
+   Binary H is unchanged: commit
+   `6fa65b39c304d3590b50c98665cd78bb2b4060b5`, sha256
+   `89b4566364a233433e7a586a6f4dc130b930bf829b43d2a12b62e1453b6cf995`,
+   build record `63d37df4fbd8fcf630105d1508e264e61a3772df79c756e8606f82495bafc46d`.
+   The hosts have been up since 2026-12-09 01:04Z (the boot that ended
+   `r110-c3`'s CAP2), and no R-110 process was running when this record
+   was prepared.
+2. **The tools pin for `r110-c4`** is `5a082d45ecac17c78c365896bdae87625db71d89`
+   (#128). Its `tools_sha256` is
+   `d742973ee479eacd8a6ff5a36c845368f103bcd49090fa0c38aa473f071acb17`,
+   computed in a clean worktree of that commit. Every file's sha256
+   equals its git object's:
+
+   | file | sha256 |
+   | --- | --- |
+   | `__init__.py` | `cb992947532206865a02a2469ca06ab860d4b63f15bea7adc0b97efdda292564` |
+   | `budget.py` | `8f13c6e4b957d6f256887302be71a10affe5957c3d2cd630c53e9edb337685ef` |
+   | `campaign.py` | `d585fdbd97ed53ef4586f55575a2c728a2897b9d99fe8cfe308662c6e671aedd` |
+   | `candidate.py` | `203c81b6519574d6b08c3e48e82c5b0702654cf955980da173551bfa6183075a` |
+   | `cap.py` | `3e7acee8949e6169f8a0ebe27c631ff075eeb468bc452c01319fb35b91465cd1` |
+   | `common.py` | `735d1458b230913cefaf35a299326ff51664899cfc2c498899e4407d25cea1e9` |
+   | `driver.py` | `847a0611d888e7d608cc24cfd09b835cb6b4aa647e36dae4dbbb5f38c8a089cd` |
+   | `evidence.py` | `cbc6f37f0c356f0eb2d827dff92f2ab47ffc86501d935709a5b43c053e3119ac` |
+   | `gate.py` | `bb84ea171d488a5a454689ab0ddd5bef706df0c3da02f6fd2151c02b82ae321b` |
+   | `guard.py` | `8fdb6e3a4ca6d5011d59813e3350979ef67e611591834ec56780470cad4c6c6e` |
+   | `judge.py` | `ed559ab2e0429eca4fc8876e2b62ad1d146e8152284c31d0872c39b3f768bb74` |
+   | `ledger.py` | `506d0bfe19aebc442800736d07db7fe88064e238157d69406655fa90a05f78ef` |
+   | `load.py` | `227a690dec32b376173fda60cf510d2b896518c52d65412b7b0e454620976d6b` |
+   | `proc.py` | `e99b83c44b14dbe0c93a6457385c2fddbee19b844e965cf22d264a02222981a4` |
+   | `remote.py` | `a0f64233721fc4f0ebc800e07ac0c91541f5303bd2ab5373fad0e81036322ed0` |
+   | `s3.py` | `6c5dfbfa736c76ff9ee1d6bb03587bcd65fcd4705e6ec91f434172a06e9b8a34` |
+   | `sampler.py` | `d91f395355883748bc1b653527570cf7236fe0cd1e4d7fbed85697674574db52` |
+   | `watchdog.py` | `f43bb731ae583ac6d6abb2cd309b7b853e1e5791c6501c74cd5ad0f69d008b9f` |
+
+   Merged since `r110-c3`'s CAP2 pin (`db5ab0e6`): #126 (the record "after
+   CAP2", docs only); #127 (`Cargo.lock` and `CHANGELOG` only, not the
+   tools, not H); #128 (`r110-c4`).
+3. **The tools on the operator (HOST_C).**
+   - A new operator area for `r110-c4`, apart from `r110-c3`'s, holds the
+     tools, a wrapper, the ledger, the evidence root and the run's local
+     directory.
+   - The tools were installed from a `git archive` of the pin, with no
+     metadata files and no bytecode. Their `tools_sha256` there is the
+     pin, and their per-file map is the same as on the clean worktree.
+   - A new wrapper checks that sha256 with the driver's own function
+     before every command. `r110-c3`'s wrappers and tools are unchanged.
+4. **M2 inherited, verified on HOST_C.** The pinned tools'
+   `check_inherited_m`, run read-only on CAP1's configuration, passed:
+   - `r110-c3`'s ledger of record reads whole: 13 lines, head seq 13
+     `4b08b50175c7a82c75060824f2ca9eeb9c7b4dbbfaa0eb8fc1caddefb55c1dcf`.
+   - M2 (`r110-c3-m2-20261202T201102Z`) is `Complete`, with `result.json`
+     sha256 `354074d640ed5ca54b4d3a452282f109fb7d4d4c22e6c4e3ce8f06d8a600bdb8`.
+   - The digest of the files the gate reads, on HOST_C's copy, is
+     `5472357f8e349e6741879ada062ba5273a90465cfba9c15a57293d4cb45e9186`,
+     the pin.
+   - `R_b` from that copy is 105,876 (L0 63,525, D1 15,881, stage 4 at
+     most 63,525, L1 31,762, live set at most 127,050).
+
+   Nothing of `r110-c3` was written.
+5. **`r110-c4`'s attempt ledger.**
+   - Created once on HOST_C by `driver.py init-ledger`, at
+     2026-12-11T00:05:06Z, in its own directory in `r110-c4`'s operator
+     area. Its one line is the `init` of campaign `r110-c4`.
+   - Anchor: seq 1
+     `1dabdb2b8de51b5790f738f54d90bd7bb8c4816d1451b751e430320c85f3b9c1`.
+   - Read with the pinned tools on HOST_C: CAP1 takes slot 1; CAP2 and S1
+     are refused; read as `r110-c3`'s ledger, it is refused.
+   - `pin_changes`, derived by the tools (`campaign.required_pin_changes`):
+     none, since there is no earlier run in this ledger.
+6. **CAP1's configuration.**
+   - Run ID `r110-c4-cap1-20261211T000437Z`, sha256
+     `9d072c72913bfabf798aa1da8aa8462c53b7d0ef40247aa30bbcf1dc81230e0c`.
+     `driver.py check` on HOST_C, with the pinned tools, gives the same
+     sha256.
+   - It is `r110-c3`'s CAP2 configuration with these changes: campaign
+     `r110-c4`; the run ID; `r110-c4`'s own ledger, evidence root and
+     local directory on HOST_C; the run's directories on HOST_B's data
+     mount under its run ID; no `campaign_revision`; and `inherited_m`
+     naming the pin with M2's evidence directory and `r110-c3`'s ledger
+     on HOST_C.
+   - Everything else is unchanged:
+     - S's values from `R_b` 105,876;
+     - the limits (§15 "2026-12-10, a new campaign r110-c4" item 6);
+     - the private FoundationDB's cap 3,711,503,209 B and the test
+       directories' cap 10,153,954,153 B;
+     - the FoundationDB memory 3 GiB with a 1 GiB cache;
+     - the ports; binary H, read from its directory on HOST_B and never
+       written;
+     - roles: HOST_C the operator, HOST_B every test process.
+7. **CAP1's approval** names:
+   - campaign `r110-c4`, `campaign_record` "2026-12-10, a new campaign
+     r110-c4: CAP up to twice and S1, M2's values inherited", run `cap1`,
+     slot 1, kind `cap`, `judged: false`;
+   - the configuration's sha256 (item 6) and the ledger anchor (item 5);
+   - `tools_sha256` `d742973e…` and the plan commit, which is this
+     record's merge commit;
+   - `shard_bytes_per_object` 1536, candidate `H` and H's binary fields;
+   - `pin_changes` `[]`;
+   - scope `preflight`, `run`, `collect`, `teardown`;
+   - a window of at most 24 h that covers the run's 15 h, the 30 min
+     drain and the 30 min collection.
+
+   A draft with these fields, with a placeholder plan commit, passes the
+   pinned tools' `check_approval` offline. The window is fixed in the
+   approval, not here.
+8. **Start conditions.**
+   - The plan commit is this record's merge.
+   - Before the claim, HOST_C's `r110-c4` ledger is read again and its
+     head is still the anchor; the claim checks the inherited M2 again.
+   - A formal preflight.
+   - No stability wait (the accepted risk, §15 "2026-12-10, a new
+     campaign r110-c4" item 7).
