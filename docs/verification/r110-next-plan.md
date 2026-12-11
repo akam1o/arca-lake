@@ -3378,3 +3378,186 @@ record.
    - A formal preflight.
    - No stability wait (the accepted risk, §15 "2026-12-10, a new
      campaign r110-c4" item 7).
+
+### 2026-12-12, after c4 CAP1: protocol revision not established, r110-c4 closed (R-110 unresolved)
+
+No run, no claim and no preflight is made by this record, and no host is
+contacted for it. Binary H, the tools pin (`5a082d45`), and `r110-c4`'s
+ledger, configuration, approval and evidence are unchanged. CAP2 (slot 2)
+and S1 (slot 3) are **not run, and their slots are not used**. The
+campaign is closed.
+
+1. **c4 CAP1, as recorded.** `r110-c4-cap1-20261211T000437Z` (slot 1)
+   keeps its verdict `Incomplete`: c4 ledger seq 4 `b32c7d5d…`,
+   `result.json` `18e4cac7…`. All 7 stages ended within their maxima,
+   with no stop and no finding, and the boot IDs of all three hosts were
+   unchanged. P1 and P2 were not evaluable, so rows 11, 13 and 14 were
+   not evaluable. The churn's row passed. There is no gate record. Its
+   evidence is retained.
+2. **What CAP1 showed.**
+   - **Facts, from its evidence:**
+     - P1: reconciliation removed 16, 5 and 1 orphan shards at three
+       reconcile passes inside P1's window (`reconcile_deleted` 0 → 22).
+       The reclaimed count was 47,643 = 3 × 15,881.
+     - P2's base: the controller's GC backlog was 1 (its oldest entry
+       25 s old), and every node had 0 records pending.
+     - P2's admission: the refusal carried in from stage 4 fell to 2
+       about 1,395 s into stage 5, rose to 3 again for about 60 s, then
+       fell to 2, 1 and 0.
+     - Each was a real condition flagged by the rules fixed before the
+       run. None was a defect of the analyser. The "base not quiet"
+       message showed only the nodes' pending records (a wording defect).
+   - **Inferences, not established:**
+     - the backlog entry was probably a write aborted near stage 4's end
+       (74 PUTs and 146 retries were refused in its last 34 s);
+     - the orphans were probably shards of aborted writes of stages 3
+       and 4;
+     - the re-rise was probably the controller's capacity decision.
+   - A re-analysis of CAP1 is kept privately, labelled "diagnostic /
+     non-admissible".
+3. **Evidence preserved (2026-12-11).**
+   - HOST_B: CAP1's run directory still exists at the exact path its
+     configuration names, with `run/` and `fdb/` (1.1 GB, 468 files). No
+     process of the run is running. It was not touched. Its existence is
+     not taken as proof that the evidence is complete.
+   - HOST_C: the c4 ledger with its `.heads`, the configuration, the
+     approval, the wrapper, the logs, the pinned tools, CAP1's evidence
+     with its preflight record, the operator directory, the diagnostic
+     directory, and the M2 pin's anchors were copied to a new read-only
+     backup directory in the c4 operator area. That is 14,106 + 15 files,
+     each manifest checked at the destination.
+   - The ledger head was seq 4 `b32c7d5d…` before and after the copy, and
+     the active ledger was not switched.
+   - The backup is on the same host and the same virtualisation host as
+     the originals: not an independent failure domain. The operator's
+     machine holds only a small verified subset (ledger, configuration,
+     approval, result, timeline, the CAP1 ledger file), because its disk
+     is 89 % used.
+4. **The revision attempted (the user's instruction of 2026-12-11).** A
+   bounded protocol revision for CAP2 and S1 was written on a branch that
+   is not merged:
+   - **A:** P1's conservative cohort bound `reclaimed − U(t) ≥ 3n`, where
+     `U` bounds reconciliation's removals, the load's own non-acknowledged
+     or overwriting PUTs and other DELETEs, and the smoke stage;
+   - **B:** a finite quiet wait before stage 5's first delete, its cap
+     derived from H's chain (1,950 s);
+   - **C:** P2's recovery re-rises, each classified against the
+     controller's state and the admission record's age;
+   - **D:** the fuller message.
+
+   The branch carries tests and mutation entries. An independent review in
+   a separate context checked it against H's source. The review's first
+   round found three High findings: a reclaim pass across the base, a task
+   error counted after a pass's running mark clears, and pending-lease
+   generations the quiet wait cannot see. These were fixed or replaced. The
+   second round left one High finding (P2's bound, item 5) and two
+   Mediums. A third round, on this record, corrected its first statement
+   of the mechanism.
+5. **Why the revision is not established.**
+   - **What P2 needs.** P2's count must hold only the cohort's records.
+     So every write that may have stored shards and been retired (or left
+     pending) must be bounded, as P1's `U` does from the ledger.
+   - **What H 6fa65b39 shows.** The load records `refused` only for a 503
+     whose body is `SlowDown` (`s3.py`, `load.py`). A 503
+     `ServiceUnavailable` is recorded as `unknown` (none in CAP1). H's
+     SlowDown sources fall into two groups:
+     - **shard-free:** admission (`backend.rs` `put_object`: before
+       `begin_put`), `reserve_chunk` (before a chunk's shards: H's own
+       comment says the write "fails before its shards exist"), and
+       placement's `capacity_exhausted` (a 1 KiB object is one chunk);
+     - **possibly shard-bearing, each with a counter H exports:**
+       - a node's capacity refusal after other shards were stored
+         (`arca_gateway_node_capacity_refusals_total`);
+       - the commit queue's refusal (its two counters);
+       - `MetaError::TooManyRetries`, which `meta_err` (`backend.rs`)
+         turns into SlowDown "metadata transaction conflicts; retry". It
+         can be raised after placement (append, lease renewal or commit),
+         and is followed by a best-effort `abort_put`.
+         `arca_gateway_meta_txn_exhausted_total` (`kv.rs`
+         `transact_inner`, process-wide) is an upper bound of it. It is
+         exported by H but **not sampled by the tools**, and CAP1 has no
+         values for it.
+   - **A ledger-only bound kills P2.** A bound that cannot tell these
+     apart must count every SlowDown-refused PUT (3 records each) that
+     could be reclaimed in the window. In CAP1, stage 5's own probe PUTs
+     were refused 145 times, up to about 1,500 s into stage 5, inside P2's
+     window. Stage 4 ended with 74 refused PUTs and 146 refused retries in
+     its last 34 s. P2's count reached exactly 3n, so such a bound is
+     never met.
+   - **What a counter-based P2 bound would need, and what is missing.**
+     A bound from the counters above plus the ledger's `unknown` and
+     no-outcome PUTs, overwrites and other DELETEs is plausible, but it
+     was not built, tested or reviewed. Four things are missing:
+     - the tools would have to sample `meta_txn_exhausted`. CAP1 gives no
+       evidence of its value under S's load, and it also counts the
+       gateway's other metadata transactions;
+     - P2 needs a proof that the generations retired before its base
+       (stage 4's 15,881 D1 deletes, and any aborted write) were all
+       reclaimed before it. That proof must not rest on the backlog
+       gauge, whose freshness H does not export (it keeps its last value
+       when its read fails), nor on `gc_collected_total`, which
+       undercounts deferred finishes and batches with an error;
+     - P2 keeps the reconciliation rule, so orphans of writes aborted
+       near stage 4's end, removed during P2's window, would leave P2 not
+       evaluable. This is a viability risk for the last CAP slot;
+     - the second round's two Mediums are still open on the unmerged
+       branch: H renders `arca_controller_reclaimed_total` before
+       `pass_running_since` (a race at the base sample), and the
+       reconcile bound's sample is chosen by its end time.
+
+     Three review rounds of the revision each found a new gap. The third,
+     on this record, also found the counter above, so the routes are not
+     exhausted.
+   - **The user's pre-approved closure applies.** This condition of the
+     instruction holds: a measurement procedure within the limits could
+     not be completed and independently verified offline within the
+     bounded revision. Running CAP2, the last CAP slot, on an unverified
+     procedure is what the instruction excludes. So CAP2 is not run, and
+     slot 2 is not used. This record does **not** claim that a valid P2
+     bound is impossible from H's exports.
+   - **The earlier rules' unstated gaps.** They had these unstated gaps
+     for every phase:
+     - shard-bearing refusals before the base (counted only over the
+       window);
+     - metadata conflicts after placement (exported by H, not sampled by
+       the tools);
+     - a reclaim pass across the base.
+
+     No CAP or S verdict relied on them: neither r110-c3 nor r110-c4 had a
+     Complete CAP or an S run. M1's and M2's measures were not re-checked
+     for these gaps here; M2's are inherited as pinned.
+6. **Slots.** Slot 1 (CAP1) is consumed, with outcome Incomplete. Slots 2
+   (CAP2) and 3 (S1) are unused. They are not returned, not reallocated,
+   and not used by another run. The c4 ledger ends at seq 4.
+7. **What was and was not shown.**
+   - Shown:
+     - S's seven stages at S1's values ran to their end on HOST_B under H,
+       with no stop, no integrity finding and no host outage;
+     - the churn's reclaim kept pace (68 passes, the trend holding);
+     - P1's and P2's reclaimed totals each equalled 3n. This is a fact
+       about the totals only: P1's window also held 22 reconciliation
+       removals, so it does not show the records were the cohort's.
+   - Not shown:
+     - a valid capacity measurement for P1 and P2, so gate rows 11, 13
+       and 14;
+     - the gate after M2 and a CAP;
+     - any S run.
+   - **R-110 remains unresolved.** No R-110 status changes.
+8. **For a next design** (proposals only; no campaign is started).
+   - **The tools.** Sample `arca_gateway_meta_txn_exhausted_total` with
+     the capacity and commit-queue counters, then build and review the
+     counter-based P2 bound of item 5, with its proof for the generations
+     retired before the base.
+   - **H's observability.** Export what H lacks today:
+     - failed aborts;
+     - pending generations, or the oldest pending lease;
+     - GC deferrals;
+     - the time of the backlog gauge's last successful read.
+
+     With these, the bound's proof would not need the gauge.
+   - **S's order.** Measure stage 5's drain without a write refusal just
+     before it, for example with a recovery stage and its own clean base
+     between stage 4's refusal and stage 5's deletes. That is a new plan
+     with its own M and approval.
+   - Each is a new campaign under a new plan and the maintainer's
+     approval, not part of r110-c4.
