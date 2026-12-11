@@ -3378,3 +3378,145 @@ record.
    - A formal preflight.
    - No stability wait (the accepted risk, §15 "2026-12-10, a new
      campaign r110-c4" item 7).
+
+### 2026-12-12, after c4 CAP1: protocol revision not established, r110-c4 closed (R-110 unresolved)
+
+No run, no claim and no preflight is made by this record, and no host is
+contacted for it. Binary H, the tools pin (`5a082d45`), and `r110-c4`'s
+ledger, configuration, approval and evidence are unchanged. CAP2 (slot 2)
+and S1 (slot 3) are **not run, and their slots are not used**. The
+campaign is closed.
+
+1. **c4 CAP1, as recorded.** `r110-c4-cap1-20261211T000437Z` (slot 1)
+   keeps its verdict `Incomplete`: c4 ledger seq 4 `b32c7d5d…`,
+   `result.json` `18e4cac7…`. All 7 stages ended within their maxima,
+   with no stop and no finding, and the boot IDs of all three hosts were
+   unchanged. P1 and P2 were not evaluable, so rows 11, 13 and 14 were
+   not evaluable. The churn's row passed. There is no gate record. Its
+   evidence is retained.
+2. **What CAP1 showed.**
+   - **Facts, from its evidence:**
+     - P1: reconciliation removed 16, 5 and 1 orphan shards at three
+       reconcile passes inside P1's window (`reconcile_deleted` 0 → 22).
+       The reclaimed count was 47,643 = 3 × 15,881.
+     - P2's base: the controller's GC backlog was 1 (its oldest entry
+       25 s old), and every node had 0 records pending.
+     - P2's admission: the refusal carried in from stage 4 fell to 2
+       about 1,395 s into stage 5, rose to 3 again for about 60 s, then
+       fell to 2, 1 and 0.
+     - Each was a real condition flagged by the rules fixed before the
+       run. None was a defect of the analyser. The "base not quiet"
+       message showed only the nodes' pending records (a wording defect).
+   - **Inferences, not established:**
+     - the backlog entry was probably a write aborted near stage 4's end
+       (74 PUTs and 146 retries were refused in its last 34 s);
+     - the orphans were probably shards of aborted writes of stages 3
+       and 4;
+     - the re-rise was probably the controller's capacity decision.
+   - A re-analysis of CAP1 is kept privately, labelled "diagnostic /
+     non-admissible".
+3. **Evidence preserved (2026-12-11).**
+   - HOST_B: CAP1's run directory still exists at the exact path its
+     configuration names, with `run/` and `fdb/` (1.1 GB, 468 files). No
+     process of the run is running. It was not touched. Its existence is
+     not taken as proof that the evidence is complete.
+   - HOST_C: the c4 ledger with its `.heads`, the configuration, the
+     approval, the wrapper, the logs, the pinned tools, CAP1's evidence
+     with its preflight record, the operator directory, the diagnostic
+     directory, and the M2 pin's anchors were copied to a new read-only
+     backup directory in the c4 operator area. That is 14,106 + 15 files,
+     each manifest checked at the destination.
+   - The ledger head was seq 4 `b32c7d5d…` before and after the copy, and
+     the active ledger was not switched.
+   - The backup is on the same host and the same virtualisation host as
+     the originals: not an independent failure domain. The operator's
+     machine holds only a small verified subset (ledger, configuration,
+     approval, result, timeline, the CAP1 ledger file), because its disk
+     is 89 % used.
+4. **The revision attempted (the user's instruction of 2026-12-11).** A
+   bounded protocol revision for CAP2 and S1 was written on a branch that
+   is not merged:
+   - **A:** P1's conservative cohort bound `reclaimed − U(t) ≥ 3n`, where
+     `U` bounds reconciliation's removals, the load's own non-acknowledged
+     or overwriting PUTs and other DELETEs, and the smoke stage;
+   - **B:** a finite quiet wait before stage 5's first delete, its cap
+     derived from H's chain (1,950 s);
+   - **C:** P2's recovery re-rises, each classified against the
+     controller's state and the admission record's age;
+   - **D:** the fuller message.
+
+   The branch carries tests and mutation entries. An independent review in
+   a separate context checked it against H's source. The review's first
+   round found three High findings: a reclaim pass across the base, a task
+   error counted after a pass's running mark clears, and pending-lease
+   generations the quiet wait cannot see. These were fixed or replaced. The
+   second round left one High finding, which is not fixable from H's
+   evidence (item 5).
+5. **Why the revision is not established.**
+   - **The problem.** P2's count must not hold another generation's
+     records. In H (6fa65b39) a PUT refused with 503 SlowDown can either:
+     - be refused before `begin_put`, with no generation (`backend.rs`
+       `put_object`: `admit_write`, then `admit_data`); or
+     - be refused after `begin_put`, mid-stream, by `reserve_chunk` when
+       the tier's state reached write rejected, or by a capacity or
+       placement failure (`write.rs`). Its generation is retired by a
+       best-effort `abort_put`. If that abort fails, the generation stays
+       pending, invisible to the backlog gauge, until its lease expires.
+       It is then retired and reclaimed later, possibly inside P2's
+       window.
+   - **Why H's evidence cannot tell them apart.** Both kinds increment the
+     same `arca_gateway_admission_rejected_total` and return the same
+     status. No counter records a failed abort.
+   - **The other checks tried do not close it.** GC's
+     `arca_controller_gc_collected_total` can stand one generation in for
+     another, and does not count generations whose node records were
+     retired but whose finish was deferred. A batch with an error drops
+     its whole count. The backlog gauge also keeps its last value when its
+     read fails.
+   - **The honest bound kills P2.** A provably conservative P2 bound must
+     count every non-acknowledged PUT as a possible generation of 3
+     records. S's order ends stage 4 at its designed refusal: in CAP1, 220
+     refused PUT attempts in stage 4 alone, up to 660 records. P2's count
+     reaches exactly 3n, so that bound is never met. P2 would never be
+     evaluable, under CAP2's and S1's order alike.
+   - **The user's pre-approved closure applies.** These closure
+     conditions of the instruction hold: the cohort's conservative count
+     cannot be identified from H's evidence; a valid measurement would
+     need a change to H, or to S's order, which needs a new plan; and no
+     procedure within the limits can be justified offline. So CAP2 is not
+     run, and slot 2 is not used.
+   - **The same gap was in the rules before.** P2 and P3 of r110-c3's CAP1
+     and CAP2 and of c4 CAP1 had it too, unstated: R5a assumed that a
+     refused PUT leaves no shard. No verdict relied on it. Neither r110-c3
+     nor r110-c4 had a Complete CAP or an S run.
+6. **Slots.** Slot 1 (CAP1) is consumed, with outcome Incomplete. Slots 2
+   (CAP2) and 3 (S1) are unused. They are not returned, not reallocated,
+   and not used by another run. The c4 ledger ends at seq 4.
+7. **What was and was not shown.**
+   - Shown:
+     - S's seven stages at S1's values ran to their end on HOST_B under H,
+       with no stop, no integrity finding and no host outage;
+     - the churn's reclaim kept pace (68 passes, the trend holding);
+     - P1's and P2's reclaimed counts matched their cohorts' expected
+       counts.
+   - Not shown:
+     - a valid capacity measurement for P1 and P2, so gate rows 11, 13
+       and 14;
+     - the gate after M2 and a CAP;
+     - any S run.
+   - **R-110 remains unresolved.** No R-110 status changes.
+8. **For a next design** (proposals only; no campaign is started).
+   - **H's observability.** Export, by reason:
+     - SlowDown refusals before and after `begin_put`;
+     - `abort_put` failures;
+     - pending generations, or the oldest pending lease;
+     - GC deferrals;
+     - the time of the backlog gauge's last successful read.
+
+     With these, a P2 bound could be proved from H's evidence.
+   - **S's order.** Measure stage 5's drain without a write refusal just
+     before it, for example with a recovery stage and its own clean base
+     between stage 4's refusal and stage 5's deletes. That is a new plan
+     with its own M and approval.
+   - Either is a new campaign under a new plan and the maintainer's
+     approval, not part of r110-c4.
