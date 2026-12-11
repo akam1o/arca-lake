@@ -152,6 +152,7 @@ def validate(cfg, execute=False, legacy=False):
     if n is None and third is None and not (
             legacy and isinstance(cfg["run_id"], str) and LEGACY_RUN_ID.fullmatch(cfg["run_id"])):
         raise ConfigError("run_id: r110-c3-<m1|m2|cap1|cap2|s1|s2|s3>-YYYYMMDDTHHMMSSZ (the third campaign), "
+                          "r110-c4-<cap1|cap2|s1>-YYYYMMDDTHHMMSSZ (the fourth), "
                           "r110-rh-m-YYYYMMDDTHHMMSSZ (a rehearsal of its M), or "
                           "r110-020-<n>-YYYYMMDDTHHMMSSZ (the 0.2.0 campaign's main run n)")
     if n is not None:
@@ -665,7 +666,7 @@ class Run:
             # The third campaign (the 0.2.0 amendments too): an S run judged
             # by the criteria, an M run by its measurements only, CAP1 by
             # its capacity analysis (never judged, cap.judge_cap).
-            self.tl["campaign"] = c3.CAMPAIGN
+            self.tl["campaign"] = c3.campaign_of(cfg["run_id"])
             self.tl["kind"] = self.kind
             if c3.rehearsal(cfg["run_id"]):
                 # Never a run of the campaign (§15 "Rehearsal of M's stages"): its
@@ -1697,7 +1698,7 @@ def main(argv=None, now=None, cluster_factory=None):
             if a.command == "init-ledger":
                 out = {"attempt_ledger": cfg["attempt_ledger"],
                        "ledger_anchor": c3.init(cfg["attempt_ledger"], (now or datetime.datetime.now(
-                           datetime.timezone.utc)).isoformat())}
+                           datetime.timezone.utc)).isoformat(), c3.campaign_of(cfg["run_id"]))}
             elif a.command == "repair-orphan-sidecar":
                 out = c3.repair_orphan_sidecar(cfg)
             else:

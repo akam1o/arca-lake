@@ -3100,3 +3100,158 @@ this plan moves. CAP2's approval cites this record (`pin_changes[].record`).
 
    The maintainer has since chosen (c): a new campaign, r110-c4, recorded
    separately.
+
+### 2026-12-10, a new campaign r110-c4: CAP up to twice and S1, M2's values inherited
+
+No run, no claim and no preflight is made by this record, and no host was
+contacted for it. Binary H is unchanged. The tools change (the campaign
+`r110-c4` beside `r110-c3`), so they are pinned again; the tools pin, the
+plan commit, the new ledger's anchor, the configurations and the approvals
+are set in a later "before c4 CAP1" record. The rules below apply to
+`r110-c4` only. Nothing earlier is rewritten.
+
+1. **The user's decisions of 2026-12-10.**
+   - `r110-c3` ends as it stands. No further run, claim or verdict of
+     `r110-c3` is made.
+   - A new campaign, `r110-c4`, is approved: CAP up to twice and S1, with
+     M2's values inherited (no new M).
+   - It starts **without a stability wait** (item 7).
+2. **`r110-c3` as it ends.** Its ledger of record (on HOST_C) is final at
+   seq 13 `4b08b50175c7a82c75060824f2ca9eeb9c7b4dbbfaa0eb8fc1caddefb55c1dcf`:
+   - M1 `Not run` (seq 4);
+   - M2 `Complete` (seq 7; run `r110-c3-m2-20261202T201102Z`, `result.json`
+     sha256 `354074d640ed5ca54b4d3a452282f109fb7d4d4c22e6c4e3ce8f06d8a600bdb8`);
+   - CAP1 `Incomplete` (seq 10, `2a36a4e4…`; the analyser's flaw, fixed
+     since by #121 and #122, item 4 of §15 "after CAP1: Incomplete");
+   - CAP2 `Incomplete`, closed with no result (seq 13): the shared
+     virtualisation host went down during its stage 3 (§15 "2026-12-10,
+     after CAP2: interrupted by a host outage (Incomplete; S1 not run)");
+   - slot 5 unused, and never used. S was never run in `r110-c3`.
+
+   Its ledger, evidence, approvals, configurations and gate records are
+   read-only inputs from now on. They are never written, and none of them
+   claims a slot of `r110-c4`.
+3. **M2 inherited, pinned and verified at every claim** (`campaign.py`
+   `INHERITED_M`, `check_inherited_m`). M2 is never re-judged and no new M
+   is run.
+   - The pin: run ID `r110-c3-m2-20261202T201102Z`; its `result.json`
+     sha256 `354074d6…` (as above); the digest
+     `5472357f8e349e6741879ada062ba5273a90465cfba9c15a57293d4cb45e9186`
+     of the files the gate reads (`config.json`, `timeline.json`,
+     `samples.json`, `ledger.json`, `result.json`,
+     `private/manifest.json`, and the preflight record beside the
+     directory: the sha256 of the canonical JSON of `{file: sha256}`,
+     `campaign.inherited_digest`); `R_b` 105,876; and, as provenance,
+     `r110-c3`'s final head, seq 13 `4b08b501…`.
+   - S's values follow from that `R_b` by §4.2 unchanged: L0 63,525,
+     D1 15,881, stage 4 at most 63,525, L1 31,762, live set at most
+     127,050. Every M2 extrapolation the gate uses is M2's, as for
+     `r110-c3`.
+   - Every `r110-c4` configuration names the pin as `inherited_m`: the
+     pinned values exactly, plus two absolute paths, M2's evidence
+     directory and `r110-c3`'s ledger. Its `settings.r_b` must be
+     105,876.
+   - At every claim of `r110-c4` (each preflight and each run), the tools
+     check all of the following, and refuse if any fails:
+     - `r110-c3`'s ledger reads whole (chain and sidecar) and ends exactly
+       at the pinned head;
+     - its M2 run contact names the configuration's evidence directory;
+     - M2's last verdict is `Complete` with the pinned digest, and its
+       `result.json` still has it;
+     - the files the gate reads hash to the pinned digest.
+   - The gate computes the digest again from the bytes it reads and
+     refuses an M that is not the pinned one. Its record names the digest
+     and `r110-c3`'s head; S1's claim checks both. M is never taken from
+     a line of `r110-c4`'s ledger.
+   - The digest was computed offline on the laptop's frozen copy of M2's
+     evidence. That copy is the one verified on HOST_C on 2026-12-04
+     (§15 "Operator moved to HOST_C"). The claim verifies HOST_C's copy
+     itself. Offline, the same frozen copy derives `R_b` 105,876 again
+     (`campaign.derive_r_b`): a consistency check, not a measurement.
+4. **Slots.** At most **three**. Each is consumed at its first host
+   contact, a preflight's included, and is never returned.
+   - **CAP1**, slot 1.
+   - **CAP2**, slot 2, only if CAP1's recorded verdict is not `Complete`:
+     `Incomplete`, `Not run`, or closed with no result. A CAP1 with no
+     verdict recorded, or a `result.json` that no longer has its recorded
+     sha256, does not allow CAP2.
+   - **S1**, slot 2 after a Complete CAP1, or slot 3 after a Complete
+     CAP2. Only after a `Complete` CAP of `r110-c4` (its `result.json` as
+     recorded) and with the whole gate `MET`. The gate is M2 inherited
+     plus that CAP, as `gate.py` computes it now (every row, fix A, fix
+     B), and is computed again at the claim from M2's evidence, the CAP's
+     evidence, S1's configuration and the capacity identity mapping. S1's
+     approval names the CAP's result and the gate record, as in `r110-c3`.
+   - Never: a CAP after a Complete CAP, CAP3, S2, any M, or the same run
+     under a new run ID or time.
+   - Run IDs: `r110-c4-cap1-<UTC time>`, `r110-c4-cap2-<UTC time>`,
+     `r110-c4-s1-<UTC time>`. CAP1 and CAP2 are kind `cap`, `judged:
+     false`, as in `r110-c3`.
+5. **Separate from `r110-c3`.**
+   - A **new attempt ledger** at a new path, created once by
+     `driver.py init-ledger`. Its `init` line names `r110-c4`. The ledger,
+     the evidence root and the operator directory of `r110-c4` must lie
+     outside `r110-c3`'s ledger directory and evidence root.
+   - Configurations name `campaign: "r110-c4"`; approvals name
+     `campaign: "r110-c4"` and this record in `campaign_record`.
+   - Refused, each tested:
+     - `r110-c3`'s approvals, configurations or ledger for an `r110-c4`
+       slot, and the reverse;
+     - a ledger line of the other campaign;
+     - `r110-c3`'s `campaign_revision` anywhere in `r110-c4`;
+     - `inherited_m` in an `r110-c3` configuration;
+     - an approval slot above 3.
+6. **Unchanged.**
+   - H: commit `6fa65b39c304d3590b50c98665cd78bb2b4060b5`, binary
+     `89b4566364a233433e7a586a6f4dc130b930bf829b43d2a12b62e1453b6cf995`,
+     build record `63d37df4fbd8fcf630105d1508e264e61a3772df79c756e8606f82495bafc46d`.
+   - The stage program and its limits, as §15 "after CAP1: corrected
+     rules" item 6:
+     - live run at most 15 h; drain and collection 30 min each; approval
+       window at most 24 h;
+     - at most 500,000 attempts and 1 GiB of PUT bodies;
+     - 20/s, burst 5, concurrency 4, with the probe's slot kept;
+     - the private FoundationDB's cap 3,711,503,209 B; the test
+       directories' cap 10,153,954,153 B;
+     - the churn 5,400 s, with its overall and per-window floors;
+     - condition 13: window + 75 s ≤ 1,200 s; stage 5 ≤ 9,000 s; C1b ≤
+       3,000 s.
+   - `cap.py` and `gate.py` rules: fix A, fix B, and every row of the gate.
+     `r110-c4` runs within `r110-c3`'s S limits (`r110-c3-s`) and is
+     judged with the same amendments.
+   - Roles: HOST_C the operator, HOST_B every test process.
+7. **Accepted risk: no stability wait.** The user chose to start without
+   waiting for the shared virtualisation host to prove stable. During
+   `r110-c3`, that one host, under all three VMs, failed three times. A
+   failure during a run ends it `Incomplete` (closed). Its slot is spent,
+   and only the rules of item 4 decide what may follow: a CAP1 cut short
+   allows CAP2, but a CAP2 or S1 cut short ends the campaign without a
+   judged S.
+8. **Tools changes** (`campaign.py`, `gate.py`, `driver.py`, `judge.py`,
+   `candidate.py`). The campaign is a parameter of the same code paths,
+   not a copy:
+   - run IDs and their campaign (`campaign_of`);
+   - each ledger read for its own campaign;
+   - `r110-c4`'s slot rules (`_slot_c4`);
+   - the approval's campaign and record;
+   - `inherited_m` (configuration) and `check_inherited_m` (claim);
+   - the gate's pinned M and its digest of the bytes read (`gate.Run`);
+   - the claim's recomputation of the gate takes the exact CAP the ledger
+     gives (its evidence naming another run is refused), and its M and
+     CAP (run IDs, result digests, and M2's file digest) must be the
+     ledger's and the pin's;
+   - `init-ledger` and the timeline naming the run's campaign.
+
+   `r110-c3`'s rules and records are unchanged.
+9. **Tested locally only** (never a host measurement):
+   - `test_c4`: every slot rule; the refusals across campaigns; the pin
+     missing, mismatched or tampered (each file the gate reads, `r110-c3`'s
+     ledger not final, missing or edited, another evidence directory, M2
+     not Complete); S1 refused without a Complete CAP of `r110-c4` or
+     with the gate `NOT MET`; CAP2 refused after a Complete CAP1; the gate
+     on the pinned M only;
+   - one mutation entry per new guard (`test_c4`), each killed.
+10. **Next.** A "before c4 CAP1" record pins the tools and the plan
+    commit, the M2 digest as verified on HOST_C, the new ledger's path
+    and init anchor, CAP1's configuration and its approval. Nothing is
+    claimed before it.

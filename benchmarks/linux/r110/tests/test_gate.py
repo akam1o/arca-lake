@@ -806,6 +806,17 @@ class Floors(GateBase):
         self.assertEqual(self.parts(r), {"m_fitness": gate.FAIL, "cap_fitness": gate.PASS,
                                          "s1_headroom": gate.PASS})
 
+    def test_the_m_run_is_an_m(self):
+        # A CAP's or an S's evidence passed as M: refused.
+        with self.assertRaisesRegex(ValueError, "M, CAP2 and S1"):
+            gate.evaluate(self.k, self.k, self.s1_path, self.ident)
+        p = os.path.join(self.m, "config.json")
+        saved = common.read_json(p)
+        saved["config"]["run_id"] = "r110-c3-s1-20270101T000000Z"
+        common.atomic_write_json(p, saved)
+        with self.assertRaisesRegex(ValueError, "M, CAP2 and S1"):
+            gate.evaluate(self.m, self.k, self.s1_path, self.ident)
+
     def test_the_cap_run_is_cap2_never_cap1(self):
         p = os.path.join(self.k, "config.json")
         saved = common.read_json(p)

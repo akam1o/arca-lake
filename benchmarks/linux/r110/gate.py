@@ -31,6 +31,12 @@ Rules fixed before CAP2 runs (this file is pinned by the tools' sha256):
 The record names M's and CAP2's ``result.json`` sha256, S1's configuration
 sha256 and the capacity identity mapping's; S1's approval names the
 record's sha256 and CAP2's ``result.json`` sha256 (``campaign.check_gate``).
+
+r110-c4 (§15 "2026-12-10, a new campaign r110-c4: CAP up to twice and S1,
+M2's values inherited"): the same rows and rules, with r110-c3's M2 as M,
+only as pinned (``campaign.INHERITED_M``: its run ID, its result and the
+digest of its files as read here; anything else is refused), and the
+campaign's own Complete CAP1 or CAP2 as the CAP.
 """
 
 import hashlib
@@ -57,14 +63,15 @@ def _sha_file(p):
         return hashlib.sha256(f.read()).hexdigest()
 
 
-def manifest_bytes(d):
+def manifest_bytes(d, raw=None):
     """The sizes the run's collection recorded (``private/manifest.json``,
-    the host's files as saved; fixed at the collection, so that a file
-    added to the directory later, such as a later report, never changes
-    them): ``(logs, run, all)`` bytes, or ``(None,) * 3`` when the manifest
-    is missing, not complete, or lacks a size."""
+    or its bytes ``raw`` as read; the host's files as saved; fixed at the
+    collection, so that a file added to the directory later, such as a
+    later report, never changes them): ``(logs, run, all)`` bytes, or
+    ``(None,) * 3`` when the manifest is missing, not complete, or lacks a
+    size."""
     try:
-        man = common.read_json(os.path.join(d, "private", "manifest.json"))
+        man = json.loads(raw) if raw is not None else common.read_json(os.path.join(d, "private", "manifest.json"))
     except (OSError, ValueError):
         return None, None, None
     files = man.get("files") if isinstance(man, dict) else None
@@ -80,24 +87,48 @@ class Run:
 
     def __init__(self, d):
         self.dir = d
-        saved = common.read_json(os.path.join(d, "config.json"))
+        # Each file read once, its sha256 taken from the bytes used
+        # (``digest``: the inherited M's pin, campaign.INHERITED_M).
+        self.digests = {}
+        saved = self._load("config.json")
         self.cfg = saved["config"]
-        self.tl = common.read_json(os.path.join(d, "timeline.json"))
-        self.samples = common.read_json(os.path.join(d, "samples.json"))
-        self.records = common.read_json(os.path.join(d, "ledger.json"))
-        self.result = common.read_json(os.path.join(d, "result.json"))
-        self.result_sha256 = _sha_file(os.path.join(d, "result.json"))
+        self.tl = self._load("timeline.json")
+        self.samples = self._load("samples.json")
+        self.records = self._load("ledger.json")
+        self.result = self._load("result.json")
+        self.result_sha256 = self.digests["result.json"]
         self.run_id = self.cfg["run_id"]
-        p = os.path.join(os.path.dirname(d), f"{self.run_id}.preflight.json")
-        self.preflight = common.read_json(p) if os.path.exists(p) else None
-        self.preflight_sha256 = _sha_file(p) if os.path.exists(p) else None
+        pf = c3.PREFLIGHT_FILE.format(run_id=self.run_id)
+        self.preflight = self._load(pf, os.path.join(os.path.dirname(d), pf), missing=True)
+        self.preflight_sha256 = self.digests.get(pf)
         # The host's logs and run files (logs, samples, ledger: the test
         # directories' 2 GiB row) as the collection recorded them; on the
         # operator's machine each is kept twice (its saved copy, and the
         # driver's samples and ledger), so twice the collection's total.
-        self.logs_bytes, self.run_bytes, total = manifest_bytes(d)
+        man = self._load("private/manifest.json", missing=True, parse=False)
+        self.logs_bytes, self.run_bytes, total = manifest_bytes(d, man) if man is not None else (None, None, None)
         self.operator_bytes = None if total is None else 2 * total
         self.ix = cap.Index(self.samples)
+
+    def _load(self, name, path=None, missing=False, parse=True):
+        """The file's JSON (its bytes: ``parse`` false), its sha256 kept in
+        ``digests``; None for a missing one when ``missing``."""
+        try:
+            with open(path or os.path.join(self.dir, name), "rb") as f:
+                raw = f.read()
+        except FileNotFoundError:
+            if missing:
+                return None
+            raise
+        self.digests[name] = hashlib.sha256(raw).hexdigest()
+        return json.loads(raw) if parse else raw
+
+    def digest(self):
+        """``campaign.inherited_digest`` of the files as read here."""
+        names = list(c3.INHERITED_FILES) + [c3.PREFLIGHT_FILE.format(run_id=self.run_id)]
+        if any(n not in self.digests for n in names):
+            return None
+        return c3.inherited_digest({n: self.digests[n] for n in names})
 
     def span_h(self):
         t = self.tl
@@ -381,14 +412,30 @@ def evaluate(m_dir, cap_dir, s1_cfg_path, identity_path):
     return evaluate_cfg(m_dir, cap_dir, json.loads(s1_raw), hashlib.sha256(s1_raw).hexdigest(), identity_path)
 
 
-def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None):
+def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None, cap_run_id=None):
     """``evaluate`` of S1's configuration as read (``s1``) with its file's
     sha256: also the claim's recomputation (``campaign.check_gate``, which
-    passes the mapping's bytes it hashed as ``identity_raw``)."""
+    passes the mapping's bytes it hashed as ``identity_raw`` and the CAP it
+    chose as ``cap_run_id``: another run's evidence there is refused)."""
     m, k = Run(m_dir), Run(cap_dir)
-    if c3.label(m.run_id) not in ("m1", "m2") or c3.label(k.run_id) != "cap2" or c3.label(s1.get("run_id")) != "s1":
-        raise ValueError(f"the gate after M and CAP2 takes an M, CAP2 and S1 ({m.run_id}, {k.run_id}, "
-                         f"{s1.get('run_id')})")
+    if cap_run_id is not None and k.run_id != cap_run_id:
+        raise ValueError(f"the CAP's evidence is {k.run_id}'s, not {cap_run_id}'s")
+    camp = c3.campaign_of(s1.get("run_id"))
+    if camp == c3.CAMPAIGN4:
+        # r110-c4 (§15 "2026-12-10, a new campaign r110-c4"): M is r110-c3's
+        # M2 as pinned, its files as read here; the CAP the campaign's own.
+        pin = c3.INHERITED_M
+        if (m.run_id, m.result_sha256, m.digest()) != (pin["run_id"], pin["result_sha256"], pin["manifest_sha256"]):
+            raise ValueError(f"M is not {pin['run_id']} as pinned (campaign.INHERITED_M): its run ID, result or "
+                             "evidence differs")
+        caps = ("cap1", "cap2")
+    else:
+        if c3.label(m.run_id) not in ("m1", "m2"):
+            raise ValueError(f"the gate after M and CAP2 takes an M, CAP2 and S1 ({m.run_id})")
+        caps = ("cap2",)
+    if c3.label(k.run_id) not in caps or c3.campaign_of(k.run_id) != camp or c3.label(s1.get("run_id")) != "s1":
+        raise ValueError(f"the gate after M and CAP2 takes an M, CAP2 and S1 (r110-c4: M2, its own CAP1 or CAP2 and "
+                         f"S1) ({m.run_id}, {k.run_id}, {s1.get('run_id')})")
     identity, identity_sha = load_identity(identity_path, identity_raw)
     ident = {"path": os.path.abspath(identity_path), "sha256": identity_sha}
     ss, sr = s1["settings"], s1["stop_rules"]
@@ -628,8 +675,11 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None
 def _record(m, k, s1_sha256, s1, ident, rows):
     order = [str(i) for i in range(1, 16)] + ["B1", "B2", "B3", "CAP"]
     rows = sorted(rows, key=lambda r: order.index(r["n"]))
-    return {"gate": "after M and CAP2 (r110-next-plan.md §6.4, §15 \"after CAP1: corrected rules\")",
-            "campaign": c3.CAMPAIGN, "m_run_id": m.run_id, "m_result_sha256": m.result_sha256,
+    out = {} if c3.campaign_of(s1["run_id"]) != c3.CAMPAIGN4 else {
+        "campaign_record": c3.C4_RECORD, "m_manifest_sha256": m.digest(),
+        "c3_ledger_head": c3.INHERITED_M["c3_ledger_head"]}
+    return {**out, "gate": "after M and CAP2 (r110-next-plan.md §6.4, §15 \"after CAP1: corrected rules\")",
+            "campaign": c3.campaign_of(s1["run_id"]), "m_run_id": m.run_id, "m_result_sha256": m.result_sha256,
             "cap_run_id": k.run_id, "cap_result_sha256": k.result_sha256,
             "s1_run_id": s1["run_id"], "s1_config_sha256": s1_sha256, "capacity_identity": ident,
             "rows": rows, "verdict": MET if all(r["result"] == PASS for r in rows) and len(rows) == len(order)

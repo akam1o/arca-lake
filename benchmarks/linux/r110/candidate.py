@@ -173,7 +173,7 @@ def ledger_busy(cfg):
     path = cfg.get("attempt_ledger")
     if not path or not os.path.exists(path):
         return None
-    entries, _ = c3.read(path)
+    entries, _ = c3.read(path, campaign=c3.campaign_of(cfg.get("run_id")) or c3.CAMPAIGN)
     last = entries[-1]
     if last.get("event") == "contact" and last.get("command") == "run":
         return f"the attempt ledger's last line is {last['run_id']}'s run contact with no verdict"
