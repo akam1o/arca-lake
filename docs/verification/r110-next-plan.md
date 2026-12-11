@@ -3300,8 +3300,8 @@ record.
    | `sampler.py` | `d91f395355883748bc1b653527570cf7236fe0cd1e4d7fbed85697674574db52` |
    | `watchdog.py` | `f43bb731ae583ac6d6abb2cd309b7b853e1e5791c6501c74cd5ad0f69d008b9f` |
 
-   Merged since `r110-c3`'s CAP2 pin (`db5ab0e6`): #126 (the record "after
-   CAP2", docs only); #127 (`Cargo.lock` and `CHANGELOG` only, not the
+   Merged since `r110-c3`'s CAP2 pin (`db5ab0e6`): #125 (the record
+   "before CAP2", docs only); #126 (the record "after CAP2", docs only); #127 (`Cargo.lock` and `CHANGELOG` only, not the
    tools, not H); #128 (`r110-c4`).
 3. **The tools on the operator (HOST_C).**
    - A new operator area for `r110-c4`, apart from `r110-c3`'s, holds the
