@@ -3450,45 +3450,75 @@ campaign is closed.
    round found three High findings: a reclaim pass across the base, a task
    error counted after a pass's running mark clears, and pending-lease
    generations the quiet wait cannot see. These were fixed or replaced. The
-   second round left one High finding, which is not fixable from H's
-   evidence (item 5).
+   second round left one High finding (P2's bound, item 5) and two
+   Mediums. A third round, on this record, corrected its first statement
+   of the mechanism.
 5. **Why the revision is not established.**
-   - **The problem.** P2's count must not hold another generation's
-     records. In H (6fa65b39) a PUT refused with 503 SlowDown can either:
-     - be refused before `begin_put`, with no generation (`backend.rs`
-       `put_object`: `admit_write`, then `admit_data`); or
-     - be refused after `begin_put`, mid-stream, by `reserve_chunk` when
-       the tier's state reached write rejected, or by a capacity or
-       placement failure (`write.rs`). Its generation is retired by a
-       best-effort `abort_put`. If that abort fails, the generation stays
-       pending, invisible to the backlog gauge, until its lease expires.
-       It is then retired and reclaimed later, possibly inside P2's
-       window.
-   - **Why H's evidence cannot tell them apart.** Both kinds increment the
-     same `arca_gateway_admission_rejected_total` and return the same
-     status. No counter records a failed abort.
-   - **The other checks tried do not close it.** GC's
-     `arca_controller_gc_collected_total` can stand one generation in for
-     another, and does not count generations whose node records were
-     retired but whose finish was deferred. A batch with an error drops
-     its whole count. The backlog gauge also keeps its last value when its
-     read fails.
-   - **The honest bound kills P2.** A provably conservative P2 bound must
-     count every non-acknowledged PUT as a possible generation of 3
-     records. S's order ends stage 4 at its designed refusal: in CAP1, 220
-     refused PUT attempts in stage 4 alone, up to 660 records. P2's count
-     reaches exactly 3n, so that bound is never met. P2 would never be
-     evaluable, under CAP2's and S1's order alike.
-   - **The user's pre-approved closure applies.** These closure
-     conditions of the instruction hold: the cohort's conservative count
-     cannot be identified from H's evidence; a valid measurement would
-     need a change to H, or to S's order, which needs a new plan; and no
-     procedure within the limits can be justified offline. So CAP2 is not
-     run, and slot 2 is not used.
-   - **The same gap was in the rules before.** P2 and P3 of r110-c3's CAP1
-     and CAP2 and of c4 CAP1 had it too, unstated: R5a assumed that a
-     refused PUT leaves no shard. No verdict relied on it. Neither r110-c3
-     nor r110-c4 had a Complete CAP or an S run.
+   - **What P2 needs.** P2's count must hold only the cohort's records.
+     So every write that may have stored shards and been retired (or left
+     pending) must be bounded, as P1's `U` does from the ledger.
+   - **What H 6fa65b39 shows.** The load records `refused` only for a 503
+     whose body is `SlowDown` (`s3.py`, `load.py`). A 503
+     `ServiceUnavailable` is recorded as `unknown` (none in CAP1). H's
+     SlowDown sources fall into three groups:
+     - **shard-free:** admission (`backend.rs` `put_object`: before
+       `begin_put`), `reserve_chunk` (before a chunk's shards: H's own
+       comment says the write "fails before its shards exist"), and
+       placement's `capacity_exhausted` (a 1 KiB object is one chunk);
+     - **shard-bearing, but counted:** a node's capacity refusal after
+       other shards were stored (`arca_gateway_node_capacity_refusals_total`)
+       and the commit queue's refusal (its two counters);
+     - **shard-bearing and not counted:** `MetaError::TooManyRetries`,
+       which `meta_err` (`backend.rs`) turns into SlowDown "metadata
+       transaction conflicts; retry". It can be raised after the shards
+       are placed (append or commit). The generation is then retired by a
+       best-effort `abort_put`, and an abort that fails leaves it pending
+       until its lease expires. No exported counter shows this path, and
+       none shows a failed abort.
+   - **Why it cannot be excluded.** A refused PUT could be shown
+     shard-free only by showing that the gateway's state was 3 or more
+     when it arrived, because `admit_data` then refuses before
+     `begin_put`. The state is sampled every 15 s. CAP1 itself showed it
+     leaving 3 and returning (item 2), so a shorter change between two
+     samples cannot be excluded. The backlog gauge's freshness is not
+     exported either: it keeps its last value when its read fails, and it
+     is what would show a retired generation before the base.
+   - **The conservative bound kills P2.** A provably conservative P2 bound
+     must count every SlowDown-refused PUT (3 records each) that could be
+     reclaimed in the window. In CAP1, stage 5's own probe PUTs were
+     refused 145 times, up to about 1,500 s into stage 5, inside P2's
+     window. Stage 4 ended with 74 refused PUTs and 146 refused retries in
+     its last 34 s. P2's count reached exactly 3n, so such a bound is
+     never met: P2 would not be evaluable, under CAP2's and S1's order
+     alike.
+   - **Narrower bounds rest on unexported behaviour.** A bound that relies
+     on the sampled admission state, or on the backlog gauge, depends on
+     behaviour H does not export. Three review rounds of the revision
+     found a new gap each time; the second round's two Mediums are still
+     open on the unmerged branch:
+     - H renders `arca_controller_reclaimed_total` before
+       `pass_running_since`, a race at the base sample;
+     - the reconcile bound's sample is chosen by its end time.
+   - **The user's pre-approved closure applies.** These closure conditions
+     of the instruction hold:
+     - the cohort's conservative count for P2 is not identifiable from H's
+       exported evidence without assumptions about unexported behaviour;
+     - a measurement procedure within the limits could not be completed
+       and independently verified offline;
+     - a valid measurement needs a change to H's observability or to S's
+       order.
+
+     So CAP2 is not run, and slot 2 is not used.
+   - **The earlier rules' unstated gaps.** They had the same unstated
+     gaps for every phase:
+     - shard-bearing refusals before the base (counted only over the
+       window);
+     - a SlowDown after placement with no counter;
+     - a reclaim pass across the base.
+
+     No CAP or S verdict relied on them: neither r110-c3 nor r110-c4 had a
+     Complete CAP or an S run. M1's and M2's measures were not re-checked
+     for these gaps here; M2's are inherited as pinned.
 6. **Slots.** Slot 1 (CAP1) is consumed, with outcome Incomplete. Slots 2
    (CAP2) and 3 (S1) are unused. They are not returned, not reallocated,
    and not used by another run. The c4 ledger ends at seq 4.
@@ -3497,8 +3527,9 @@ campaign is closed.
      - S's seven stages at S1's values ran to their end on HOST_B under H,
        with no stop, no integrity finding and no host outage;
      - the churn's reclaim kept pace (68 passes, the trend holding);
-     - P1's and P2's reclaimed counts matched their cohorts' expected
-       counts.
+     - P1's and P2's reclaimed totals each equalled 3n. This is a fact
+       about the totals only: P1's window also held 22 reconciliation
+       removals, so it does not show the records were the cohort's.
    - Not shown:
      - a valid capacity measurement for P1 and P2, so gate rows 11, 13
        and 14;
@@ -3507,6 +3538,8 @@ campaign is closed.
    - **R-110 remains unresolved.** No R-110 status changes.
 8. **For a next design** (proposals only; no campaign is started).
    - **H's observability.** Export, by reason:
+     - per PUT, the shard-bearing failures (capacity, commit queue,
+       metadata conflicts after placement, other);
      - SlowDown refusals before and after `begin_put`;
      - `abort_put` failures;
      - pending generations, or the oldest pending lease;
