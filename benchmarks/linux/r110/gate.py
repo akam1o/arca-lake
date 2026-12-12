@@ -443,7 +443,7 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None
         caps = ("cap2",)
     if c3.label(k.run_id) not in caps or c3.campaign_of(k.run_id) != camp or c3.label(s1.get("run_id")) != "s1":
         raise ValueError(f"the gate after M and CAP2 takes an M, CAP2 and S1 (r110-c4: M2, its own CAP1 or CAP2 and "
-                         f"S1) ({m.run_id}, {k.run_id}, {s1.get('run_id')})")
+                         f"S1; r110-c5: its own M, CAP1 or CAP2 and S1) ({m.run_id}, {k.run_id}, {s1.get('run_id')})")
     identity, identity_sha = load_identity(identity_path, identity_raw)
     ident = {"path": os.path.abspath(identity_path), "sha256": identity_sha}
     ss, sr = s1["settings"], s1["stop_rules"]
@@ -478,9 +478,13 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None
             # Outside the band or above a ceiling: no S values (row 3 says
             # why; every later row is not evaluable).
             sv = None
-    ok4 = None if sv is None else all(ss.get(x) == sv[x] for x in c3.S_FRACTIONS)
-    rows.append(row("4", "S's values by their formula, within their ceilings, S1's configuration's",
-                    _ok(ok4), value={x: ss.get(x) for x in c3.S_FRACTIONS}, limit=sv))
+    # S1's configuration at S's values, and the CAP's at this M's R_b (its
+    # values follow from it: ``validate``); a CAP at another scale says
+    # nothing of S's.
+    cap_r_b = (k.cfg.get("settings") or {}).get("r_b")
+    ok4 = None if sv is None else all(ss.get(x) == sv[x] for x in c3.S_FRACTIONS) and cap_r_b == r_b
+    rows.append(row("4", "S's values by their formula, within their ceilings, S1's configuration's; the CAP's R_b M's",
+                    _ok(ok4), value={x: ss.get(x) for x in c3.S_FRACTIONS}, limit=sv, cap_r_b=cap_r_b))
     sb = (meas.get("M1") or {}).get("shard_bytes") or {}
     rows.append(row("5", "C2's unit within 1 % (M1)", _ok(sb.get("within_1pct")), value=sb.get("measured"),
                     limit=sb.get("expected")))

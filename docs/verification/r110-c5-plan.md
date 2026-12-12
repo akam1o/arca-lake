@@ -171,9 +171,12 @@ domain.** An independent store needs its own approval; none is assumed.
 2. H′'s source SHA and build pinned, its build record written apart from
    H's; the tools pinned (`tools_sha256`) at a merged commit with CI
    passing.
-3. The campaign's ledger initialised; each run's configuration naming
-   `ACCT_REVISION` and its approval, each with its own window, written
-   and checked offline.
+3. The campaign's ledger initialised, in its own directory apart from
+   r110-c3's and r110-c4's ledgers and evidence (the tools check the
+   ledger's campaign, not its path: the operator keeps them apart); each
+   run's configuration and approval, each with its own window, written
+   and checked offline; each CAP run's configuration and approval naming
+   `ACCT_REVISION`, M's and S1's never.
 4. **The campaign's tools change** (`campaign.CAMPAIGN5` and its rules,
    `tests/test_c5.py`, mutation entries `c5:`), reviewed and merged like
    the others:
@@ -191,10 +194,16 @@ domain.** An independent store needs its own approval; none is assumed.
      plan's record; `cohort_accounting` (the P1/P2 bound) accepted for its
      CAP runs only and refused everywhere else (S's verdict never reads
      it);
+   - a CAP's claim refused unless its `r_b` is the one derived from the
+     campaign's own M's recorded evidence (S's values follow from it),
+     and the gate's row 4 failing a CAP at another `r_b`;
    - the gate and S1's claim computed again from the campaign's own M
      and CAP (not r110-c4's inherited M2 pin);
-   - M's points requiring a fresh GC snapshot with nothing queued or
-     pending, in addition to the existing quiet checks.
+   - M's points requiring the leader's GC snapshot, read after the point's
+     wait began, with nothing retired or pending and not truncated, in
+     addition to the existing quiet checks; each point records that
+     snapshot in the timeline (a snapshot that never gets quiet ends the
+     stage at its maximum: M Incomplete).
    - Optionally, an uncounted rehearsal of M's stages under the revision
      on H′ (refused today), if the maintainer wants the new families
      sampled on a host before M1.

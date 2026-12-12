@@ -1019,20 +1019,26 @@ class Run:
         campaigns: no condition."""
         if c3.campaign_of(self.cfg["run_id"]) != c3.CAMPAIGN5:
             return True
-        get = lambda k: self._fresh(samples, "controller", accounting.SNAP[k])  # noqa: E731
-        fin = get("finished")
-        vals = [get(k) for k in ("retired", "pending", "truncated")]
-        if fin is None or fin * 1000 <= t or any(v != 0 for v in vals):
-            self._block(f"controller GC snapshot: finished {fin}, retired/pending/truncated {vals}, not quiet after "
-                        f"{t}")
+        snap = {k: self._fresh(samples, "controller", accounting.SNAP[k])
+                for k in ("started", "finished", "retired", "pending", "truncated")}
+        leader = self._fresh(samples, "controller", accounting.LEADER)
+        # Its read began after ``t``, by the leader (a follower exports
+        # zeros).
+        if leader != 1 or snap["started"] is None or snap["started"] * 1000 <= t \
+                or any(snap[k] != 0 for k in ("retired", "pending", "truncated")):
+            self._block(f"controller GC snapshot: leader {leader}, {snap}, not quiet after {t}")
             return False
+        self._snapshot_at = snap
         return True
 
     def _point(self, stage, label, live):
         """M1's and M2's measuring point (r110-next-plan.md §6.1): the
         host time and the live objects the ledger acknowledges."""
-        self.tl.setdefault("m_points", []).append({"label": label, "stage": stage, "ms": self.host_ms(),
-                                                   "live": live})
+        p = {"label": label, "stage": stage, "ms": self.host_ms(), "live": live}
+        if c3.campaign_of(self.cfg["run_id"]) == c3.CAMPAIGN5:
+            # The quiet GC snapshot the point's wait ended on.
+            p["gc_snapshot"] = dict(self._snapshot_at)
+        self.tl.setdefault("m_points", []).append(p)
 
     def m3(self, st, deadline):
         bucket, fill, base = st["steps"]

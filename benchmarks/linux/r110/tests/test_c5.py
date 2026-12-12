@@ -18,6 +18,7 @@ from unittest import mock
 
 from r110 import accounting, campaign as c3, common, driver, evidence, gate, judge, ledger as ledger_mod, remote
 from r110.tests import test_c3 as t3
+from r110.tests import test_driver as td
 from r110.tests import test_gate as tg
 
 NOW = "2027-01-01T00:00:00+00:00"
@@ -115,7 +116,8 @@ class Base(unittest.TestCase):
         def again(*x, **k):
             seen.append(x[:2] + (k.get("cap_run_id"),))
             return dict(rec) if rec else {}
-        with mock.patch.object(gate, "evaluate_cfg", again):
+        with mock.patch.object(gate, "evaluate_cfg", again), \
+                mock.patch.object(c3, "m_r_b", lambda d, sha: getattr(self, "m_r_b", R_B)):
             out = c3.claim(cfg, command, a, self.tools, t3.ZERO, NOW, self.root)
         self.recomputed = seen
         return out
@@ -200,9 +202,9 @@ class Approval(Base):
             with self.subTest(text=text), self.assertRaisesRegex(c3.Refused, text):
                 c3.check_approval(a, cap1, self.tools)
         m1 = self.cfg("m1")
-        with self.assertRaisesRegex(c3.Refused, "cohort_accounting"):
-            c3.check_approval(dict(self.approval(m1), cohort_accounting=copy.deepcopy(c3.ACCT_REVISION)), m1,
-                              self.tools)
+        for v in (copy.deepcopy(c3.ACCT_REVISION), None):
+            with self.subTest(v=v), self.assertRaisesRegex(c3.Refused, "cohort_accounting"):
+                c3.check_approval(dict(self.approval(m1), cohort_accounting=v), m1, self.tools)
 
     def test_reruns_name_the_campaigns_previous_run(self):
         for lb, prev in (("m2", "m1"), ("cap2", "cap1")):
@@ -257,11 +259,28 @@ class Slots(Base):
         self.done("s1", judge.PASSED)
         self.refused(self.cfg("cap2"), "no CAP after")
 
+    def test_no_m_after_a_cap_even_with_m1_recorded_again(self):
+        # The ledger takes a second verdict line (the last one counts): an
+        # M1 recorded again as not Complete after a CAP still takes no M2.
+        m1 = self.done("m1", c3.COMPLETE)
+        self.done("cap1", c3.INCOMPLETE)
+        self.finish(m1, c3.INCOMPLETE)
+        self.refused(self.cfg("m2"), "no M after a CAP")
+
     def test_a_cap2_after_a_cap1_not_complete_and_an_s1_without_its_gate(self):
         self.done("m1", c3.COMPLETE)
         self.done("cap1", c3.INCOMPLETE)
         self.done("cap2", c3.INCOMPLETE)
         self.refused(self.cfg("s1"), "S1 only after a Complete CAP")
+
+    def test_the_gate_check_itself_takes_a_complete_m(self):
+        # check_gate reads the campaign's M again, whatever the slot rules
+        # let through before it.
+        self.done("m1", c3.INCOMPLETE)
+        s1 = self.cfg("s1")
+        g, _ = self.gate_extra(s1)
+        with self.assertRaisesRegex(c3.Refused, "the gate takes a Complete M of the campaign"):
+            c3.check_gate(self.entries(), self.approval(s1, **g), s1["run_id"], s1)
 
     def test_s1_refused_without_the_gate_met(self):
         self.done("m1", c3.COMPLETE)
@@ -298,16 +317,21 @@ class MPoints(Base):
         r._why = []
         return r
 
-    def sample(self, **snap):
-        v = {"finished": 999.5, "retired": 0, "pending": 0, "truncated": 0}
+    def sample(self, leader=1, **snap):
+        v = {"started": 999.4, "finished": 999.5, "retired": 0, "pending": 0, "truncated": 0}
         v.update(snap)
-        return [{"target": "controller", "status": "ok", "ended_wall_ms": 999_900,
-                 "values": {accounting.SNAP[k]: {"value": x} for k, x in v.items()}}]
+        vals = {accounting.SNAP[k]: {"value": x} for k, x in v.items()}
+        vals["arca_controller_leader"] = {"value": leader}
+        return [{"target": "controller", "status": "ok", "ended_wall_ms": 999_900, "values": vals}]
 
     def test_quiet_and_fresh(self):
         r = self.run_obj()
         self.assertTrue(r._snapshot_quiet(self.sample(), 990_000))
-        for bad in ({"retired": 1}, {"pending": 2}, {"truncated": 1}, {"finished": 980.0}):
+        self.assertEqual(r._snapshot_at["started"], 999.4)
+        # A read that began before the wait (finished after it), a follower's
+        # zeros, or generations outstanding: not quiet.
+        for bad in ({"retired": 1}, {"pending": 2}, {"truncated": 1}, {"started": 980.0},
+                    {"started": 989.9, "finished": 999.5}, {"leader": 0}):
             with self.subTest(bad=bad):
                 self.assertFalse(r._snapshot_quiet(self.sample(**bad), 990_000))
         self.assertFalse(r._snapshot_quiet([], 990_000))
@@ -316,6 +340,73 @@ class MPoints(Base):
         r = driver.Run(driver.validate(t3.m_cfg()), None, None)
         self.assertTrue(r._snapshot_quiet([], 0))
 
+
+class C5MFake(t3.MFake):
+    """An r110-c5 M run's cluster: the controller's GC snapshot, by the
+    leader, shows a retired generation for 300 s after every step sent."""
+
+    QUIET_AFTER_MS = 300_000
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.step_ms = []
+
+    def run_step(self, step, deadline, check=None):
+        self.step_ms.append(self.clock.wall_ms())
+        return super().run_step(step, deadline, check)
+
+    def sample(self):
+        super().sample()
+        t = self.clock.wall_ms()
+        dirty = bool(self.step_ms) and t - self.step_ms[-1] < self.QUIET_AFTER_MS
+        ctl = [x for x in self._samples if x["target"] == "controller"][-1]
+        v = {"started": t / 1000 - 0.05, "finished": t / 1000, "retired": int(dirty), "pending": 0, "truncated": 0}
+        ctl["values"].update({accounting.SNAP[k]: {"value": x, "unit": "count"} for k, x in v.items()})
+        ctl["values"]["arca_controller_leader"] = {"value": 1, "unit": "count"}
+
+
+class C5MRun(td.EngineBase):
+    def setUp(self):
+        super().setUp()
+        cfg = t3.m_cfg(c5_id("m1"))
+        cfg.update(campaign=c3.CAMPAIGN5, local_dir=self.cfg["local_dir"], fdb_memory="3GiB")
+        self.cfg = driver.validate(cfg)
+
+    def go(self, cluster):
+        ev = driver.Evidence(os.path.join(self.dir, "evidence"), self.cfg["run_id"])
+        return driver.Run(self.cfg, cluster, ev, self.clock, poll_s=15).execute(), ev
+
+    def test_each_point_waits_for_a_quiet_snapshot_read_after_its_writes(self):
+        c = C5MFake(self.cfg, self.clock)
+        c.tools_transferred = {"verified": True}
+        res, ev = self.go(c)
+        self.assertEqual(res["outcome"], judge.M_COMPLETE, (res["missing"], res["findings"]))
+        tl = common.read_json(os.path.join(ev.dir, "timeline.json"))
+        self.assertEqual([p["label"] for p in tl["m_points"]], ["0", "1", "2"])
+        for p in tl["m_points"]:
+            last = max(x for x in c.step_ms if x < p["ms"])
+            self.assertGreaterEqual(p["ms"], last + C5MFake.QUIET_AFTER_MS, p)
+            self.assertEqual((p["gc_snapshot"]["retired"], p["gc_snapshot"]["pending"]), (0, 0), p)
+
+    def test_a_snapshot_never_quiet_stops_m_incomplete_and_says_why(self):
+        c = C5MFake(self.cfg, self.clock)
+        c.tools_transferred = {"verified": True}
+        c.QUIET_AFTER_MS = 10 ** 12
+        res, ev = self.go(c)
+        self.assertEqual(res["stop"]["reason"], "stage-exit")
+        self.assertTrue(any("controller GC snapshot" in x for x in res["stop"]["blocking"]), res["stop"])
+        self.assertNotEqual(res["outcome"], judge.M_COMPLETE)
+
+
+class Scale(Base):
+    """A CAP of r110-c5 at S's values from the campaign's own M."""
+
+    def test_a_cap_at_another_r_b_is_refused(self):
+        self.done("m1", c3.COMPLETE)
+        self.m_r_b = 105_000
+        self.refused(self.cfg("cap1"), "settings.r_b: 105000, derived from")
+        self.m_r_b = R_B
+        self.assertEqual(self.claim(self.cfg("cap1"))["slot"], 2)
 
 class Gate(tg.GateBase):
     """The gate after r110-c5's own M and its CAP under the revision."""
@@ -368,6 +459,26 @@ class Gate(tg.GateBase):
         p1 = self.rows(rec)["CAP"]["inputs"]["problems"]["P1"]
         self.assertFalse(any("ledger not read" in x for x in p1), p1)
         self.assertTrue(any("no GC snapshot" in x for x in p1), p1)
+
+    def test_a_cap_at_another_scale_fails_row_4(self):
+        rec = gate.evaluate(self.m5, self.k5, self.s1_5, self.ident)
+        self.assertEqual(self.rows(rec)["4"]["result"], gate.PASS)
+        for change in (lambda s: s.update(r_b=s["r_b"] - 1000), lambda s: s.update(r_b=s["r_b"] + 1)):
+            k = self.rename(self.k, c5_id("cap2"), lambda c: (c.update(
+                cohort_accounting=copy.deepcopy(c3.ACCT_REVISION)), change(c["settings"])))
+            rec = gate.evaluate(self.m5, k, self.s1_5, self.ident)
+            self.assertEqual(self.rows(rec)["4"]["result"], gate.FAIL)
+            shutil.rmtree(k)
+            os.remove(os.path.join(self.root, f"{c5_id('cap2')}.preflight.json"))
+
+    def test_m_r_b_reads_the_recorded_evidence(self):
+        m = gate.Run(self.m5)
+        want = c3.derive_r_b(m.cfg, m.tl, m.samples, m.result)["r_b"]
+        self.assertEqual(c3.m_r_b(self.m5, m.result_sha256), want)
+        with self.assertRaisesRegex(c3.Refused, "not the one the attempt ledger recorded"):
+            c3.m_r_b(self.m5, "0" * 64)
+        with self.assertRaisesRegex(c3.Refused, "evidence not read"):
+            c3.m_r_b(os.path.join(self.t.name, "none"), "0" * 64)
 
     def test_refused_inputs(self):
         k = self.rename(self.k, c5_id("cap2"))

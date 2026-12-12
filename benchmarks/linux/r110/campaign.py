@@ -932,7 +932,7 @@ def check_approval(a, cfg, tools_tree):
     ``claim``'s."""
     lb, camp = label(cfg["run_id"]), campaign_of(cfg["run_id"])
     if lb is None:
-        raise Refused(f"{cfg['run_id']} is not a run of the {CAMPAIGN} or {CAMPAIGN4} campaign")
+        raise Refused(f"{cfg['run_id']} is not a run of the {CAMPAIGN}, {CAMPAIGN4} or {CAMPAIGN5} campaign")
     if a.get("campaign") != camp or a.get("campaign_run") != lb:
         raise Refused(f"the approval is not for run {lb} of the {camp} campaign")
     c4, c5 = camp == CAMPAIGN4, camp == CAMPAIGN5
@@ -945,8 +945,8 @@ def check_approval(a, cfg, tools_tree):
         raise Refused(f"campaign_record: {CAMPAIGN4}'s and {CAMPAIGN5}'s approvals only")
     # r110-c5's CAP approvals name the cohort accounting revision, as their
     # configuration does; no other approval names it.
-    if (c5 and kind(cfg["run_id"]) == CAP) != (a.get("cohort_accounting") == ACCT_REVISION) \
-            or ("cohort_accounting" in a and a.get("cohort_accounting") != cfg.get("cohort_accounting")):
+    if (c5 and kind(cfg["run_id"]) == CAP) != ("cohort_accounting" in a) \
+            or ("cohort_accounting" in a and a["cohort_accounting"] != cfg.get("cohort_accounting")):
         raise Refused(f"cohort_accounting: {ACCT_REVISION}, in {CAMPAIGN5}'s CAP approvals and configurations "
                       "alike, never elsewhere")
     if "rehearsal" in a:
@@ -1305,8 +1305,8 @@ def check_gate(entries, approval, run_id, cfg):
     for e in entries:
         if e["event"] == "verdict":
             last[e["run_id"]] = e
-    c4 = campaign_of(run_id) == CAMPAIGN4
-    if campaign_of(run_id) == CAMPAIGN5:
+    c4, c5 = campaign_of(run_id) == CAMPAIGN4, campaign_of(run_id) == CAMPAIGN5
+    if c5:
         # r110-c5: its own M (M2's when it ran) and its Complete CAP.
         m = c5_m(entries, by)
         m_sha, m_dir = last.get(m, {}).get("result_sha256"), rs.get(m, {}).get("evidence_dir")
@@ -1324,7 +1324,7 @@ def check_gate(entries, approval, run_id, cfg):
         m_sha, m_dir = last.get(m, {}).get("result_sha256"), rs.get(m, {}).get("evidence_dir")
         cap = by.get("cap2")
     if cap is None or last.get(cap, {}).get("result_sha256") != approval.get("cap_result_sha256"):
-        raise Refused(f"cap_result_sha256: not {'the Complete CAP' if c4 else 'CAP2'}'s result as the attempt ledger "
+        raise Refused(f"cap_result_sha256: not {'the Complete CAP' if c4 or c5 else 'CAP2'}'s result as the attempt ledger "
                       "recorded it")
     try:
         with open(approval["gate_record"], "rb") as f:
@@ -1548,6 +1548,39 @@ def _slot_c5(entries, rs, lb):
     return len(rs) + 1
 
 
+def m_r_b(m_dir, result_sha256):
+    """``R_b`` derived (``derive_r_b``) from an M's evidence directory, its
+    ``result.json`` the one the ledger recorded. Raises ``Refused``."""
+    from . import gate
+    try:
+        m = gate.Run(m_dir)
+    except (OSError, ValueError, KeyError) as e:
+        raise Refused(f"M's evidence not read: {e}") from None
+    if m.result_sha256 != result_sha256:
+        raise Refused("M's result.json is not the one the attempt ledger recorded")
+    try:
+        return derive_r_b(m.cfg, m.tl, m.samples, m.result)["r_b"]
+    except (Underived, ValueError) as e:
+        raise Refused(f"R_b not derived from M: {e}") from None
+
+
+def check_c5_scale(entries, cfg):
+    """An r110-c5 CAP's configuration at S's values from the campaign's own
+    M (r110-c5-plan.md §4): its ``r_b`` the one derived from M's evidence
+    (M2's when it ran); S's fractions follow from it (``validate``).
+    Raises ``Refused``."""
+    rs = runs(entries)
+    by = {r["label"]: rid for rid, r in rs.items()}
+    m = c5_m(entries, by)
+    sha = next((e["result_sha256"] for e in reversed(entries) if e["event"] == "verdict" and e["run_id"] == m), None)
+    if m is None or verdict(entries, m) != COMPLETE or sha is None:
+        raise Refused("a CAP needs a Complete M of the campaign")
+    r_b = m_r_b(rs[m]["evidence_dir"], sha)
+    if cfg["settings"].get("r_b") != r_b:
+        raise Refused(f"settings.r_b: {r_b}, derived from {m}'s evidence (S's values from it), not "
+                      f"{cfg['settings'].get('r_b')}")
+
+
 def binary_pin(binary):
     """One digest of the binary under test: its kind, commit, sha256 and
     its build record's or archive's sha256 (M and S must name the same)."""
@@ -1603,6 +1636,8 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
         lb = label(rid)
         if campaign_of(rid) == CAMPAIGN4:
             check_inherited_m(cfg)
+        if campaign_of(rid) == CAMPAIGN5 and kind(rid) == CAP:
+            check_c5_scale(entries, cfg)
         if lb == "s1":
             check_gate(entries, approval, rid, cfg)
         prev = previous(rid)
