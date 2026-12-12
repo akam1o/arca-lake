@@ -322,7 +322,7 @@ class Approval(Base):
         with self.assertRaisesRegex(c3.Refused, "not for run s1 of the r110-c3"):
             c3.check_approval(b, x, self.tools)
         b["campaign"] = c3.CAMPAIGN
-        with self.assertRaisesRegex(c3.Refused, "campaign_record: r110-c4's approvals only"):
+        with self.assertRaisesRegex(c3.Refused, "campaign_record: r110-c4's and r110-c5's approvals only"):
             c3.check_approval(b, x, self.tools)
 
     def test_the_approvals_slot_is_the_ledgers(self):

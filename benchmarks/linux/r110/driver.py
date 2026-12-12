@@ -1011,6 +1011,23 @@ class Run:
             self._block(f"target {n}: no sample started after the point's writes ended")
         return not missing
 
+    def _snapshot_quiet(self, samples, t):
+        """r110-c5's M points (r110-c5-plan.md §9): the controller's GC
+        snapshot read after ``t`` (the host's time when the point's wait
+        began) with nothing retired or pending and not truncated: no
+        generation outstanding that the backlog gauge could miss. Other
+        campaigns: no condition."""
+        if c3.campaign_of(self.cfg["run_id"]) != c3.CAMPAIGN5:
+            return True
+        get = lambda k: self._fresh(samples, "controller", accounting.SNAP[k])  # noqa: E731
+        fin = get("finished")
+        vals = [get(k) for k in ("retired", "pending", "truncated")]
+        if fin is None or fin * 1000 <= t or any(v != 0 for v in vals):
+            self._block(f"controller GC snapshot: finished {fin}, retired/pending/truncated {vals}, not quiet after "
+                        f"{t}")
+            return False
+        return True
+
     def _point(self, stage, label, live):
         """M1's and M2's measuring point (r110-next-plan.md §6.1): the
         host time and the live objects the ledger acknowledges."""
@@ -1030,7 +1047,7 @@ class Run:
         # leaves a node between the points (§15 "R_b derivation fixed").
         t0 = self.host_ms()
         if not self.wait("3", deadline, lambda s: self._quiet(s) and self._complete(s) and self._settled(s)
-                         and self._sampled_after(s, t0)):
+                         and self._sampled_after(s, t0) and self._snapshot_quiet(s, t0)):
             return False
         self._point("3", "0", 0)
         for step, name in ((fill, "fill_acknowledged"), (base, "base_acknowledged")):
@@ -1041,7 +1058,7 @@ class Run:
         self.tl["3"].update(baseline_probe_started=True)
         t1 = self.host_ms()
         if not self.wait("3", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)
-                         and self._settled(s) and self._sampled_after(s, t1)):
+                         and self._settled(s) and self._sampled_after(s, t1) and self._snapshot_quiet(s, t1)):
             return False
         self._point("3", "1", len(fill["keys"]) + 1)
         return True
@@ -1052,7 +1069,7 @@ class Run:
             return False
         t2 = self.host_ms()
         if not self.wait("4", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)
-                         and self._settled(s) and self._sampled_after(s, t2)):
+                         and self._settled(s) and self._sampled_after(s, t2) and self._snapshot_quiet(s, t2)):
             return False
         s = self.cfg["settings"]
         self._point("4", "2", s["m_fill1"] + 1 + s["m_fill2"])

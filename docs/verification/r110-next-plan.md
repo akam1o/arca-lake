@@ -3594,3 +3594,31 @@ binary and its build record are unchanged. R-110 stays open.
 4. **A fifth campaign** is proposed in r110-c5-plan.md for the
    maintainer's approval: a new candidate H′ (main with #131), a new M,
    CAP and S1, the limits unchanged. Nothing of it is started.
+
+### 2026-12-12, the user's decisions on the fifth campaign (no run)
+
+No run, claim, preflight or rehearsal. r110-c3 and r110-c4 stay closed.
+
+1. **Decisions** (the user, 2026-12-12, on the roadmap that follows the
+   cohort accounting):
+   - go as far as c5's preparation, c5's measurement (M, CAP, S) and S's
+     judgement, then L's design and a representative-workload
+     performance plan; L itself is not run;
+   - **five slots**: M1, M2 (only after an M1 not Complete), CAP1, CAP2
+     (only after a CAP1 not Complete), S1 (after a Complete CAP with the
+     gate met); CAP2 may lead to S1;
+   - **P2's evaluability risk mitigated before any run**: done in #134
+     (the GC snapshot's shardless count, observation only);
+   - P2's refusal rules not applied under the cohort accounting revision
+     (r110-cohort-accounting.md §6); S's criteria unchanged;
+   - deletions approved and done: the earlier tests' `p41-*` on HOST_A
+     and HOST_C; on HOST_B the run directories of r110-c3's M1 and CAP1
+     and r110-c4's CAP1 (their evidence collected on HOST_C, c4's also
+     backed up), the soak attempts 4–7 and the old `qs-*` and `pkg-out*`
+     builds. r110-c3 CAP2's run directory is kept (its evidence on HOST_C
+     has no result or manifest).
+2. [r110-c5-plan.md](r110-c5-plan.md) is revised to these decisions; the
+   user's approval of the revised text is still to be recorded here. Its tools change is `campaign.CAMPAIGN5` (`tests/test_c5.py`).
+3. Still before any host contact: H′ built from main at or after #134 and
+   pinned with its build record, the tools pinned, the ledger, each run's
+   configuration and approval, and a formal preflight per run.

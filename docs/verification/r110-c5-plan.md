@@ -1,10 +1,12 @@
 # R-110, a fifth campaign: plan for approval (not started)
 
-Status: **draft for the maintainer's approval** (2026-12-12). No campaign,
-run ID, attempt ledger, configuration, approval, claim, preflight or
-rehearsal exists for it, and no host has been contacted for it. Adopting
-this plan starts nothing; §9 lists what must happen before any host
-contact. R-110 stays open.
+Status: **revised to the user's decisions of 2026-12-12** (five slots,
+CAP2 then S1 allowed; P2's evaluability risk mitigated first, §5; P2's
+refusal rules not applied under the revision), recorded in
+r110-next-plan.md §15; **awaiting the user's approval of this text**. No run ID, attempt ledger, configuration, approval,
+claim, preflight or rehearsal exists for it yet, and no host has been
+contacted for it; §9 lists what must happen before any host contact.
+R-110 stays open.
 
 It follows [r110-next-plan.md](r110-next-plan.md) (the third and fourth
 campaigns, both closed, §15 there) and uses the cohort accounting of
@@ -32,15 +34,19 @@ acceptance criteria are those of r110-next-plan.md, unchanged. S's values
 
 ## 2. The product candidate
 
-- **H′**: the unpublished candidate built from `main` at or after PR #131
-  (source SHA to be pinned in a §15 record of this plan, with its build
+- **H′**: the unpublished candidate built from `main` at or after PR #134
+  (a build before #134 exports no shardless count, and the bound then
+  gives none; source SHA to be pinned in a §15 record of this plan, with its build
   record, as H was). It differs from H (`6fa65b39`) by the GC snapshot,
   the dependency updates since H (serde, serde_json, ecdsa,
   pin-project-lite) and a test-only module in the CLI (the tools' command
   lines parsed by the real parser). The storage node, the gateway's write
   path, reclaim and admission are H's code; GC's decisions are H's, with
   one more read transaction at the end of each completed GC pass (the
-  snapshot).
+  snapshot: the retired queue and pending index counted, and the first
+  256 retired generations checked for a chunk record, a cache placement
+  and a multipart root header; CI FoundationDB sample p50 49 ms per 30 s
+  pass).
 - H's binary and build record stay as they are; H′ is a new build, never
   written over H's.
 - H′ is not a release: no tag, no Release, no asset.
@@ -67,22 +73,21 @@ this campaign comes from its own M and CAP.
 
 ## 4. Runs, order and purpose
 
-At most **four counted runs**, each counted from its first host contact
+At most **five counted runs**, each counted from its first host contact
 (r110-next-plan.md §7's rule), no slot returned or reallocated, no rerun
-under another name. The slots:
+under another name. A slot is the run's place in the ledger (the runs not
+run take none):
 
-| Slot | Run | When |
-| --- | --- | --- |
-| 1 | **M1** on H′ | first: items M1–M9 of r110-next-plan.md §6, plus the families the cohort accounting reads; outcome Complete / Incomplete / Not run |
-| 2 | **M2** | only if M1 is not Complete; otherwise slot 2 stays unused |
-| 3 | **CAP1** | only after a Complete M: S's stages at S's values from that M's `R_b`, kind `cap`, never judged, under `ACCT_REVISION` |
-| 4 | **S1**, or **CAP2** | S1 only if CAP1 is Complete and the gate after M and CAP1 is `MET` (§5). CAP2 only if CAP1 is not Complete, M2 was not run, and the plan's §15 records before it a cause found offline and a tools change reviewed as this one was |
+| Run | When (`campaign._slot_c5`) |
+| --- | --- |
+| **M1** on H′ | first: items M1–M9 of r110-next-plan.md §6, plus the families the cohort accounting reads, its points on a quiet GC snapshot; outcome Complete / Incomplete / Not run |
+| **M2** | only after an M1 recorded as not Complete, before any CAP or S; its approval names M1 (rerun record) |
+| **CAP1** | only after a Complete M (M2's when it ran): S's stages at S's values from that M's `R_b`, kind `cap`, never judged, under `ACCT_REVISION` |
+| **CAP2** | only after a CAP1 recorded as not Complete, before S1; its approval names CAP1 (rerun record: cause, change, hypothesis), and the plan's §15 records before it the cause found offline and any tools change, reviewed as this one was |
+| **S1** | only after a Complete M and a Complete CAP (CAP1 or CAP2) with the gate after M and that CAP `MET` (§5), computed again at its claim |
 
-- **S1 never follows CAP2**: after CAP2 the campaign ends with its result
-  recorded.
 - **CAP1 Complete but the gate not `MET`**: the campaign ends; no CAP2.
-- **CAP1 not Complete after M2 was run**: the campaign ends.
-- **M not Complete after M2**: the campaign ends before any CAP.
+- **M not Complete after M2, or CAP2 not Complete**: the campaign ends.
 
 Run IDs `r110-c5-<m1|m2|cap1|cap2|s1>-<UTC time>`; the campaign's own
 ledger, evidence root and approvals. Nothing of r110-c3 or r110-c4 is a
@@ -99,12 +104,14 @@ run of it.
   adds no record the bound misses); P2's admission course is recorded.
   This changes what CAP's P2 accepts and is part of what the maintainer
   approves here (§9).
-- **Known risk to P2's evaluability:** P2 needs a snapshot before its
-  first delete whose retired queue holds only generations of three
-  records. A shard-free generation queued then (a `reserve_chunk`
-  refusal while throttled) keeps P2 short of `3n`: not evaluable, never
-  passed. CAP1 of r110-c4 had one GC backlog entry at P2's base. If this
-  happens, the CAP is Incomplete and its slot used.
+- **P2's evaluability risk, mitigated (#134):** P2 needs a snapshot
+  before its first delete. Generations a `reserve_chunk` refusal left in
+  its queue (no chunk record) are now counted by the snapshot and taken
+  out of the bound (`S`); a model case shaped like S's P2 is evaluable
+  with it and never without. What remains: a generation in that queue
+  with a chunk record and fewer than three records (a write failed after
+  a partial placement) still keeps P2 short: not evaluable, never passed,
+  the CAP Incomplete and its slot used.
 - **Not evaluable** whenever a term is unknown (a counter not sampled,
   the snapshot missing or truncated, a restart, a leadership change, a
   repair or migration write, the reconcile log not read whole). Unknown
@@ -125,7 +132,12 @@ and collection ≤ 30 min each, approval window ≤ 24 h, ≤ 500,000 attempts,
 ≤ 1 GiB of PUT bodies, 20 req/s, burst 5, concurrency 4, the probe's
 reserved slot, churn 5,400 s with its window floors, the private
 FoundationDB's and test directories' caps, the file systems' floors.
-Campaign total at most four runs, about 50 h of host time at most.
+Campaign total at most five runs, about 65 h of host time at most (two
+M of ≤ 4 h, three CAP or S of ≤ 15 h, each with ≤ 1 h of drain and
+collection). Disk: HOST_B's data mount has 30.5 GB free after the user's
+approved clean-up of 2026-12-12 against about 20.9 GB a CAP or S run
+needs; each run's directory (about 1.1 GB) is kept until its evidence is
+collected and verified on HOST_C.
 Evidence on the operator about 0.9 GB per CAP or S run, within B3's
 2 GiB row: r110-c3's CAP1 recorded 679,398,146 B (row B3), and the
 revision samples about ten more values per sampler round.
@@ -152,23 +164,25 @@ domain.** An independent store needs its own approval; none is assumed.
 
 ## 9. Before any host contact
 
-1. The maintainer approves this plan (a §15 record of it), including
-   P2's refusal rules not being applied under the revision (§5).
+1. The plan adopted (the user's decisions of 2026-12-12, recorded in
+   r110-next-plan.md §15), including P2's refusal rules not being applied
+   under the revision (§5); then the user's approval of this revised
+   text, recorded in §15 before any host contact.
 2. H′'s source SHA and build pinned, its build record written apart from
    H's; the tools pinned (`tools_sha256`) at a merged commit with CI
    passing.
 3. The campaign's ledger initialised; each run's configuration naming
    `ACCT_REVISION` and its approval, each with its own window, written
    and checked offline.
-4. **The campaign's tools change**, one change reviewed and merged like
-   the others, with its tests and mutation entries:
+4. **The campaign's tools change** (`campaign.CAMPAIGN5` and its rules,
+   `tests/test_c5.py`, mutation entries `c5:`), reviewed and merged like
+   the others:
    - `r110-c5`'s campaign name and run-ID pattern (m1, m2, cap1, cap2,
      s1), recognised by `label` and `campaign_of`, and sampled as the
      third campaign's runs are (`third`: the leadership, task-error and
      process targets the bound reads);
-   - its own ledger, the four slots and their rules of §4 (M2's
-     condition, CAP2's condition, S1 never after CAP2), at most four
-     runs, no slot returned;
+   - its own ledger, the five runs and their rules of §4, no slot
+     returned;
    - every run of the campaign (M, CAP, S) sampling the families the
      bound reads (the GC snapshot, reconcile errors, `meta_txn_exhausted`,
      the settle-timeout counter), tied to the campaign, not to

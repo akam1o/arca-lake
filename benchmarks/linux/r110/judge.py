@@ -33,7 +33,7 @@ CAMPAIGN = "0.2.0"
 # The campaigns judged with those amendments: the 0.2.0 one, the third and
 # the fourth (docs/verification/r110-next-plan.md §12: plan v3 as amended
 # for 0.2.0; r110-c4 runs the third's stages unchanged).
-AMENDED = (CAMPAIGN, "r110-c3", "r110-rh", "r110-c4")
+AMENDED = (CAMPAIGN, "r110-c3", "r110-rh", "r110-c4", "r110-c5")
 
 VALUES = {
     "interval_s": 15,

@@ -46,7 +46,7 @@ import os
 import re
 import sys
 
-from . import budget, campaign as c3, cap, common, judge
+from . import accounting, budget, campaign as c3, cap, common, judge
 
 GIB = 1 << 30
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "NOT EVALUABLE"
@@ -429,6 +429,14 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None
             raise ValueError(f"M is not {pin['run_id']} as pinned (campaign.INHERITED_M): its run ID, result or "
                              "evidence differs")
         caps = ("cap1", "cap2")
+    elif camp == c3.CAMPAIGN5:
+        # r110-c5 (r110-c5-plan.md): its own M, and its CAP1 or CAP2 run under
+        # the cohort accounting revision.
+        if c3.label(m.run_id) not in ("m1", "m2") or c3.campaign_of(m.run_id) != camp:
+            raise ValueError(f"the gate takes {camp}'s own M ({m.run_id})")
+        if c3.campaign_of(k.run_id) == camp and not cap.accounted(k.cfg):
+            raise ValueError(f"the gate takes a CAP run under {c3.ACCT_RECORD!r} ({k.run_id})")
+        caps = ("cap1", "cap2")
     else:
         if c3.label(m.run_id) not in ("m1", "m2"):
             raise ValueError(f"the gate after M and CAP2 takes an M, CAP2 and S1 ({m.run_id})")
@@ -491,8 +499,10 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None
     to15 = lambda x, h: None if x is None else x * S_HOURS / h  # noqa: E731
 
     # CAP2's own validity and its reclaim conditions (one model).
+    # The cohort accounting revision reads the smoke loads' ledgers too.
     rep = cap.analyse(k.samples, k.records, k.tl, k.cfg,
-                      tuple(f"node{i}" for i in range(k.cfg["settings"]["nodes"])))
+                      tuple(f"node{i}" for i in range(k.cfg["settings"]["nodes"])),
+                      smoke=accounting.read_smoke(k.dir) if cap.accounted(k.cfg) else None)
     cg = cap.gate(rep, k.tl, k.cfg)
     kres = k.result
     valid = kres.get("outcome") == c3.COMPLETE and kres.get("kind") == c3.CAP and kres.get("judged") is False \
@@ -675,9 +685,10 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None
 def _record(m, k, s1_sha256, s1, ident, rows):
     order = [str(i) for i in range(1, 16)] + ["B1", "B2", "B3", "CAP"]
     rows = sorted(rows, key=lambda r: order.index(r["n"]))
-    out = {} if c3.campaign_of(s1["run_id"]) != c3.CAMPAIGN4 else {
-        "campaign_record": c3.C4_RECORD, "m_manifest_sha256": m.digest(),
-        "c3_ledger_head": c3.INHERITED_M["c3_ledger_head"]}
+    camp = c3.campaign_of(s1["run_id"])
+    out = {"campaign_record": c3.C4_RECORD, "m_manifest_sha256": m.digest(),
+           "c3_ledger_head": c3.INHERITED_M["c3_ledger_head"]} if camp == c3.CAMPAIGN4 else \
+        {"campaign_record": c3.C5_RECORD} if camp == c3.CAMPAIGN5 else {}
     return {**out, "gate": "after M and CAP2 (r110-next-plan.md §6.4, §15 \"after CAP1: corrected rules\")",
             "campaign": c3.campaign_of(s1["run_id"]), "m_run_id": m.run_id, "m_result_sha256": m.result_sha256,
             "cap_run_id": k.run_id, "cap_result_sha256": k.result_sha256,
