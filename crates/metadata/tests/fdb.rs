@@ -268,20 +268,37 @@ fn gc_snapshot_counts_and_cost_on_foundationdb() {
     let Some(kv) = open() else { return };
     run(async {
         let n = 10_000usize;
+        let real = 256usize;
+        // The head of the queue: 256 real writes aborted (retired at 0..255),
+        // every other one after its chunk was appended.
+        bucket::create_bucket(&kv, "snap", Versioning::Disabled, 1)
+            .await
+            .unwrap();
+        for i in 0..real {
+            let at = u64::try_from(i).unwrap();
+            let g = begin_put(&kv, "snap", &format!("k{i}"), at, LEASE)
+                .await
+                .unwrap()
+                .generation;
+            if i % 2 == 0 {
+                append_chunks(&kv, &g, &[chunk(0)], at).await.unwrap();
+            }
+            arca_lake_metadata::ops::object::abort_put(&kv, &g, at)
+                .await
+                .unwrap();
+        }
+        // The rest: bare queue and pending entries, later in the queue.
         for batch in 0..(n / 1000) {
-            arca_lake_metadata::transact(&kv, batch, |tx, batch| {
+            arca_lake_metadata::transact(&kv, (batch, real), |tx, env| {
                 Box::pin(async move {
+                    let (batch, real) = *env;
                     for i in 0..1000 {
-                        let at = u64::try_from(batch * 1000 + i).unwrap();
-                        let g = new_gen_id();
-                        tx.set(
-                            &arca_lake_metadata::keys::retired(at, &g),
-                            &1024u64.to_le_bytes(),
-                        );
-                        // Every other one with a chunk record (as a deleted
-                        // object's), the rest with none.
-                        if i % 2 == 0 {
-                            tx.set(&arca_lake_metadata::keys::gen_chunk(&g, 0), b"c");
+                        let at = u64::try_from(1_000_000 + batch * 1000 + i).unwrap();
+                        if batch * 1000 + i >= real {
+                            tx.set(
+                                &arca_lake_metadata::keys::retired(at, &new_gen_id()),
+                                &1024u64.to_le_bytes(),
+                            );
                         }
                         tx.set(&arca_lake_metadata::keys::pending(at, &new_gen_id()), &[]);
                     }
@@ -293,7 +310,7 @@ fn gc_snapshot_counts_and_cost_on_foundationdb() {
         }
         let q = gc::queue_counts(&kv, n, 256).await.unwrap();
         assert_eq!((q.retired, q.pending, q.truncated), (n, n, false));
-        // Half of the first 256 checked have no chunk record.
+        // Of the 256 checked, the half with no chunk record.
         assert_eq!(q.retired_shardless, 128);
         let q = gc::queue_counts(&kv, n - 1, 256).await.unwrap();
         assert_eq!((q.retired, q.pending, q.truncated), (n - 1, n - 1, true));
