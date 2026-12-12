@@ -335,6 +335,15 @@ class MPoints(Base):
             with self.subTest(bad=bad):
                 self.assertFalse(r._snapshot_quiet(self.sample(**bad), 990_000))
         self.assertFalse(r._snapshot_quiet([], 990_000))
+        # A newer sample without the snapshot's families: the older one with
+        # them all is read, never a mix.
+        newer = {"target": "controller", "status": "ok", "ended_wall_ms": 999_950,
+                 "values": {accounting.SNAP["retired"]: {"value": 0}}}
+        self.assertFalse(r._snapshot_quiet(self.sample(retired=3) + [newer], 990_000))
+        self.assertTrue(r._snapshot_quiet(self.sample() + [newer], 990_000))
+        # Older than two intervals: stale.
+        r.host_ms = lambda: 999_900 + 2 * r.iv_ms + 1
+        self.assertFalse(r._snapshot_quiet(self.sample(), 990_000))
 
     def test_other_campaigns_have_no_such_condition(self):
         r = driver.Run(driver.validate(t3.m_cfg()), None, None)

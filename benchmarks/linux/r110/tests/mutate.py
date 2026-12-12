@@ -870,6 +870,8 @@ muts = [
  ('c5: point 1 without the snapshot', 'r110/driver.py', 'self._sampled_after(s, t1) and self._snapshot_quiet(s, t1)):', 'self._sampled_after(s, t1)):', 'test_c5'),
  ('c5: point 2 without the snapshot', 'r110/driver.py', 'self._sampled_after(s, t2) and self._snapshot_quiet(s, t2)):', 'self._sampled_after(s, t2)):', 'test_c5'),
  ("c5: the point's snapshot not recorded", 'r110/driver.py', '            p["gc_snapshot"] = dict(self._snapshot_at)', '            pass', 'test_c5'),
+ ('c5: the snapshot read across samples', 'r110/driver.py', '                  and x.get("status") in ("ok", "partial") and all(k in x["values"] for k in want)), None)', '                  and x.get("status") in ("ok", "partial") and any(k in x["values"] for k in want)), None)', 'test_c5'),
+ ('c5: a stale snapshot sample taken', 'r110/driver.py', '        if x is not None and self.host_ms() - x["ended_wall_ms"] > 2 * self.iv_ms:', '        if False:', 'test_c5'),
  ("c5: the gate on another campaign's M", 'r110/gate.py', '        if c3.label(m.run_id) not in ("m1", "m2") or c3.campaign_of(m.run_id) != camp:', '        if c3.label(m.run_id) not in ("m1", "m2"):', 'test_c5'),
  ('c5: the gate on a CAP outside the revision', 'r110/gate.py', '        if c3.campaign_of(k.run_id) == camp and not cap.accounted(k.cfg):', '        if False:', 'test_c5'),
  ('c5: the gate without the smoke ledgers', 'r110/gate.py', '                      smoke=accounting.read_smoke(k.dir) if cap.accounted(k.cfg) else None)', '                      smoke=None)', 'test_c5'),

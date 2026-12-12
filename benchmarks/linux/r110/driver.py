@@ -1019,9 +1019,16 @@ class Run:
         campaigns: no condition."""
         if c3.campaign_of(self.cfg["run_id"]) != c3.CAMPAIGN5:
             return True
-        snap = {k: self._fresh(samples, "controller", accounting.SNAP[k])
-                for k in ("started", "finished", "retired", "pending", "truncated")}
-        leader = self._fresh(samples, "controller", accounting.LEADER)
+        # Every value from one sample: the newest controller sample with
+        # them all, fresh as ``_fresh`` takes it.
+        names = ("started", "finished", "retired", "pending", "truncated")
+        want = [accounting.SNAP[k] for k in names] + [accounting.LEADER]
+        x = next((x for x in reversed(samples) if x.get("target") == "controller"
+                  and x.get("status") in ("ok", "partial") and all(k in x["values"] for k in want)), None)
+        if x is not None and self.host_ms() - x["ended_wall_ms"] > 2 * self.iv_ms:
+            x = None
+        snap = {k: None if x is None else x["values"][accounting.SNAP[k]]["value"] for k in names}
+        leader = None if x is None else x["values"][accounting.LEADER]["value"]
         # Its read began after ``t``, by the leader (a follower exports
         # zeros).
         if leader != 1 or snap["started"] is None or snap["started"] * 1000 <= t \

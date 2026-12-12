@@ -194,8 +194,10 @@ domain.** An independent store needs its own approval; none is assumed.
      plan's record; `cohort_accounting` (the P1/P2 bound) accepted for its
      CAP runs only and refused everywhere else (S's verdict never reads
      it);
-   - a CAP's claim refused unless its `r_b` is the one derived from the
-     campaign's own M's recorded evidence (S's values follow from it),
+   - a CAP's claim (preflight included) refused unless its `r_b` is the
+     one derived from the campaign's own M's recorded evidence (S's values
+     follow from it; that evidence must be on the operator before CAP1's
+     preflight),
      and the gate's row 4 failing a CAP at another `r_b`;
    - the gate and S1's claim computed again from the campaign's own M
      and CAP (not r110-c4's inherited M2 pin);
