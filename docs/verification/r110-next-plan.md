@@ -3561,3 +3561,36 @@ campaign is closed.
      with its own M and approval.
    - Each is a new campaign under a new plan and the maintainer's
      approval, not part of r110-c4.
+
+### 2026-12-12, after r110-c4: cohort accounting developed; a fifth campaign proposed (no run)
+
+No run, claim, preflight, rehearsal or host contact. r110-c3 and r110-c4
+stay closed; c4's ledger (seq 4), CAP1's verdict `Incomplete` and its
+evidence, and c4's unused slots 2 and 3 are unchanged. H (`6fa65b39`), its
+binary and its build record are unchanged. R-110 stays open.
+
+1. **The work, under the user's instruction of 2026-12-12** (a
+   development unit, not a campaign):
+   - the paths that put records in the reclaimed count, with what observes
+     each, and the bound of a cohort's records
+     ([r110-cohort-accounting.md](r110-cohort-accounting.md));
+   - the one observation H lacked for it: the controller's GC snapshot,
+     the retired queue and the pending index counted in one read with its
+     times (#131; observation only);
+   - the tools' bound for CAP's P1 and P2, checked against an independent
+     model of generations and shard records, with mutation entries
+     (#132), under `campaign.ACCT_REVISION`, which every configuration
+     refuses until a campaign adopts it.
+2. **The unmerged c4 revision branch** (A to D, after c4 CAP1) is kept as
+   it is and not merged: A to C are replaced by the bound; B's quiet wait
+   is not adopted; D's fuller "base not quiet" message is in #132. Its two
+   open review findings (the base sample's render order, the reconcile
+   sample chosen by its end time) are handled in `accounting.py` (the
+   count read after every reclaim pass across the base, samples chosen by
+   their read's start).
+3. **r110-c3's M2** stays `Complete`; which of its values may serve a new
+   campaign is assessed value by value in
+   [r110-c5-plan.md](r110-c5-plan.md) §3: none is a gate input there.
+4. **A fifth campaign** is proposed in r110-c5-plan.md for the
+   maintainer's approval: a new candidate H′ (main with #131), a new M,
+   CAP and S1, the limits unchanged. Nothing of it is started.
