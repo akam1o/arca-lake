@@ -25,8 +25,10 @@ Since then:
   generations and shard records (`accounting.py`, the cohort accounting
   revision `campaign.ACCT_REVISION`).
 
-Neither changes S: its stages, order, scale, limits, stop rules and
-acceptance criteria are those of r110-next-plan.md, unchanged.
+Neither changes S: its stages, order, formulas, limits, stop rules and
+acceptance criteria are those of r110-next-plan.md, unchanged. S's values
+(its scale) are derived again by the same formulas from the new M's
+`R_b`.
 
 ## 2. The product candidate
 
@@ -35,8 +37,10 @@ acceptance criteria are those of r110-next-plan.md, unchanged.
   record, as H was). It differs from H (`6fa65b39`) by the GC snapshot,
   the dependency updates since H (serde, serde_json, ecdsa,
   pin-project-lite) and a test-only module in the CLI (the tools' command
-  lines parsed by the real parser); the storage node, gateway write
-  path, GC, reclaim and admission code are H's.
+  lines parsed by the real parser). The storage node, the gateway's write
+  path, reclaim and admission are H's code; GC's decisions are H's, with
+  one more read transaction at the end of each completed GC pass (the
+  snapshot).
 - H's binary and build record stay as they are; H′ is a new build, never
   written over H's.
 - H′ is not a release: no tag, no Release, no asset.
@@ -49,14 +53,14 @@ a value may serve this plan.
 
 | Value (source) | Depends on what the closure found? | Observed then? | Use here |
 | --- | --- | --- | --- |
-| `R_b` 105,876 (M1, `derive_r_b`) | its points were taken "quiet" by the backlog gauge, which may be stale; but the derivation also requires each node's records to equal exactly (k+m) × the ledger's live objects, which a leftover generation would break | yes (records, ledger) | **planning value only**: the derivation's exactness check guards it on H; H′ is a new binary, so a new M measures it again (§4) |
-| `shard_bytes_per_object` 1,536 (formula; M1 within 1 %) | no | yes | **reusable** as the formula; checked again by the new M |
-| S's values (L0, D1, stage 4 max, L1, live) | follow `R_b` | — | **re-derived** from the new M's `R_b` |
-| M4 rates (PUT, DELETE, GET at 20/s) | no (load-side) | yes | **planning value only** (budget, §6); the new M measures them |
-| M5 reclaim and GC times | yes: reclaimed count without a cohort bound; no snapshot | no snapshot, no `meta_txn_exhausted` | **diagnostic only**; never a gate input (the gate's reclaim rows come from CAP) |
-| M3 memory, M7 FoundationDB, M8 directories | the controller changes slightly (one read per GC pass) | yes | **planning value only**; re-measured |
-| M6 scrub and manifests' times | no | yes | **planning value only**; re-measured |
-| M9 evidence per attempt and per round | the revision samples about ten more values per round | yes | **planning value only**; re-measured |
+| `R_b` 105,876 (item M1, `derive_r_b`) | its points were taken "quiet" by the backlog gauge, which may be stale. The derivation requires the nodes' summed records' *increase* from point 0 to equal (k+m) × the ledger's live objects' increase: a generation left over at every point is absorbed (it shifts both points alike), one collected between points breaks the equality and the derivation refuses (Underived); either way `R_b` is not biased by it | yes (records, ledger) | **planning value only**; H′ is a new binary, so the new M measures it again (§4), its points also requiring a fresh GC snapshot with nothing queued or pending (§9) |
+| `shard_bytes_per_object` 1,536 (formula; item M1 within 1 %) | no | yes | **reusable** as the formula; checked again by the new M |
+| S's values (L0, D1, stage 4 max, L1, live) | follow `R_b` | — | **re-derived** by the same formulas from the new M's `R_b` |
+| item M4 rates (PUT, DELETE, GET at 20/s) | no (load-side) | yes | **planning value only** (budget, §6); the new M measures them |
+| item M5 reclaim and GC times | yes: reclaimed count without a cohort bound; no snapshot | no snapshot, no `meta_txn_exhausted` | **diagnostic only**; never a gate input (the gate's reclaim rows come from CAP) |
+| items M3 memory, M7 FoundationDB, M8 directories | the controller changes slightly (one read per GC pass) | yes | **planning value only**; re-measured |
+| item M6 scrub and manifests' times | no | yes | **planning value only**; re-measured |
+| item M9 evidence per attempt and per round | the revision samples about ten more values per round | yes | **planning value only**; re-measured |
 
 No value is taken as 0 where M2 did not collect it. Every gate input of
 this campaign comes from its own M and CAP.
@@ -64,22 +68,21 @@ this campaign comes from its own M and CAP.
 ## 4. Runs, order and purpose
 
 At most **four counted runs**, each counted from its first host contact
-(r110-next-plan.md §7's rule), no slot returned, no rerun under another
-name:
+(r110-next-plan.md §7's rule), no slot returned or reallocated, no rerun
+under another name. The slots:
 
-1. **M1** on H′: M1–M9 as r110-next-plan.md §6, plus the families the
-   cohort accounting reads. Outcome Complete / Incomplete / Not run.
-2. **M2** only if M1 is not Complete (it takes S's second slot below: see
-   4).
-3. **CAP1**: S's stages at S's values from M's `R_b`, kind `cap`, never
-   judged, under `ACCT_REVISION`.
-4. **S1** only if CAP1 is Complete and the gate after M and CAP1 is
-   `MET` (§5). If M2 was used, there is no CAP2: a CAP1 not Complete
-   ends the campaign.
-   Without M2, a CAP1 not Complete allows **CAP2** in slot 4 instead of
-   S1 only if the plan's §15 records, before it, a cause found offline
-   and a tools change reviewed as this one was; S1 then has no slot and
-   the campaign ends after CAP2 with its result recorded.
+| Slot | Run | When |
+| --- | --- | --- |
+| 1 | **M1** on H′ | first: items M1–M9 of r110-next-plan.md §6, plus the families the cohort accounting reads; outcome Complete / Incomplete / Not run |
+| 2 | **M2** | only if M1 is not Complete; otherwise slot 2 stays unused |
+| 3 | **CAP1** | only after a Complete M: S's stages at S's values from that M's `R_b`, kind `cap`, never judged, under `ACCT_REVISION` |
+| 4 | **S1**, or **CAP2** | S1 only if CAP1 is Complete and the gate after M and CAP1 is `MET` (§5). CAP2 only if CAP1 is not Complete, M2 was not run, and the plan's §15 records before it a cause found offline and a tools change reviewed as this one was |
+
+- **S1 never follows CAP2**: after CAP2 the campaign ends with its result
+  recorded.
+- **CAP1 Complete but the gate not `MET`**: the campaign ends; no CAP2.
+- **CAP1 not Complete after M2 was run**: the campaign ends.
+- **M not Complete after M2**: the campaign ends before any CAP.
 
 Run IDs `r110-c5-<m1|m2|cap1|cap2|s1>-<UTC time>`; the campaign's own
 ledger, evidence root and approvals. Nothing of r110-c3 or r110-c4 is a
@@ -108,8 +111,9 @@ run of it.
   never passes.
 - **CAP Complete:** every stage run to its end unstopped, no finding,
   every phase evaluable.
-- **CAP → S:** CAP Complete and the gate after M and CAP `MET` (all 15
-  conditions, B1–B3), computed again at S1's claim from the ledger's M and
+- **CAP → S:** CAP Complete and the gate after M and CAP `MET`: all 15
+  conditions, B1–B3, and the gate's own CAP row (CAP Complete, every
+  phase evaluable), computed again at S1's claim from the ledger's M and
   CAP evidence. S's acceptance criteria (C1a–C5, C3a's 600 s window,
   probes, deadlines) are unchanged.
 - A CAP is never S's evidence; S's verdict comes only from S's run.
@@ -122,8 +126,9 @@ and collection ≤ 30 min each, approval window ≤ 24 h, ≤ 500,000 attempts,
 reserved slot, churn 5,400 s with its window floors, the private
 FoundationDB's and test directories' caps, the file systems' floors.
 Campaign total at most four runs, about 50 h of host time at most.
-Evidence about 0.9 GB per CAP or S run on the operator (CAP1 of r110-c4:
-0.75 GB, plus about 10 values per sampler round more).
+Evidence on the operator about 0.9 GB per CAP or S run, within B3's
+2 GiB row: r110-c3's CAP1 recorded 679,398,146 B (row B3), and the
+revision samples about ten more values per sampler round.
 
 ## 7. Missing data, faults and unfinished runs
 
@@ -155,10 +160,23 @@ domain.** An independent store needs its own approval; none is assumed.
 3. The campaign's ledger initialised; each run's configuration naming
    `ACCT_REVISION` and its approval, each with its own window, written
    and checked offline.
-4. `campaign.py` today refuses `cohort_accounting` in every
-   configuration (rehearsals included): accepting it for `r110-c5` is the
-   tools change that follows the approval, reviewed and merged like the
-   others. `r110-c5`'s run IDs must be sampled as the third campaign's
-   are (the leadership, task-error and process targets the bound reads;
-   `campaign.third`), checked when the configuration is validated.
+4. **The campaign's tools change**, one change reviewed and merged like
+   the others, with its tests and mutation entries:
+   - `r110-c5`'s campaign name and run-ID pattern (m1, m2, cap1, cap2,
+     s1), recognised by `label` and `campaign_of`, and sampled as the
+     third campaign's runs are (`third`: the leadership, task-error and
+     process targets the bound reads);
+   - its own ledger, the four slots and their rules of §4 (M2's
+     condition, CAP2's condition, S1 never after CAP2), at most four
+     runs, no slot returned;
+   - its configurations and approvals naming the campaign, this plan's
+     record and `ACCT_REVISION`; `cohort_accounting` accepted for its
+     CAP runs and S1 only, refused everywhere else;
+   - the gate and S1's claim computed again from the campaign's own M
+     and CAP (not r110-c4's inherited M2 pin);
+   - M's points requiring a fresh GC snapshot with nothing queued or
+     pending, in addition to the existing quiet checks.
+   - Optionally, an uncounted rehearsal of M's stages under the revision
+     on H′ (refused today), if the maintainer wants the new families
+     sampled on a host before M1.
 5. A formal preflight per run (r110-next-plan.md §8).
