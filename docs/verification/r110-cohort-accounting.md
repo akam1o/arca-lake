@@ -137,10 +137,10 @@ LB(t) = [R(t) − R(c2)]
     is not `refused` or `not-sent` (an `unknown` one may have committed);
   - PUTs whose result is neither `ack`, `refused` nor `not-sent`.
 - `S` counts the retired generations the snapshot checked (the first 256
-  of the queue) and found with no chunk record, no cache placement and no
-  multipart part reference. GC deletes the shards those records name and
-  nothing else (a multipart root's parts are retired through its part
-  references, so a root is never in `S`), and a retired generation takes
+  of the queue) and found with no chunk record and no cache placement, and
+  whose header is not a multipart root's. GC deletes the shards those
+  records name and nothing else (collecting a multipart root retires its
+  parts, so a root is never in `S`), and a retired generation takes
   no new record of either kind (an append requires it pending; cache
   population and tier switches require it committed), so GC retires no
   record of theirs; shards they stored but never appended are orphans,
@@ -257,8 +257,8 @@ values are exported from one locked snapshot:
 - `arca_controller_gc_snapshot_retired_generations`;
 - `arca_controller_gc_snapshot_pending_generations`;
 - `arca_controller_gc_snapshot_retired_shardless_generations` (of the
-  first 256 retired generations, those with no chunk record, no cache
-  placement and no part reference, read in the same transaction; a lower
+  first 256 retired generations, those with no chunk record and no cache
+  placement, and not multipart roots, read in the same transaction; a lower
   bound; the number checked is `min(256, retired)`);
 - `arca_controller_gc_snapshot_truncated` (1 if either range exceeded the
   cap: the counts are then lower bounds);
@@ -279,7 +279,7 @@ former leader keeps its last snapshot.
 - every existing metric.
 
 **Cost.** One read transaction of at most 2 × 10,001 keys and up to
-3 × 256 one-key range reads, made one after another, per GC pass (30 s
+3 × 256 one-key reads, made one after another, per GC pass (30 s
 interval). The cost is measured in §7.
 
 ## 6. The protocol revision
