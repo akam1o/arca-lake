@@ -46,6 +46,7 @@ class Builder:
 
     def __init__(self, facts=None, fail=None, pre=None, again=None):
         self.cmds, self.written, self.facts, self.fail = [], {}, dict(facts or FACTS), fail
+        self.precheck_args = []
         self.pre = [dict(CLEAN, **(pre or {})), dict(CLEAN, **(again or {}))]
 
     def __call__(self, cmd, stdin, timeout):
@@ -55,6 +56,7 @@ class Builder:
         if stdin == candidate.FACTS:
             return 0, json.dumps(self.facts) + "\n", ""
         if stdin and stdin.endswith(candidate.PRECHECK):
+            self.precheck_args.append(json.loads(stdin.split("\n", 1)[0][len("ARGS = "):]))
             return 0, json.dumps(self.pre.pop(0) if len(self.pre) > 1 else self.pre[0]) + "\n", ""
         if cmd.startswith("cat > "):
             self.written[cmd.split()[2]] = stdin
@@ -77,6 +79,11 @@ class Record(unittest.TestCase):
                          (candidate.KIND, False, SHA, ["fdb"], candidate.COMMAND))
         self.assertIn("not the published 0.2.1", rec["note"])
         self.assertEqual(rec["built_on"], "HOST_B")
+        # Both prechecks look for the configuration's own campaign.
+        self.assertEqual([a[-1] for a in host.precheck_args], [c3.CAMPAIGN] * 2)
+        c5 = h_cfg("r110-c5-m1-20270101T000000Z")
+        c5["campaign"] = c3.CAMPAIGN5
+        self.assertEqual([a[-1] for a in build(c5)[2].precheck_args], [c3.CAMPAIGN5] * 2)
         raw = host.written[cfg["remote"]["build_record_path"] + ".new"]
         self.assertEqual(rsha, candidate.record_sha256(raw.encode()))
         self.assertEqual(json.loads(raw), rec)
@@ -605,7 +612,7 @@ class PrecheckOnTheHost(unittest.TestCase):
 
             def run(shell_args=""):
                 r = subprocess.run(["sh", "-c", f"{sys.executable} -I - {shell_args}"],
-                                   input=candidate.precheck(*paths), capture_output=True, text=True, timeout=60)
+                                   input=candidate.precheck(*paths, "r110-c5"), capture_output=True, text=True, timeout=60)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 return json.loads(r.stdout.strip().splitlines()[-1])
             clean = run()
@@ -620,7 +627,42 @@ class PrecheckOnTheHost(unittest.TestCase):
             finally:
                 sleeper.kill()
                 sleeper.wait()
-            self.assertEqual([p for p, _ in found], [sleeper.pid])
+            self.assertIn(sleeper.pid, [p for p, _ in found])
+            # Another campaign's live process (its path names it) too.
+            other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
+                                      "/mnt/x/r110-c4-cap1-20270101T000000Z/run"])
+            try:
+                time.sleep(0.3)
+                found = run()["campaign_procs"]
+            finally:
+                other.kill()
+                other.wait()
+            # (only this test's children counted: a host may run others)
+            self.assertIn(other.pid, [p for p, _ in found])
+
+    def test_the_configured_campaigns_run_directories_only(self):
+        import subprocess
+        import sys
+        if not os.path.isdir("/proc/self"):
+            self.skipTest("Linux /proc only")
+        with tempfile.TemporaryDirectory() as mount:
+            # A closed campaign's kept directories (its binary, a run kept for
+            # its evidence): not a run of r110-c5.
+            for n in ("r110-c3-bin", "r110-c3-cap2-20261208T160651Z", "lost+found"):
+                os.mkdir(os.path.join(mount, n))
+            paths = (os.path.join(mount, "build"), "/x", "/y", os.path.join(mount, "run"), os.path.join(mount, "fdb"),
+                     mount, "r110-c5")
+
+            def dirs():
+                r = subprocess.run([sys.executable, "-I", "-"], input=candidate.precheck(*paths), capture_output=True,
+                                   text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return json.loads(r.stdout.strip().splitlines()[-1])["campaign_dirs"]
+            self.assertEqual(dirs(), [])
+            os.mkdir(os.path.join(mount, "r110-c5-m1-20270101T000000Z"))
+            self.assertEqual(dirs(), [os.path.join(mount, "r110-c5-m1-20270101T000000Z")])
+            os.mkdir(os.path.join(mount, "fdb"))
+            self.assertEqual(len(dirs()), 2)
 
     def test_another_cargo_home_is_refused(self):
         import subprocess
@@ -629,7 +671,7 @@ class PrecheckOnTheHost(unittest.TestCase):
             if not os.path.isdir("/proc/self"):
                 self.skipTest("Linux /proc only")
             env = dict(os.environ, CARGO_HOME=os.path.join(tmp, "elsewhere"))
-            r = subprocess.run([sys.executable, "-I", "-"], input=candidate.precheck(tmp, "/x", "/y", "/r", "/f", tmp),
+            r = subprocess.run([sys.executable, "-I", "-"], input=candidate.precheck(tmp, "/x", "/y", "/r", "/f", tmp, "r110-c5"),
                                capture_output=True, text=True, timeout=60, env=env)
             got = json.loads(r.stdout.strip().splitlines()[-1])
             self.assertTrue(any(str(c[0]).startswith("CARGO_HOME=") for c in got["cargo_configs"]), got)

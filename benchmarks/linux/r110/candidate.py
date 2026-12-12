@@ -110,8 +110,8 @@ print(json.dumps({"binary_sha256": hashlib.sha256(data).hexdigest(), "version": 
 # line, and the script's own process and its ancestors (the ssh session's
 # shell) are never taken for a process of the campaign.
 PRECHECK = r"""
-import glob, hashlib, json, os, sys
-d, binary, record, run_dir, fdb_data, mount = ARGS
+import glob, hashlib, json, os, re, sys
+d, binary, record, run_dir, fdb_data, mount, campaign = ARGS
 out = {"cargo_configs": [], "existing": [], "campaign_dirs": [], "campaign_procs": []}
 home = os.path.expanduser("~")
 default_home = os.path.join(home, ".cargo")
@@ -134,8 +134,11 @@ for c in dirs:
         if os.path.isfile(f):
             out["cargo_configs"].append([f, hashlib.sha256(open(f, "rb").read()).hexdigest()])
 out["existing"] = [f for f in (binary, record) if os.path.lexists(f)]
-out["campaign_dirs"] = sorted(set(glob.glob(os.path.join(mount, "r110-c3-*")) + [x for x in (run_dir, fdb_data)
-                                                                                 if os.path.lexists(x)]))
+# The configured campaign's run directories on the mount (an earlier,
+# closed campaign's kept directories are not a run of this one), and this
+# run's own paths.
+out["campaign_dirs"] = sorted(set(glob.glob(os.path.join(mount, campaign + "-*")) + [x for x in (run_dir, fdb_data)
+                                                                                    if os.path.lexists(x)]))
 def parent(pid):
     try:
         return int(open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[1])
@@ -153,15 +156,19 @@ for pid in os.listdir("/proc"):
     except OSError:
         continue
     text = " ".join(argv)
-    if argv and ("r110-c3-" in text or run_dir in text or fdb_data in text or binary in text):
+    # A live process of any campaign (its paths name it), or of this run;
+    # a build under a campaign's directory (``r110-c5-bin/build-...``) too,
+    # so a build left running refuses another.
+    if argv and (re.search(r"r110-c[0-9]+-", text) or run_dir in text or fdb_data in text or binary in text):
         out["campaign_procs"].append([int(pid), text[:200]])
 print(json.dumps(out))
 """
 
 
 def precheck(*paths):
-    """PRECHECK with its paths, for stdin (build dir, binary, record, run
-    directory, FoundationDB directory, data mount)."""
+    """PRECHECK with its arguments, for stdin (build dir, binary, record,
+    run directory, FoundationDB directory, data mount, the configuration's
+    campaign)."""
     return f"ARGS = {json.dumps(list(paths))}\n" + PRECHECK
 
 
@@ -226,6 +233,8 @@ def build(cfg, ssh, repo, built_on="HOST_B", now=None, archive=None, main=None, 
     if wd:
         raise RuntimeError(f"a watchdog is live here: {wd[0][:200]}")
     main_sha = main(sha) if main else on_main(repo, sha)
+    from . import campaign as c3
+    camp = c3.campaign_of(cfg["run_id"]) or c3.CAMPAIGN
     d = f"{os.path.dirname(binary)}/build-{sha[:12]}"
 
     def run(cmd, timeout=600, stdin=None):
@@ -235,7 +244,7 @@ def build(cfg, ssh, repo, built_on="HOST_B", now=None, archive=None, main=None, 
         return out
 
     pre = json.loads(run("python3 -I -", stdin=precheck(d, binary, record_path, r["run_dir"], r["fdb_data"],
-                                                     r["data_mount"])).strip().splitlines()[-1])
+                                                     r["data_mount"], camp)).strip().splitlines()[-1])
     if pre["existing"]:
         raise RuntimeError(f"{pre['existing']} exist: a binary is never replaced in place (a rebuild needs a new "
                            "path and a §15 pin change)")
@@ -253,7 +262,7 @@ def build(cfg, ssh, repo, built_on="HOST_B", now=None, archive=None, main=None, 
         if p.returncode != 0:
             raise RuntimeError("the source copy failed")
     again = json.loads(run("python3 -I -", stdin=precheck(d, binary, record_path, r["run_dir"], r["fdb_data"],
-                                                       r["data_mount"])).strip().splitlines()[-1])
+                                                       r["data_mount"], camp)).strip().splitlines()[-1])
     if again["cargo_configs"]:  # the copied source's own .cargo, if any
         raise RuntimeError(f"a cargo configuration would apply: {again['cargo_configs']}")
     # The whole environment (BUILD_ENV), nothing inherited.
