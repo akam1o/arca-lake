@@ -169,9 +169,14 @@ domain.** An independent store needs its own approval; none is assumed.
    - its own ledger, the four slots and their rules of §4 (M2's
      condition, CAP2's condition, S1 never after CAP2), at most four
      runs, no slot returned;
-   - its configurations and approvals naming the campaign, this plan's
-     record and `ACCT_REVISION`; `cohort_accounting` accepted for its
-     CAP runs and S1 only, refused everywhere else;
+   - every run of the campaign (M, CAP, S) sampling the families the
+     bound reads (the GC snapshot, reconcile errors, `meta_txn_exhausted`,
+     the settle-timeout counter), tied to the campaign, not to
+     `cohort_accounting`;
+   - its configurations and approvals naming the campaign and this
+     plan's record; `cohort_accounting` (the P1/P2 bound) accepted for its
+     CAP runs only and refused everywhere else (S's verdict never reads
+     it);
    - the gate and S1's claim computed again from the campaign's own M
      and CAP (not r110-c4's inherited M2 pin);
    - M's points requiring a fresh GC snapshot with nothing queued or
