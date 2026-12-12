@@ -208,7 +208,7 @@ pub struct GcSnapshot {
     pub retired: u64,
     /// Pending generations.
     pub pending: u64,
-    /// Either count reached its cap.
+    /// Either count exceeded its cap (the counts are then lower bounds).
     pub truncated: bool,
     /// Wall clock before the read, Unix ms.
     pub started_ms: u64,

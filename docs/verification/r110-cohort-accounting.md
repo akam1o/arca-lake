@@ -2,8 +2,8 @@
 
 Status: development record (2026-12-12). This file creates no campaign, run,
 ledger or approval. It is the basis of the cohort accounting in
-`benchmarks/linux/r110/cap.py` (protocol revision "R2-acct", item 6) and of
-the observation the controller adds for it (item 5).
+`benchmarks/linux/r110/cap.py` (the cohort accounting revision, §6) and of the
+observation the controller adds for it (§5).
 
 ## 1. The question
 
@@ -39,15 +39,15 @@ later counts. "Ledger" is the load's attempt ledger (main and smoke loads).
 | PUT acknowledged over an existing key | no | 3 (the old generation) | ledger: a key written before | — | — | yes |
 | commit outcome unknown, resolved committed | no | as an acknowledged PUT | gateway `meta_txn_unknown_retries` (resolved ones) | — | — | — |
 | abort succeeded | no | the shards it placed (≤ 3) | not exported; its cause is one of the rows above | — | — | yes |
-| abort failed or not attempted | no | the same, once its lease expires | not exported; its cause is one of the rows above; the pending index (item 5) | — | — | yes |
-| generation pending, lease running | no | none yet; ≤ 3 after expiry | **not exported by H**; added: the pending index's count (item 5) | — | — | yes |
+| abort failed or not attempted | no | the same, once its lease expires | not exported; its cause is one of the rows above; the pending index (§5) | — | — | yes |
+| generation pending, lease running | no | none yet; ≤ 3 after expiry | **not exported by H**; added: the pending index's count (§5) | — | — | yes |
 | shards stored but not appended (a failure between `write_shards` and the append) | no | orphans | reconciliation's log `reconcile pass deleted=N` | at the pass's end | log read whole or not evaluable | yes (`min_orphan_age` 900 s, then a pass) |
 | DELETE of an existing key (the cohort's, or another stage's) | cohort's own: yes; else no | 3 | ledger (op_id), result not `refused` / `not-sent` | — | — | other stages': yes |
 | DELETE of a missing key | — | 0 | ledger (counted as 3: an upper bound) | — | — | — |
 | smoke loads (stage 2: heartbeat, limit, ops) | no | as the rows above | the smoke loads' own ledgers in the evidence | — | — | yes |
 | probes (stage 5 PUT probe, baseline GETs) | no | as the rows above | ledger, `kind=probe` | — | — | yes |
-| GC: expiry of a pending lease (`expire_pending`) | — | moves a generation to the retired queue | counted in the snapshot (item 5) | each GC pass | — | — |
-| GC: retired generation waiting (grace 600 s) | — | ≤ 3 | `arca_controller_gc_backlog`: **paged over several transactions, kept when its read fails**; added: one consistent count with its times (item 5) | end of a GC pass | — | yes |
+| GC: expiry of a pending lease (`expire_pending`) | — | moves a generation to the retired queue | counted in the snapshot (§5) | each GC pass | — | — |
+| GC: retired generation waiting (grace 600 s) | — | ≤ 3 | `arca_controller_gc_backlog`: **paged over several transactions, kept when its read fails**; added: one consistent count with its times (§5) | end of a GC pass | — | yes |
 | GC: deferred (node error), `Deleted` with finish deferred, batch error | — | stays in the retired queue, or shards already retired | retired-queue count; `arca_controller_task_errors_total` for a failed pass | — | — | yes |
 | GC: shards deleted | — | retires 1 record per shard on its node | the nodes' `arca_node_reclaim_pending_records` | node scrape | node restart: the deferred log persists | — |
 | reconciliation removal (orphan or former member) | no | 1 per shard | the log (one line per pass, at its end); task errors (counted after the running mark clears); `arca_controller_reconcile_errors_total`; unreachable in the log | pass end | process restart: not evaluable | yes |
@@ -56,87 +56,107 @@ later counts. "Ledger" is the load's attempt ledger (main and smoke loads).
 | reclaim of a retired record | cohort or not | counts 1 | `arca_controller_reclaimed_total`, added at the end of the pass for each node (`process.rs` `reclaim_pass`); a node's failed pass counts nothing | pass end | controller restart resets: not evaluable | **the pass may span the base** |
 | reclaim retried after a lost answer | — | 0 more (the node refuses a record no longer retired) | `reclaim_refused_total` | — | — | — |
 
-## 3. What cannot be told apart from H's exports
+## 3. What H's exports cannot give, and why it matters
 
-- **A stale backlog of zero.** `gc_pass` stores the backlog only when its
-  paged read succeeds (`process.rs`, `if let Ok`). After a failed read the
-  gauge keeps its last value. Nothing shows the failure.
-- **A pending generation.** A write whose abort failed, or whose outcome
-  stayed unknown, is in the pending index until its lease expires. It is
-  not in the retired queue and is not counted anywhere.
-- **A counterexample.** All exported values are equal in the two states
-  below, yet in (B) three records of another generation are reclaimed
-  inside the next phase's window, and in (A) none:
-  - (A) every P1 delete's generation collected and reclaimed; one PUT
-    refused by admission (no generation).
-  - (B) one P1 delete's generation deferred by a transient node error, the
-    backlog read after it failed (the gauge still 0 from the read before);
-    one PUT refused by `reserve_chunk` (a shard-free generation, collected).
-  - The same in both: the backlog gauge, every node's pending records, the
-    reclaimed count at the base, `gc_collected_total` (one collected in
-    each), `admission_rejected_total` (one in each), and the ledger (one
-    refused PUT, the same deletes).
-- **Counting generations ever created against `gc_collected_total`.** Only
-  the number of generations ever created could tell (A) from (B), and it is
-  not known: an admission refusal and a `reserve_chunk` refusal increment
-  the same counter and give the same answer.
+- **No consistent count of what is still outstanding.** `gc_pass` stores
+  `arca_controller_gc_backlog` from a read paged over several transactions,
+  and only when that read succeeds (`process.rs`, `if let Ok`): after a
+  failed read the gauge keeps its last value, and nothing shows the
+  failure. The pending-generation index (a write whose abort failed, or
+  whose outcome stayed unknown, until its lease expires) is counted
+  nowhere.
+- **Soundness alone does not need more.** A bound with `b0` at the run's
+  start, counting every retiring event and shard-bearing failure of the
+  run (§4's `E` and `F` from the start) on a fresh cluster, is a valid
+  lower bound from H's exports.
+- **But it is never evaluable.** Records counted before the base are not
+  in `R(t) − R(c2)`, yet their generations stay in `E`:
+  - P1: the smoke stage's 100 deletes alone keep the bound 300 records
+    below `3n` for ever;
+  - P2: stage 4's D1 deletes (15,881 in c4 CAP1, reclaimed before P2's
+    base) keep it 47,643 below.
+- **What is needed** is a later `b0`: an instant at which the set of
+  generations that may still put records on the nodes is known, so that
+  every event before it is either in that set or already done. H has no
+  such instant. The snapshot (§5) is one: the retired queue and the
+  pending index counted in one transaction, with the times around it.
+  It is added for evaluability; soundness rests on §4's argument.
 
 ## 4. The bound
 
+Clocks: the controller, the nodes, the gateway, the sampler and every
+load run on one host (HOST_B, the plan's layout), so their wall clocks
+are one clock. A margin `δ` = 1 s covers its slewing. A run whose
+processes are not on one host is not evaluable under this revision.
+
 For a phase with cohort deletes from `t_s` on, pick:
 
-- `s_i`: each node's last sample at or before `t_s`;
-- a GC snapshot (item 5) with `finished ≤ min s_i`: its retired-queue count
-  `Q`, its pending count `P` and its `started` time `b0`. Every such
-  snapshot gives a valid bound, so the analysis takes the largest of them
-  (a PUT in flight during a snapshot is counted in `P`: safe, but a
-  margin);
-- `c`: the first controller sample whose read started after `max s_i`
-  showing no reclaim pass running that started at or before `max s_i`;
+- for each node, its last sample read by `t_s` (within the gap), with its
+  read's start `s_i⁻` and end `s_i⁺`; the node's value was read at some
+  moment in `[s_i⁻, s_i⁺]`;
+- a GC snapshot (§5) with `finished + δ ≤ min s_i⁻`, not truncated: its
+  retired-queue count `Q`, its pending count `P` and its `started` time
+  `b0`. Every such snapshot gives a valid bound, so the analysis takes
+  the largest bound over them (a PUT in flight during a snapshot is
+  counted in `P`: safe, but a margin);
+- `c`: the first controller sample whose read started after `max s_i⁺`
+  showing no reclaim pass running that started at or before `max s_i⁺`;
 - `c2`: the first controller sample whose read started after `c`'s read
   ended. H renders `reclaimed_total` before the running mark, so a pass
   ending between the two is in `c2`'s count.
+- Only the leader's samples (`arca_controller_leader` 1, its token
+  constant): a follower exports zeros, and a former leader keeps its last
+  snapshot.
 
 Then for a controller sample `t`, every term an upper bound:
 
 ```
 LB(t) = [R(t) − R(c2)]
-        − Σ_i pending_i(s_i)          records retired by s_i, not counted by c2
+        − Σ_i pending_i(s_i)          records retired by the node's read, not counted by c2
         − 3·(Q + P)                   generations queued or pending at the snapshot
-        − 3·E(b0, t)                  generations the load retired after b0
+        − 3·E(b0 − δ, t)              generations the load retired after b0
         − 3·F(t)                      shard-bearing failures the counters show
-        − RC(t)                       reconciliation removals after min s_i
+        − RC(t)                       reconciliation removals after the base
 ```
 
-- `E(b0, t)` counts, from every ledger (main and smoke):
-  - DELETEs not of the cohort, not refused or unsent;
-  - acknowledged PUTs of a key written before;
-  - PUTs whose result is neither `ack`, `refused` nor `not-sent`;
-
-  each with its outcome at or after `b0` (or none).
-- `F(t)` is the rise of node capacity refusals, the commit queue's two
-  refusals, `meta_txn_exhausted` and `refused_write_settle_timeouts` from
-  the run's first gateway sample to `t`, with no gateway restart.
+- `E(b0 − δ, t)` counts, from every ledger (main and smoke), the attempts
+  requested by `t` whose outcome is at or after `b0 − δ`, or that have
+  none:
+  - DELETEs not of the cohort's operations (a retry of the cohort's own
+    is the cohort's), not refused or unsent;
+  - acknowledged PUTs of a key with any earlier PUT attempt whose result
+    is not `refused` or `not-sent` (an `unknown` one may have committed);
+  - PUTs whose result is neither `ack`, `refused` nor `not-sent`.
+- `F(t)` is the rise, summed over every gateway, of node capacity
+  refusals, the commit queue's two refusals, `meta_txn_exhausted` and
+  `refused_write_settle_timeouts`, from each gateway's first sample to its
+  first sample read after `t`, with no gateway restart.
 - `RC(t)`: removals logged after the last log sample read before
-  `min s_i`, up to the log sample read after the first controller sample
+  `min s_i⁻`, up to the log sample read after the first controller sample
   (read after `t − 540 s`) showing no reconcile pass running that started
-  before `t − 540 s`. Over that span there must be no task error,
-  reconcile error or unreachable node (read up to a controller sample read
-  after that one), and no leadership or fence change.
+  before `t − 540 s`. Over that span: no task error, reconcile error or
+  unreachable node (read up to a controller sample read after that one),
+  no leadership or fence change, and at least one `reconcile pass` line
+  (a log that hides it, or a stalled reconciliation, is not evaluable).
+  Former members' shards (a `StaleEpoch` retry, a membership change) are
+  removed by reconciliation and counted here.
 
 **Why it is a lower bound of the cohort's records counted by `t`.**
 - Every record counted in `(c2, t]` was reclaimed on its node by a pass
-  that started after `max s_i`, so after `s_i`.
+  that started after `max s_i⁺`, so after node `i`'s read.
 - Such a record that is not the cohort's was:
-  - either retired by `s_i`: it is in `pending_i(s_i)`;
-  - or retired after `s_i` (`finished ≤ s_i`): its generation was queued or
-    pending at the snapshot (`Q + P`), or entered the queue after `b0` from
-    a load event (`E`), or from a shard-bearing failure (`F`), or it is a
-    reconciliation removal (`RC`).
+  - either retired by node `i`'s read: it is in `pending_i(s_i)`;
+  - or retired after it, so after the snapshot's read version
+    (`≤ finished`, `finished + δ ≤ s_i⁻`). Its generation was then queued
+    or pending at the snapshot (`Q + P`), or entered the queue after
+    `b0` from a load event (`E`) or a shard-bearing failure (`F`), or the
+    record is a reconciliation removal (`RC`).
 - Each generation has at most 3 records.
 - Records counted by `c2` are not in `R(t) − R(c2)`.
-- Cohort records cannot be counted before `t_s + 540 s`.
 - Double counting in the subtracted terms only lowers the bound.
+
+(A remark on evaluability, not on the bound: the cohort's own records are
+reclaimable no earlier than `t_s + 540 s`, so none is counted by `c2`.)
 
 **When it is evaluable.** In a run without failures, the subtracted terms
 are the true numbers:
@@ -146,35 +166,38 @@ are the true numbers:
 
 So `LB` reaches `3n` when the cohort is reclaimed. A shard-free
 `SlowDown` (the common refusal) adds nothing. A shard-bearing failure with
-fewer than 3 records left, or a queued shard-free generation, keeps the
-bound below `3n`. The phase is then not evaluable (safe, not a pass).
+fewer than 3 records left, an unrelated metadata conflict, or a queued
+shard-free generation keeps the bound below `3n`. The phase is then not
+evaluable (safe, not a pass).
 
 **Not evaluable:**
 - a required sample missing or not read whole;
 - a counter going back, or a process's CPU time going back;
 - a leadership or fence change, or a repair or migration write;
 - no snapshot meeting the conditions, or a truncated snapshot;
-- `meta_txn_exhausted` not sampled.
+- a failure counter or the reconcile log not sampled;
+- processes on more than one host.
 
 ## 5. The observation added to the controller
 
-**What H lacks.** A count of the retired queue and of the pending index
-taken in one transaction, with the times around it. `gc_backlog` is paged
-and kept on failure, and the pending index is not counted at all.
-
-**What is added** (`metadata::ops::gc::snapshot_counts`, the controller's
-GC pass). After each pass, one read-only transaction reads both ranges, up
-to a cap (10,000 each). The values are exported from one locked snapshot:
+**What is added** (`metadata::ops::gc::queue_counts`, called at the end
+of the controller's GC pass). After each GC pass that completes, one
+read-only transaction reads both ranges, up to a cap (10,000 each). The
+values are exported from one locked snapshot:
 
 - `arca_controller_gc_snapshot_retired_generations`;
 - `arca_controller_gc_snapshot_pending_generations`;
-- `arca_controller_gc_snapshot_truncated` (1 if either range reached the
-  cap);
-- `arca_controller_gc_snapshot_started_unix_ms` and
-  `arca_controller_gc_snapshot_finished_unix_ms`;
+- `arca_controller_gc_snapshot_truncated` (1 if either range exceeded the
+  cap: the counts are then lower bounds);
+- `arca_controller_gc_snapshot_started_timestamp_seconds` and
+  `arca_controller_gc_snapshot_finished_timestamp_seconds` (Unix seconds,
+  millisecond resolution; 0 before the first);
 - `arca_controller_gc_snapshot_failures_total`.
 
-A failed read leaves the snapshot unchanged, so its times show its age.
+A failed read leaves the snapshot unchanged and counts the failure. A GC
+pass that fails earlier takes no snapshot. Either way the snapshot's times
+show its age. Only the leader runs GC: a follower exports zeros, and a
+former leader keeps its last snapshot.
 
 **What is unchanged:**
 - GC, reclaim, admission, retention, lease and fence;
@@ -182,8 +205,8 @@ A failed read leaves the snapshot unchanged, so its times show its age.
 - the persistent format and the metadata schema;
 - every existing metric.
 
-**Cost.** One read transaction of at most 2 × 10,000 keys per GC pass
-(30 s interval). The cost is measured in item 7.
+**Cost.** One read transaction of at most 2 × 10,001 keys per GC pass
+(30 s interval). The cost is measured in §7.
 
 ## 6. The protocol revision
 

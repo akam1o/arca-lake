@@ -191,7 +191,7 @@ pub async fn backlog<S: KvStore>(store: &S, cap: usize) -> Result<(usize, Option
 /// The retired queue and the pending-generation index counted in one
 /// transaction, at one read version (R-110 cohort accounting): what may
 /// still put records on the nodes for the reclaim to count. Each up to
-/// `cap`; `truncated` when either reached it.
+/// `cap`; `truncated` when either had more entries than `cap`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QueueCounts {
     /// Retired generations waiting for GC (deferred ones included).
