@@ -273,10 +273,16 @@ fn gc_snapshot_counts_and_cost_on_foundationdb() {
                 Box::pin(async move {
                     for i in 0..1000 {
                         let at = u64::try_from(batch * 1000 + i).unwrap();
+                        let g = new_gen_id();
                         tx.set(
-                            &arca_lake_metadata::keys::retired(at, &new_gen_id()),
+                            &arca_lake_metadata::keys::retired(at, &g),
                             &1024u64.to_le_bytes(),
                         );
+                        // Every other one with a chunk record (as a deleted
+                        // object's), the rest with none.
+                        if i % 2 == 0 {
+                            tx.set(&arca_lake_metadata::keys::gen_chunk(&g, 0), b"c");
+                        }
                         tx.set(&arca_lake_metadata::keys::pending(at, &new_gen_id()), &[]);
                     }
                     Ok(())
@@ -285,17 +291,17 @@ fn gc_snapshot_counts_and_cost_on_foundationdb() {
             .await
             .unwrap();
         }
-        let q = gc::queue_counts(&kv, n, 1000).await.unwrap();
+        let q = gc::queue_counts(&kv, n, 256).await.unwrap();
         assert_eq!((q.retired, q.pending, q.truncated), (n, n, false));
-        // None of these entries has a chunk record: the first 1,000 checked.
-        assert_eq!(q.retired_shardless, 1000);
-        let q = gc::queue_counts(&kv, n - 1, 1000).await.unwrap();
+        // Half of the first 256 checked have no chunk record.
+        assert_eq!(q.retired_shardless, 128);
+        let q = gc::queue_counts(&kv, n - 1, 256).await.unwrap();
         assert_eq!((q.retired, q.pending, q.truncated), (n - 1, n - 1, true));
         let mut snap_us = Vec::new();
         let mut paged_us = Vec::new();
         for _ in 0..20 {
             let t = Instant::now();
-            gc::queue_counts(&kv, n, 1000).await.unwrap();
+            gc::queue_counts(&kv, n, 256).await.unwrap();
             snap_us.push(t.elapsed().as_micros());
             let t = Instant::now();
             gc::backlog_bytes(&kv, 200_000).await.unwrap();
@@ -305,7 +311,7 @@ fn gc_snapshot_counts_and_cost_on_foundationdb() {
         paged_us.sort_unstable();
         let pct = |v: &[u128], p: usize| v[(v.len() * p / 100).min(v.len() - 1)];
         eprintln!(
-            "local, relative only: gc snapshot ({n} retired + {n} pending) p50={}us max={}us; \
+            "local, relative only: gc snapshot ({n} retired + {n} pending, 256 checked) p50={}us max={}us; \
              paged backlog read ({n} retired) p50={}us max={}us",
             pct(&snap_us, 50),
             snap_us[snap_us.len() - 1],

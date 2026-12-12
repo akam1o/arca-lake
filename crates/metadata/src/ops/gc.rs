@@ -201,16 +201,19 @@ pub struct QueueCounts {
     /// A range had more than `cap` entries: the counts are lower bounds.
     pub truncated: bool,
     /// Of the retired generations, those checked (the first `check` of the
-    /// queue) and found with no chunk record and no cache placement: GC
-    /// deletes no shard of theirs (it deletes what those records name), and
-    /// a retired generation gets no new chunk record (appends require it
-    /// pending). A lower bound of such generations in the queue.
+    /// queue) and found with no chunk record, no cache placement and no
+    /// multipart part reference: GC deletes no shard of theirs (it deletes
+    /// what those records name, and a root's parts are retired through its
+    /// part references), and a retired generation gets no new record of
+    /// either kind (appends require it pending; cache population and tier
+    /// switches require it committed). A lower bound of such generations in
+    /// the queue.
     pub retired_shardless: usize,
 }
 
 /// [`QueueCounts`] of the store now, read only: each range up to `cap`,
-/// and the first `check` retired generations checked for chunk records
-/// and cache placements.
+/// and the first `check` retired generations checked for chunk records,
+/// cache placements and part references (three one-key reads each).
 ///
 /// # Errors
 ///
@@ -238,6 +241,10 @@ pub async fn queue_counts<S: KvStore>(store: &S, cap: usize, check: usize) -> Re
                     .is_empty()
                     && tx
                         .get_range(&keys::cache_placements_range(&generation), 1, false)
+                        .await?
+                        .is_empty()
+                    && tx
+                        .get_range(&keys::part_refs_range(&generation), 1, false)
                         .await?
                         .is_empty()
                 {

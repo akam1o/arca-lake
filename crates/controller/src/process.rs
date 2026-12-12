@@ -1078,8 +1078,9 @@ const GC_PASS_BUDGET: Duration = Duration::from_secs(30);
 /// Entries of each range the GC snapshot counts at most.
 const GC_SNAPSHOT_CAP: usize = 10_000;
 
-/// Retired generations the GC snapshot checks for chunk records at most.
-const GC_SNAPSHOT_CHECK: usize = 1_000;
+/// Retired generations the GC snapshot checks for chunk records at most
+/// (three one-key reads each, in its one transaction).
+const GC_SNAPSHOT_CHECK: usize = 256;
 
 async fn gc_pass<S: KvStore>(
     meta: &S,

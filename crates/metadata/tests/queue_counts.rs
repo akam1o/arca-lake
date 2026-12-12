@@ -150,8 +150,24 @@ fn retired_generations_without_a_chunk_record_are_counted_apart() {
     assert!(run(append_chunks(&kv, &r, &[chunk(4)], 1_150)).is_err());
     let q = run(gc::queue_counts(&kv, 10, 1000)).unwrap();
     assert_eq!((q.retired, q.retired_shardless), (5, 3));
+    // A retired generation with no chunk record of its own but a multipart
+    // part reference (a root: GC retires its parts when collecting it) is
+    // not shardless.
+    let root = run(begin_put(&kv, "b", "m", 1_000, LEASE))
+        .unwrap()
+        .generation;
+    run(abort_put(&kv, &root, 1_100)).unwrap();
+    run(arca_lake_metadata::transact(&kv, root, |tx, root| {
+        Box::pin(async move {
+            arca_lake_metadata::Txn::set(tx, &arca_lake_metadata::keys::part_ref(root, 1), b"p");
+            Ok(())
+        })
+    }))
+    .unwrap();
+    let q = run(gc::queue_counts(&kv, 10, 1000)).unwrap();
+    assert_eq!((q.retired, q.retired_shardless), (6, 3));
     // Only the first `check` entries are checked (a lower bound).
-    for check in 0..=5 {
+    for check in 0..=6 {
         let q = run(gc::queue_counts(&kv, 10, check)).unwrap();
         assert!(q.retired_shardless <= check.min(3), "{check}: {q:?}");
     }
