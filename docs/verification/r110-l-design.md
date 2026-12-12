@@ -23,9 +23,12 @@ Passed S verifies the record-bound step only, not R-110; R-110 can only be
 reconsidered after L (§2 there).
 
 **L verifies**, if a run Passes, the criteria of plan version 3 with the
-0.2.0 amendments (C1a, C1b, C2, C3a, C3b, C4, C5; r110-next-plan.md §12,
-values unchanged, none loosened) at the object scale the retest plan
-names and S does not reach:
+0.2.0 amendments (C1a, C1b, C2, C3a, C3b, C4, C5; r110-next-plan.md §12)
+at the object scale the retest plan names and S does not reach. The
+judgement values are S's **only once D11 is decided**: several limits are
+fractions of the allotment or of the allocated bytes, so at 8 GiB they
+are about eight times looser in bytes than in S unless the plan keeps
+S's absolute limits (§5.4, D11, L-T13). What L would verify:
 
 - **the delete reserve at 10⁶ records**: the admission boundary reached
   with about 10⁶ live records on the busiest node, where the delete
@@ -93,7 +96,7 @@ all of these:
 | Hosts | HOST_A, HOST_B, HOST_C: 4 CPUs, about 7.5 GB RAM each, no swap | the maintainer; [phase-4.0](phase-4.0-scalability.md) §1 (4 vCPUs, 7.7 GB) |
 | Failure domains | one virtualisation host for all three: not independent | r110-next-plan.md §4.1; §15 "after CAP2" item 6 |
 | System FoundationDB | on HOST_A and HOST_B: `status minimal` only, never touched | r110-next-plan.md §4.1, §8 |
-| Data mount `/mnt/arca-fdb` | 33.5 GB on each host; free 2026-12-13: HOST_A about 30.6 GB, HOST_B about 30.0 GB (M1's run directory kept), HOST_C about 31.8 GB | the maintainer |
+| Data mount `/mnt/arca-fdb` | 33.5 GB on each host; free 2026-12-13: HOST_A about 30.6 GB, HOST_B about 30.0 GB (r110-c5 M1's run directory kept: reported by the operator, not yet recorded in §15), HOST_C about 31.8 GB | the maintainer |
 | Root file systems | about 89–109 GB free | the maintainer |
 | Free-space stop | every written file system: below max(10 GiB, 20 %) = 10 GiB (10.74 GB; 20 % of 33.5 GB is 6.7 GB); `/` with a system FoundationDB: 7 % stop, 10 % preflight | r110-next-plan.md §9 (T4, T5) |
 | Watchdog floors | free memory ≥ 1 GiB and free root ≥ 3 GiB on every host | the maintainer; r110-next-plan.md §9; retest plan §4.2 (`MIN_DISK_GB`) |
@@ -119,7 +122,7 @@ the later record is shorter and has none).
 
 | Quantity | Value | Source |
 | --- | --- | --- |
-| Node capacity per 1 KiB record, `c_r` | 8,192.4096 B (5,120,256 / 625): a 4 KiB-aligned record and its 4 KiB delete reserve | r110-c3 M2, r110-next-plan.md §15 "S1 values" item 2; r110-c5 M1 gives the same figure (the maintainer; not yet in a §15 record at this commit) |
+| Node capacity per 1 KiB record, `c_r` | 8,192.4096 B (5,120,256 / 625): a 4 KiB-aligned record and its 4 KiB delete reserve | r110-c3 M2, r110-next-plan.md §15 "S1 values" item 2; r110-c5 M1 (Complete, `R_b` 105,876) gives the same figure: reported by the operator, not yet recorded in §15 |
 | Fixed reserve, 64 MiB segments | 201,326,592 B (192 MiB): `max(2 × 64 MiB + 64 MiB, A / 50)`, at most `A / 4`; 192 MiB for any allotment `A` from 768 MiB to 9.375 GiB | `Reserve::default_for`, `crates/storage-node/src/capacity.rs` |
 | Delete reserve | `(records + 1024) × 4,096` B (the slack 1,024 records is 4 MiB) | `delete_reserve`, `DELETE_SLACK_RECORDS`, same file |
 | Records at the refusal | `R_b ≈ (A − 192 MiB − 4 MiB) / c_r` (E; the plan's exact rule is M's derivation, r110-next-plan.md §15 "R_b derivation fixed") | r110-next-plan.md §4.2 |
@@ -168,19 +171,24 @@ The private FoundationDB's size at 10⁶ objects under R-110's load is
 | S's cap from M2 at `R_b` × 1.5 | 3,711,503,209 B (3.46 GiB): data scaled by S's distinct keys, traces by time to 15 h | r110-next-plan.md §15 "S1 values" item 3 |
 
 The split of S's figure into data and traces is in M2's private
-feasibility report, not in the repository. If it were all data, linear
-scaling to 10⁶ would give about 35 GB, which no host holds; the phase-4.0
-figure suggests a few GB. The range covers fitting and not fitting, so
+feasibility report, not in the repository. That cap is M7's value at
+1.5 × `R_b` (about 158,800 objects' worth). If it were all data, scaling
+it linearly to 10⁶ objects would give about 23 GB, and L's cap at the
+same × 1.5 about 35 GB; neither fits a host. The phase-4.0 figure
+suggests a few GB. The range covers fitting and not fitting, so
 **the FoundationDB size is the decisive unknown of the placement**, and
 L's pre-measurement (§7, M7 at 2 × 10⁵ objects) decides it. The
 budget below takes **P: 6 GiB**, S's absolute ceiling (r110-next-plan.md
 §9), on the host that runs it; an M7 extrapolation × 1.5 above it stops
 L at its gate, as in S.
 
-Memory of FoundationDB: M3 in r110-c3's M2 recorded a peak RSS of
-127.7 MB at 2 × 10⁴ objects (§15 "S1 values" item 3); linear to 10⁶
-that is 6.4 GB, above the `--memory 3GiB` S runs with, which is a kill
-limit, not a bound on use (gate row 10). Phase 4.0 served 10⁶ objects
+Memory of FoundationDB: M3 in r110-c3's M2 recorded a peak **RSS**
+(resident memory, not disk) of 127.7 MB at 2 × 10⁴ objects (§15 "S1
+values" item 3: "M3's FoundationDB peak RSS 127.7 MB at 2 × 10⁴
+objects"); linear to 10⁶ that is 6.4 GB, above the `--memory 3GiB` S
+runs with, which is a kill limit, not a bound on use (gate row 10).
+Linear scaling is an upper-side assumption: M2's own extrapolation to S
+gave 0.8 GB, 1.2 GB with the whole 1 GiB cache (item 3). Phase 4.0 served 10⁶ objects
 (and 10⁷ metadata-only) from one FoundationDB process on a 7.7 GB host,
 without a recorded RSS. Unmeasured; L's M3 measures it.
 
@@ -193,7 +201,7 @@ at 3.4 × 10⁶ attempts, §8); 1 GiB of logs and samples on any other
 host with test processes (P). All in GB (1 GiB = 1.0737 GB), against the
 space above the 10 GiB floor (§3).
 
-| Option | Layout and placement | HOST_A need / above floor | HOST_B need / above floor | HOST_C need / above floor | Fits |
+| Option | Layout and placement | HOST_A need / above floor | HOST_B need / above floor | HOST_C need / above floor | Fits (disk) |
 | --- | --- | --- | --- | --- | --- |
 | **O1** | overlapping, 4 × 8 GiB, everything on HOST_B (S's placement) | — | 34.36 + 6.44 + 4.29 = **45.09** / 19.26 | — | **no** (more than the whole 33.5 GB mount) |
 | O1d | disjoint, 6 × 4 GiB, everything on HOST_B | — | 25.77 + 6.44 + 4.29 = **36.51** / 19.26 | — | **no** |
@@ -222,6 +230,8 @@ Notes:
 - O2 fits with 2.81 GB on HOST_C and 3.76 GB on HOST_A. A FoundationDB
   above about 9.5 GiB (10.2 GB), or a load directory above about 9.9 GiB
   (10.7 GB) on HOST_B, breaks it; the gate (§7) checks both before any L-scale run.
+- "Fits (disk)" is the data mounts only. Memory is §4.5, and on HOST_A it
+  is not shown to fit.
 
 ### 4.5 Memory and CPU (E → L's M3)
 
@@ -241,6 +251,18 @@ a 1 GiB margin (r110-next-plan.md §6.4; r110-c3's gate row 10 gave
 - r110-c3's M2: 4.18 GB for every S process on one host at `R_b` =
   105,876 (gate row 10); no per-process split is in the repository.
 
+Per host in O2 (O3 alike, with two 4 GiB nodes per host instead), against
+about 7.5 GB less the 1 GiB floor and a 1 GiB margin, about 5.35 GB:
+
+| Host | Processes | What is known | Fits (memory) |
+| --- | --- | --- | --- |
+| HOST_A | private FoundationDB, node0 (10⁶ records), controller, gateway 1, **and the system FoundationDB** | FoundationDB: 1.2 GB (M2's own extrapolation with its whole cache) to 6.4 GB (linear from 127.7 MB RSS), killed at `--memory` (3 GiB in S); node0 about 0.15–0.45 GB (E above); a gateway 57–69 MiB RSS (ADR-0034's report §6.1); the controller and the system FoundationDB's RSS at this scale not recorded | **not shown**: fits only if FoundationDB stays near or below its 3 GiB limit; the linear figure alone exceeds 5.35 GB |
+| HOST_B | node1 (10⁶ records), gateway 2, the load | node1 as node0; the load's verification memory unknown (L-T5) | unknown |
+| HOST_C | node2, node3 (about 5 × 10⁵ records each), the operator's driver and watchdog | nodes about 0.1–0.25 GB each (E) | likely, unmeasured |
+
+L's M3 at 2 × 10⁵ objects on L's placement measures every row; the gate
+(§7) takes each host's memory at `R_b` against its own limit.
+
 CPU: at 100 requests/s the gateway's cost is small (about 0.5–0.8 CPU s
 per 1,000 GETs, ADR-0034's report §6.1); the background passes at 10⁶
 (216 controller CPU s from its start to the end of one reconcile pass,
@@ -253,8 +275,11 @@ rule applies on every host (r110-next-plan.md §9).
 ### 5.1 Values derived from `R_b`
 
 S's fractions (r110-next-plan.md §4.2) at `R_b` = 10⁶ (E; from L's M
-`R_b`, ceilings in §5.4). For O3, read `R_b` as the objects at the
-refusal (about twice the per-node `R_b`).
+`R_b`, ceilings in §5.4). For O3, read `R_b` in this section and in §5.4
+(fractions, ceilings and the re-approval band) as **the objects at the
+refusal**, about twice the per-node `R_b`, because the attempts and the
+time scale with objects; the per-node `R_b` is then reported, not
+banded.
 
 | Setting | Fraction of `R_b` | S1 (r110-c3 M2: 105,876) | L at 10⁶ |
 | --- | --- | --- | --- |
@@ -304,12 +329,12 @@ S's seven stages, order and exit conditions are kept (r110-next-plan.md
 | 1 Preflight | every host (§9 L-T2) | minutes | 30 min |
 | 2 Smoke | as S | minutes | 30 min |
 | 3 Fill and baseline | 600,000 PUTs at 100/s, then the settle | 1.9 h | 180 min |
-| 4 Pressure | D1's 150,000 deletes at 100/s (25 min); the fill to the refusal at half rate, 50/s (about 550,000 PUTs, 3.1 h); the hold; D1's chain and C1b's deadline inside it | 4.0 h | 330 min |
-| 5 Drain and recovery | 750,000 deletes at 100/s (2.1 h); C2's chain, C3a's window and the holds (about 45 min); longer if the reclaim is below the eligibility rate (§5.5) | 2.8–3.5 h | 300 min |
+| 4 Pressure | D1's 150,000 deletes at 100/s (25 min, longer than the reclaim lag: §5.5, L-T12); the fill to the refusal at half rate, 50/s (about 550,000 PUTs, 3.1 h); the hold; D1's chain and C1b's deadline inside it | 4.0 h | 330 min |
+| 5 Drain and recovery | 750,000 deletes at 100/s (2.1 h); the last records' chain (about 1,290 s and one reclaim interval); then about 22 min after the reclaim ends (a compaction pass, C2's 600 s hold, C3a's 600 s window); longer if the reclaim is below the eligibility rate (§5.5) | 2.8–3.7 h | 300 min |
 | 6 Steady churn | 5,400 s, as S | 1.5 h | 100 min |
 | 7 Integrity | settle 25 min; verification of about 1.23 × 10⁶ keys (300,000 live, 150,000 + 750,000 + 27,000 deleted) at 100/s (3.4 h); manifests and the scrub of every group (0.5–1.5 h, below) | 4.3–5.3 h | 390 min |
 | Transitions, evidence | as S | about 50 min | 60 min |
-| **Run** | | **15.6–17.3 h** | **20 h** |
+| **Run** | | **15.6–17.4 h** | **20 h** |
 
 The scrub's time at 10⁶ is E: r110-c3's gate row 12 leaves about 3 min
 for the manifests and the scrub at `R_b` objects (158 min in all, of
@@ -335,13 +360,33 @@ Re-derived for L (P):
   attempts cap allows): `R_b` ≤ 1.1 × 10⁶, so L0 ≤ 660,000, D1 ≤
   165,000, stage 4 ≤ 660,000, L1 ≤ 330,000, live set ≤ 1,320,000.
   **Re-approval band** for L's M `R_b` at the approved allotment:
-  [0.85 × 10⁶, 1.1 × 10⁶].
+  [0.85 × 10⁶, 1.1 × 10⁶] (in O3, objects at the refusal, §5.1).
+- **Judgement values that scale with the allotment** (H2 of the review;
+  D11, L-T13). `judge.VALUES["allotment_bytes"]` is 1 GiB
+  (`benchmarks/linux/r110/judge.py`), and C4's limits are fractions of
+  it (`c4_slope_fraction_per_hour` 0.01, `c4_range_fraction` 0.10, in
+  `judge.c4`). C2's reclaimable limit is max(2 segments,
+  `c2_reclaimable_max_fraction` 0.10 × the node's allocated bytes)
+  (`judge.c2`). At 8 GiB:
+
+  | Limit | S (1 GiB) | L at 8 GiB, if the fraction is kept |
+  | --- | --- | --- |
+  | C4 slope of retained and allocated bytes, per node | 10.7 MB/h | 85.9 MB/h |
+  | C4 range over its window, per node | 107 MB | 859 MB |
+  | C2 reclaimable after the hold, per node | max(134 MB, 10 % of allocated: tens of MB in S) | max(134 MB, 10 % of allocated: up to several hundred MB) |
+
+  Keeping the fractions is about eight times looser in bytes. A plan for
+  L either keeps S's absolute limits (10.7 MB/h, 107 MB, and C2's
+  bound in bytes at S's scale), or states the fraction as an explicit
+  plan change with its reason, decided before LM. Until then "no
+  judgement value loosened" is not claimed for L.
 - **Test-directory caps per host**: the rows of §4.4 for the chosen
   option, each host's watchdog `test-dirs` rule on its own sum.
 - **Run maximum 20 h**, stage maxima of §5.3; after L's M they may only
   go down (S's rule, r110-next-plan.md §5.2).
 - **Approval window ≤ 24 h**, containing the run, its 30 min drain and the
-  collection of a larger evidence set (§8): 20 + 0.5 + 1.5 = 22 h.
+  collection of a larger evidence set (§8): 20 + 0.5 + 1.5 = 22 h, 2.0 h
+  after the run.
 - **Evidence cap**: 10 GiB per run on the operator (S: 2 GiB), §8.
 - **A host outage** (any of the three) ends the run: Incomplete or
   Inconclusive, its slot used, no retry under another name (r110-c5-plan.md
@@ -352,62 +397,118 @@ Re-derived for L (P):
 
 ### 5.5 Conditions that depend on the reclaim
 
-C1b's 3,000 s, counted from D1's last acknowledged delete
-(r110-next-plan.md §6.4), is not loosened. At 100/s D1's 150,000 deletes
-take 1,500 s; a record becomes reclaimable about 1,290 s after its delete.
-So the reclaim has from about 1,290 s after D1's start to 4,500 s after
-it, 3,210 s, for 450,000 records:
+**How the judge counts D1 today, and why it matters at 100/s** (H1 of
+the review). `judge.c1b` takes D1's reclaimed records only from
+`d1_done_ms`, D1's last acknowledged delete
+(`d1_reclaimed_bound(samples, t_d, t_q + 2 * iv, …)` in
+`benchmarks/linux/r110/judge.py`), and needs `3 × d1` of them; a
+shortfall with the GC backlog and every node's pending records at 0 is
+**Failed** ("records reclaimed by the quiet point, … needed"). `judge.c1a`
+likewise counts only from the refusal's start, and the driver records
+"D1's reclaims before the refusal do not count for C1"
+(`driver.py`, stage 4). A record is reclaimable at least 1,200 s after its
+delete, typically about 1,290 s (r110-next-plan.md §15 "CAP1" item 1). In
+S, D1 took about 850 s (§6.4 there), so nothing of D1 could be reclaimed
+before its end. **At 100/s, D1 takes 1,500 s**: the deletes of its first
+300 s (up to 30,000 deletes, 90,000 records) can be reclaimed before
+`d1_done_ms`, are then never counted, and C1b would fail with nothing
+lost. Two ways, one of them required before LM (D12):
+
+- **D1 faster than the reclaim lag**: D1's 150,000 deletes in under
+  1,200 s needs at least 125/s with no margin, or about 134/s with S's
+  allowance of one reclaim and one sample interval (75 s,
+  r110-next-plan.md §15 "CAP1" R7). That is a per-step rate above the
+  run's 100/s bucket (L-T6), and at D1 ≤ 165,000 (the ceiling) about
+  147/s.
+- **Count from D1's first delete** (L-T12): the reclaimed count and every
+  subtraction (reconciliation's removals, node capacity refusals, the
+  commit queue's refusals) taken from D1's first delete. Stage 3 ends
+  only when the GC backlog is 0 and no node has a pending record
+  (`driver.py` `_quiet`), and no other delete runs during D1, so a
+  record reclaimed from D1's first delete on is D1's or one of the
+  subtracted kinds. This argument must be reviewed, with tests and
+  mutation entries, as **not loosening** C1b; in S's shape (D1 shorter
+  than the lag) it counts the same records as today.
+
+Recommended: L-T12, which keeps one bucket rate and S's meaning.
+
+**C1a, an observation to settle with S's result.** C1a needs 10 % of
+D1's records reclaimed during the refusal (`c1a_min_fraction`), and fails
+when none is shown after D1's chain. If D1's reclaim ends before the
+refusal starts, nothing of it falls inside the refusal. At L the fill to
+the refusal takes about 3 h after D1 (§5.3); in S about 1.6 h at 10/s.
+When admission first refuses (its horizon and backlog inputs) is not
+measured at either scale, and r110-c3's CAP rules expect D1's drain to
+end before the refusal (§15 "CAP1" R5). Not analysed further here.
+
+**C1b's deadline at L.** C1b's 3,000 s, counted from D1's last
+acknowledged delete (r110-next-plan.md §6.4), is not loosened. With
+L-T12, at 100/s, records become reclaimable from about 1,290 s after D1's
+first delete, and the deadline is 4,500 s after it: 3,210 s for 450,000
+records. (Without L-T12, only the reclaim after 1,500 s counts, the
+shortfall above.)
 
 | Reading | Records/s needed | Source of the rule |
 | --- | --- | --- |
-| continuous drain inside the window | ≥ 140 | the arithmetic above |
+| continuous drain inside the window (with L-T12) | ≥ 140 | the arithmetic above |
 | S's conservative gate form (all of D1 within 1,200 s) | ≥ 375 | r110-next-plan.md §6.4 |
 
 Measured reclaim rates: 0.55 ms per record in a burst of 90,000 records on
 an idle 10⁶ cluster, about 1,800/s (ADR-0033 §4, §5); 149/s held for an
 hour, set by the workload (§4b); 107–213/s under churn and pressure
 (§4c); at least 96.2/s over 60 s in r110-c3's M2 (§15 "S1 values" item 5).
-**The needed rate is at or above every sustained rate measured**: a real
-risk, and a result if it fails, never a reason to change C1b.
+**140/s lies inside the measured 107–213/s; the gate form's 375/s is
+above all of it.** Either is a real risk, and a result if it fails, never
+a reason to change C1b.
 
 Stage 5: 2.25 × 10⁶ records become eligible at 300/s (100 deletes/s ×
-3). If the reclaim keeps pace, stage 5 is about 2.8 h; at 213/s it is
-about 3.5 h; at 149/s about 4.8 h, inside the 300 min maximum only just.
+3). After the reclaim ends, about 22 more minutes follow (a compaction
+pass, C2's 600 s hold, C3a's 600 s window). If the reclaim keeps pace,
+stage 5 is about 2.8 h; at 213/s about 3.7 h; at 149/s about 4.9 h,
+inside the 300 min maximum only just.
 
-GC must collect about 100 generations/s at 100 deletes/s. Measured: 44–80
-generations/s under churn and pressure (ADR-0033 §4c, set by the
-workload); about 1,800–2,600/s in process on FoundationDB for 256 KiB to
-1 MiB generations (RFC-009 §6.20). Unmeasured at L's shape.
+GC must collect about 100 generations/s at 100 deletes/s, **above the
+44–80 generations/s measured under churn and pressure** (ADR-0033 §4c,
+where the workload set the rate, so not a measured limit); about
+1,800–2,600/s in process on FoundationDB for 256 KiB to 1 MiB
+generations (RFC-009 §6.20). Unmeasured at L's shape (R4).
 
 Two product limits bound the observation at L's queue sizes:
 
 - the GC snapshot counts at most 10,000 entries of each range
   (`GC_SNAPSHOT_CAP`, `crates/controller/src/process.rs`), and a truncated
   snapshot leaves a cohort phase not evaluable
-  ([cohort accounting](r110-cohort-accounting.md) §4, §7). At 100
-  deletes/s with a 600 s grace the retired queue holds about 60,000
-  entries: a CAP base must wait for it to drain below 10,000;
+  ([cohort accounting](r110-cohort-accounting.md) §4, §7). The cap
+  matters only when a CAP base follows a cohort whose generations are
+  still in their 600 s grace. The bases of S's shape follow quiet points
+  (stage 3's end; D1's chain over, `_quiet`), where the queue is empty.
+  It binds under a steady delete rate before a base: during D1 or stage 5
+  at 100 deletes/s the queue holds about 60,000 entries, and under D5's
+  50 + 50/s churn about 30,000 (50/s × 600 s), so a base there would be
+  truncated;
 - the backlog gauge counts at most 200,000 retired entries
   (`GC_BACKLOG_CAP`, same file); above it the gauge is a lower bound.
 
 ## 6. Time and budget
 
 E durations at four bucket rates, with S's churn (5 + 5/s), stage 5
-between "keeps pace" and 213 records/s, and the scrub at 0.5–1.5 h:
+between "keeps pace" and 213 records/s (each with about 22 min after the
+reclaim ends, §5.5), the scrub at 0.5–1.5 h, and 2.0 h of drain and
+collection after the run (§5.4):
 
 | Rate | Stage 3 | Stage 4 | Stage 5 | Stage 7 | **Run** | Run + drain + collection |
 | --- | --- | --- | --- | --- | --- | --- |
-| 20/s (S's) | 8.6 h | 17.9 h | 11.2 h | 18.0–19.0 h | **58–59 h** | about 60 h |
-| 50/s | 3.6 h | 7.4 h | 4.9 h | 7.7–8.7 h | **26–27 h** | about 28 h |
-| 100/s (P) | 1.9 h | 4.0 h | 2.8–3.5 h | 4.3–5.3 h | **15.6–17.3 h** | 17.1–18.8 h |
-| 150/s | 1.4 h | 2.8 h | 2.1–3.5 h | 3.2–4.2 h | 12.0–14.4 h | 13.5–15.9 h |
+| 20/s (S's) | 8.6 h | 17.9 h | 11.2 h | 18.0–19.0 h | **58–59 h** | about 60–61 h |
+| 50/s | 3.6 h | 7.4 h | 4.9 h | 7.7–8.7 h | **26–27 h** | about 28–29 h |
+| 100/s (P) | 1.9 h | 4.0 h | 2.8–3.7 h | 4.3–5.3 h | **15.6–17.4 h** | 17.6–19.4 h |
+| 150/s | 1.4 h | 2.8 h | 2.1–3.7 h | 3.2–4.2 h | 12.0–14.6 h | 14.0–16.6 h |
 
 - **At S's 20/s, L does not fit**: about 60 h, two and a half 24 h
   windows, and a run cannot span windows (r110-next-plan.md §5.2: the
   window contains the run). This is what §11 there meant by "more than
   one 24 h approval window at today's rates".
-- **At 100/s it fits one 24 h window**, with about 5–7 h to spare before
-  the 22 h of §5.4, **only if** the product sustains 100 requests/s of
+- **At 100/s it fits one 24 h window**, with about 4.6–6.4 h of the 24 h
+  to spare after the run, its drain and its collection, **only if** the product sustains 100 requests/s of
   1 KiB objects through the passes and the refusal (M4), the reclaim
   keeps stage 5 near 3 h (§5.5) and the scrub stays near its E. None of
   the three is measured.
@@ -451,8 +552,8 @@ within 20 h at M4's rates; stage 7 within its maximum; the C1b reading of
 | Ledger | about 475 B per attempt (run 3, after-0.2.0) | 1.6 GB at 3.40 × 10⁶ attempts; 2.0 GB at 4.13 × 10⁶ |
 | Gateway logs | 13.1 MB in M2, scaled by attempts to about 109 MB for S (§15 "S1 values" item 3): about 245 B per attempt | about 0.8–1.0 GB |
 | Samples | about 20 KB per round on one host (run 3); more families since (r110-c5-plan.md §6) and three hosts | about 0.1–0.4 GB over 22 h (5,280 rounds) |
-| Whole collection | r110-c3's CAP1 recorded 679,398,146 B (row B3) for S's program (about 1,520 B per planned attempt); r110-c5-plan.md §6 expects about 0.9 GB per CAP or S run | **5–7 GB per L-scale run**, scaled by attempts |
-| On the operator | the operator keeps each collection about twice (r110-next-plan.md §15 "CAP1" item 11) | 10–14 GB per run on HOST_C's evidence file system (root, 89–109 GB free; r110-c3's CAP2 preflight used a 25.5 GB floor there) |
+| Whole collection | r110-c3's CAP1 recorded 679,398,146 B (row B3) over its 408,791 attempts (§15 "after CAP1", row B1): about 1,662 B per attempt; r110-c5-plan.md §6 expects about 0.9 GB per CAP or S run, about 2,200 B per attempt at CAP1's count | **about 5.7–7.5 GB per L-scale run** at 3.40 × 10⁶ attempts (6.9–9.1 GB at 4.13 × 10⁶, D5), scaled by attempts |
+| On the operator | the operator keeps each collection about twice (r110-next-plan.md §15 "CAP1" item 11) | 11–15 GB per run (up to about 18 GB with 50 + 50/s) on HOST_C's evidence file system (root, 89–109 GB free; r110-c3's CAP2 preflight used a 25.5 GB floor there) |
 
 The maintainer's machine holds only a verified subset (its disk was 89 %
 used, r110-next-plan.md §15 "after c4 CAP1" item 3). On the hosts, the
@@ -462,7 +563,8 @@ load host's data mount carries the ledger and logs during the run
 ## 9. Tooling changes needed (not implemented here)
 
 Each its own reviewed PR with tests and mutation entries, none loosening
-a check (r110-next-plan.md §13):
+a check (r110-next-plan.md §13). L-T11, L-T12 and L-T13 come from the
+independent review of this design (H1–H3):
 
 | # | Change |
 | --- | --- |
@@ -471,11 +573,14 @@ a check (r110-next-plan.md §13):
 | L-T3 | **Guards and sampling on every test host**: the guard and sentinel on each, the heartbeat checked per host, the sampler's per-process RSS/CPU and `dir` targets per host, the watchdog's `test-dirs` per host |
 | L-T4 | **Load**: L's rate, burst and concurrency from the approved configuration; several gateway endpoints in one process (supported) as the default; if several load processes are needed, a split of the one budget (rate, attempts, bytes, live set) between them, merged ledgers ordered by wall clock, and T8's churn windows on the merged clock |
 | L-T5 | **Verification at 10⁶**: `Load.verify` without reading the whole ledger into memory (an on-disk index or a streaming pass); the judge and `derive-s` likewise on the operator |
-| L-T6 | **Values**: L's fractions, ceilings, band, stage maxima, run maximum, caps and evidence cap from the approved configuration (today `driver.SETTINGS`, `STAGE_MAX_S`, `budget.DEFAULTS` hold S's and refuse others, r110-next-plan.md §13 T2) |
+| L-T6 | **Values**: L's fractions, ceilings, band, stage maxima, run maximum, caps and evidence cap from the approved configuration (today `driver.SETTINGS`, `STAGE_MAX_S`, `budget.DEFAULTS` hold S's and refuse others, r110-next-plan.md §13 T2); a per-step rate if D12 takes the faster D1. **Not** the judgement values: `judge.VALUES["allotment_bytes"]` (1 GiB) is not raised to 8 GiB by this item, because C4's and C2's limits scale with it (§5.4); that is L-T13 under D11 |
 | L-T7 | **Clocks across hosts**: offsets recorded at the preflight and per sampler round; the judge's time comparisons and the cohort bound with a cross-host margin. The bound today assumes one host and one clock and refuses otherwise (cohort accounting §4: "A run whose processes are not on one host is not evaluable under this revision"): a revision of it, with its proof and model tests, is needed before an LCAP on O2 or O3 |
 | L-T8 | **The gate after LM and LCAP** with per-host rows (space, memory) and L's limits, computed again at L1's claim, as `gate.py` does for S |
 | L-T9 | **Collection** from three hosts within the window: per-host manifests, the 10 GiB evidence cap, `--log-cap` from LM's M9 so that no log is capped |
 | L-T10 | **Snapshot and backlog at L's sizes**: the analysis waits for a base whose GC snapshot is not truncated (§5.5) and treats the 200,000 backlog cap as a lower bound; whether the product's 10,000 snapshot cap needs raising for L is a product question (D9) |
+| L-T11 | **Every gateway and every node in the judge and the accounting**: today the judge reads `gateway0` only for the commit queue's and the nodes' capacity refusals (`judge._queue_refusals`, `judge.d1_reclaimed_bound`, and C2's attribution in `judge.c2`), and `c3a`, `c3b`, `c4`, `judge` and `judge_m` default to `gateways=("gateway0",)`; `accounting.py` reads `gateway0` and its process only; `cap.py` samples `gateway0` as a process (`PROCESSES`) and `analyse` and `judge_cap` default to `gateway0` and to four nodes (`judge_cap`'s default `node0`–`node3`); `remote.gateways()` returns `["gateway0"]`. With O2's two gateways, the refusals at gateway 1 would not be subtracted: a silent loosening. Every subtraction, admission check and process check is summed or checked over every configured gateway, and the node set comes from the configuration (six in O3), with tests that fail when a gateway or a node is left out |
+| L-T12 | **C1b's counting at a D1 longer than the reclaim lag** (§5.5, D12; C1a's window, the refusal, is not changed by it): D1's reclaimed records and every subtraction from D1's first delete, recorded in the timeline, with its "not loosening" argument reviewed, tests and mutation entries; or, if D12 chooses the faster D1, a per-step rate and a check that D1 ended before its first record could be reclaimed |
+| L-T13 | **Judgement values at L's allotment** (§5.4, D11): either S's absolute limits pinned in bytes (C4's 10.7 MB/h and 107 MB, C2's reclaimable bound at S's scale) while `allotment_bytes` follows the allotment, or the fractions kept as a recorded plan change; the judge refuses any other combination |
 
 Testing on the hosts, as r110-next-plan.md §13.1: smoke scale only, own
 areas, never a source of plan values.
@@ -485,15 +590,17 @@ areas, never a source of plan values.
 | # | Risk | Effect | Mitigation in this design |
 | --- | --- | --- | --- |
 | R1 | **One virtualisation host** for all three VMs; seven outages in the 17 days to 2026-12-09 (§3) | a 20 h run on three hosts ends Incomplete or Inconclusive on any outage; no result is host-independent | one run per slot, no retry under another name; the outage rate since the BIOS update read before L's approval; the backup of evidence is not an independent failure domain (r110-c5-plan.md §8) |
-| R2 | The private FoundationDB at 10⁶ larger than 6 GiB, or its memory above `--memory` | O2 and O3 do not fit (§4.4), or FoundationDB is killed | LM's M7 and M3 at 2 × 10⁵, the gate before any L-scale run |
+| R2 | The private FoundationDB at 10⁶ larger than 6 GiB, or its memory above `--memory`; **HOST_A's memory** in O2 and O3 (the private FoundationDB, 1.2–6.4 GB by the two extrapolations, node0, the controller, a gateway and the system FoundationDB against about 5.35 GB, §4.5) | O2 and O3 do not fit on disk (§4.4) or in memory, or FoundationDB is killed | LM's M7 and M3 per host at 2 × 10⁵, the gate before any L-scale run; moving the controller or the gateway off HOST_A |
 | R3 | 100 requests/s not sustained | L does not fit one window (§6) | LM's M4; the decision D3 |
-| R4 | The reclaim below 140–375 records/s at D1, or below 300/s for stage 5 | C1b Failed, or stage 5 over its maximum | LCAP measures it first; C1b is never changed (§5.5) |
+| R4 | The reclaim below 140–375 records/s at D1, or below 300/s for stage 5; **GC below the about 100 generations/s L needs** (44–80/s measured under load, ADR-0033 §4c); the judge counting D1 from its end at 100/s | C1b Failed (falsely, without L-T12), or stage 5 over its maximum | L-T12; LCAP measures the reclaim and GC first; C1b is never changed (§5.5) |
 | R5 | The load's memory during verification | the load host below its memory floor in stage 7 | L-T5 |
 | R6 | The operator (driver, watchdog) on HOST_C with two storage nodes in every three-host option | a test-induced memory or disk stop on HOST_C also stops the monitor | per-host floors; an operator elsewhere is D6 |
 | R7 | The private FoundationDB on HOST_A with its system FoundationDB; HOST_A stopped during ADR-0033's §4c run (cause Unknown) | a stop of HOST_A stops the metadata | `status minimal` only; the 7 % root floor; the watchdog's `system-fdb` rule as in the 0.2.0 campaign |
 | R8 | Cross-host clocks | the cohort bound and the judge's times not valid | L-T7 |
 | R9 | The GC snapshot's 10,000-entry cap | a CAP phase not evaluable | L-T10, D9 |
 | R10 | First execution of L's program at its scale | a tooling fault in a 20 h run | the offline stage-path tests as CAP's (r110-next-plan.md §15 "CAP1" item 8), extended to three hosts; LM first |
+| R11 | The judge and the accounting reading one gateway and four nodes | refusals at gateway 1 not subtracted (a silent loosening); O3's nodes 4 and 5 unread | L-T11 |
+| R12 | Judgement limits that are fractions of the allotment | C4 and C2 about eight times looser in bytes at 8 GiB | D11, L-T13 |
 
 ## 11. Open decisions for the maintainer
 
@@ -509,6 +616,8 @@ areas, never a source of plan values.
 | D8 | The reconcile cycle | recorded only, or a criterion (for example the cycle inside the 900 s minimum orphan age and the 1,500 s settle, ADR-0033 §6) | recorded only; a criterion is a plan change made before LM |
 | D9 | The product's GC snapshot cap (10,000) | keep (and wait for small bases) or raise it for L (a product change with its own review) | keep; revisit after LM |
 | D10 | Budget | at most 4 counted runs, about 58 h of host time | as stated |
+| D11 | C4's and C2's limits at 8 GiB | keep S's absolute limits in bytes (10.7 MB/h, 107 MB; C2's bound at S's scale), or keep the fractions of the allotment as an explicit plan change with its reason; decided before LM | S's absolute limits, so that nothing is loosened |
+| D12 | D1 longer than the reclaim lag at 100/s | D1 at a per-step rate of at least about 134/s (147/s at the ceiling), or the judge counting from D1's first delete (L-T12) | L-T12 |
 
 ## 12. Recommended option
 
@@ -529,10 +638,14 @@ the FoundationDB or the load's files larger than §4.4 assumes, **O3** is
 the fallback, and if neither fits, L does not run on these hosts.
 
 What has to be true, none measured yet: 100 requests/s held (M4), the
-FoundationDB within 6 GiB at 10⁶ (M7), the reclaim above about 140
-records/s at D1 and near 300/s in stage 5 (LCAP), the load's memory
-through verification (L-T5), and no outage of the virtualisation host
-for about 20 h.
+FoundationDB within 6 GiB at 10⁶ (M7), **each host's memory within its
+limit, HOST_A's above all** (the private FoundationDB with node0, the
+controller, a gateway and the system FoundationDB, §4.5; M3 per host),
+the reclaim above about 140 records/s at D1 and near 300/s in stage 5,
+**GC at about 100 generations/s**, above the 44–80/s measured under load
+(LCAP), the load's memory through verification (L-T5), and no outage of
+the virtualisation host for about 20 h. Before LM, too: L-T11 (every
+gateway), L-T12 (D1's counting) and D11 (the judgement limits).
 
 ## 13. Sources
 
@@ -544,4 +657,6 @@ phase-4.1-r110-retest-plan.md §3, §4; phase-4.1-adr33.md §3–§6;
 phase-4.1-adr34.md §1, §3, §6; phase-4.0-scalability.md §1, §7, §9, §17;
 RFC-009 §6.20; `crates/storage-node/src/capacity.rs`;
 `crates/controller/src/process.rs` (`GC_SNAPSHOT_CAP`, `GC_BACKLOG_CAP`);
-`benchmarks/linux/r110/load.py`, `campaign.py`, `example-c3-m1.json`.
+`benchmarks/linux/r110/load.py`, `judge.py` (`VALUES`, `d1_reclaimed_bound`,
+`c1a`, `c1b`, `c2`, `c4`), `driver.py` (stage 4, `_quiet`), `accounting.py`,
+`cap.py`, `remote.py`, `campaign.py`, `example-c3-m1.json`.

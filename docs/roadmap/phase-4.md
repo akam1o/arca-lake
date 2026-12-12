@@ -109,8 +109,8 @@ the environments described in their reports.
    GET count to about 2.01. Per-key contention was reduced in 0.2.0 by
    ADR-0041's per-key commit turn (conflicted transactions per
    acknowledged hot-key PUT from about 50 to 1.1,
-   [results](../verification/0.2.0-hot-key-results.md)); the remaining
-   GET work is still open.
+   [results](../verification/0.2.0-hot-key-results.md)); R-112 remains
+   Medium for availability; the remaining GET work is still open.
 6. **Map-version read per request:** cache with bounded staleness backed
    by the nodes' epoch checks (an ADR on the correctness of a cached
    map), or a watch.

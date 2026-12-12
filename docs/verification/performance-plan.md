@@ -56,14 +56,14 @@ item 3), so they are **reference values, never pass/fail thresholds**
 | W1 | GET 4 KiB, 10⁵ objects, uniform, c32, 1 gateway | 3,440 ops/s; p50 8.4, p95 15.4, p99 18.1 ms (access records on); `off` 3,990; with tiering disabled 3,958 (3,946–3,969), p99 11.6 ms | ADR-0034 §6.1 (quiet); ADR-0035 §6.2 |
 | W2 | GET 64 KiB, 10⁴ objects, c32 | 2,739 ops/s; p99 19.4 ms | ADR-0034 §6.1 |
 | W3 | HEAD 4 KiB, c32 | 6,692 ops/s; p99 6.8 ms | ADR-0034 §6.1 |
-| W4 | PUT 4 KiB, fresh keys, 1 gateway, 64 connections | 1,017 (739–1,031) ops/s | phase-4.0 §5 (E4b) |
+| W4 | PUT 4 KiB, fresh keys, 1 gateway, 64 connections (also c1, c8, c32, no baseline) | 1,017 (739–1,031) ops/s at c64 | phase-4.0 §5 (E4b) |
 | W5 | GET and PUT 64 KiB at c1 / c8 / c32 | GET 256 / 1,241 / 2,115 ops/s (p99 6.9 / 10.8 / 24.3 ms); PUT 83 / 343 / 541 ops/s (p99 17.0 / 114 / 183 ms) | phase-4.0 §6 (E6) |
-| W6 | GET and PUT 1 MiB, 64 connections | GET 701 (699–708) MiB/s; PUT 142 (123–233) MiB/s, admission-limited: not a capacity figure | phase-4.0 §5 |
+| W6 | GET and PUT 1 MiB, 64 connections (also c8, c32, no baseline); key space 2,000 objects, as E4b | GET 701 (699–708) MiB/s; PUT 142 (123–233) MiB/s, admission-limited: not a capacity figure | phase-4.0 §5 |
 | W7 | Regression check (`regress.sh lab-2host`: 96 × 16 MiB, c4, durable and unprotected cache, three repetitions) | PUT 340 MiB/s; warm GET 695 MiB/s, p50 / p95 / p99 78 / 94 / 100 ms; CPU 4.64 / 2.19 s/GiB; RSS 110 MiB; hit ratio 0.93; multipart PUT 201, multipart GET 688 MiB/s | `benchmarks/baselines/lab-2host.json`; RFC-009 §6.19; performance-regression.md |
 | W8 | ListObjectsV2, pages of 1,000 keys, at 10⁵ objects | 5–7 ms per page (6.3 at 10⁵) | phase-4.0 §7 |
 | W9 | DELETE of fresh 1 KiB keys, c32 | 2,550 (2,446–2,674) ops/s at 10⁵ | phase-4.0 §7 (E7c) |
 | W10 | Multipart 20 MiB (four 5 MiB parts), 8 at a time | 10.5 (10.3–11.1) uploads/s, 210 MiB/s | phase-4.0 §9b (E13) |
-| W11a | Mix E10 (without its faults), 20,000 objects, 240 s | **no throughput baseline** (E10 reported correctness only): the first run sets it | phase-4.0 §11 |
+| W11a | Mix E10 (without its faults), 20,000 objects, 240 s | **no throughput baseline**: E10's summary (`benchmarks/linux/results/phase40/e10-x-mixed.json`) was measured with a node and the controller killed, so it is not a throughput reference; the first run sets it | phase-4.0 §11 |
 | W11b | Mix E13: 50 % GET, 50 % PUT, hot keys, 4 KiB, 64 connections | 758 GETs/s + 758 PUTs/s | phase-4.0 §9b |
 | W12 | Hot key through four gateways (`contend`, 64 writers): one key `unv`, `ver`, and 16 keys `unv16` | `unv` 111.7 acknowledged PUT/s, SlowDown 0.5 %; `ver` 99.5, 2.6 %; `unv16` 517.0, p99 534 ms (queue on) | hot-key results §6 (one binary, main `d7df1106`) |
 | W13 | GET 4 KiB, two gateways on two hosts, c32 each, tiering disabled | 4,209 (4,150–4,248) ops/s; p99 24.3 ms | ADR-0035 §6.2 |
@@ -72,6 +72,26 @@ item 3), so they are **reference values, never pass/fail thresholds**
 Data sets are populated once per cluster and verified before the first
 sample (phase-4.0 §2 integrity model); write samples write fresh keys and
 delete them afterwards (validity rule 8).
+
+**Profiles, pinned per workload to its baseline's source.** The earlier
+campaigns ran different storage profiles, and a ratio to a baseline means
+something only on the same one. Small objects are replicated when
+`size < threshold` (`crates/common/src/ec_profile.rs`), so with the
+64 KiB default a 4 KiB or 1 KiB object is replicated three times and a
+64 KiB object is coded.
+
+| Profile | `--small-threshold` | `--reclaim-retention-secs` | Admission horizon | Controller during samples | Source | Workloads |
+| --- | --- | --- | --- | --- | --- | --- |
+| **A** (E4b, E4c, E6) | 0: 2+1 coded for every size (`bench-cluster.sh` default `SMALL=0`) | 0 | E4b the default 3,600 s; E4c and E6 60 s | running | phase-4.0 §3, §5, §6 | W4 (E4b's horizon), W5, W6 (60 s) |
+| **B** (E7, E7c; the retained cluster of ADR-0033 §3 and ADR-0034 §6) | 64 KiB (1 KiB and 4 KiB replicated, 64 KiB coded) | 600 s | 300 s | W1–W3: stopped (ADR-0034 §6.2); W8, W9: running (E7) | phase-4.0 §7; ADR-0033 §3; ADR-0034 §4, §6 | W1, W2, W3, W8, W9 |
+| `two-host.sh`'s | as `regress.sh` sets it (2+1, 4 MiB chunks, 16 MiB objects) | as set there | as set there | running | performance-regression.md | W7 |
+| `hot-key-ab.py`'s | 64 KiB (`--small-threshold 65536`, 4 MiB chunks) | as set there | as set there | running | hot-key results §1 | W12 |
+| not stated in the source | — | — | — | W13: background passes every 7,200 s (ADR-0035 §6.1) | E9's layout (E10, E13) and ADR-0035 §6's cluster do not state the threshold or the retention | W10, W11a, W11b, W13; W14 (16 MiB objects: the threshold does not apply) |
+
+For the last row the plan uses profile B's values (the CLI's default
+threshold, run 3's retention) and reports the ratio to those baselines
+with "profile not stated in the source". A workload is never run on
+another profile than its row.
 
 ## 3. Hosts and roles
 
@@ -109,15 +129,34 @@ launch markers for every command that must not run twice, the fix
 phase-4.0 §16 records for a retried ssh).
 
 Capacity (E): node allotments 4 × 3 GiB on HOST_B (12.9 GB of its
-19.26 GB above the floor), data sets sized to at most half of the usable
-space so that no sample meets admission (phase-4.0 §3 and §6 lost the PUT
-samples at c512 and c1024 to a full test cluster): 10⁵ × 4 KiB (about
-24–36 KiB of node capacity each, so about 2.4–3.6 GB: 24 KiB measured
-for 1 KiB objects, phase-4.0 §7; a 4 KiB body with its header takes a
-second 4 KiB block, E), 10⁴ × 64 KiB (about 1 GB of shards), 2,000 ×
-1 MiB (about 3 GB of shards), populated and removed per stage. The
-private FoundationDB at ≤ 2 × 10⁵ objects is well below 1 GB (0.98 GB on
-disk at 10⁶ metadata-only, phase-4.0 §9).
+19.26 GB above the floor). With the default 1 GiB segment the reserve is
+a quarter of a 3 GiB allotment (`Reserve::default_for`,
+`crates/storage-node/src/capacity.rs`; retest plan §5 for the default),
+so about 9.7 GB is usable over the four nodes. Data sets are sized to
+about half of it so that no sample meets admission (phase-4.0 §3 and §6
+lost the PUT samples at c512 and c1024 to a full test cluster). One
+profile's cluster exists at a time, and its data sets are populated and
+removed per stage:
+
+- **Profile B**: 10⁵ × 4 KiB, **replicated**: about 36 KiB of node
+  capacity each (three records of a 4 KiB body with its header, each
+  taking two 4 KiB blocks, plus three 4 KiB delete reserves; E from the
+  rule phase-4.0 §7 measured as 24 KiB for 1 KiB objects), about 3.6 GB;
+  10⁴ × 64 KiB, coded, about 1.2 GB with alignment and reserves (E),
+  removed before W9; W9's fresh 1 KiB keys at most 2 × 10⁴ per sample
+  (about 0.5 GB at 24 KiB each). Peak about 4.8 GB. With a 600 s
+  retention, deleted keys hold their space for at least the grace and the
+  retention (about 1,300 s, r110-next-plan.md §15 "CAP1" item 1), so
+  quiescence before a sample waits that long after a delete pass.
+- **Profile A**: 4 KiB **coded**, about 24 KiB each (three 2 KiB shards,
+  each in one 4 KiB block, plus three delete reserves; E); W4's fresh keys
+  deleted after each sample, retention 0. W6 on a key space of 2,000 ×
+  1 MiB (about 3 GB of shards, E4b's count). E4b's 1 MiB PUT was
+  admission-limited (phase-4.0 §3, §5); if W6's PUT is refused again its
+  samples are reported as admission-limited, not as a throughput change.
+
+The private FoundationDB at ≤ 2 × 10⁵ objects is well below 1 GB (0.98 GB
+on disk at 10⁶ metadata-only, phase-4.0 §9).
 
 ## 4. Arms
 
@@ -179,11 +218,11 @@ hot-key run: about 6 min (28 runs in 2 h 51 min, hot-key results §1).
 | Q0 | Approval; binaries built and verified; preflight of the three hosts (free space, memory, other work streams, system FoundationDB `status minimal`) | — | 0.5 h |
 | Q1 | Environment floors, as phase-4.0 §1: sequential disk write and read, a 4 KiB `dsync` write, `iperf3` between hosts | — | 0.5 h |
 | Q2 | W7, both arms, three repetitions each | 6 | 1–1.5 h |
-| Q3 | W1 (c1, c8, c32), W2, W3, W4 (c1, c8, c32), W5 (GET and PUT at c1, c8, c32), W6 (GET and PUT at c8, c32), W8, W9, W10: 21 conditions × 2 arms × 3 rounds | 126 | 6.5–8 h, in two sessions |
+| Q3 | W1 (c1, c8, c32), W2, W3, W4 (c1, c8, c32, c64), W5 (GET and PUT at c1, c8, c32), W6 (GET and PUT at c8, c32, c64), W8, W9, W10: 24 conditions × 2 arms × 3 rounds; c64 for W4 and W6 because their baselines were measured there | 144 | 7.5–9 h, in two sessions, on profile A then profile B |
 | Q4 | W11a and W11b (2 × 2 × 3, 240 s windows) and W12 (3 cells × 2 arms × 3 runs) | 12 + 18 | 3 h |
 | Q5 | W13 (one and two gateways, candidate only, 3 rounds each, two workloads) | 12 | 0.6 h |
 | Q6 | W14 (scrub off / default, GET and PUT, candidate only, 3 rounds) | 12 | 0.6 h |
-| **Total** | | | **about 13–15 h** |
+| **Total** | | | **about 14–16 h** |
 
 P: **at most 18 h of host time, in at most four sessions of at most 6 h
 each**, each with its own window and the hosts idle of any other work.
