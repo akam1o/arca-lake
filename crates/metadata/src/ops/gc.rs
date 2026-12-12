@@ -188,6 +188,47 @@ pub async fn backlog<S: KvStore>(store: &S, cap: usize) -> Result<(usize, Option
     .await
 }
 
+/// The retired queue and the pending-generation index counted in one
+/// transaction, at one read version (R-110 cohort accounting): what may
+/// still put records on the nodes for the reclaim to count. Each up to
+/// `cap`; `truncated` when either had more entries than `cap`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueueCounts {
+    /// Retired generations waiting for GC (deferred ones included).
+    pub retired: usize,
+    /// Pending generations (leased; committed, aborted or expired later).
+    pub pending: usize,
+    /// A range had more than `cap` entries: the counts are lower bounds.
+    pub truncated: bool,
+}
+
+/// [`QueueCounts`] of the store now, read only.
+///
+/// # Errors
+///
+/// Backend errors.
+pub async fn queue_counts<S: KvStore>(store: &S, cap: usize) -> Result<QueueCounts> {
+    transact(store, cap, |tx, cap| {
+        Box::pin(async move {
+            let want = cap.saturating_add(1);
+            let retired = tx
+                .get_range(&keys::retired_until_range(u64::MAX), want, false)
+                .await?
+                .len();
+            let pending = tx
+                .get_range(&keys::pending_expired_range(u64::MAX), want, false)
+                .await?
+                .len();
+            Ok(QueueCounts {
+                retired: retired.min(*cap),
+                pending: pending.min(*cap),
+                truncated: retired > *cap || pending > *cap,
+            })
+        })
+    })
+    .await
+}
+
 /// The retired queue measured (Phase 3.6, R-64).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Backlog {

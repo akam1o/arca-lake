@@ -1075,6 +1075,9 @@ const GC_BACKLOG_CAP: usize = 200_000;
 /// idle intervals (R-64: a 30 s budget every 60 s halved the throughput).
 const GC_PASS_BUDGET: Duration = Duration::from_secs(30);
 
+/// Entries of each range the GC snapshot counts at most.
+const GC_SNAPSHOT_CAP: usize = 10_000;
+
 async fn gc_pass<S: KvStore>(
     meta: &S,
     clients: &NodeClients,
@@ -1146,6 +1149,11 @@ async fn gc_pass<S: KvStore>(
         metrics.gc_backlog_bytes.store(b.bytes, Ordering::Relaxed);
         metrics.admission.note_backlog(b.bytes, now_ms());
     }
+    // The retired queue and the pending index in one transaction (R-110
+    // cohort accounting): observation only, nothing decided from it.
+    let started_ms = now_ms();
+    let counted = arca_lake_metadata::ops::gc::queue_counts(meta, GC_SNAPSHOT_CAP).await;
+    metrics.note_gc_snapshot(counted.as_ref().ok(), started_ms, now_ms());
     let expire_before = (!cfg.multipart_expiry.is_zero())
         .then(|| now_ms().saturating_sub(ms(cfg.multipart_expiry)));
     let sweep = gc::sweep_multipart(meta, now_ms(), expire_before, 1000).await?;

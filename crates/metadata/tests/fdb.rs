@@ -34,7 +34,7 @@ use arca_lake_metadata::records::{
     ChecksumAlgorithm, ChecksumType, ChunkRecord, DurablePlacement, GenState, Versioning,
     new_gen_id,
 };
-use arca_lake_metadata::{KvError, MetaError};
+use arca_lake_metadata::{KvError, MetaError, Txn};
 use futures::{StreamExt, stream};
 
 #[path = "support/attribute.rs"]
@@ -255,6 +255,60 @@ fn commit_latency_sample() {
             pct(&begin_us, 99),
             pct(&commit_us, 50),
             pct(&commit_us, 99)
+        );
+    });
+}
+
+/// R-110 cohort accounting: the GC snapshot (`gc::queue_counts`) reads the
+/// retired queue and the pending index, each up to its cap, in one
+/// transaction; its counts on a full queue, and its time next to the
+/// paged backlog read the GC pass already makes (printed, not asserted).
+#[test]
+fn gc_snapshot_counts_and_cost_on_foundationdb() {
+    let Some(kv) = open() else { return };
+    run(async {
+        let n = 10_000usize;
+        for batch in 0..(n / 1000) {
+            arca_lake_metadata::transact(&kv, batch, |tx, batch| {
+                Box::pin(async move {
+                    for i in 0..1000 {
+                        let at = u64::try_from(batch * 1000 + i).unwrap();
+                        tx.set(
+                            &arca_lake_metadata::keys::retired(at, &new_gen_id()),
+                            &1024u64.to_le_bytes(),
+                        );
+                        tx.set(&arca_lake_metadata::keys::pending(at, &new_gen_id()), &[]);
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+        }
+        let q = gc::queue_counts(&kv, n).await.unwrap();
+        assert_eq!((q.retired, q.pending, q.truncated), (n, n, false));
+        let q = gc::queue_counts(&kv, n - 1).await.unwrap();
+        assert_eq!((q.retired, q.pending, q.truncated), (n - 1, n - 1, true));
+        let mut snap_us = Vec::new();
+        let mut paged_us = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            gc::queue_counts(&kv, n).await.unwrap();
+            snap_us.push(t.elapsed().as_micros());
+            let t = Instant::now();
+            gc::backlog_bytes(&kv, 200_000).await.unwrap();
+            paged_us.push(t.elapsed().as_micros());
+        }
+        snap_us.sort_unstable();
+        paged_us.sort_unstable();
+        let pct = |v: &[u128], p: usize| v[(v.len() * p / 100).min(v.len() - 1)];
+        eprintln!(
+            "local, relative only: gc snapshot ({n} retired + {n} pending) p50={}us max={}us; \
+             paged backlog read ({n} retired) p50={}us max={}us",
+            pct(&snap_us, 50),
+            snap_us[snap_us.len() - 1],
+            pct(&paged_us, 50),
+            paged_us[paged_us.len() - 1]
         );
     });
 }

@@ -51,6 +51,12 @@ arca_controller_gc_passes_total	counter	controller	passes	-	GC batches run
 arca_controller_gc_reclaim_bytes_per_second	gauge	controller	bytes_per_second	-	physical bytes GC reclaimed per second recently (moving average; leader)
 arca_controller_gc_reclaimed_bytes_total	counter	controller	bytes	-	physical bytes of the shards GC deleted or found already gone (shard size times shard count of each chunk)
 arca_controller_gc_roots_collected_total	counter	controller	generations	-	multipart roots collected (their parts were retired first)
+arca_controller_gc_snapshot_failures_total	counter	controller	reads	-	GC snapshot reads that failed (the snapshot keeps its last values and times; a GC pass that fails earlier takes none; R-110 cohort accounting)
+arca_controller_gc_snapshot_finished_timestamp_seconds	gauge	controller	unix_seconds	-	wall clock after the last successful GC snapshot read (millisecond resolution); 0 before the first (leader)
+arca_controller_gc_snapshot_pending_generations	gauge	controller	generations	-	pending generations at the last GC snapshot, counted in the same transaction as the retired queue (up to 10000; leader)
+arca_controller_gc_snapshot_retired_generations	gauge	controller	generations	-	retired generations waiting for GC at the last GC snapshot, one transaction (up to 10000; leader)
+arca_controller_gc_snapshot_started_timestamp_seconds	gauge	controller	unix_seconds	-	wall clock before the last successful GC snapshot read (millisecond resolution); 0 before the first (leader)
+arca_controller_gc_snapshot_truncated	gauge	controller	bool	-	1 when either count of the last GC snapshot exceeded its cap (the counts are then lower bounds; leader)
 arca_controller_gc_skipped_referenced_total	counter	controller	generations	-	retired-queue entries naming a referenced generation (invariant violation when > 0)
 arca_controller_gc_stage_seconds	histogram	controller	seconds	stage=expire|discover|root_step|verify|delete_rpc|delete_generation|finish|collect|batch	time of each GC stage: expiring pending leases, reading the retired queue, one multipart root step, one reference check, one DeleteShard RPC, every delete of one generation, removing one generation's metadata, one generation end to end, one batch
 arca_controller_gc_transactions_total	counter	controller	transactions	kind=verify|finish|root_step	metadata transactions GC ran, by kind
