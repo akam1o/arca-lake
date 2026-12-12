@@ -468,3 +468,83 @@ async fn a_node_lowered_to_zero_with_retirements_left_still_defers() {
     ctl.shutdown().await;
     c.shutdown().await;
 }
+
+/// R-110 cohort accounting: the controller's GC pass exports one count of
+/// the retired queue and the pending-generation index, read in one
+/// transaction, with the times around the read (through the real GC pass
+/// and the `/metrics` endpoint).
+#[tokio::test]
+async fn the_gc_snapshot_counts_the_retired_queue_and_the_pending_index() {
+    let c = cluster().await;
+    // A committed object deleted: one retired generation. A gateway that
+    // dies before its commit: one pending generation, its lease running.
+    s3::put(
+        &c.backend,
+        BUCKET,
+        "gone",
+        payload(4096, 30),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    s3::delete(&c.backend, BUCKET, "gone").await.unwrap();
+    c.backend.set_fault(Some(
+        arca_lake_gateway::cluster::FaultPoint::DieBeforeCommit,
+    ));
+    s3::put(
+        &c.backend,
+        BUCKET,
+        "zombie",
+        payload(4096, 31),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    c.backend.set_fault(None);
+    // A grace far longer than the test: nothing is collected, the queue
+    // stays as it is.
+    let mut cfg = fast("snap");
+    cfg.gc_grace = Duration::from_secs(3_600);
+    let before = now_ms();
+    let ctl = spawn(Arc::clone(&c.meta), cfg).await.unwrap();
+    wait_until("a GC snapshot", Duration::from_secs(15), async || {
+        ctl.metrics
+            .gc_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finished_ms
+            > 0
+    })
+    .await;
+    let text = http_get(ctl.http_addr.unwrap(), "/metrics").await;
+    let value = |name: &str| -> f64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{name} missing:\n{text}"))
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(
+        value("arca_controller_gc_snapshot_retired_generations"),
+        1.0
+    );
+    assert_eq!(
+        value("arca_controller_gc_snapshot_pending_generations"),
+        1.0
+    );
+    assert_eq!(value("arca_controller_gc_snapshot_truncated"), 0.0);
+    assert_eq!(value("arca_controller_gc_snapshot_failures_total"), 0.0);
+    let started = value("arca_controller_gc_snapshot_started_timestamp_seconds");
+    let finished = value("arca_controller_gc_snapshot_finished_timestamp_seconds");
+    #[allow(clippy::cast_precision_loss)]
+    let lower = before as f64 / 1000.0;
+    assert!(
+        lower <= started && started <= finished,
+        "{started} {finished}"
+    );
+    // The existing gauges are unchanged by it.
+    assert_eq!(value("arca_controller_gc_backlog"), 1.0);
+    ctl.shutdown().await;
+    c.shutdown().await;
+}

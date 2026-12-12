@@ -199,6 +199,23 @@ pub const REPAIR_REASONS: [&str; 8] = [
     "none",
 ];
 
+/// One count of the retired queue and the pending index
+/// (`metadata::ops::gc::queue_counts`): `started_ms` before its
+/// transaction, `finished_ms` after it (0 before the first).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcSnapshot {
+    /// Retired generations waiting for GC.
+    pub retired: u64,
+    /// Pending generations.
+    pub pending: u64,
+    /// Either count reached its cap.
+    pub truncated: bool,
+    /// Wall clock before the read, Unix ms.
+    pub started_ms: u64,
+    /// Wall clock after the read, Unix ms.
+    pub finished_ms: u64,
+}
+
 /// Counters and gauges of one controller process.
 #[derive(Debug, Default)]
 pub struct Metrics {
@@ -341,6 +358,13 @@ pub struct Metrics {
     pub gc_backlog: AtomicU64,
     /// See `gc_backlog`.
     pub gc_backlog_oldest_age_seconds: AtomicU64,
+    /// The last successful count of the retired queue and the pending
+    /// index in one transaction, with the times around it (R-110 cohort
+    /// accounting); exported from one lock so the values belong together.
+    pub gc_snapshot: std::sync::Mutex<GcSnapshot>,
+    /// Snapshot reads that failed (the snapshot then keeps its last value
+    /// and times).
+    pub gc_snapshot_failures_total: AtomicU64,
     /// Stripe repair tasks in metadata.
     pub repair_queue_depth: AtomicU64,
     /// When the repair queue was last counted (ms; the count is paged and
@@ -542,6 +566,31 @@ impl Metrics {
         e.0 += 1;
         e.1 = ms;
         e.2 = e.2.max(ms);
+    }
+
+    /// Record a GC snapshot read: its counts and times when it succeeded
+    /// (`counts` Some), else one more failure and the last snapshot kept.
+    pub fn note_gc_snapshot(
+        &self,
+        counts: Option<&arca_lake_metadata::ops::gc::QueueCounts>,
+        started_ms: u64,
+        finished_ms: u64,
+    ) {
+        let Some(q) = counts else {
+            self.gc_snapshot_failures_total
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        *self
+            .gc_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = GcSnapshot {
+            retired: q.retired as u64,
+            pending: q.pending as u64,
+            truncated: q.truncated,
+            started_ms,
+            finished_ms,
+        };
     }
 
     /// Prometheus text exposition.
@@ -1017,6 +1066,43 @@ impl Metrics {
             "arca_controller_gc_backlog_bytes",
             self.gc_backlog_bytes.load(Ordering::Relaxed),
         );
+        let snap = *self
+            .gc_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        out += &g(
+            "arca_controller_gc_snapshot_retired_generations",
+            snap.retired,
+        );
+        out += &g(
+            "arca_controller_gc_snapshot_pending_generations",
+            snap.pending,
+        );
+        out += &g(
+            "arca_controller_gc_snapshot_truncated",
+            u64::from(snap.truncated),
+        );
+        for (name, ms) in [
+            (
+                "arca_controller_gc_snapshot_started_timestamp_seconds",
+                snap.started_ms,
+            ),
+            (
+                "arca_controller_gc_snapshot_finished_timestamp_seconds",
+                snap.finished_ms,
+            ),
+        ] {
+            let _ = writeln!(
+                out,
+                "# TYPE {name} gauge\n{name} {}.{:03}",
+                ms / 1000,
+                ms % 1000
+            );
+        }
+        out += &c(
+            "arca_controller_gc_snapshot_failures_total",
+            self.gc_snapshot_failures_total.load(Ordering::Relaxed),
+        );
         out += &g(
             "arca_controller_gc_backlog_physical_bytes",
             t.gc_backlog_physical,
@@ -1152,7 +1238,81 @@ pub async fn serve_http(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arca_lake_metadata::ops::gc::QueueCounts;
     use arca_lake_protocol::client::NodeClients;
+
+    fn value(text: &str, name: &str) -> String {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{name} not rendered:\n{text}"))
+            .to_string()
+    }
+
+    /// The GC snapshot is exported from one value: a successful read sets
+    /// its counts and times together; a failed read only counts the failure
+    /// and keeps the last snapshot, whose times then show its age.
+    #[test]
+    fn the_gc_snapshot_is_exported_whole_and_kept_on_a_failed_read() {
+        let m = Metrics::default();
+        let text = m.render();
+        for (name, want) in [
+            ("arca_controller_gc_snapshot_retired_generations", "0"),
+            ("arca_controller_gc_snapshot_pending_generations", "0"),
+            ("arca_controller_gc_snapshot_truncated", "0"),
+            (
+                "arca_controller_gc_snapshot_started_timestamp_seconds",
+                "0.000",
+            ),
+            (
+                "arca_controller_gc_snapshot_finished_timestamp_seconds",
+                "0.000",
+            ),
+            ("arca_controller_gc_snapshot_failures_total", "0"),
+        ] {
+            assert_eq!(value(&text, name), want, "{name}");
+        }
+        let q = QueueCounts {
+            retired: 3,
+            pending: 2,
+            truncated: true,
+        };
+        m.note_gc_snapshot(Some(&q), 1_800_000_000_123, 1_800_000_000_456);
+        m.note_gc_snapshot(None, 1_800_000_030_000, 1_800_000_030_100);
+        let text = m.render();
+        for (name, want) in [
+            ("arca_controller_gc_snapshot_retired_generations", "3"),
+            ("arca_controller_gc_snapshot_pending_generations", "2"),
+            ("arca_controller_gc_snapshot_truncated", "1"),
+            (
+                "arca_controller_gc_snapshot_started_timestamp_seconds",
+                "1800000000.123",
+            ),
+            (
+                "arca_controller_gc_snapshot_finished_timestamp_seconds",
+                "1800000000.456",
+            ),
+            ("arca_controller_gc_snapshot_failures_total", "1"),
+        ] {
+            assert_eq!(value(&text, name), want, "{name}");
+        }
+        // Milliseconds below 100 keep their leading zeros.
+        m.note_gc_snapshot(Some(&QueueCounts::default()), 1_000_007, 1_000_050);
+        let text = m.render();
+        assert_eq!(
+            value(
+                &text,
+                "arca_controller_gc_snapshot_started_timestamp_seconds"
+            ),
+            "1000.007"
+        );
+        assert_eq!(
+            value(
+                &text,
+                "arca_controller_gc_snapshot_finished_timestamp_seconds"
+            ),
+            "1000.050"
+        );
+    }
 
     /// The leader's pools count cleanup refusals and failures into the
     /// process's counters, which survive a term's pool and are exported
