@@ -3626,13 +3626,16 @@ No run, claim, preflight or rehearsal. r110-c3 and r110-c4 stay closed.
 ### 2026-12-12, r110-c5's plan approved (no run)
 
 The user approved [r110-c5-plan.md](r110-c5-plan.md) as merged in #135
-(main `ab5e63fe`, CI passed): five runs at most (M1, M2 only after an M1
-not Complete, CAP1, CAP2 only after a CAP1 not Complete, S1; CAP2 may
-lead to S1); H′ built from main at or after #134 under the operator's
-`~/r110-dev` on HOST_B, apart from H; about 65 h of host time at most;
-P2's refusal rules not applied under the cohort accounting, S's criteria
-unchanged; the accounting on CAP runs only, each CAP at the `R_b` derived
-from the campaign's own M. No run, claim or preflight yet. Next: H′ built
-and pinned, the tools pinned, the ledger, each run's configuration and
-approval, and a formal preflight per run, then M1 → (M2) → CAP1 → (CAP2)
-→ S1 one after another.
+(main `ab5e63fe`, CI passed on all 8 jobs on main), and with it H′'s build
+place: built on HOST_B under `~/r110-dev`, apart from H's binary and build
+record. As approved: five runs at most (M1, M2 only after an M1 not
+Complete, CAP1, CAP2 only after a CAP1 not Complete, S1 after a Complete
+CAP with the gate met; CAP2 may lead to S1); H′ built from main at or
+after #134; about 65 h of host time at most; HOST_B's data mount 30.5 GB
+free against about 20.9 GB per CAP or S run; P2's refusal rules not
+applied under the cohort accounting, S's criteria unchanged; the
+accounting on CAP runs only, each CAP at the `R_b` derived from the
+campaign's own M. No run, claim, preflight or rehearsal, and no host
+contact for the campaign yet. Next: H′ built and pinned, the tools pinned,
+the ledger, each run's configuration and approval, and a formal preflight
+per run, then M1 → (M2) → CAP1 → (CAP2) → S1 one after another.

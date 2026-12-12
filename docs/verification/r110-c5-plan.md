@@ -1,11 +1,12 @@
-# R-110, a fifth campaign: plan for approval (not started)
+# R-110, a fifth campaign: plan (approved, not started)
 
 Status: **revised to the user's decisions of 2026-12-12** (five slots,
 CAP2 then S1 allowed; P2's evaluability risk mitigated first, §5; P2's
 refusal rules not applied under the revision), recorded in
 r110-next-plan.md §15; **approved by the user on 2026-12-12** (this text
-as merged in #135, recorded in §15). No run ID, attempt ledger, configuration, approval,
-claim, preflight or rehearsal exists for it yet, and no host has been
+as merged in #135, recorded in §15). No run ID, attempt ledger,
+configuration, per-run approval, claim, preflight or rehearsal exists for
+it yet, and no host has been
 contacted for it; §9 lists what must happen before any host contact.
 R-110 stays open.
 
