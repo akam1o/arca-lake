@@ -3617,8 +3617,22 @@ No run, claim, preflight or rehearsal. r110-c3 and r110-c4 stay closed.
      backed up), the soak attempts 4–7 and the old `qs-*` and `pkg-out*`
      builds. r110-c3 CAP2's run directory is kept (its evidence on HOST_C
      has no result or manifest).
-2. [r110-c5-plan.md](r110-c5-plan.md) is revised to these decisions; the
-   user's approval of the revised text is still to be recorded here. Its tools change is `campaign.CAMPAIGN5` (`tests/test_c5.py`).
+2. [r110-c5-plan.md](r110-c5-plan.md) is revised to these decisions
+   (#135); the user's approval of the revised text is recorded below. Its tools change is `campaign.CAMPAIGN5` (`tests/test_c5.py`).
 3. Still before any host contact: H′ built from main at or after #134 and
    pinned with its build record, the tools pinned, the ledger, each run's
    configuration and approval, and a formal preflight per run.
+
+### 2026-12-12, r110-c5's plan approved (no run)
+
+The user approved [r110-c5-plan.md](r110-c5-plan.md) as merged in #135
+(main `ab5e63fe`, CI passed): five runs at most (M1, M2 only after an M1
+not Complete, CAP1, CAP2 only after a CAP1 not Complete, S1; CAP2 may
+lead to S1); H′ built from main at or after #134 under the operator's
+`~/r110-dev` on HOST_B, apart from H; about 65 h of host time at most;
+P2's refusal rules not applied under the cohort accounting, S's criteria
+unchanged; the accounting on CAP runs only, each CAP at the `R_b` derived
+from the campaign's own M. No run, claim or preflight yet. Next: H′ built
+and pinned, the tools pinned, the ledger, each run's configuration and
+approval, and a formal preflight per run, then M1 → (M2) → CAP1 → (CAP2)
+→ S1 one after another.
