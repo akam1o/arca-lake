@@ -59,7 +59,7 @@ import os
 import re
 import sys
 
-from . import budget, campaign as c3, candidate, cap, common, judge, ledger as ledger_mod
+from . import accounting, budget, campaign as c3, candidate, cap, common, judge, ledger as ledger_mod
 
 # The plan's values (docs/verification/phase-4.1-r110-retest-plan.md).
 STAGE_MAX_S = {"1": 1800, "2": 1800, "3": 3600, "4": 3600, "5": 3600, "6": 6000, "7": 3600}
@@ -1580,7 +1580,8 @@ class Run:
             # Never judged for R-110 (§15 "CAP1"): Complete, Incomplete or
             # Not run, with the reclaim capacity's analysis (pre-fixed rules).
             self.result = cap.judge_cap(parts["samples"], parts["ledger"], self.tl, self.stop, self.cfg,
-                                        tuple(self.c.nodes()), tuple(self.c.gateways()))
+                                        tuple(self.c.nodes()), tuple(self.c.gateways()),
+                                        accounting.read_smoke(self.ev.dir) if cap.accounted(self.cfg) else None)
         else:
             self.result = judge.judge(parts["samples"] or [], parts["ledger"] or [], self.tl, self.stop,
                                       self.cfg["judgement"], tuple(self.c.nodes()), tuple(self.c.gateways()))

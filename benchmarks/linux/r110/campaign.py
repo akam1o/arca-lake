@@ -99,6 +99,12 @@ CAMPAIGN4 = "r110-c4"
 C4_RECORD = "2026-12-10, a new campaign r110-c4: CAP up to twice and S1, M2's values inherited"
 RUN_ID4 = re.compile(r"r110-c4-(cap[12]|s1)-([0-9]{8}T[0-9]{6}Z)")
 C4_MAX_RUNS = 3
+# The cohort accounting revision (docs/verification/r110-cohort-accounting.md
+# §6; cap.py, accounting.py): named by a configuration of a future campaign
+# under its own plan and approval. r110-c3 and r110-c4 are closed: none of
+# their runs takes it, so implementing it makes neither runnable again.
+ACCT_RECORD = "2026-12-12, cohort accounting: P1 and P2 by a lower bound of the cohort's records"
+ACCT_REVISION = {"record": ACCT_RECORD, "phases": ["P1", "P2"], "needs": "the controller's GC snapshot"}
 RUN_IDS = {CAMPAIGN: RUN_ID, CAMPAIGN4: RUN_ID4}
 # r110-c3's M2, inherited by r110-c4 and never re-judged: its run ID, its
 # result.json's sha256 (r110-c3's ledger, seq 7), the digest of the files
@@ -705,6 +711,9 @@ def validate(cfg, error):
     rid = cfg["run_id"]
     k = kind(rid)
     rh = rehearsal(rid)
+    if "cohort_accounting" in cfg:
+        error(f"cohort_accounting: no campaign takes it yet ({CAMPAIGN} and {CAMPAIGN4} are closed; a new "
+              "campaign needs its own plan, pins and approval)")
     if rh:
         # Never the campaign's: no attempt ledger to write, its own
         # campaign name, its run's directories outside the campaign's.

@@ -29,7 +29,7 @@ import subprocess
 import tempfile
 import time
 
-from . import campaign as c3, candidate, common, judge, ledger as ledger_mod
+from . import accounting, campaign as c3, candidate, common, judge, ledger as ledger_mod
 
 Q = shlex.quote
 TOOLS_FILES = ("__init__.py", "common.py", "budget.py", "ledger.py", "s3.py", "load.py", "proc.py",
@@ -811,6 +811,11 @@ class SshCluster:
             ctl_fams = ctl_fams + list(FENCE_FAMILIES["controller"])
             ctl_fams = ctl_fams + list(LEADER_FAMILIES)
             gw_fams = gw_fams + list(FENCE_FAMILIES["gateway"])
+        if self.cfg.get("cohort_accounting") == c3.ACCT_REVISION:
+            # The cohort accounting revision (accounting.py): the GC snapshot,
+            # reconcile errors, and the gateway's shard-bearing failures.
+            ctl_fams = ctl_fams + [f for f in accounting.CONTROLLER_FAMILIES if f not in ctl_fams]
+            gw_fams = gw_fams + [f for f in accounting.GATEWAY_FAMILIES if f not in gw_fams]
         t = [{"name": f"node{i}", "kind": "metrics", "url": f"http://127.0.0.1:{p['node_metrics'] + i}/metrics",
               "families": node_fams} for i in range(n)]
         t += [{"name": f"node{i}-dir", "kind": "dir", "path": f"{self.run_dir}/d{i}"} for i in range(n)]

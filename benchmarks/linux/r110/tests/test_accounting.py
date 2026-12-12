@@ -1,0 +1,452 @@
+"""The cohort accounting's bound (``accounting.Bound``) against an
+independent model of H's generations and shard records (``acct_model``):
+the true set of the cohort's records counted at each controller sample's
+read is the oracle; the bound sees only the samples and the ledgers.
+
+Two properties, checked apart (docs/verification/r110-cohort-accounting.md
+§4, §7): **soundness**, the bound is never above the truth, in every case
+(adversarial ones included); **evaluability**, it reaches ``3n`` in the
+realistic ones (background reclaim, shard-free refusals, a few counted
+failures). Synthetic runs only; never a host measurement."""
+
+import random
+import unittest
+
+from r110 import accounting
+from r110.tests import acct_model as am
+
+CFG = {"settings": {"reclaim_retention_secs": 600, "reclaim_skew_secs": 60}}
+IV, GAP = 15_000, 2.0
+T_S = 4000.0
+
+
+def scenario(seed=0, n=200, extra=None, until=T_S + 2600, **kw):
+    """Smoke loads at 20 s, the fill at 2,000 s, the cohort's ``n`` deletes
+    from ``T_S`` at 20/s; ``extra(m)`` adds more before the run."""
+    m = am.Model(seed, **kw)
+    for i in range(50):
+        m.put(20 + i * 0.1, f"s{i}", ledger=1, stage="smoke")
+    for i in range(100):
+        m.put(30 + i * 0.1, f"o{i}", ledger=3, stage="smoke")
+        m.delete(45 + i * 0.1, f"o{i}", ledger=3, stage="smoke")
+    for i in range(n + 50):
+        m.put(2000 + i * 0.05, f"b{i:05d}")
+    m.cohort = set()
+    for i in range(n):
+        m.cohort.add(m.delete(T_S + i / 20, f"b{i:05d}", stage="4", cohort=True))
+    if extra:
+        extra(m)
+    m.run(until)
+    return m
+
+
+def bound(m, **kw):
+    ledgers = kw.pop("ledgers", [m.ledgers[0], m.ledgers[1], m.ledgers[2], m.ledgers[3]])
+    return accounting.Bound(kw.pop("samples", m.samples), ledgers, m.cohort, am.ms(T_S), CFG, am.NODES, IV, GAP)
+
+
+def series(m, b):
+    """``[(t, lb, truth, why)]`` at every controller sample after the base."""
+    inst = m.controller_count_instants()
+    out = []
+    for x in sorted((x for x in m.samples if x["target"] == "controller"), key=lambda x: x["ended_wall_ms"]):
+        if x["ended_wall_ms"] < am.ms(T_S):
+            continue
+        lb, _parts, why = b.at(x["ended_wall_ms"], x["values"][accounting.RECLAIMED]["value"])
+        out.append((x["ended_wall_ms"], lb, m.cohort_counted_by(inst[x["ended_wall_ms"]]), why))
+    return out
+
+
+class Oracle(unittest.TestCase):
+    def check(self, m, evaluable=True, n=200, late_s=60):
+        b = bound(m)
+        self.assertEqual(b.problems, [])
+        s = series(m, b)
+        known = [(t, lb, truth) for t, lb, truth, why in s if why is None]
+        self.assertTrue(known, [why for *_, why in s][:3])
+        for t, lb, truth in known:
+            self.assertLessEqual(lb, truth, f"the bound above the truth at {t}")
+        reached = [t for t, lb, _ in known if lb >= 3 * n]
+        if evaluable:
+            self.assertTrue(reached, f"never reached {3 * n}: last {known[-1]}")
+            # Never before the cohort is truly counted, and not much after:
+            # within ``late_s`` of the truth reaching 3n (4 samples; longer
+            # where another generation the bound subtracts is reclaimed after
+            # the cohort: the end waits for it, a delay on the safe side).
+            first = reached[0]
+            self.assertEqual(dict((t, tr) for t, _, tr in known)[first], 3 * n)
+            times = [t for t, _, _, _ in s]
+            truth = next(t for t, _, tr, _ in s if tr >= 3 * n)
+            self.assertLessEqual(first - truth, late_s * 1000, (truth, first))
+        return s, b
+
+    def naive_overcounts(self, m, b):
+        """The count's rise alone is above the truth somewhere (the case is
+        not vacuous)."""
+        inst = m.controller_count_instants()
+        for x in m.samples:
+            if x["target"] == "controller" and x["ended_wall_ms"] > b.bases[0]["c2_ms"]:
+                rise = x["values"][accounting.RECLAIMED]["value"] - b.bases[0]["r_c2"]
+                if rise > m.cohort_counted_by(inst[x["ended_wall_ms"]]):
+                    return True
+        return False
+
+    def test_a_clean_run_is_sound_and_evaluable(self):
+        self.check(scenario())
+
+    def test_shard_free_refusals_add_nothing(self):
+        def extra(m):
+            for i in range(500):
+                m.put(T_S - 300 + i * 0.5, f"p{i}", how="admission", stage="4")
+            for i in range(50):
+                m.put(T_S - 200 + i, f"r{i}", how="reserve", stage="4")
+            for i in range(100):
+                m.put(T_S + 30 + i, f"q{i}", how="admission", stage="5", kind="probe")
+        self.check(scenario(extra=extra))
+
+    def test_counted_shard_bearing_failures_with_a_failed_abort(self):
+        # Before the base, pending until its lease expires; and one after
+        # the base; each counted by its gateway counter.
+        def extra(m):
+            m.put(T_S - 100, "f1", how="failure", stage="4", counter="arca_gateway_meta_txn_exhausted_total",
+                  abort_ok=False)
+            m.put(T_S - 60, "f2", how="failure", stage="4", counter="arca_gateway_commit_queue_refused_wait_total")
+            m.put(T_S + 50, "f3", how="failure", stage="5", counter="arca_gateway_node_capacity_refusals_total",
+                  shards=2)
+        m = scenario(extra=extra)
+        s, b = self.check(m, evaluable=False)
+        self.assertTrue(self.naive_overcounts(m, b))
+        # f3 left 2 records, counted as 3: one short of 3n for ever (safe).
+        self.assertFalse(any(lb is not None and lb >= 600 for _, lb, _, _ in s))
+        # Without f3 it is evaluable.
+        def extra2(m):
+            m.put(T_S - 100, "f1", how="failure", stage="4", counter="arca_gateway_meta_txn_exhausted_total",
+                  abort_ok=False)
+            m.put(T_S - 60, "f2", how="failure", stage="4", counter="arca_gateway_commit_queue_refused_wait_total")
+        m = scenario(extra=extra2)
+        _, b = self.check(m, late_s=600)
+        self.assertTrue(self.naive_overcounts(m, b))
+
+    def test_unknown_outcomes_overwrites_and_other_deletes(self):
+        def extra(m):
+            m.put(T_S - 90, "u1", how="unavailable", stage="4", abort_ok=False)
+            m.put(T_S - 70, "b00300", stage="4")  # overwrite of a fill key
+            m.delete(T_S - 50, "b00240", stage="5")  # another stage's delete
+            m.delete(T_S + 40, "b00241", stage="5")
+            m.put(T_S + 1, "b00248", stage="5")  # an overwrite after the base
+        m = scenario(extra=extra)
+        _, b = self.check(m, late_s=600)
+        self.assertTrue(self.naive_overcounts(m, b))
+
+    def test_a_deferred_generation_and_a_failed_snapshot_read(self):
+        # A generation deferred past the base; the snapshot reads failing
+        # from before it was retired to after the base: the bound takes an
+        # older snapshot and counts the events since.
+        def extra(m):
+            m.delete(T_S - 900, "b00245", stage="3x")
+            m.load_events.append((T_S - 899, lambda: m.defer(next(g for g in m.gens.values()
+                                                                    if g.key == "b00245"), T_S + 200)))
+            m.snapshot_fail.append((T_S - 950, T_S + 100))
+        m = scenario(extra=extra)
+        _, b = self.check(m)
+        self.assertTrue(self.naive_overcounts(m, b))
+
+    def test_orphans_removed_by_reconciliation(self):
+        # Shards stored, never appended, the write failed (counted) and was
+        # aborted: reconciliation removes them inside the window, logged at
+        # its pass's end; with short and long passes.
+        def extra(m):
+            m.put(T_S + 100, "x1", how="failure", stage="3", counter="arca_gateway_meta_txn_exhausted_total",
+                  appended=False)
+            m.put(T_S + 200, "x2", how="failure", stage="3", counter="arca_gateway_meta_txn_exhausted_total",
+                  appended=False, shards=2)
+        for pass_s in (2.0, 250.0):
+            with self.subTest(reconcile_pass_s=pass_s):
+                m = scenario(extra=extra, reconcile_pass_s=pass_s)
+                self.assertTrue(m.log_lines and any(n for _, n in m.log_lines))
+                _, b = self.check(m, evaluable=False)
+                self.assertTrue(self.naive_overcounts(m, b))
+
+    def test_after_another_cohort_and_under_refusals(self):
+        # P2's case: another stage's 150 deletes 1,500 s before the cohort
+        # (their records reclaimed before it), refused probes and a few
+        # shard-free throttled refusals inside the window.
+        def extra(m):
+            for i in range(150):
+                m.put(1500 + i * 0.05, f"d{i}")
+                m.delete(T_S - 1500 + i / 20, f"d{i}", stage="4")
+            for i in range(150):
+                m.put(T_S + i * 10, f"q{i}", how="admission", stage="5", kind="probe")
+            for i in range(10):
+                m.put(T_S + 300 + i * 30, f"r{i}", how="reserve", stage="5", kind="probe")
+        self.check(scenario(extra=extra))
+
+    def test_a_put_without_an_answer_is_counted_until_the_end(self):
+        # Pending until its lease expires after the base, reclaimed with the
+        # cohort: counted in E from its request on (no outcome).
+        def extra(m):
+            m.put(T_S - 80, "t1", how="timeout", stage="4")
+        m = scenario(extra=extra)
+        _, b = self.check(m, late_s=600)
+        self.assertTrue(self.naive_overcounts(m, b))
+
+    def test_a_cohort_delete_not_proven_to_retire_is_not_subtracted_from_the_queue(self):
+        # Cohort deletes of a key never written, of a key whose last PUT was
+        # unknown, and of a key deleted before: none is taken from Q.
+        def extra(m):
+            m.put(2500, "w1", how="unavailable", stage="3")
+            m.put(2600, "w2", stage="3")
+            m.delete(2700, "w2", stage="3")
+            for k in ("never", "w1", "w2"):
+                m.cohort.add(m.delete(T_S + 20, k, stage="4", cohort=True))
+        m = scenario(extra=extra)
+        k = accounting.cohort_retired(m.ledgers[0], m.cohort)
+        self.assertEqual(len(k), 200)
+        self.check(m, evaluable=False, n=203)
+
+    def test_a_reclaim_pass_across_the_base_and_slow_reads(self):
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                self.check(scenario(seed=seed, reclaim_pass_s=40.0, read_s=(0.5, 3.0)))
+
+    def test_orphans_of_no_generation_with_short_and_long_reconcile_passes(self):
+        # Shards no generation accounts for (an earlier writer's), removed by
+        # reconciliation inside the window, logged at its pass's end: only RC
+        # covers them. A long pass logs well after its removals.
+        def extra(m):
+            m.orphans(T_S + 100, "node1", 4)
+            m.orphans(T_S + 400, "node3", 2)
+        for pass_s in (2.0, 250.0):
+            with self.subTest(reconcile_pass_s=pass_s):
+                m = scenario(extra=extra, reconcile_pass_s=pass_s)
+                _, b = self.check(m)
+                self.assertTrue(self.naive_overcounts(m, b))
+
+    def test_other_records_reclaimed_by_a_pass_across_the_base(self):
+        # Another stage's deletes whose records become reclaimable around the
+        # base: a long reclaim pass reclaims them on the nodes before their
+        # base reads and adds them to the count after; slow reads put a
+        # pass's end between a sample's count and its running marks.
+        def extra(m):
+            for i in range(300):
+                m.put(1000 + i * 0.05, f"a{i}")
+            for i in range(300):
+                m.delete(T_S - 1180 + i * 0.4, f"a{i}", stage="3x")
+        for seed in range(8):
+            with self.subTest(seed=seed):
+                m = scenario(seed=seed, extra=extra, reclaim_pass_s=55.0, read_s=(2.0, 9.0))
+                _, b = self.check(m)
+                self.assertTrue(self.naive_overcounts(m, b))
+
+    def test_others_retired_after_the_cohort_was_collected(self):
+        # Other deletes after the cohort's generations were collected: a base
+        # that late would take the cohort out of a queue that no longer holds
+        # it.
+        def extra(m):
+            for i in range(300):
+                m.put(1000 + i * 0.05, f"a{i}")
+            for i in range(300):
+                m.delete(T_S + 650 + i * 0.1, f"a{i}", stage="5")
+        m = scenario(extra=extra)
+        _, b = self.check(m)
+        self.assertTrue(self.naive_overcounts(m, b))
+
+    def test_the_server_acting_after_the_client_gave_up(self):
+        # Other deletes and an overwrite recorded unknown by the client and
+        # applied by the server 15 s later (no request deadline), just before
+        # the base and its snapshot: the outcome's time bounds nothing.
+        def extra(m):
+            for i in range(6):
+                m.delete(T_S - 40 + i, f"b{240 + i:05d}", stage="3x", result="unknown", effect=15.0)
+            m.put(T_S - 30, "b00249", how="late", stage="3x")
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                m = scenario(seed=seed, extra=extra)
+                _, b = self.check(m, evaluable=False)
+                self.assertTrue(self.naive_overcounts(m, b))
+
+    def test_k_never_credits_a_cohort_delete_after_an_unresolved_attempt(self):
+        # An earlier timed-out delete of a cohort key applied late: the
+        # cohort's delete then retires nothing; K must not count it.
+        def extra(m):
+            m.delete(T_S - 20, "b00003", stage="3x", result="unknown", effect=25.0)
+        m = scenario(extra=extra)
+        acks = accounting.cohort_retired(m.ledgers[0], m.cohort)
+        self.assertEqual(len(acks), 199)
+        self.check(m, evaluable=False)
+
+    def test_k_never_credits_after_an_unknown_or_a_running_attempt(self):
+        # The key's last attempt an acknowledged PUT, but an earlier delete of
+        # it unknown (it may apply after the PUT), or the PUT still running
+        # when the cohort's delete was requested: not proven.
+        def rec(op_id, op, key, start, end, result, kind="op", stage="3"):
+            return [{"type": "intent", "op_id": op_id, "attempt": 1, "key": key, "op": op, "stage": stage,
+                     "kind": kind, "wall_ms": start},
+                    {"type": "outcome", "op_id": op_id, "attempt": 1, "result": result, "wall_ms": end}]
+        base = rec(1, "PUT", "k", 1000, 1050, "ack") + rec(2, "PUT", "j", 1000, 1050, "ack")
+        clean = base + rec(9, "DELETE", "k", 5000, 5050, "ack", stage="4")
+        self.assertEqual(accounting.cohort_retired(clean, {9}), [5050])
+        unknown = base + rec(3, "DELETE", "k", 2000, 2050, "unknown") + rec(4, "PUT", "k", 3000, 3050, "ack") \
+            + rec(9, "DELETE", "k", 5000, 5050, "ack", stage="4")
+        self.assertEqual(accounting.cohort_retired(unknown, {9}), [])
+        running = base + rec(4, "PUT", "k", 4900, 5100, "ack") + rec(9, "DELETE", "k", 5000, 5150, "ack", stage="4")
+        self.assertEqual(accounting.cohort_retired(running, {9}), [])
+
+    def test_a_retried_cohort_delete_and_an_overwritten_cohort_key(self):
+        def extra(m):
+            m.put(2500, "b00010", stage="3")  # overwritten before the cohort's delete
+            op = next(r["op_id"] for r in m.ledgers[0] if r.get("key") == "b00011" and r.get("op") == "DELETE")
+            m.delete(T_S + 30, "b00011", stage="4", cohort=True, op_id=op, attempt=2)
+        m = scenario(extra=extra)
+        self.assertEqual(len(accounting.cohort_retired(m.ledgers[0], m.cohort)), 200)
+        self.check(m)
+
+    def test_a_smoke_key_named_like_a_cohort_key_is_not_credited(self):
+        def extra(m):
+            m.put(25, "b00005", ledger=2, stage="smoke")
+        m = scenario(extra=extra)
+        b = bound(m)
+        self.assertEqual(len(b.cohort_acks), 199)
+
+    def test_random_mixes_are_always_sound(self):
+        hows = ("admission", "reserve", "failure", "unavailable", "timeout", "ack")
+        counters = list(am.FAILURE_KEYS)
+        for seed in range(12):
+            rng = random.Random(seed)
+
+            def extra(m, rng=rng):
+                for i in range(rng.randrange(5, 40)):
+                    how = rng.choice(hows)
+                    t = T_S + rng.uniform(-1500, 1500)
+                    m.put(t, f"z{i}" if how != "ack" else f"b{rng.randrange(200, 250):05d}", how=how, stage="5",
+                          counter=rng.choice(counters) if how == "failure" else None,
+                          shards=rng.choice((1, 2, 3)), appended=rng.random() < 0.7,
+                          abort_ok=rng.random() < 0.6)
+                for _ in range(rng.randrange(0, 4)):
+                    m.meta_exhausted_elsewhere(T_S + rng.uniform(-500, 500))
+                if rng.random() < 0.5:
+                    a = T_S + rng.uniform(-1200, 0)
+                    m.snapshot_fail.append((a, a + rng.uniform(0, 900)))
+            with self.subTest(seed=seed):
+                self.check(scenario(seed=seed, extra=extra, reclaim_pass_s=rng.choice((1.0, 20.0, 50.0)),
+                                    read_s=(0.01, rng.choice((0.5, 3.0)))), evaluable=False)
+
+
+class Unknown(unittest.TestCase):
+    """What is not known gives no bound: never 0, never a pass."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.m = scenario()
+
+    def drop(self, pred):
+        return [x for x in self.m.samples if not pred(x)]
+
+    def no_bound(self, b, want):
+        if b.problems:
+            self.assertTrue(any(want in p for p in b.problems), b.problems)
+            return
+        s = series(self.m, b)
+        self.assertTrue(all(lb is None for _, lb, _, _ in s), [x for x in s if x[1] is not None][:1])
+        self.assertTrue(any(want in (why or "") for *_, why in s), [why for *_, why in s][:3])
+
+    def strip(self, keys, target="controller"):
+        out = []
+        for x in self.m.samples:
+            if x["target"] == target:
+                x = dict(x, values={k: v for k, v in x["values"].items() if k not in keys})
+            out.append(x)
+        return out
+
+    def test_a_smoke_ledger_missing(self):
+        b = bound(self.m, ledgers=[self.m.ledgers[0], self.m.ledgers[1], None, self.m.ledgers[3]])
+        self.no_bound(b, "ledger not read")
+
+    def test_no_snapshot(self):
+        self.no_bound(bound(self.m, samples=self.strip(tuple(accounting.SNAP.values()))), "no GC snapshot")
+
+    def test_a_truncated_or_follower_snapshot(self):
+        for key, val in ((accounting.SNAP["truncated"], 1), ("arca_controller_leader", 0)):
+            s = []
+            for x in self.m.samples:
+                if x["target"] == "controller":
+                    x = dict(x, values=dict(x["values"], **{key: {"value": val}}))
+                s.append(x)
+            with self.subTest(key=key):
+                self.no_bound(bound(self.m, samples=s), "no GC snapshot")
+
+    def test_a_failure_counter_not_sampled(self):
+        for k in accounting.FAILURES:
+            with self.subTest(k=k):
+                self.no_bound(bound(self.m, samples=self.strip((k,), "gateway0")), "failure counters not sampled")
+
+    def test_the_log_or_errors_not_read(self):
+        self.no_bound(bound(self.m, samples=self.drop(lambda x: x["target"] == "controller-log")),
+                      "reconcile_deleted not sampled")
+        self.no_bound(bound(self.m, samples=self.strip((accounting.RECONCILE_ERRORS,))), "not sampled")
+
+    def test_a_node_not_sampled_at_the_base(self):
+        self.no_bound(bound(self.m, samples=self.drop(
+            lambda x: x["target"] == "node2" and am.ms(T_S - 40) < x["ended_wall_ms"] < am.ms(T_S + 1))),
+            "node2")
+
+    def test_a_restart_or_a_reset(self):
+        for target, key in (("proc-gateway0", "cpu_seconds"), ("proc-controller", "cpu_seconds"),
+                            ("gateway0", "arca_gateway_meta_txn_exhausted_total")):
+            s = []
+            for x in self.m.samples:
+                if x["target"] == target and x["ended_wall_ms"] > am.ms(T_S + 300):
+                    x = dict(x, values=dict(x["values"], **{key: {"value": -1}}))
+                s.append(x)
+            with self.subTest(target=target):
+                self.no_bound(bound(self.m, samples=s), "went back")
+
+    def test_an_error_or_a_leadership_change(self):
+        for key, val in ((accounting.TASK_ERRORS, 1), ("arca_controller_leader_token", 9),
+                         (accounting.RECONCILE_ERRORS, 2)):
+            s = []
+            for x in self.m.samples:
+                if x["target"] == "controller" and x["ended_wall_ms"] > am.ms(T_S + 100):
+                    x = dict(x, values=dict(x["values"], **{key: {"value": val}}))
+                s.append(x)
+            with self.subTest(key=key):
+                self.no_bound(bound(self.m, samples=s), "changed")
+
+    def test_the_count_reset(self):
+        s = []
+        for x in self.m.samples:
+            if x["target"] == "controller" and x["ended_wall_ms"] > am.ms(T_S + 300):
+                v = dict(x["values"])
+                v[accounting.RECLAIMED] = {"value": v[accounting.RECLAIMED]["value"] - 10_000}
+                x = dict(x, values=v)
+            s.append(x)
+        b = bound(self.m, samples=s)
+        later = [x for x in s if x["target"] == "controller" and x["ended_wall_ms"] > am.ms(T_S + 400)]
+        lb, _, why = b.at(later[-1]["ended_wall_ms"], later[-1]["values"][accounting.RECLAIMED]["value"])
+        self.assertIsNone(lb)
+        self.assertIn("went back", why)
+
+    def test_a_repair_or_migration_write(self):
+        s = []
+        for x in self.m.samples:
+            if x["target"] == "node1" and x["ended_wall_ms"] > am.ms(T_S + 100):
+                x = dict(x, values=dict(x["values"], **{accounting.MOVED[1]: {"value": 1536}}))
+            s.append(x)
+        self.no_bound(bound(self.m, samples=s), "repair or migration")
+
+    def test_no_reconcile_pass_logged(self):
+        s = []
+        for x in self.m.samples:
+            if x["target"] == "controller-log":
+                x = dict(x, values=dict(x["values"], reconcile_passes={"value": 5}))
+            s.append(x)
+        self.no_bound(bound(self.m, samples=s), "no reconcile pass logged")
+
+    def test_a_log_sample_not_ok(self):
+        s = [dict(x, status="partial") if x["target"] == "controller-log"
+             and am.ms(T_S + 100) < x["ended_wall_ms"] < am.ms(T_S + 130) else x for x in self.m.samples]
+        self.no_bound(bound(self.m, samples=s), "not read whole")
+
+
+if __name__ == "__main__":
+    unittest.main()
