@@ -3656,7 +3656,7 @@ stay closed; H, its binary and its record are untouched.
    on HOST_B on 2026-12-12 at 15:49:36Z by `driver.py build-candidate`
    from a clean main checkout on the maintainer's machine, with no test
    process on the host; the target directory removed after it (the copied
-   source and build log, 186 MB, stay in `build-c229ae755389/` beside the
+   source and build log, 186 MiB, stay in `build-c229ae755389/` beside the
    binary, as evidence).
    - **Binary sha256: `99aa090484826851f89c24c2475802ae37026929b096e17ad427a915444927a5`**
      (166,779,112 bytes; `--version` prints `arca-lake 0.2.1`: **not** the
