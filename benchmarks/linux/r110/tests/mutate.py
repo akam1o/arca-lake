@@ -491,6 +491,7 @@ muts = [
  # not run by CI).
  ('H: the precheck takes itself for the campaign', 'r110/candidate.py', '    if not pid.isdigit() or int(pid) in mine:', '    if not pid.isdigit():', 'test_c3_binary'),
  ('H: another CARGO_HOME accepted', 'r110/candidate.py', 'if set_home and os.path.abspath(set_home) != default_home:', 'if False:', 'test_c3_binary'),
+ ('H: the precheck for a fixed campaign', 'r110/candidate.py', '    camp = c3.campaign_of(cfg["run_id"]) or c3.CAMPAIGN', '    camp = c3.CAMPAIGN', 'test_c3_binary'),
  ("H: another campaign's directories taken for this one's", 'r110/candidate.py', 'glob.glob(os.path.join(mount, campaign + "-*"))', 'glob.glob(os.path.join(mount, "r110-c*"))', 'test_c3_binary'),
  ("H: this campaign's run directories not seen", 'r110/candidate.py', 'glob.glob(os.path.join(mount, campaign + "-*"))', 'glob.glob(os.path.join(mount, "r110-c3-*"))', 'test_c3_binary'),
  ("H: another campaign's live process not seen", 'r110/candidate.py', 'if argv and (re.search(r"r110-c[0-9]+-", text) or', 'if argv and ("r110-c5-" in text or', 'test_c3_binary'),

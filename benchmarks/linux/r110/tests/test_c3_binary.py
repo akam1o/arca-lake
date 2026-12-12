@@ -46,6 +46,7 @@ class Builder:
 
     def __init__(self, facts=None, fail=None, pre=None, again=None):
         self.cmds, self.written, self.facts, self.fail = [], {}, dict(facts or FACTS), fail
+        self.precheck_args = []
         self.pre = [dict(CLEAN, **(pre or {})), dict(CLEAN, **(again or {}))]
 
     def __call__(self, cmd, stdin, timeout):
@@ -55,6 +56,7 @@ class Builder:
         if stdin == candidate.FACTS:
             return 0, json.dumps(self.facts) + "\n", ""
         if stdin and stdin.endswith(candidate.PRECHECK):
+            self.precheck_args.append(json.loads(stdin.split("\n", 1)[0][len("ARGS = "):]))
             return 0, json.dumps(self.pre.pop(0) if len(self.pre) > 1 else self.pre[0]) + "\n", ""
         if cmd.startswith("cat > "):
             self.written[cmd.split()[2]] = stdin
@@ -77,6 +79,11 @@ class Record(unittest.TestCase):
                          (candidate.KIND, False, SHA, ["fdb"], candidate.COMMAND))
         self.assertIn("not the published 0.2.1", rec["note"])
         self.assertEqual(rec["built_on"], "HOST_B")
+        # Both prechecks look for the configuration's own campaign.
+        self.assertEqual([a[-1] for a in host.precheck_args], [c3.CAMPAIGN] * 2)
+        c5 = h_cfg("r110-c5-m1-20270101T000000Z")
+        c5["campaign"] = c3.CAMPAIGN5
+        self.assertEqual([a[-1] for a in build(c5)[2].precheck_args], [c3.CAMPAIGN5] * 2)
         raw = host.written[cfg["remote"]["build_record_path"] + ".new"]
         self.assertEqual(rsha, candidate.record_sha256(raw.encode()))
         self.assertEqual(json.loads(raw), rec)
@@ -620,7 +627,7 @@ class PrecheckOnTheHost(unittest.TestCase):
             finally:
                 sleeper.kill()
                 sleeper.wait()
-            self.assertEqual([p for p, _ in found], [sleeper.pid])
+            self.assertIn(sleeper.pid, [p for p, _ in found])
             # Another campaign's live process (its path names it) too.
             other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
                                       "/mnt/x/r110-c4-cap1-20270101T000000Z/run"])
@@ -630,7 +637,8 @@ class PrecheckOnTheHost(unittest.TestCase):
             finally:
                 other.kill()
                 other.wait()
-            self.assertEqual([p for p, _ in found], [other.pid])
+            # (only this test's children counted: a host may run others)
+            self.assertIn(other.pid, [p for p, _ in found])
 
     def test_the_configured_campaigns_run_directories_only(self):
         import subprocess

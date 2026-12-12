@@ -156,7 +156,9 @@ for pid in os.listdir("/proc"):
     except OSError:
         continue
     text = " ".join(argv)
-    # A live process of any campaign (its paths name it), or of this run.
+    # A live process of any campaign (its paths name it), or of this run;
+    # a build under a campaign's directory (``r110-c5-bin/build-...``) too,
+    # so a build left running refuses another.
     if argv and (re.search(r"r110-c[0-9]+-", text) or run_dir in text or fdb_data in text or binary in text):
         out["campaign_procs"].append([int(pid), text[:200]])
 print(json.dumps(out))
