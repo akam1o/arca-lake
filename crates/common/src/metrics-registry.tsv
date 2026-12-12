@@ -55,6 +55,7 @@ arca_controller_gc_snapshot_failures_total	counter	controller	reads	-	GC snapsho
 arca_controller_gc_snapshot_finished_timestamp_seconds	gauge	controller	unix_seconds	-	wall clock after the last successful GC snapshot read (millisecond resolution); 0 before the first (leader)
 arca_controller_gc_snapshot_pending_generations	gauge	controller	generations	-	pending generations at the last GC snapshot, counted in the same transaction as the retired queue (up to 10000; leader)
 arca_controller_gc_snapshot_retired_generations	gauge	controller	generations	-	retired generations waiting for GC at the last GC snapshot, one transaction (up to 10000; leader)
+arca_controller_gc_snapshot_retired_shardless_generations	gauge	controller	generations	-	of the retired generations at the last GC snapshot, those checked (the first 1000) and found with no chunk record and no cache placement: GC deletes no shard of theirs (a lower bound; leader)
 arca_controller_gc_snapshot_started_timestamp_seconds	gauge	controller	unix_seconds	-	wall clock before the last successful GC snapshot read (millisecond resolution); 0 before the first (leader)
 arca_controller_gc_snapshot_truncated	gauge	controller	bool	-	1 when either count of the last GC snapshot exceeded its cap (the counts are then lower bounds; leader)
 arca_controller_gc_skipped_referenced_total	counter	controller	generations	-	retired-queue entries naming a referenced generation (invariant violation when > 0)

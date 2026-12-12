@@ -501,6 +501,21 @@ async fn the_gc_snapshot_counts_the_retired_queue_and_the_pending_index() {
     .await
     .unwrap_err();
     c.backend.set_fault(None);
+    // A write refused before its chunk was appended, then aborted: a
+    // retired generation with no chunk record (shardless).
+    let refused = arca_lake_metadata::ops::object::begin_put(
+        c.meta.as_ref(),
+        BUCKET,
+        "refused",
+        now_ms(),
+        60_000,
+    )
+    .await
+    .unwrap()
+    .generation;
+    arca_lake_metadata::ops::object::abort_put(c.meta.as_ref(), &refused, now_ms())
+        .await
+        .unwrap();
     // A grace far longer than the test: nothing is collected, the queue
     // stays as it is.
     let mut cfg = fast("snap");
@@ -525,8 +540,13 @@ async fn the_gc_snapshot_counts_the_retired_queue_and_the_pending_index() {
             .parse()
             .unwrap()
     };
+    // The deleted object (its chunk recorded) and the refused write.
     assert_eq!(
         value("arca_controller_gc_snapshot_retired_generations"),
+        2.0
+    );
+    assert_eq!(
+        value("arca_controller_gc_snapshot_retired_shardless_generations"),
         1.0
     );
     assert_eq!(
@@ -544,7 +564,7 @@ async fn the_gc_snapshot_counts_the_retired_queue_and_the_pending_index() {
         "{started} {finished}"
     );
     // The existing gauges are unchanged by it.
-    assert_eq!(value("arca_controller_gc_backlog"), 1.0);
+    assert_eq!(value("arca_controller_gc_backlog"), 2.0);
     ctl.shutdown().await;
     c.shutdown().await;
 }

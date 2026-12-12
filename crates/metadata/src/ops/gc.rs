@@ -200,29 +200,55 @@ pub struct QueueCounts {
     pub pending: usize,
     /// A range had more than `cap` entries: the counts are lower bounds.
     pub truncated: bool,
+    /// Of the retired generations, those checked (the first `check` of the
+    /// queue) and found with no chunk record and no cache placement: GC
+    /// deletes no shard of theirs (it deletes what those records name), and
+    /// a retired generation gets no new chunk record (appends require it
+    /// pending). A lower bound of such generations in the queue.
+    pub retired_shardless: usize,
 }
 
-/// [`QueueCounts`] of the store now, read only.
+/// [`QueueCounts`] of the store now, read only: each range up to `cap`,
+/// and the first `check` retired generations checked for chunk records
+/// and cache placements.
 ///
 /// # Errors
 ///
 /// Backend errors.
-pub async fn queue_counts<S: KvStore>(store: &S, cap: usize) -> Result<QueueCounts> {
-    transact(store, cap, |tx, cap| {
+pub async fn queue_counts<S: KvStore>(store: &S, cap: usize, check: usize) -> Result<QueueCounts> {
+    transact(store, (cap, check), |tx, env| {
         Box::pin(async move {
+            let (cap, check) = *env;
             let want = cap.saturating_add(1);
             let retired = tx
                 .get_range(&keys::retired_until_range(u64::MAX), want, false)
-                .await?
-                .len();
+                .await?;
             let pending = tx
                 .get_range(&keys::pending_expired_range(u64::MAX), want, false)
                 .await?
                 .len();
+            let mut shardless = 0;
+            for (k, _) in retired.iter().take(check.min(cap)) {
+                let Some(generation) = keys::gen_from_index_key(k) else {
+                    continue;
+                };
+                if tx
+                    .get_range(&keys::gen_chunks_range(&generation), 1, false)
+                    .await?
+                    .is_empty()
+                    && tx
+                        .get_range(&keys::cache_placements_range(&generation), 1, false)
+                        .await?
+                        .is_empty()
+                {
+                    shardless += 1;
+                }
+            }
             Ok(QueueCounts {
-                retired: retired.min(*cap),
-                pending: pending.min(*cap),
-                truncated: retired > *cap || pending > *cap,
+                retired: retired.len().min(cap),
+                pending: pending.min(cap),
+                truncated: retired.len() > cap || pending > cap,
+                retired_shardless: shardless,
             })
         })
     })

@@ -102,7 +102,7 @@ class Model:
         return g
 
     def put(self, t, key, how="ack", ledger=0, stage="3", kind="op", shards=3, appended=True, abort_ok=True,
-            counter=None, late=15.0):
+            counter=None, late=15.0, latency=0.02):
         """One PUT attempt at ``t``. ``how``: ``ack``; ``admission`` (refused
         before a generation); ``reserve`` (refused before the chunk's shards:
         a generation with none, aborted); ``failure`` (``shards`` stored,
@@ -113,7 +113,7 @@ class Model:
         later and committed it)."""
         result = {"ack": "ack", "admission": "refused", "reserve": "refused", "failure": "refused",
                   "unavailable": "unknown", "timeout": None, "late": "unknown"}[how]
-        self._ledger(ledger, stage, kind, "PUT", key, t, result)
+        self._ledger(ledger, stage, kind, "PUT", key, t, result, end=latency + 0.03 if how == "ack" else 0.05)
         if how == "late":
             g = self._new_gen(key, t + late, False, shards, True)
             self.load_events.append((t + late + 0.02, lambda: self._commit(g, t + late + 0.02)))
@@ -128,7 +128,8 @@ class Model:
         if counter:
             self.failures[counter].append(t)
         if how == "ack":
-            self.load_events.append((t + 0.02, lambda: self._commit(g, t + 0.02)))
+            # Pending for ``latency`` (its shards being written), then committed.
+            self.load_events.append((t + latency, lambda: self._commit(g, t + latency)))
         elif abort_ok and how in ("reserve", "failure", "unavailable"):
             self.load_events.append((t + 0.03, lambda: self._retire(g, t + 0.03)))
         return g
@@ -190,7 +191,7 @@ class Model:
         self.reclaimed_total = 0
         self.running = {"reclaim": 0.0, "reconcile": 0.0, "gc": 0.0}
         self.gc_passes = 0
-        self.snapshot = {"retired": 0, "pending": 0, "truncated": 0, "started": 0.0, "finished": 0.0}
+        self.snapshot = {"retired": 0, "pending": 0, "shardless": 0, "truncated": 0, "started": 0.0, "finished": 0.0}
         self.snapshot_failures = 0
         self.log_total = 0
         self.log_lines = []
@@ -245,8 +246,11 @@ class Model:
                 # Generations whose write has begun by now (the load's are
                 # built ahead of their time).
                 q = sum(1 for g in self.gens.values() if g.state == "retiring")
+                # Retired with no chunk record (nothing appended): GC
+                # retires no record of theirs.
+                sl = sum(1 for g in self.gens.values() if g.state == "retiring" and not (g.appended and g.nodes))
                 p = sum(1 for g in self.gens.values() if g.state == "pending" and g.born <= self.now)
-                self.snapshot = {"retired": q, "pending": p, "truncated": 0, "started": self.now - 0.01,
+                self.snapshot = {"retired": q, "pending": p, "shardless": sl, "truncated": 0, "started": self.now - 0.01,
                                  "finished": self.now}
             self.running["gc"] = 0.0
         self._later(t + self.gc_pass_s, end)
@@ -318,6 +322,7 @@ class Model:
                         "arca_controller_gc_passes_total": self.gc_passes,
                         "arca_controller_gc_snapshot_retired_generations": self.snapshot["retired"],
                         "arca_controller_gc_snapshot_pending_generations": self.snapshot["pending"],
+                        "arca_controller_gc_snapshot_retired_shardless_generations": self.snapshot["shardless"],
                         "arca_controller_gc_snapshot_truncated": self.snapshot["truncated"],
                         "arca_controller_gc_snapshot_started_timestamp_seconds":
                             ms(self.snapshot["started"]) / 1000 if self.snapshot["finished"] else 0,

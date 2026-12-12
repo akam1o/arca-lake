@@ -210,6 +210,9 @@ pub struct GcSnapshot {
     pub pending: u64,
     /// Either count exceeded its cap (the counts are then lower bounds).
     pub truncated: bool,
+    /// Retired generations checked and found with no chunk record and no
+    /// cache placement (a lower bound).
+    pub retired_shardless: u64,
     /// Wall clock before the read, Unix ms.
     pub started_ms: u64,
     /// Wall clock after the read, Unix ms.
@@ -588,6 +591,7 @@ impl Metrics {
             retired: q.retired as u64,
             pending: q.pending as u64,
             truncated: q.truncated,
+            retired_shardless: q.retired_shardless as u64,
             started_ms,
             finished_ms,
         };
@@ -1079,6 +1083,10 @@ impl Metrics {
             snap.pending,
         );
         out += &g(
+            "arca_controller_gc_snapshot_retired_shardless_generations",
+            snap.retired_shardless,
+        );
+        out += &g(
             "arca_controller_gc_snapshot_truncated",
             u64::from(snap.truncated),
         );
@@ -1275,6 +1283,7 @@ mod tests {
             retired: 3,
             pending: 2,
             truncated: true,
+            retired_shardless: 1,
         };
         m.note_gc_snapshot(Some(&q), 1_800_000_000_123, 1_800_000_000_456);
         m.note_gc_snapshot(None, 1_800_000_030_000, 1_800_000_030_100);
@@ -1282,6 +1291,10 @@ mod tests {
         for (name, want) in [
             ("arca_controller_gc_snapshot_retired_generations", "3"),
             ("arca_controller_gc_snapshot_pending_generations", "2"),
+            (
+                "arca_controller_gc_snapshot_retired_shardless_generations",
+                "1",
+            ),
             ("arca_controller_gc_snapshot_truncated", "1"),
             (
                 "arca_controller_gc_snapshot_started_timestamp_seconds",

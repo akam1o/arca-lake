@@ -285,15 +285,17 @@ fn gc_snapshot_counts_and_cost_on_foundationdb() {
             .await
             .unwrap();
         }
-        let q = gc::queue_counts(&kv, n).await.unwrap();
+        let q = gc::queue_counts(&kv, n, 1000).await.unwrap();
         assert_eq!((q.retired, q.pending, q.truncated), (n, n, false));
-        let q = gc::queue_counts(&kv, n - 1).await.unwrap();
+        // None of these entries has a chunk record: the first 1,000 checked.
+        assert_eq!(q.retired_shardless, 1000);
+        let q = gc::queue_counts(&kv, n - 1, 1000).await.unwrap();
         assert_eq!((q.retired, q.pending, q.truncated), (n - 1, n - 1, true));
         let mut snap_us = Vec::new();
         let mut paged_us = Vec::new();
         for _ in 0..20 {
             let t = Instant::now();
-            gc::queue_counts(&kv, n).await.unwrap();
+            gc::queue_counts(&kv, n, 1000).await.unwrap();
             snap_us.push(t.elapsed().as_micros());
             let t = Instant::now();
             gc::backlog_bytes(&kv, 200_000).await.unwrap();
