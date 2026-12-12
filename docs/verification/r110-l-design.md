@@ -1,0 +1,547 @@
+# R-110 L (10⁶ objects): design for approval (not run)
+
+Status: **design only; not approved, not run, no host contacted for it**
+(written 2026-12-13 against main `29d96663`). It develops the outline of
+[r110-next-plan.md](r110-next-plan.md) §11 into the decisions a plan for
+L needs, with the arithmetic behind each, so that the maintainer can
+choose. It is not a plan: L needs its own plan, its own tooling changes
+(§9) and its own approval after its preconditions (§2) hold. Nothing here
+moves a value of r110-next-plan.md, r110-c5-plan.md or a running campaign.
+
+Conventions, as in r110-next-plan.md: **E** is an estimate derived from a
+named source and not measured for L; each names what replaces it. **P** is
+a proposed value: it binds only once a plan for L is approved. A value
+that is neither is quoted from the named source. "Unmeasured" means no
+document in the repository measured it; the measurement that would is
+named.
+
+## 1. What L verifies, and what it does not
+
+R-110 stages (r110-next-plan.md §2): M pre-measures, S verifies the
+record-bound step at about 10⁵ objects, L is R-110's object scale. A
+Passed S verifies the record-bound step only, not R-110; R-110 can only be
+reconsidered after L (§2 there).
+
+**L verifies**, if a run Passes, the criteria of plan version 3 with the
+0.2.0 amendments (C1a, C1b, C2, C3a, C3b, C4, C5; r110-next-plan.md §12,
+values unchanged, none loosened) at the object scale the retest plan
+names and S does not reach:
+
+- **the delete reserve at 10⁶ records**: the admission boundary reached
+  with about 10⁶ live records on the busiest node, where the delete
+  reserve `(records + 1024) × 4 KiB` (`delete_reserve`,
+  `crates/storage-node/src/capacity.rs`) is about 4 GB of that node's
+  reserve ([retest plan](phase-4.1-r110-retest-plan.md) §3: "a delete
+  reserve proportional to the record count");
+- **the reclaim pass rate at 10⁶**: D1's reclaim within C1b's 3,000 s and
+  stage 5's space returned (C2) with cohorts ten times S's (§5.5); the
+  sustained rate is what [ADR-0033's report](phase-4.1-adr33.md) §5 and
+  §6 leave open ("Reclaim rate measured; retained bytes level ≥ 1 h at
+  10⁶ at that rate: **Not met**"), and its §4c reclaim-at-capacity run is
+  incomplete;
+- **the reconcile cycle at 10⁶ objects under load**: recorded
+  (`arca_controller_pass_last_seconds{task="reconcile"}`), not judged
+  unless the maintainer adds a criterion (open decision D8). ADR-0033 §3
+  measured 146 s per pass at 10⁶ on an idle cluster; under client load it
+  is unmeasured;
+- integrity (C5) of every key and the scrub of every group at 10⁶ objects.
+
+**L does not verify** (each also outside S; r110-next-plan.md §1,
+[0.2.0 results](0.2.0-r110-results.md) §5,
+[after-0.2.0](../release/after-0.2.0.md#test-plan-outline-for-a-new-plan-not-approved)):
+
+- a real full file system or `ENOSPC` (the allotments bound the nodes);
+- physical devices; an independent physical host failure (the three VMs
+  share one virtualisation host, §3);
+- more than one FoundationDB process;
+- 10⁷ objects or allotments above those of §4;
+- the default 24 h retention (L keeps run 3's 600 s, as S);
+- runs longer than one approval window (§6), a 24 h soak;
+- the retained level "at the reclaim pass's capacity" for an hour
+  (ADR-0033 §6), unless the churn is set at a measured capacity (D5);
+- rebalancing, tiering, repair at scale, network faults.
+
+A Passed L would let R-110 be **reconsidered**, with these limits stated;
+it would not by itself close R-110 (r110-next-plan.md §2, §12).
+
+## 2. Preconditions
+
+None holds today. L's plan is not approved, and no L run is made, before
+all of these:
+
+1. **An S run Passed** in a campaign (today r110-c5's S1, which runs only
+   after a Complete CAP with the gate met; r110-c5-plan.md §4, §5). r110-c3
+   and r110-c4 closed with no S run (r110-next-plan.md §15, 2026-12-12).
+2. **M's, CAP's and S's measurements reviewed** in a dated record: `c_r`
+   and `R_b` (M1), memory per process (M3), rates and latencies at the
+   bucket (M4), pass times and the reclaim (M5; the CAP phases P1–P3), the
+   scrub (M6), the private FoundationDB's size (M7), node directories (M8)
+   and evidence per attempt (M9). Every E of this design is replaced by an
+   L pre-measurement (§7), never by S's numbers alone.
+3. **The tooling changes of §9** implemented, reviewed and merged, with
+   their tests and mutation entries, as T1–T8 were (r110-next-plan.md §13).
+4. **The hosts**: free space and memory re-read at a preflight (the
+   figures of §3 are 2026-12-13's); c5's run directories collected and
+   removed only with the user's approval; no other work stream on the
+   hosts during an L run (r110-next-plan.md §8).
+5. **The maintainer's decisions** of §11, and the plan's approval.
+
+## 3. Environment constraints
+
+| Constraint | Value | Source |
+| --- | --- | --- |
+| Hosts | HOST_A, HOST_B, HOST_C: 4 CPUs, about 7.5 GB RAM each, no swap | the maintainer; [phase-4.0](phase-4.0-scalability.md) §1 (4 vCPUs, 7.7 GB) |
+| Failure domains | one virtualisation host for all three: not independent | r110-next-plan.md §4.1; §15 "after CAP2" item 6 |
+| System FoundationDB | on HOST_A and HOST_B: `status minimal` only, never touched | r110-next-plan.md §4.1, §8 |
+| Data mount `/mnt/arca-fdb` | 33.5 GB on each host; free 2026-12-13: HOST_A about 30.6 GB, HOST_B about 30.0 GB (M1's run directory kept), HOST_C about 31.8 GB | the maintainer |
+| Root file systems | about 89–109 GB free | the maintainer |
+| Free-space stop | every written file system: below max(10 GiB, 20 %) = 10 GiB (10.74 GB; 20 % of 33.5 GB is 6.7 GB); `/` with a system FoundationDB: 7 % stop, 10 % preflight | r110-next-plan.md §9 (T4, T5) |
+| Watchdog floors | free memory ≥ 1 GiB and free root ≥ 3 GiB on every host | the maintainer; r110-next-plan.md §9; retest plan §4.2 (`MIN_DISK_GB`) |
+| Placement so far | every test process on HOST_B, HOST_C the operator | r110-c5-plan.md §8 |
+| Rate so far | one bucket of 20 requests/s, burst 5, concurrency 4 | r110-next-plan.md §5.1 |
+
+Space above the 10 GiB floor today: HOST_A 19.86 GB, HOST_B 19.26 GB,
+HOST_C 21.06 GB. These are the budgets of §4.4.
+
+Host outages recorded: the virtualisation host rebooted or stopped all
+three VMs on 2026-11-22, 23, 24 and 28 (r110-next-plan.md §4.1), and
+three times between 2026-12-03 and 2026-12-08, once during r110-c3's CAP2
+(§15 "after CAP2" items 3 and 6), before a BIOS update on 2026-12-09.
+Since then r110-c4's CAP1 ran its seven stages with the boot IDs unchanged
+(§15 "after c4 CAP1" item 1). Seven events in the 17 days to 2026-12-09
+are about 0.4 a day; at that rate a 20 h run would meet one with a
+probability of about 30 % (arithmetic on the record, not a prediction;
+the later record is shorter and has none).
+
+## 4. Hosts, placement and capacity
+
+### 4.1 Sizing basis
+
+| Quantity | Value | Source |
+| --- | --- | --- |
+| Node capacity per 1 KiB record, `c_r` | 8,192.4096 B (5,120,256 / 625): a 4 KiB-aligned record and its 4 KiB delete reserve | r110-c3 M2, r110-next-plan.md §15 "S1 values" item 2; r110-c5 M1 gives the same figure (the maintainer; not yet in a §15 record at this commit) |
+| Fixed reserve, 64 MiB segments | 201,326,592 B (192 MiB): `max(2 × 64 MiB + 64 MiB, A / 50)`, at most `A / 4`; 192 MiB for any allotment `A` from 768 MiB to 9.375 GiB | `Reserve::default_for`, `crates/storage-node/src/capacity.rs` |
+| Delete reserve | `(records + 1024) × 4,096` B (the slack 1,024 records is 4 MiB) | `delete_reserve`, `DELETE_SLACK_RECORDS`, same file |
+| Records at the refusal | `R_b ≈ (A − 192 MiB − 4 MiB) / c_r` (E; the plan's exact rule is M's derivation, r110-next-plan.md §15 "R_b derivation fixed") | r110-next-plan.md §4.2 |
+| Shard payload per object | 1,536 B (1 KiB object, k = 2, m = 1, one chunk, `--small-threshold 0`) | r110-next-plan.md §12.1 |
+
+Check against S: at A = 1 GiB the formula gives (1,073,741,824 −
+205,520,896) / 8,192.4096 = 105,980, against M's 105,876 (0.1 % apart).
+
+Allotment for L (E, then from L's own M):
+
+- `R_b` = 10⁶ needs A = 10⁶ × 8,192.4096 + 205,520,896 = 8,397,930,496 B
+  (7.82 GiB). **P: 8 GiB**, which gives `R_b` ≈ 1,023,000.
+- `R_b` = 5 × 10⁵ needs 4.01 GiB. **P: 4 GiB**, `R_b` ≈ 499,000.
+
+### 4.2 Group layouts
+
+- **Overlapping (run 3's, S's)**: four nodes, two 2+1 groups sharing
+  node0 and node1 (r110-next-plan.md §1, §4.1). Each object has a record
+  on node0 and node1, so the busiest node holds one record per object:
+  **10⁶ objects need `R_b` = 10⁶, an 8 GiB allotment on every node**
+  (node2 and node3 fill to about half; their allotment is still the cap,
+  as S counts nodes at their allotments, §15 "S1 values" gate row 7).
+- **Disjoint**: six nodes, two 2+1 groups with no node in common. Each
+  node holds the records of its group's objects only, so **10⁶ objects
+  need `R_b` = 5 × 10⁵ per node, a 4 GiB allotment on six nodes**, if
+  placement splits objects evenly between the groups (E; admission judges
+  a group by its fullest member, retest plan §4.2). r110-next-plan.md §4.1
+  calls this "a different system" from S; L on it changes the layout and
+  the scale at once, and S's results are not comparable node for node.
+
+Both layouts hold about 3 × 10⁶ shard records in the cluster at the
+refusal, the scale ADR-0033 §3 measured reconciliation at. Only the
+overlapping one puts 10⁶ records, and the 4 GB delete reserve, on one
+node.
+
+### 4.3 Metadata at 10⁶ objects
+
+The private FoundationDB's size at 10⁶ objects under R-110's load is
+**unmeasured**. What the repository has:
+
+| Figure | Value | Source |
+| --- | --- | --- |
+| metadata only (`metaops` populate), 10⁶ objects | 0.61 GB of key-value data, 0.98 GB on disk | phase-4.0 §9 |
+| metadata only, 10⁷ objects | 3.3 GB of key-value data, 4.2 GB on disk | phase-4.0 §9 |
+| the 10⁶-object S3 cluster after its churn runs | about 800 MB of data and log files, 270 MB of key-value data | [ADR-0034's report](phase-4.1-adr34.md) §3 |
+| S's cap from M2 at `R_b` × 1.5 | 3,711,503,209 B (3.46 GiB): data scaled by S's distinct keys, traces by time to 15 h | r110-next-plan.md §15 "S1 values" item 3 |
+
+The split of S's figure into data and traces is in M2's private
+feasibility report, not in the repository. If it were all data, linear
+scaling to 10⁶ would give about 35 GB, which no host holds; the phase-4.0
+figure suggests a few GB. The range covers fitting and not fitting, so
+**the FoundationDB size is the decisive unknown of the placement**, and
+L's pre-measurement (§7, M7 at 2 × 10⁵ objects) decides it. The
+budget below takes **P: 6 GiB**, S's absolute ceiling (r110-next-plan.md
+§9), on the host that runs it; an M7 extrapolation × 1.5 above it stops
+L at its gate, as in S.
+
+Memory of FoundationDB: M3 in r110-c3's M2 recorded a peak RSS of
+127.7 MB at 2 × 10⁴ objects (§15 "S1 values" item 3); linear to 10⁶
+that is 6.4 GB, above the `--memory 3GiB` S runs with, which is a kill
+limit, not a bound on use (gate row 10). Phase 4.0 served 10⁶ objects
+(and 10⁷ metadata-only) from one FoundationDB process on a 7.7 GB host,
+without a recorded RSS. Unmeasured; L's M3 measures it.
+
+### 4.4 Options and capacity per data mount
+
+Rows per host: node allotments (the cap); the private FoundationDB (P
+6 GiB); the load's ledger, logs and samples where the load runs (P 4 GiB:
+the ledger alone is about 475 B per attempt from run 3, so about 1.6 GB
+at 3.4 × 10⁶ attempts, §8); 1 GiB of logs and samples on any other
+host with test processes (P). All in GB (1 GiB = 1.0737 GB), against the
+space above the 10 GiB floor (§3).
+
+| Option | Layout and placement | HOST_A need / above floor | HOST_B need / above floor | HOST_C need / above floor | Fits |
+| --- | --- | --- | --- | --- | --- |
+| **O1** | overlapping, 4 × 8 GiB, everything on HOST_B (S's placement) | — | 34.36 + 6.44 + 4.29 = **45.09** / 19.26 | — | **no** (more than the whole 33.5 GB mount) |
+| O1d | disjoint, 6 × 4 GiB, everything on HOST_B | — | 25.77 + 6.44 + 4.29 = **36.51** / 19.26 | — | **no** |
+| **O2** | overlapping, 4 × 8 GiB over three hosts: HOST_A node0, FoundationDB, controller, gateway 1; HOST_B node1, gateway 2, the load; HOST_C node2, node3 and the operator | 8.59 + 6.44 + 1.07 = **16.11** / 19.86 (margin 3.76) | 8.59 + 4.29 = **12.88** / 19.26 (6.38) | 17.18 + 1.07 = **18.25** / 21.06 (2.81) | **yes** |
+| O2′ | as O2 with the load on HOST_C | 16.11 / 19.86 | 8.59 + 1.07 = 9.66 / 19.26 | 17.18 + 4.29 = **21.47** / 21.06 | **no** (by 0.41) |
+| O2″ | as O2 with FoundationDB and the load on HOST_B | 8.59 + 1.07 = 9.66 / 19.86 | 8.59 + 6.44 + 4.29 = **19.33** / 19.26 | 18.25 / 21.06 | **no** (by 0.07) |
+| **O3** | disjoint, 6 × 4 GiB, two nodes per host (one of each group); FoundationDB and controller on HOST_A; the load on HOST_B | 8.59 + 6.44 + 1.07 = **16.11** / 19.86 (3.76) | 8.59 + 4.29 = **12.88** / 19.26 (6.38) | 8.59 + 1.07 = **9.66** / 21.06 (11.40) | **yes** |
+| O4 | disjoint, 6 × 4 GiB on HOST_B and HOST_C only (HOST_A untouched) | — | 12.89 + 4.29 = 17.18 / 19.26 (2.08) | 12.89 + 6.44 + 1.07 = **20.40** / 21.06 (0.66) | **no** in practice: 0.66 GB is inside the file system's own overhead (retest plan §4.2 budgets 0.2 GiB per four nodes) and any growth of M7 |
+
+Notes:
+
+- In O2 each group's three members are on three different hosts (group
+  A: node0, node1, node2; group B: node0, node1, node3), so every object
+  has shards on HOST_A, HOST_B and HOST_C. The profile keeps
+  `--failure-domain node` as run 3 (r110-next-plan.md §4.1); a host
+  failure domain would also be satisfied, but it is a change (D7).
+- In O2 and O3 the private FoundationDB is on HOST_A, which also runs a
+  system FoundationDB; HOST_B, which runs one too, held the private one in
+  every R-110 run so far (r110-next-plan.md §4.1). They share the host's
+  CPU, memory and device, not data. Retest plan §4.1 did not propose
+  FoundationDB on host 1 because host 1 stopped during ADR-0033's §4c run
+  (cause Unknown, ADR-0034's report §1).
+- Every option with three hosts puts test processes on HOST_C, the
+  operator: the driver and the watchdog would share a host with storage
+  nodes (risk R6, D6).
+- O2 fits with 2.81 GB on HOST_C and 3.76 GB on HOST_A. A FoundationDB
+  above about 9.5 GiB (10.2 GB), or a load directory above about 9.9 GiB
+  (10.7 GB) on HOST_B, breaks it; the gate (§7) checks both before any L-scale run.
+
+### 4.5 Memory and CPU (E → L's M3)
+
+Per host the test may use its available memory less the 1 GiB floor and
+a 1 GiB margin (r110-next-plan.md §6.4; r110-c3's gate row 10 gave
+5.34 GB on HOST_B). Unmeasured at 10⁶; what bounds the estimate:
+
+- storage node: 128–153 B of heap per index entry, live, dead or pending
+  (R-108, phase-4.0 §17): about 0.15 GB at 10⁶ entries, up to about
+  0.45 GB with stage 5's 2.25 × 10⁶ retired records pending on top (E);
+- FoundationDB: §4.3, unmeasured, up to its `--memory` kill limit;
+- the load: its verification reads the whole ledger into memory
+  (`Load.verify`, `ledger_mod.read`, `benchmarks/linux/r110/load.py`);
+  at about 1.6 GB of ledger its in-memory size is unknown (r110-next-plan.md
+  §6.1 M3: "its in-memory size is not known"), a risk on the load host
+  (tooling change L-T5);
+- r110-c3's M2: 4.18 GB for every S process on one host at `R_b` =
+  105,876 (gate row 10); no per-process split is in the repository.
+
+CPU: at 100 requests/s the gateway's cost is small (about 0.5–0.8 CPU s
+per 1,000 GETs, ADR-0034's report §6.1); the background passes at 10⁶
+(216 controller CPU s from its start to the end of one reconcile pass,
+ADR-0033 §3) and the private
+FoundationDB on HOST_A are the larger users. The watchdog's load-per-CPU
+rule applies on every host (r110-next-plan.md §9).
+
+## 5. The load
+
+### 5.1 Values derived from `R_b`
+
+S's fractions (r110-next-plan.md §4.2) at `R_b` = 10⁶ (E; from L's M
+`R_b`, ceilings in §5.4). For O3, read `R_b` as the objects at the
+refusal (about twice the per-node `R_b`).
+
+| Setting | Fraction of `R_b` | S1 (r110-c3 M2: 105,876) | L at 10⁶ |
+| --- | --- | --- | --- |
+| L0 (fill) | 0.6 | 63,525 | 600,000 |
+| D1 (identified deletes) | 0.15 | 15,881 | 150,000 (450,000 records) |
+| Stage 4 new objects, at most | 0.6 | 63,525 | 600,000 (about 550,000 to the refusal) |
+| Stage 5 deletes, at most | 0.75 | about 79,400 | 750,000 (2.25 × 10⁶ records) |
+| L1 (stage 6 live set) | 0.3 | 31,762 | 300,000 |
+| Live set, at most | 2 × L0 | 127,050 | 1,200,000 |
+
+### 5.2 Attempts, rate and concurrency
+
+Planned attempts, decomposed as S's (r110-next-plan.md §5.1): `3.3 ×
+R_b` (fill, D1, stage 4, stage 5, verification of live keys and every
+acknowledged delete) plus fixed parts (smoke 1,020; hold 3,600; probes
+360; churn `2 × c × 5,400` for `c` PUT + `c` DELETE per second; the
+baseline probe, one GET per 5 s; the churn's deletes verified `c ×
+5,400`). The same decomposition gives 445,371 for S1, against the
+446,170 recorded (§15 "CAP1" item 9): within 0.2 %.
+
+| Limit | S (r110-next-plan.md §5.1) | L (P unless marked) |
+| --- | --- | --- |
+| Rate | 20/s, burst 5 | **100/s, burst 25** (S's quarter second of burst); E → L's M4 |
+| Concurrency | 4 (one kept for the baseline probe) | **32** (one kept for the probe). By Little's law 100/s needs 15 slots at 0.15 s per request (S's three load slots at 19.8/s bound the mean below that, §15 "S1 values" row 11) and 32 at run 3's 0.63 s near the refusal (§5.2 there; at half rate, §5.3); E → M4 |
+| Retries after a 503 | ≤ 2, within 10 s | unchanged |
+| Planned attempts | about 446,000 | **3.40 × 10⁶** with S's churn (5 + 5/s); 4.13 × 10⁶ with 50 + 50/s (D5) |
+| HTTP attempts per run | 500,000 | **3.9 × 10⁶** (5 + 5/s; about 4.4 % for retries at `R_b` = 1.1 × 10⁶, as S's ceiling left 5 %) |
+| Logical bytes written | 1 GiB | **2 GiB** (planned about 1.2 GB at 1 KiB) |
+| Live set | 2 × L0, ≤ 138,000 | 2 × L0, ≤ 1,320,000 (§5.4) |
+| Load processes | one, on HOST_B | **one**, on HOST_B, with every gateway as an endpoint (`load.py run --endpoint URL [--endpoint URL ...]`); several processes only if M4 shows one cannot hold 100/s (L-T4) |
+
+Why 100/s: §6 shows that at 50/s the run's work alone exceeds 24 h, and
+at 100/s it fits one window with a few hours to spare. The product's
+measured capacity is far above this on these hosts (1 KiB PUT about
+860–1,000/s and GET about 2,400/s at 10⁶ objects, phase-4.0 §7, another
+layout and binary), but nothing has measured 100/s of R-110's load next
+to its background passes and near the refusal: M4.
+
+### 5.3 Stages, adapted from S
+
+S's seven stages, order and exit conditions are kept (r110-next-plan.md
+§5.2, §12); only the counts, the rate and the maxima change (E at
+100/s with 5 + 5/s churn; P maxima):
+
+| Stage | Work at L | E duration | Maximum (P) |
+| --- | --- | --- | --- |
+| 1 Preflight | every host (§9 L-T2) | minutes | 30 min |
+| 2 Smoke | as S | minutes | 30 min |
+| 3 Fill and baseline | 600,000 PUTs at 100/s, then the settle | 1.9 h | 180 min |
+| 4 Pressure | D1's 150,000 deletes at 100/s (25 min); the fill to the refusal at half rate, 50/s (about 550,000 PUTs, 3.1 h); the hold; D1's chain and C1b's deadline inside it | 4.0 h | 330 min |
+| 5 Drain and recovery | 750,000 deletes at 100/s (2.1 h); C2's chain, C3a's window and the holds (about 45 min); longer if the reclaim is below the eligibility rate (§5.5) | 2.8–3.5 h | 300 min |
+| 6 Steady churn | 5,400 s, as S | 1.5 h | 100 min |
+| 7 Integrity | settle 25 min; verification of about 1.23 × 10⁶ keys (300,000 live, 150,000 + 750,000 + 27,000 deleted) at 100/s (3.4 h); manifests and the scrub of every group (0.5–1.5 h, below) | 4.3–5.3 h | 390 min |
+| Transitions, evidence | as S | about 50 min | 60 min |
+| **Run** | | **15.6–17.3 h** | **20 h** |
+
+The scrub's time at 10⁶ is E: r110-c3's gate row 12 leaves about 3 min
+for the manifests and the scrub at `R_b` objects (158 min in all, of
+which 25 min settle and about 130 min verification), so about 30 min at
+10⁶ if linear; phase-4.0 §7 measured about 600 shards/s per replicated
+group, which for 1.5 × 10⁶ shards per group is about 42 min per group.
+L's M6 measures it at 2 × 10⁵.
+
+### 5.4 Stop rules, re-derived
+
+Unchanged from S (r110-next-plan.md §9, §10): the generator's limits;
+the on-host guard (heartbeat 120 s) — now **on every host with a test
+process**; the operator's watchdog every 10 s with `host-reboot` on all
+three hosts; the sentinel; protection counters; free-space floors
+max(10 GiB, 20 %) on every written file system; `/` 7 % stop where a
+system FoundationDB runs; memory ≥ 1 GiB on every host; evidence
+collected before any teardown.
+
+Re-derived for L (P):
+
+- **Rate, burst, concurrency, attempts, bytes, live set**: §5.2.
+- **Ceilings** (S's §5.3 rule: the fractions at the largest `R_b` the
+  attempts cap allows): `R_b` ≤ 1.1 × 10⁶, so L0 ≤ 660,000, D1 ≤
+  165,000, stage 4 ≤ 660,000, L1 ≤ 330,000, live set ≤ 1,320,000.
+  **Re-approval band** for L's M `R_b` at the approved allotment:
+  [0.85 × 10⁶, 1.1 × 10⁶].
+- **Test-directory caps per host**: the rows of §4.4 for the chosen
+  option, each host's watchdog `test-dirs` rule on its own sum.
+- **Run maximum 20 h**, stage maxima of §5.3; after L's M they may only
+  go down (S's rule, r110-next-plan.md §5.2).
+- **Approval window ≤ 24 h**, containing the run, its 30 min drain and the
+  collection of a larger evidence set (§8): 20 + 0.5 + 1.5 = 22 h.
+- **Evidence cap**: 10 GiB per run on the operator (S: 2 GiB), §8.
+- **A host outage** (any of the three) ends the run: Incomplete or
+  Inconclusive, its slot used, no retry under another name (r110-c5-plan.md
+  §7). With processes on three hosts a reboot of any one is a stop.
+- **Cross-host clocks**: each host's offset to the operator recorded at
+  the preflight and in every sampler round; a run whose offsets exceed
+  the margin the judge and the bound assume (L-T7) is not evaluable.
+
+### 5.5 Conditions that depend on the reclaim
+
+C1b's 3,000 s, counted from D1's last acknowledged delete
+(r110-next-plan.md §6.4), is not loosened. At 100/s D1's 150,000 deletes
+take 1,500 s; a record becomes reclaimable about 1,290 s after its delete.
+So the reclaim has from about 1,290 s after D1's start to 4,500 s after
+it, 3,210 s, for 450,000 records:
+
+| Reading | Records/s needed | Source of the rule |
+| --- | --- | --- |
+| continuous drain inside the window | ≥ 140 | the arithmetic above |
+| S's conservative gate form (all of D1 within 1,200 s) | ≥ 375 | r110-next-plan.md §6.4 |
+
+Measured reclaim rates: 0.55 ms per record in a burst of 90,000 records on
+an idle 10⁶ cluster, about 1,800/s (ADR-0033 §4, §5); 149/s held for an
+hour, set by the workload (§4b); 107–213/s under churn and pressure
+(§4c); at least 96.2/s over 60 s in r110-c3's M2 (§15 "S1 values" item 5).
+**The needed rate is at or above every sustained rate measured**: a real
+risk, and a result if it fails, never a reason to change C1b.
+
+Stage 5: 2.25 × 10⁶ records become eligible at 300/s (100 deletes/s ×
+3). If the reclaim keeps pace, stage 5 is about 2.8 h; at 213/s it is
+about 3.5 h; at 149/s about 4.8 h, inside the 300 min maximum only just.
+
+GC must collect about 100 generations/s at 100 deletes/s. Measured: 44–80
+generations/s under churn and pressure (ADR-0033 §4c, set by the
+workload); about 1,800–2,600/s in process on FoundationDB for 256 KiB to
+1 MiB generations (RFC-009 §6.20). Unmeasured at L's shape.
+
+Two product limits bound the observation at L's queue sizes:
+
+- the GC snapshot counts at most 10,000 entries of each range
+  (`GC_SNAPSHOT_CAP`, `crates/controller/src/process.rs`), and a truncated
+  snapshot leaves a cohort phase not evaluable
+  ([cohort accounting](r110-cohort-accounting.md) §4, §7). At 100
+  deletes/s with a 600 s grace the retired queue holds about 60,000
+  entries: a CAP base must wait for it to drain below 10,000;
+- the backlog gauge counts at most 200,000 retired entries
+  (`GC_BACKLOG_CAP`, same file); above it the gauge is a lower bound.
+
+## 6. Time and budget
+
+E durations at four bucket rates, with S's churn (5 + 5/s), stage 5
+between "keeps pace" and 213 records/s, and the scrub at 0.5–1.5 h:
+
+| Rate | Stage 3 | Stage 4 | Stage 5 | Stage 7 | **Run** | Run + drain + collection |
+| --- | --- | --- | --- | --- | --- | --- |
+| 20/s (S's) | 8.6 h | 17.9 h | 11.2 h | 18.0–19.0 h | **58–59 h** | about 60 h |
+| 50/s | 3.6 h | 7.4 h | 4.9 h | 7.7–8.7 h | **26–27 h** | about 28 h |
+| 100/s (P) | 1.9 h | 4.0 h | 2.8–3.5 h | 4.3–5.3 h | **15.6–17.3 h** | 17.1–18.8 h |
+| 150/s | 1.4 h | 2.8 h | 2.1–3.5 h | 3.2–4.2 h | 12.0–14.4 h | 13.5–15.9 h |
+
+- **At S's 20/s, L does not fit**: about 60 h, two and a half 24 h
+  windows, and a run cannot span windows (r110-next-plan.md §5.2: the
+  window contains the run). This is what §11 there meant by "more than
+  one 24 h approval window at today's rates".
+- **At 100/s it fits one 24 h window**, with about 5–7 h to spare before
+  the 22 h of §5.4, **only if** the product sustains 100 requests/s of
+  1 KiB objects through the passes and the refusal (M4), the reclaim
+  keeps stage 5 near 3 h (§5.5) and the scrub stays near its E. None of
+  the three is measured.
+- If L's M shows that 100/s cannot be held, there are three ways, each a
+  maintainer's decision (D3): a smaller L (fewer objects: then it is not
+  10⁶ and does not verify the object scale); a run longer than 24 h under
+  a new window rule (exposed to the outage rate of §3); or no L on these
+  hosts. **An honest reading today is that L is feasible on this hardware
+  only at about five times S's rate, which is unmeasured.**
+
+Host-time budget for an L campaign (§7): at most 2 × 7 h for M and 2 ×
+22 h for the CAP and L1 runs: **about 58 h** at most, in at least four
+separate windows. Disk and memory as §4.4 and §4.5.
+
+## 7. Runs and the campaign
+
+Proposed shape (P), after r110-c5-plan.md §4, under its own campaign
+name, ledger, evidence root and approvals:
+
+| Run | Scale | Purpose | Maximum |
+| --- | --- | --- | --- |
+| **LM1** | ≤ 2 × 10⁵ objects (20 % of `R_b`, as M's 2 × 10⁴ was of S's), on L's layout, hosts, rate and concurrency, ≤ 6 × 10⁵ attempts | M1–M9 at L's placement (per host), `R_b` at the approved allotment, M4 at 100/s, M7 for the FoundationDB extrapolation, M6's scrub, the cross-host clock offsets, the snapshot's truncation | 6 h |
+| LM2 | as LM1 | only after an LM1 not Complete | 6 h |
+| **LCAP1** | L's stages and values | the reclaim's capacity at L's cohorts (P1 D1, P2 stage 5, P3 churn) under the cohort accounting, never judged; the gate rows 11, 13, 14 cannot be extrapolated from M (r110-c3's M2 measured no reclaim capacity, §15 "S1 values" item 5) | 20 h |
+| **L1** | L | judged; only after a Complete LM and LCAP with the gate after them `MET` | 20 h |
+
+Whether L needs its own CAP is an open decision (D4); the recommendation
+keeps it, for the reason in the table.
+
+A gate after LM, as S's (r110-next-plan.md §6.4) with L's values: the
+FoundationDB size at `R_b` × 1.5 within its cap and its host's space;
+each host's test directories within its space above the floor; each
+host's memory at `R_b` within its available memory less 2 GiB; the run
+within 20 h at M4's rates; stage 7 within its maximum; the C1b reading of
+§5.5; the churn sustained. Anything unknown is not met.
+
+## 8. Evidence size
+
+| Item | Basis | L (E) |
+| --- | --- | --- |
+| Ledger | about 475 B per attempt (run 3, after-0.2.0) | 1.6 GB at 3.40 × 10⁶ attempts; 2.0 GB at 4.13 × 10⁶ |
+| Gateway logs | 13.1 MB in M2, scaled by attempts to about 109 MB for S (§15 "S1 values" item 3): about 245 B per attempt | about 0.8–1.0 GB |
+| Samples | about 20 KB per round on one host (run 3); more families since (r110-c5-plan.md §6) and three hosts | about 0.1–0.4 GB over 22 h (5,280 rounds) |
+| Whole collection | r110-c3's CAP1 recorded 679,398,146 B (row B3) for S's program (about 1,520 B per planned attempt); r110-c5-plan.md §6 expects about 0.9 GB per CAP or S run | **5–7 GB per L-scale run**, scaled by attempts |
+| On the operator | the operator keeps each collection about twice (r110-next-plan.md §15 "CAP1" item 11) | 10–14 GB per run on HOST_C's evidence file system (root, 89–109 GB free; r110-c3's CAP2 preflight used a 25.5 GB floor there) |
+
+The maintainer's machine holds only a verified subset (its disk was 89 %
+used, r110-next-plan.md §15 "after c4 CAP1" item 3). On the hosts, the
+load host's data mount carries the ledger and logs during the run
+(§4.4's 4 GiB row).
+
+## 9. Tooling changes needed (not implemented here)
+
+Each its own reviewed PR with tests and mutation entries, none loosening
+a check (r110-next-plan.md §13):
+
+| # | Change |
+| --- | --- |
+| L-T1 | **Campaign and run IDs**: a new campaign name and run-ID pattern (for example campaign `r110-l`, run IDs `r110-l-<lm1\|lm2\|lcap1\|l1>-<UTC time>`), its own ledger and slot rules (§7), recognised by `campaign_of` and `label` (`benchmarks/linux/r110/campaign.py`, as `CAMPAIGN5`) |
+| L-T2 | **Multi-host placement**: per-host roles in the configuration (today one `load_host` and every service on it, `example-c3-m1.json`); `remote.cluster_services` starting each node, gateway, controller and FoundationDB on its host with the private FoundationDB's address shared; per-host run directories with markers; per-host teardown; per-host preflight (retained directories, free space against each host's cap and floor, memory, other work streams) |
+| L-T3 | **Guards and sampling on every test host**: the guard and sentinel on each, the heartbeat checked per host, the sampler's per-process RSS/CPU and `dir` targets per host, the watchdog's `test-dirs` per host |
+| L-T4 | **Load**: L's rate, burst and concurrency from the approved configuration; several gateway endpoints in one process (supported) as the default; if several load processes are needed, a split of the one budget (rate, attempts, bytes, live set) between them, merged ledgers ordered by wall clock, and T8's churn windows on the merged clock |
+| L-T5 | **Verification at 10⁶**: `Load.verify` without reading the whole ledger into memory (an on-disk index or a streaming pass); the judge and `derive-s` likewise on the operator |
+| L-T6 | **Values**: L's fractions, ceilings, band, stage maxima, run maximum, caps and evidence cap from the approved configuration (today `driver.SETTINGS`, `STAGE_MAX_S`, `budget.DEFAULTS` hold S's and refuse others, r110-next-plan.md §13 T2) |
+| L-T7 | **Clocks across hosts**: offsets recorded at the preflight and per sampler round; the judge's time comparisons and the cohort bound with a cross-host margin. The bound today assumes one host and one clock and refuses otherwise (cohort accounting §4: "A run whose processes are not on one host is not evaluable under this revision"): a revision of it, with its proof and model tests, is needed before an LCAP on O2 or O3 |
+| L-T8 | **The gate after LM and LCAP** with per-host rows (space, memory) and L's limits, computed again at L1's claim, as `gate.py` does for S |
+| L-T9 | **Collection** from three hosts within the window: per-host manifests, the 10 GiB evidence cap, `--log-cap` from LM's M9 so that no log is capped |
+| L-T10 | **Snapshot and backlog at L's sizes**: the analysis waits for a base whose GC snapshot is not truncated (§5.5) and treats the 200,000 backlog cap as a lower bound; whether the product's 10,000 snapshot cap needs raising for L is a product question (D9) |
+
+Testing on the hosts, as r110-next-plan.md §13.1: smoke scale only, own
+areas, never a source of plan values.
+
+## 10. Risks
+
+| # | Risk | Effect | Mitigation in this design |
+| --- | --- | --- | --- |
+| R1 | **One virtualisation host** for all three VMs; seven outages in the 17 days to 2026-12-09 (§3) | a 20 h run on three hosts ends Incomplete or Inconclusive on any outage; no result is host-independent | one run per slot, no retry under another name; the outage rate since the BIOS update read before L's approval; the backup of evidence is not an independent failure domain (r110-c5-plan.md §8) |
+| R2 | The private FoundationDB at 10⁶ larger than 6 GiB, or its memory above `--memory` | O2 and O3 do not fit (§4.4), or FoundationDB is killed | LM's M7 and M3 at 2 × 10⁵, the gate before any L-scale run |
+| R3 | 100 requests/s not sustained | L does not fit one window (§6) | LM's M4; the decision D3 |
+| R4 | The reclaim below 140–375 records/s at D1, or below 300/s for stage 5 | C1b Failed, or stage 5 over its maximum | LCAP measures it first; C1b is never changed (§5.5) |
+| R5 | The load's memory during verification | the load host below its memory floor in stage 7 | L-T5 |
+| R6 | The operator (driver, watchdog) on HOST_C with two storage nodes in every three-host option | a test-induced memory or disk stop on HOST_C also stops the monitor | per-host floors; an operator elsewhere is D6 |
+| R7 | The private FoundationDB on HOST_A with its system FoundationDB; HOST_A stopped during ADR-0033's §4c run (cause Unknown) | a stop of HOST_A stops the metadata | `status minimal` only; the 7 % root floor; the watchdog's `system-fdb` rule as in the 0.2.0 campaign |
+| R8 | Cross-host clocks | the cohort bound and the judge's times not valid | L-T7 |
+| R9 | The GC snapshot's 10,000-entry cap | a CAP phase not evaluable | L-T10, D9 |
+| R10 | First execution of L's program at its scale | a tooling fault in a 20 h run | the offline stage-path tests as CAP's (r110-next-plan.md §15 "CAP1" item 8), extended to three hosts; LM first |
+
+## 11. Open decisions for the maintainer
+
+| # | Decision | Options | Recommended |
+| --- | --- | --- | --- |
+| D1 | Placement and layout | O2 (overlapping, S's layout, 10⁶ records on node0 and node1) or O3 (disjoint, 5 × 10⁵ per node, more margin) | O2 |
+| D2 | What "10⁶" means | 10⁶ objects at the refusal (both options) or 10⁶ records on one node (O2 only) | both, with O2 |
+| D3 | Rate and window | 100/s in a 24 h window; or a smaller L; or a run longer than 24 h; or no L on these hosts | 100/s, conditional on LM's M4 |
+| D4 | An L CAP before L1 | keep (as r110-c5) or go to L1 after LM | keep |
+| D5 | Churn | S's 5 + 5/s (about 0.7 % of `R_b` in the pipeline) or scaled to S's share, 50 + 50/s (about 6.6 %, 150 records/s, 4.13 × 10⁶ attempts) or at LCAP's measured capacity (ADR-0033 §6's hour) | 5 + 5/s, unless the maintainer wants ADR-0033 §6's criterion, then LCAP's capacity |
+| D6 | The operator's place | HOST_C with nodes, or the maintainer's machine (disk 89 % used) | HOST_C, with R6 accepted |
+| D7 | Failure domain | `node` (run 3, S) or `host` (O2's groups span three hosts) | `node` |
+| D8 | The reconcile cycle | recorded only, or a criterion (for example the cycle inside the 900 s minimum orphan age and the 1,500 s settle, ADR-0033 §6) | recorded only; a criterion is a plan change made before LM |
+| D9 | The product's GC snapshot cap (10,000) | keep (and wait for small bases) or raise it for L (a product change with its own review) | keep; revisit after LM |
+| D10 | Budget | at most 4 counted runs, about 58 h of host time | as stated |
+
+## 12. Recommended option
+
+**O2**: run 3's overlapping layout with four 8 GiB nodes over the three
+hosts (node0, the private FoundationDB, the controller and one gateway on
+HOST_A; node1, a second gateway and the one load process on HOST_B; node2
+and node3 with the operator on HOST_C), a 100/s bucket with burst 25 and
+concurrency 32, S's stages and fractions at `R_b` ≈ 10⁶, S's churn,
+run maximum 20 h in a 24 h window, the campaign LM1 → (LM2) → LCAP1 →
+L1.
+
+Why: it is the only fitting option that keeps the layout S verifies, so L
+changes the scale, the placement and the rate but not the system's
+shape; and it is the only one that puts 10⁶ records and their delete
+reserve on one node, which is what the retest plan §3 names. Its margins
+(2.81 GB on HOST_C, 3.76 GB on HOST_A) are smaller than O3's; if LM shows
+the FoundationDB or the load's files larger than §4.4 assumes, **O3** is
+the fallback, and if neither fits, L does not run on these hosts.
+
+What has to be true, none measured yet: 100 requests/s held (M4), the
+FoundationDB within 6 GiB at 10⁶ (M7), the reclaim above about 140
+records/s at D1 and near 300/s in stage 5 (LCAP), the load's memory
+through verification (L-T5), and no outage of the virtualisation host
+for about 20 h.
+
+## 13. Sources
+
+r110-next-plan.md §1, §2, §4–§6, §9, §11–§13, §15 (records of
+2026-12-03 to 2026-12-13); r110-c5-plan.md §3–§8;
+r110-cohort-accounting.md §4, §6, §7;
+[after-0.2.0](../release/after-0.2.0.md#r-110-next-step);
+phase-4.1-r110-retest-plan.md §3, §4; phase-4.1-adr33.md §3–§6;
+phase-4.1-adr34.md §1, §3, §6; phase-4.0-scalability.md §1, §7, §9, §17;
+RFC-009 §6.20; `crates/storage-node/src/capacity.rs`;
+`crates/controller/src/process.rs` (`GC_SNAPSHOT_CAP`, `GC_BACKLOG_CAP`);
+`benchmarks/linux/r110/load.py`, `campaign.py`, `example-c3-m1.json`.

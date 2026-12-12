@@ -52,8 +52,11 @@ the environments described in their reports.
    S3 campaign covered versioning, concurrent writes, restarts and
    faults, followed by integrity checks. Hot-key contention remains
    Medium (availability). Fair per-key commit ordering with a bounded
-   wait remains P1 work, preserving transactional preconditions,
-   version order and retirement.
+   wait was since done for 0.2.0 as a FIFO turn per key in each gateway
+   with a 2 s wait bound and conflict backoff
+   ([ADR-0041](../adr/0041-hot-key-commit-queue.md),
+   [results](../verification/0.2.0-hot-key-results.md)); FoundationDB's
+   conflict check still orders commits between gateways.
 2. **R-113, intermittent `managed_restore` failures** — *done
    ([report](../verification/phase-4.1-r113.md)): expected protection
    met by a test race; tests synchronized, no product change.* The
@@ -72,7 +75,12 @@ the environments described in their reports.
    ([results](../verification/phase-4.1-r110-retest-results-2.md)): run 1
    (v2) Failed on C5 only, run 2 (v3) Passed every criterion with an
    earlier 0.1.0 candidate, run 3 (v3) with the 0.1.0 release binary was
-   Inconclusive (test hosts unreachable in stage 6).* The
+   Inconclusive (test hosts unreachable in stage 6). Since then the
+   [0.2.0 campaign](../verification/0.2.0-r110-results.md)'s run 3
+   Passed (small-allotment step only); r110-c3 and r110-c4 closed with
+   R-110 unresolved; [r110-c5](../verification/r110-c5-plan.md) is under
+   way; the 10⁶-object step is [designed, not
+   run](../verification/r110-l-design.md).* The
    implementation uses batched read-only
    judgments per listing page, bounded parallelism, settle time from the
    measured cycle, and a "pass running since" gauge. The subsequent
@@ -98,8 +106,11 @@ the environments described in their reports.
 5. **Transactions and conflicts per request:** count and reduce the
    remaining transactions and conflicts. Phase 4.0 observed about 3
    transactions per GET and 4 per PUT; ADR-0034 reduced the measured
-   GET count to about 2.01. Per-key contention and the remaining GET
-   work are still open.
+   GET count to about 2.01. Per-key contention was reduced in 0.2.0 by
+   ADR-0041's per-key commit turn (conflicted transactions per
+   acknowledged hot-key PUT from about 50 to 1.1,
+   [results](../verification/0.2.0-hot-key-results.md)); the remaining
+   GET work is still open.
 6. **Map-version read per request:** cache with bounded staleness backed
    by the nodes' epoch checks (an ADR on the correctness of a cached
    map), or a watch.
