@@ -3639,3 +3639,40 @@ campaign's own M. No run, claim, preflight or rehearsal, and no host
 contact for the campaign yet. Next: H′ built and pinned, the tools pinned,
 the ledger, each run's configuration and approval, and a formal preflight
 per run, then M1 → (M2) → CAP1 → (CAP2) → S1 one after another.
+
+### 2026-12-13, r110-c5: candidate H′ built and pinned, tools pinned (no run)
+
+No run, claim, preflight or rehearsal; no ledger yet. r110-c3 and r110-c4
+stay closed; H, its binary and its record are untouched.
+
+1. **The first build attempt was refused before any write** (2026-12-12):
+   `build-candidate`'s precheck took HOST_B's kept `r110-c3-bin` (H) and
+   r110-c3 CAP2's kept run directory for a live campaign. #137 (reviewed,
+   CI passed) makes the precheck look for the configured campaign's run
+   directories; any campaign's live process still refuses.
+2. **Candidate H′** is main's commit
+   **`c229ae75538981057081e78e769f52d531ce4445`** (the merge of #137; it
+   holds #131, #134 and #135; main's push CI passed on all 8 jobs). Built
+   on HOST_B on 2026-12-12 at 15:49:36Z by `driver.py build-candidate`
+   from a clean main checkout on the maintainer's machine, with no test
+   process on the host; the target directory removed after it (the copied
+   source and build log, 186 MiB, stay in `build-c229ae755389/` beside the
+   binary, as evidence).
+   - **Binary sha256: `99aa090484826851f89c24c2475802ae37026929b096e17ad427a915444927a5`**
+     (166,779,112 bytes; `--version` prints `arca-lake 0.2.1`: **not** the
+     published 0.2.1).
+   - **Build record sha256: `0ad171ef41fca47d3349d0618ef80609a43a60cf36e311c67e3c59ac509f3858`**.
+   - Paths on HOST_B: `~/r110-dev/r110-c5-bin/arca-lake-<commit>` and
+     `<binary>.build-record.json`, apart from H's `r110-c3-bin`.
+   - Record: `kind` `unpublished-candidate`; `source_sha` and
+     `main_at_build` H′; `rustc` 1.99.1 (pinned toolchain); `cargo` 1.99.1;
+     `Cargo.lock` sha256 `ae24182f…3f62`; target `x86_64-unknown-linux-gnu`;
+     `glibc_max` 2.39; `published` false; `cargo_configs` none; `build_env`
+     HOME, PATH, CARGO_INCREMENTAL, CARGO_TARGET_DIR.
+   - Both sha256 values were read again on HOST_B after the build; H's
+     binary (`89b45663…f995`) and record (`63d37df4…c46d`) read unchanged.
+3. **Tools** pinned at the same commit: `tools_sha256`
+   `574994033fb8ace7e126590b6c2d9e5c0f4bf9166d453a7118e59b23f4a3cb0e`.
+4. Next: r110-c5's operator area on HOST_C (tools from a `git archive` of
+   the pin, checked against `tools_sha256`), its ledger, M1's
+   configuration and approval, and M1's formal preflight.
