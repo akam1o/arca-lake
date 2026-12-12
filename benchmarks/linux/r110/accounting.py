@@ -27,6 +27,8 @@ PENDING = "arca_node_reclaim_pending_records"
 RUNNING = 'arca_controller_pass_running_since_seconds{{task="{}"}}'
 TASK_ERRORS = "arca_controller_task_errors_total"
 RECONCILE_ERRORS = "arca_controller_reconcile_errors_total"
+# 1 on the controller holding the lease (a follower exports zeros).
+LEADER = "arca_controller_leader"
 SNAP = {"retired": "arca_controller_gc_snapshot_retired_generations",
         "pending": "arca_controller_gc_snapshot_pending_generations",
         "shardless": "arca_controller_gc_snapshot_retired_shardless_generations",
@@ -217,7 +219,7 @@ class Bound:
         for _, en, v in self.ctl.rows:
             # The leader's only: a follower exports zeros, a former leader
             # keeps its last snapshot.
-            if all(k in v for k in SNAP.values()) and v.get("arca_controller_leader", {}).get("value") == 1:
+            if all(k in v for k in SNAP.values()) and v.get(LEADER, {}).get("value") == 1:
                 x = {k: v[key]["value"] for k, key in SNAP.items()}
                 if x["finished"] > 0 and x["truncated"] == 0:
                     snaps[(x["started"], x["finished"])] = x

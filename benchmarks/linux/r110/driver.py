@@ -1011,11 +1011,41 @@ class Run:
             self._block(f"target {n}: no sample started after the point's writes ended")
         return not missing
 
+    def _snapshot_quiet(self, samples, t):
+        """r110-c5's M points (r110-c5-plan.md §9): the controller's GC
+        snapshot read after ``t`` (the host's time when the point's wait
+        began) with nothing retired or pending and not truncated: no
+        generation outstanding that the backlog gauge could miss. Other
+        campaigns: no condition."""
+        if c3.campaign_of(self.cfg["run_id"]) != c3.CAMPAIGN5:
+            return True
+        # Every value from one sample: the newest controller sample with
+        # them all, fresh as ``_fresh`` takes it.
+        names = ("started", "finished", "retired", "pending", "truncated")
+        want = [accounting.SNAP[k] for k in names] + [accounting.LEADER]
+        x = next((x for x in reversed(samples) if x.get("target") == "controller"
+                  and x.get("status") in ("ok", "partial") and all(k in x["values"] for k in want)), None)
+        if x is not None and self.host_ms() - x["ended_wall_ms"] > 2 * self.iv_ms:
+            x = None
+        snap = {k: None if x is None else x["values"][accounting.SNAP[k]]["value"] for k in names}
+        leader = None if x is None else x["values"][accounting.LEADER]["value"]
+        # Its read began after ``t``, by the leader (a follower exports
+        # zeros).
+        if leader != 1 or snap["started"] is None or snap["started"] * 1000 <= t \
+                or any(snap[k] != 0 for k in ("retired", "pending", "truncated")):
+            self._block(f"controller GC snapshot: leader {leader}, {snap}, not quiet after {t}")
+            return False
+        self._snapshot_at = snap
+        return True
+
     def _point(self, stage, label, live):
         """M1's and M2's measuring point (r110-next-plan.md §6.1): the
         host time and the live objects the ledger acknowledges."""
-        self.tl.setdefault("m_points", []).append({"label": label, "stage": stage, "ms": self.host_ms(),
-                                                   "live": live})
+        p = {"label": label, "stage": stage, "ms": self.host_ms(), "live": live}
+        if c3.campaign_of(self.cfg["run_id"]) == c3.CAMPAIGN5:
+            # The quiet GC snapshot the point's wait ended on.
+            p["gc_snapshot"] = dict(self._snapshot_at)
+        self.tl.setdefault("m_points", []).append(p)
 
     def m3(self, st, deadline):
         bucket, fill, base = st["steps"]
@@ -1030,7 +1060,7 @@ class Run:
         # leaves a node between the points (§15 "R_b derivation fixed").
         t0 = self.host_ms()
         if not self.wait("3", deadline, lambda s: self._quiet(s) and self._complete(s) and self._settled(s)
-                         and self._sampled_after(s, t0)):
+                         and self._sampled_after(s, t0) and self._snapshot_quiet(s, t0)):
             return False
         self._point("3", "0", 0)
         for step, name in ((fill, "fill_acknowledged"), (base, "base_acknowledged")):
@@ -1041,7 +1071,7 @@ class Run:
         self.tl["3"].update(baseline_probe_started=True)
         t1 = self.host_ms()
         if not self.wait("3", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)
-                         and self._settled(s) and self._sampled_after(s, t1)):
+                         and self._settled(s) and self._sampled_after(s, t1) and self._snapshot_quiet(s, t1)):
             return False
         self._point("3", "1", len(fill["keys"]) + 1)
         return True
@@ -1052,7 +1082,7 @@ class Run:
             return False
         t2 = self.host_ms()
         if not self.wait("4", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)
-                         and self._settled(s) and self._sampled_after(s, t2)):
+                         and self._settled(s) and self._sampled_after(s, t2) and self._snapshot_quiet(s, t2)):
             return False
         s = self.cfg["settings"]
         self._point("4", "2", s["m_fill1"] + 1 + s["m_fill2"])

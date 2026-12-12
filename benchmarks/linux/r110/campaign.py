@@ -105,7 +105,27 @@ C4_MAX_RUNS = 3
 # their runs takes it, so implementing it makes neither runnable again.
 ACCT_RECORD = "2026-12-12, cohort accounting: P1 and P2 by a lower bound of the cohort's records"
 ACCT_REVISION = {"record": ACCT_RECORD, "phases": ["P1", "P2"], "needs": "the controller's GC snapshot"}
-RUN_IDS = {CAMPAIGN: RUN_ID, CAMPAIGN4: RUN_ID4}
+# The fifth campaign (docs/verification/r110-c5-plan.md; the user's decisions
+# of 2026-12-12): its own M on the candidate H′, CAP up to twice under the
+# cohort accounting revision, S1; five slots at most, none returned.
+CAMPAIGN5 = "r110-c5"
+C5_RECORD = "2026-12-12, a fifth campaign r110-c5: M, CAP up to twice and S1 on H′, cohort accounting"
+RUN_ID5 = re.compile(r"r110-c5-(m[12]|cap[12]|s1)-([0-9]{8}T[0-9]{6}Z)")
+C5_MAX_RUNS = 5
+# Each run that follows another of its kind names it (its rerun record).
+PREVIOUS5 = {"m2": "m1", "cap2": "cap1"}
+RUN_IDS = {CAMPAIGN: RUN_ID, CAMPAIGN4: RUN_ID4, CAMPAIGN5: RUN_ID5}
+
+
+def campaign_record(camp):
+    """The plan record a campaign's approvals name (None: r110-c3's name
+    none)."""
+    return {CAMPAIGN4: C4_RECORD, CAMPAIGN5: C5_RECORD}.get(camp)
+
+
+def previous(run_id):
+    """``{label: the label of the run it follows}`` of the run's campaign."""
+    return PREVIOUS5 if campaign_of(run_id) == CAMPAIGN5 else PREVIOUS
 # r110-c3's M2, inherited by r110-c4 and never re-judged: its run ID, its
 # result.json's sha256 (r110-c3's ledger, seq 7), the digest of the files
 # the gate reads (``inherited_digest``), its R_b (S's values follow by
@@ -126,8 +146,8 @@ PREFLIGHT_FILE = "{run_id}.preflight.json"
 
 
 def _parse(run_id):
-    """``(campaign, label)`` of a run ID of r110-c3 or r110-c4, else
-    ``(None, None)``."""
+    """``(campaign, label)`` of a run ID of r110-c3, r110-c4 or r110-c5,
+    else ``(None, None)``."""
     for camp, rx in RUN_IDS.items():
         m = rx.fullmatch(run_id) if isinstance(run_id, str) else None
         if not m:
@@ -711,9 +731,13 @@ def validate(cfg, error):
     rid = cfg["run_id"]
     k = kind(rid)
     rh = rehearsal(rid)
-    if "cohort_accounting" in cfg:
-        error(f"cohort_accounting: no campaign takes it yet ({CAMPAIGN} and {CAMPAIGN4} are closed; a new "
-              "campaign needs its own plan, pins and approval)")
+    # The cohort accounting revision: r110-c5's CAP runs only, and always
+    # (r110-c3 and r110-c4 are closed; S's verdict never reads it).
+    acct = not rh and campaign_of(rid) == CAMPAIGN5 and k == CAP
+    if acct and cfg.get("cohort_accounting") != ACCT_REVISION:
+        error(f"cohort_accounting: {ACCT_REVISION} ({CAMPAIGN5}'s CAP runs, exactly)")
+    if not acct and "cohort_accounting" in cfg:
+        error(f"cohort_accounting: {CAMPAIGN5}'s CAP runs only")
     if rh:
         # Never the campaign's: no attempt ledger to write, its own
         # campaign name, its run's directories outside the campaign's.
@@ -745,8 +769,10 @@ def validate(cfg, error):
             why = inherited_m_problem(cfg)
             if why:
                 error(why)
+        if camp == CAMPAIGN5 and "campaign_revision" in cfg:
+            error(f"campaign_revision: {CAMPAIGN}'s only, never {CAMPAIGN5}'s")
         # Each check of r110-c3's own, whatever the configuration holds.
-        if camp == CAMPAIGN and "inherited_m" in cfg:
+        if camp != CAMPAIGN4 and "inherited_m" in cfg:
             error(f"inherited_m: {CAMPAIGN4}'s only")
         # The revision (§15 "after CAP1: corrected rules"): CAP2's always,
         # S1's at its claim; exactly as the tools state it, never another run's
@@ -906,15 +932,23 @@ def check_approval(a, cfg, tools_tree):
     ``claim``'s."""
     lb, camp = label(cfg["run_id"]), campaign_of(cfg["run_id"])
     if lb is None:
-        raise Refused(f"{cfg['run_id']} is not a run of the {CAMPAIGN} or {CAMPAIGN4} campaign")
+        raise Refused(f"{cfg['run_id']} is not a run of the {CAMPAIGN}, {CAMPAIGN4} or {CAMPAIGN5} campaign")
     if a.get("campaign") != camp or a.get("campaign_run") != lb:
         raise Refused(f"the approval is not for run {lb} of the {camp} campaign")
-    c4 = camp == CAMPAIGN4
-    # r110-c4's approvals name its plan record; r110-c3's never do.
-    if c4 and a.get("campaign_record") != C4_RECORD:
-        raise Refused(f"campaign_record: {C4_RECORD!r} ({CAMPAIGN4}'s approvals)")
-    if not c4 and "campaign_record" in a:
-        raise Refused(f"campaign_record: {CAMPAIGN4}'s approvals only")
+    c4, c5 = camp == CAMPAIGN4, camp == CAMPAIGN5
+    # r110-c4's and r110-c5's approvals name their plan record; r110-c3's
+    # never do.
+    rec = campaign_record(camp)
+    if rec is not None and a.get("campaign_record") != rec:
+        raise Refused(f"campaign_record: {rec!r} ({camp}'s approvals)")
+    if rec is None and "campaign_record" in a:
+        raise Refused(f"campaign_record: {CAMPAIGN4}'s and {CAMPAIGN5}'s approvals only")
+    # r110-c5's CAP approvals name the cohort accounting revision, as their
+    # configuration does; no other approval names it.
+    if (c5 and kind(cfg["run_id"]) == CAP) != ("cohort_accounting" in a) \
+            or ("cohort_accounting" in a and a["cohort_accounting"] != cfg.get("cohort_accounting")):
+        raise Refused(f"cohort_accounting: {ACCT_REVISION}, in {CAMPAIGN5}'s CAP approvals and configurations "
+                      "alike, never elsewhere")
     if "rehearsal" in a:
         raise Refused("rehearsal: a rehearsal's approval never approves a run of the campaign")
     # CAP1's approval (§15 "CAP1") is its own: never an M's or an S's, and
@@ -950,14 +984,14 @@ def check_approval(a, cfg, tools_tree):
         if a.get("candidate") != "final":
             raise Refused("candidate: \"final\" (the published archive, §3)")
     revised = revision(a, cfg)
-    if c4:
+    if c4 or c5:
         if "campaign_revision" in a:
-            raise Refused(f"campaign_revision: {CAMPAIGN}'s only, never {CAMPAIGN4}'s")
+            raise Refused(f"campaign_revision: {CAMPAIGN}'s only, never {camp}'s")
     elif lb == "cap2" or "campaign_revision" in a:
         if not revised:
             raise Refused(f"campaign_revision: {REVISION}, in the approval and the configuration alike (CAP2 and S1 "
                           "only; §15 \"after CAP1: corrected rules\")")
-    top = C4_MAX_RUNS if c4 else REVISION["max_runs"] if revised else MAX_RUNS
+    top = C4_MAX_RUNS if c4 else C5_MAX_RUNS if c5 else REVISION["max_runs"] if revised else MAX_RUNS
     if type(a.get("campaign_slot")) is not int or not 1 <= a["campaign_slot"] <= top:
         raise Refused(f"campaign_slot: the slot (1 to {top}) the run takes in the attempt ledger (§7)")
     if revised and a["campaign_slot"] != REVISION["slots"][lb]:
@@ -973,12 +1007,13 @@ def check_approval(a, cfg, tools_tree):
         raise Refused("plan_commit: the plan's commit (§3)")
     if a.get("shard_bytes_per_object") != cfg["judgement"].get("shard_bytes_per_object"):
         raise Refused("shard_bytes_per_object: as the configuration's (§12.1, §14 item 7)")
-    if lb in PREVIOUS:
+    prev = previous(cfg["run_id"])
+    if lb in prev:
         r = a.get("rerun")
         if not isinstance(r, dict) or not all(isinstance(r.get(x), str) and r[x].strip() for x in RERUN_FIELDS):
             raise Refused(f"rerun: {', '.join(RERUN_FIELDS)} of the previous run, recorded before this one")
-        if label(r["previous_run_id"]) != PREVIOUS[lb]:
-            raise Refused(f"rerun.previous_run_id: run {PREVIOUS[lb]}'s ID")
+        if label(r["previous_run_id"]) != prev[lb] or campaign_of(r["previous_run_id"]) != camp:
+            raise Refused(f"rerun.previous_run_id: run {prev[lb]}'s ID of the {camp} campaign")
     pc = a.get("pin_changes", [])
     if not isinstance(pc, list) or not all(
             isinstance(x, dict) and x.get("item") in PIN_ITEMS and isinstance(x.get("record"), str)
@@ -1270,8 +1305,16 @@ def check_gate(entries, approval, run_id, cfg):
     for e in entries:
         if e["event"] == "verdict":
             last[e["run_id"]] = e
-    c4 = campaign_of(run_id) == CAMPAIGN4
-    if c4:
+    c4, c5 = campaign_of(run_id) == CAMPAIGN4, campaign_of(run_id) == CAMPAIGN5
+    if c5:
+        # r110-c5: its own M (M2's when it ran) and its Complete CAP.
+        m = c5_m(entries, by)
+        m_sha, m_dir = last.get(m, {}).get("result_sha256"), rs.get(m, {}).get("evidence_dir")
+        if m is None or verdict(entries, m) != COMPLETE:
+            raise Refused("the gate takes a Complete M of the campaign")
+        done = [by[x] for x in ("cap1", "cap2") if x in by and verdict(entries, by[x]) == COMPLETE]
+        cap = done[0] if done else None
+    elif c4:
         # r110-c4: M is the pinned M2 (``check_inherited_m``), never a line
         # of this ledger; the CAP is the campaign's Complete one.
         m, m_sha, m_dir = INHERITED_M["run_id"], INHERITED_M["result_sha256"], cfg["inherited_m"]["evidence_dir"]
@@ -1281,7 +1324,7 @@ def check_gate(entries, approval, run_id, cfg):
         m_sha, m_dir = last.get(m, {}).get("result_sha256"), rs.get(m, {}).get("evidence_dir")
         cap = by.get("cap2")
     if cap is None or last.get(cap, {}).get("result_sha256") != approval.get("cap_result_sha256"):
-        raise Refused(f"cap_result_sha256: not {'the Complete CAP' if c4 else 'CAP2'}'s result as the attempt ledger "
+        raise Refused(f"cap_result_sha256: not {'the Complete CAP' if c4 or c5 else 'CAP2'}'s result as the attempt ledger "
                       "recorded it")
     try:
         with open(approval["gate_record"], "rb") as f:
@@ -1346,6 +1389,8 @@ def check_slot(entries, run_id, command, revised=False):
         return rs[run_id]["slot"]
     if campaign_of(run_id) == CAMPAIGN4:
         return _slot_c4(entries, rs, lb)
+    if campaign_of(run_id) == CAMPAIGN5:
+        return _slot_c5(entries, rs, lb)
     if run_id in RETIRED:
         raise Refused(f"{run_id}: documentation only, never claimed (§15 \"after CAP1: Incomplete\")")
     by = {r["label"]: rid for rid, r in rs.items()}
@@ -1456,6 +1501,86 @@ def _slot_c4(entries, rs, lb):
     return len(rs) + 1
 
 
+def c5_m(entries, by):
+    """r110-c5's M: M2 if it ran, else M1 (its run ID), or None."""
+    return by.get("m2") or by.get("m1")
+
+
+def _slot_c5(entries, rs, lb):
+    """r110-c5's slot for a new run ``lb`` (r110-c5-plan.md §4): M1 first;
+    M2 only after an M1 recorded as not Complete, before any CAP; CAP1 only
+    after a Complete M (M2's when it ran); CAP2 only after a CAP1 recorded as
+    not Complete; S1 only after a Complete CAP (its gate is
+    ``check_gate``'s). Five at most, a consumed slot never returned."""
+    by = {r["label"]: rid for rid, r in rs.items()}
+    if lb in by:
+        raise Refused(f"{CAMPAIGN5}'s run {lb} took its slot as {by[lb]}: a new run ID adds none")
+    if len(rs) >= C5_MAX_RUNS:
+        raise Refused(f"the {CAMPAIGN5} campaign's {C5_MAX_RUNS} runs are used")
+    m = c5_m(entries, by)
+    m_done = m is not None and verdict(entries, m) == COMPLETE
+    if lb == "m1":
+        if rs:
+            raise Refused("m1 is the campaign's first run")
+    elif lb == "m2":
+        if (verdict(entries, by["m1"]) if "m1" in by else None) in (None, COMPLETE):
+            raise Refused("m2 only after an M1 recorded as not Complete")
+        if any(x in by for x in ("cap1", "cap2", "s1")):
+            raise Refused("no M after a CAP or S run")
+    elif lb == "cap1":
+        if not m_done:
+            raise Refused("CAP1 needs a Complete M (M2's when it ran)")
+        if "s1" in by:
+            raise Refused("no CAP after an S run")
+    elif lb == "cap2":
+        if (verdict(entries, by["cap1"]) if "cap1" in by else None) in (None, COMPLETE):
+            raise Refused("CAP2 only after a CAP1 recorded as not Complete (no CAP after a Complete CAP)")
+        if "s1" in by:
+            raise Refused("no CAP after an S run")
+    elif lb == "s1":
+        if not m_done:
+            raise Refused("S1 needs a Complete M")
+        if not [x for x in ("cap1", "cap2") if x in by and verdict(entries, by[x]) == COMPLETE]:
+            raise Refused("S1 only after a Complete CAP of the campaign, its result.json as recorded (and only with "
+                          "the gate after M and that CAP met, check_gate)")
+    else:
+        raise Refused(f"{lb}: not a run of the {CAMPAIGN5} campaign")
+    return len(rs) + 1
+
+
+def m_r_b(m_dir, result_sha256):
+    """``R_b`` derived (``derive_r_b``) from an M's evidence directory, its
+    ``result.json`` the one the ledger recorded. Raises ``Refused``."""
+    from . import gate
+    try:
+        m = gate.Run(m_dir)
+    except (OSError, ValueError, KeyError) as e:
+        raise Refused(f"M's evidence not read: {e}") from None
+    if m.result_sha256 != result_sha256:
+        raise Refused("M's result.json is not the one the attempt ledger recorded")
+    try:
+        return derive_r_b(m.cfg, m.tl, m.samples, m.result)["r_b"]
+    except (Underived, ValueError) as e:
+        raise Refused(f"R_b not derived from M: {e}") from None
+
+
+def check_c5_scale(entries, cfg):
+    """An r110-c5 CAP's configuration at S's values from the campaign's own
+    M (r110-c5-plan.md §4): its ``r_b`` the one derived from M's evidence
+    (M2's when it ran); S's fractions follow from it (``validate``).
+    Raises ``Refused``."""
+    rs = runs(entries)
+    by = {r["label"]: rid for rid, r in rs.items()}
+    m = c5_m(entries, by)
+    sha = next((e["result_sha256"] for e in reversed(entries) if e["event"] == "verdict" and e["run_id"] == m), None)
+    if m is None or verdict(entries, m) != COMPLETE or sha is None:
+        raise Refused("a CAP needs a Complete M of the campaign")
+    r_b = m_r_b(rs[m]["evidence_dir"], sha)
+    if cfg["settings"].get("r_b") != r_b:
+        raise Refused(f"settings.r_b: {r_b}, derived from {m}'s evidence (S's values from it), not "
+                      f"{cfg['settings'].get('r_b')}")
+
+
 def binary_pin(binary):
     """One digest of the binary under test: its kind, commit, sha256 and
     its build record's or archive's sha256 (M and S must name the same)."""
@@ -1511,13 +1636,16 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
         lb = label(rid)
         if campaign_of(rid) == CAMPAIGN4:
             check_inherited_m(cfg)
+        if campaign_of(rid) == CAMPAIGN5 and kind(rid) == CAP:
+            check_c5_scale(entries, cfg)
         if lb == "s1":
             check_gate(entries, approval, rid, cfg)
-        if lb in PREVIOUS:
+        prev = previous(rid)
+        if lb in prev:
             r = approval["rerun"]
             by = {x["label"]: k for k, x in rs.items()}
-            if by.get(PREVIOUS[lb]) != r["previous_run_id"]:
-                raise Refused(f"rerun.previous_run_id: {by.get(PREVIOUS[lb])} is run {PREVIOUS[lb]}")
+            if by.get(prev[lb]) != r["previous_run_id"]:
+                raise Refused(f"rerun.previous_run_id: {by.get(prev[lb])} is run {prev[lb]}")
             d = rs[r["previous_run_id"]]["evidence_dir"] or os.path.join(evidence_root, r["previous_run_id"])
             try:
                 rec = common.read_json(os.path.join(d, "rerun-record.json"))
