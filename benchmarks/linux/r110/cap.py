@@ -107,6 +107,21 @@ R9. No extrapolation: a phase not evaluable leaves its conditions not
 The compaction's tail (the time until each node's compaction backlog is
 back to its base and its compaction counters are still) is reported per
 phase, apart from the drain window.
+
+The cohort accounting revision (``campaign.ACCT_REVISION``; named by a
+configuration, refused by every campaign so far:
+docs/verification/r110-cohort-accounting.md §6). For P1 and P2 only, in
+place of R3's end and R5's "nothing else in the reclaimed counter" (a
+base not quiet, other stages' deletes, orphans reconciliation removed,
+shard writes refused for capacity, PUTs the commit queue refused): the end
+is the first controller sample where ``accounting.Bound``'s lower bound of
+the cohort's records reaches ``3n``; every other part of the count is a
+term of it, accounted, not assumed absent. R2's window, R4's rate (``3n``
+over it), R5's sampling, restart, leadership and fence checks (from the
+base's node reads), P1's refusal rule (R5a, the scenario) and R6 to R9 are
+kept; P2's admission course is recorded (a refusal adds no record the bound
+does not count). P3 keeps the rules above. A run without the revision
+keeps them all; a replay of one under it is diagnostic only.
 """
 
 import bisect
@@ -115,7 +130,7 @@ import os
 import statistics
 import sys
 
-from . import campaign as c3, common, judge, ledger as ledger_mod
+from . import accounting, campaign as c3, common, judge, ledger as ledger_mod
 
 COMPLETE, INCOMPLETE, NOT_RUN = c3.COMPLETE, c3.INCOMPLETE, judge.NOT_RUN
 
@@ -138,6 +153,8 @@ PHASES = {"P1": ("4",), "P2": ("5",), "P3": ("5-tail", "6")}
 # refusal at all in their window); every other phase may begin under a
 # refusal carried in from an earlier stage's recorded one.
 REFUSAL_FREE = ("P1",)
+# The phases the cohort accounting revision measures by its bound.
+ACCT_PHASES = ("P1", "P2")
 ADMISSION = "arca_gateway_admission_state"
 
 CONTROLLER = "controller"
@@ -389,7 +406,88 @@ def _tail(ix, nodes, base_ms, t_end, t_stop, iv):
     return {"per_node_s": out, "max_s": None if not vals or None in vals else max(vals)}
 
 
-def phase(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v):
+def accounted(cfg):
+    """Whether the run is under the cohort accounting revision."""
+    return (cfg or {}).get("cohort_accounting") == c3.ACCT_REVISION
+
+
+def cohort_ops(records, stages):
+    """The op_ids of the phase's cohort (``_deletes``'s operations)."""
+    intents, outcomes = {}, {}
+    for r in records or []:
+        if r.get("type") == "intent" and r.get("stage") in stages and r.get("op") == "DELETE" \
+                and r.get("kind") == "op":
+            intents.setdefault(r["op_id"], []).append(r)
+        elif r.get("type") == "outcome":
+            outcomes[(r["op_id"], r["attempt"])] = r
+    return {op for op, its in intents.items()
+            if not all((o := outcomes.get((i["op_id"], i["attempt"]))) is not None
+                       and o["result"] in ("refused", "not-sent") for i in its)}
+
+
+def phase_accounted(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v, smoke, out, n, t_s, t_last):
+    """P1 or P2 under the cohort accounting revision (the module's text)."""
+    iv, gap = v["interval_s"] * 1000, v["max_gap_factor"]
+    floor_s = GC_GRACE_S + cfg["settings"]["reclaim_retention_secs"]
+    need = RECORDS_PER_OBJECT * n
+    b = accounting.Bound(samples, [records] + (list(smoke) if smoke is not None else [None]),
+                         cohort_ops(records, stages), t_s, cfg, nodes, iv, gap)
+    if b.problems:
+        out["problems"] += [f"the cohort's bound: {x}" for x in b.problems]
+        return out
+    # The window's checks from the earliest base's node reads (every base
+    # the bound may take is at or after it).
+    base_ms = b.bases[0]["s_min"]
+    out.update(base_ms=base_ms, base_reclaimed=b.bases[0]["r_c2"], accounting=dict(b.parts))
+    t_end, why_last, got_parts = None, None, None
+    for t, x in ix.series(CONTROLLER, RECLAIMED, t_s):
+        lb, parts, why = b.at(t, x)
+        if why:
+            why_last = why
+            continue
+        if lb >= need:
+            t_end, got_parts = t, parts
+            out["cohort_lower_bound"] = lb
+            break
+    if t_end is None:
+        out["problems"].append(f"the cohort's {need} records not shown reclaimed by the evidence's end"
+                               + (f" (last unknown: {why_last})" if why_last else ""))
+        return out
+    t_e = t_s + floor_s * 1000
+    out["accounting"].update(got_parts)
+    out.update(end_ms=t_end, records=need, records_total_rise=got_parts["reclaimed_since_c2"],
+               window_start_ms=t_e, chain_floor_s=floor_s)
+    probs = window_problems(ix, nodes, base_ms, t_end, iv, gap)
+    if name in REFUSAL_FREE:
+        probs += refusal_problems(ix, tl, gateways, name, stages, base_ms, t_end, iv, gap)
+    else:
+        course = {}
+        for g in gateways:
+            pts = ix.series(g, ADMISSION, base_ms, t_end)
+            course[g] = [p for i, p in enumerate(pts) if i == 0 or p[1] != pts[i - 1][1]]
+        out["admission_course"] = course
+    if t_end <= t_e:
+        probs.append("drained before the chain's floor: the bound does not hold")
+    for k in ("arca_controller_reclaim_refused_total", "arca_controller_reclaim_errors_total"):
+        pts = ix.series(CONTROLLER, k, base_ms, t_end)
+        out[k] = (pts[-1][1] - pts[0][1]) if pts else None
+    passes = _passes(ix, nodes, t_s, t_end)
+    out["pass_list"] = passes
+    out["capacity"] = _capacity(passes, nodes)
+    out["first_reclaim_after_first_delete_s"] = (passes[0]["ms"] - t_s) / 1000 if passes else None
+    out["end_after_last_delete_s"] = (t_end - t_last) / 1000
+    w = (t_end - t_e) / 1000
+    out["window_s"] = w
+    # R4: the cohort's 3n over the window, never the count's whole rise.
+    out["drain_rate_records_per_s"] = need / w if w > 0 else None
+    last = max((t for target in [CONTROLLER] + list(nodes) for t, _ in ix.rows(target)), default=t_end)
+    out["compaction_tail"] = _tail(ix, nodes, base_ms, t_end, last, iv)
+    out["problems"] = probs
+    out["evaluable"] = not probs
+    return out
+
+
+def phase(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v, smoke=None):
     """One cohort's drain by R1 to R6 (``evaluable`` and its ``problems``)."""
     iv, gap = v["interval_s"] * 1000, v["max_gap_factor"]
     floor_s = GC_GRACE_S + cfg["settings"]["reclaim_retention_secs"]
@@ -401,6 +499,9 @@ def phase(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v):
         return out
     need = RECORDS_PER_OBJECT * n
     out["records_expected"] = need
+    if accounted(cfg) and name in ACCT_PHASES:
+        return phase_accounted(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v, smoke, out, n,
+                               t_s, t_last)
     base = None
     for t, x in reversed(ix.series(CONTROLLER, RECLAIMED, None, t_s)):
         if t_s - t <= gap * iv:
@@ -434,9 +535,13 @@ def phase(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v):
     probs = window_problems(ix, nodes, base_ms, t_end, iv, gap)
     # Nothing else in the reclaimed count: nothing in flight at the base,
     # and no other delete early enough to be reclaimed by the end.
-    if ix.before(CONTROLLER, "arca_controller_gc_backlog", t_s, gap * iv) != 0 \
-            or any(p != 0 for p in base_pending.values()):
-        probs.append(f"the base not quiet (GC backlog or records pending: {base_pending})")
+    backlog = ix.before(CONTROLLER, "arca_controller_gc_backlog", t_s, gap * iv)
+    if backlog != 0 or any(p != 0 for p in base_pending.values()):
+        # What was not quiet, with its sample times (the rule unchanged).
+        age = ix.before(CONTROLLER, "arca_controller_gc_backlog_oldest_age_seconds", t_s, gap * iv)
+        at = {nn: next((t for t, _ in reversed(ix.series(nn, PENDING, t_s - gap * iv, t_s))), None) for nn in nodes}
+        probs.append(f"the base not quiet (GC backlog {backlog}, its oldest {age} s, at the base sample {base_ms}; "
+                     f"records pending per node {base_pending} at {at})")
     other = sum(1 for r in records or [] if r.get("type") == "intent" and r.get("op") == "DELETE"
                 and r.get("stage") not in stages and base_ms <= r["wall_ms"] <= t_end - floor_s * 1000)
     if other:
@@ -497,11 +602,13 @@ def churn_trend(ix, nodes, p3, tl, v):
             "limit": GC_BUNCH_RECORDS, "passes": len(passes)}
 
 
-def analyse(samples, records, tl, cfg, nodes, gateways=("gateway0",)):
-    """Every phase by the rules, and the churn's trend."""
+def analyse(samples, records, tl, cfg, nodes, gateways=("gateway0",), smoke=None):
+    """Every phase by the rules, and the churn's trend. ``smoke``: the smoke
+    loads' ledgers (the cohort accounting revision's; None: not read)."""
     v = dict(judge.VALUES, **(cfg.get("judgement") or {}))
     ix = Index(samples)
-    out = {name: phase(ix, samples, records, tl, cfg, nodes, gateways, name, st, v) for name, st in PHASES.items()}
+    out = {name: phase(ix, samples, records, tl, cfg, nodes, gateways, name, st, v, smoke)
+           for name, st in PHASES.items()}
     out["P3"]["churn_trend"] = churn_trend(ix, nodes, out["P3"], tl, v)
     out["rules"] = {"pass_n_min": PASS_N_MIN, "gc_bunch_records": GC_BUNCH_RECORDS, "trend_passes": TREND_PASSES,
                     "allowance_s": RECLAIM_INTERVAL_S + judge.VALUES["interval_s"], "limits": LIMITS}
@@ -558,7 +665,8 @@ def gate(analysis, tl, cfg):
     return out
 
 
-def judge_cap(samples, records, tl, stop, cfg, nodes=("node0", "node1", "node2", "node3"), gateways=("gateway0",)):
+def judge_cap(samples, records, tl, stop, cfg, nodes=("node0", "node1", "node2", "node3"), gateways=("gateway0",),
+              smoke=None):
     """CAP1's outcome: ``Complete`` only when it ran S's stages to their end
     unstopped, nothing was found, the binary is shown, the churn was
     established and every phase is evaluable (a valid measurement; the
@@ -598,7 +706,7 @@ def judge_cap(samples, records, tl, stop, cfg, nodes=("node0", "node1", "node2",
     for why in (judge.binary_unverified(tl), judge.baseline_probe_lost(tl)):
         if why:
             missing.append(why)
-    analysis = analyse(samples, records, tl, cfg, nodes, gateways) if have and span else None
+    analysis = analyse(samples, records, tl, cfg, nodes, gateways, smoke) if have and span else None
     if analysis:
         for name in PHASES:
             if not analysis[name]["evaluable"]:
@@ -616,27 +724,42 @@ def judge_cap(samples, records, tl, stop, cfg, nodes=("node0", "node1", "node2",
             "never_judged": "CAP1 is never judged for R-110, and its data is never S's (§15 \"CAP1\")"}
 
 
-def report(d):
+DIAGNOSTIC = "diagnostic / non-admissible: a replay under rules the run did not run under"
+
+
+def report(d, replay_accounting=False):
     """The analysis and the gate's reclaim conditions of the run whose
     evidence is in ``d`` (offline: its config.json, timeline.json,
-    samples.json and ledger.json)."""
+    samples.json and ledger.json; the smoke loads' ledgers under the
+    cohort accounting revision). ``replay_accounting``: a run without the
+    revision analysed under it, labelled diagnostic and never admissible."""
     cfg = common.read_json(os.path.join(d, "config.json"))["config"]
     tl = common.read_json(os.path.join(d, "timeline.json"))
     samples = common.read_json(os.path.join(d, "samples.json"))
     records = common.read_json(os.path.join(d, "ledger.json"))
     nodes = tuple(f"node{i}" for i in range(cfg["settings"]["nodes"]))
-    a = analyse(samples, records, tl, cfg, nodes)
-    return {"run_id": cfg["run_id"], "kind": tl.get("kind"), "analysis": a, "gate": gate(a, tl, cfg)}
+    replay = replay_accounting and not accounted(cfg)
+    if replay:
+        cfg = dict(cfg, cohort_accounting=c3.ACCT_REVISION)
+    smoke = accounting.read_smoke(d) if accounted(cfg) else None
+    a = analyse(samples, records, tl, cfg, nodes, smoke=smoke)
+    out = {"run_id": cfg["run_id"], "kind": tl.get("kind"), "analysis": a, "gate": gate(a, tl, cfg)}
+    if replay:
+        # No gate verdict from a replay: diagnostic only, never admissible.
+        out = {"label": DIAGNOSTIC, **out, "gate": None, "analysis": {"label": DIAGNOSTIC, **a}}
+    return out
 
 
 def main(argv=None):
-    """``report <evidence directory>``: prints the analysis (offline only,
-    no host)."""
+    """``report [--replay-accounting] <evidence directory>``: prints the
+    analysis (offline only, no host)."""
     argv = sys.argv[1:] if argv is None else argv
+    replay = "--replay-accounting" in argv
+    argv = [a for a in argv if a != "--replay-accounting"]
     if len(argv) != 2 or argv[0] != "report":
-        print("usage: python3 -I -m r110.cap report <evidence directory>", file=sys.stderr)
+        print("usage: python3 -I -m r110.cap report [--replay-accounting] <evidence directory>", file=sys.stderr)
         return 2
-    print(json.dumps(report(argv[1]), indent=1, default=str))
+    print(json.dumps(report(argv[1], replay), indent=1, default=str))
     return 0
 
 
