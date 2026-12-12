@@ -20,7 +20,7 @@ IV, GAP = 15_000, 2.0
 T_S = 4000.0
 
 
-def scenario(seed=0, n=200, extra=None, until=T_S + 2600, **kw):
+def scenario(seed=0, n=200, extra=None, until=T_S + 2600, rate=20.0, **kw):
     """Smoke loads at 20 s, the fill at 2,000 s, the cohort's ``n`` deletes
     from ``T_S`` at 20/s; ``extra(m)`` adds more before the run."""
     m = am.Model(seed, **kw)
@@ -33,7 +33,7 @@ def scenario(seed=0, n=200, extra=None, until=T_S + 2600, **kw):
         m.put(2000 + i * 0.05, f"b{i:05d}")
     m.cohort = set()
     for i in range(n):
-        m.cohort.add(m.delete(T_S + i / 20, f"b{i:05d}", stage="4", cohort=True))
+        m.cohort.add(m.delete(T_S + i / rate, f"b{i:05d}", stage="4", cohort=True))
     if extra:
         extra(m)
     m.run(until)
@@ -180,6 +180,40 @@ class Oracle(unittest.TestCase):
             for i in range(10):
                 m.put(T_S + 300 + i * 30, f"r{i}", how="reserve", stage="5", kind="probe")
         self.check(scenario(extra=extra))
+
+    def test_p2_after_throttled_refusals_with_a_long_cohort(self):
+        # P2's shape: the cohort's deletes last longer than the GC grace, so
+        # every base needs a snapshot before them; stage 4 ended throttled,
+        # its last refusals in reserve_chunk (generations with no chunk
+        # record) still queued then, and stage 5's throttled probes refused
+        # the same way throughout. The snapshot's shardless count keeps them
+        # out of the bound.
+        # Stage 4 as S runs it: another cohort (D1) deleted early, then the
+        # fill's PUTs always in flight (a pending generation at every
+        # snapshot), throttled refusals in reserve_chunk, then refused by
+        # admission until stage 5. Only the snapshots of the last seconds
+        # have nothing pending and D1 done; their queue holds the throttled
+        # refusals.
+        def extra(m):
+            for i in range(100):
+                m.put(1500 + i * 0.05, f"d{i}")
+                m.delete(T_S - 2400 + i / 20, f"d{i}", stage="4")
+            for i in range(2300):
+                m.put(T_S - 2360 + i, f"p{i}", stage="4", latency=1.5)
+            for i in range(30):
+                m.put(T_S - 60 + i, f"r{i}", how="reserve", stage="4")
+            for i in range(30):
+                m.put(T_S - 30 + i, f"a{i}", how="admission", stage="4")
+            for i in range(45):
+                m.put(T_S + i * 20, f"q{i}", how="reserve", stage="5", kind="probe")
+        m = scenario(extra=extra, rate=0.25, until=T_S + 3400)
+        self.check(m, late_s=60)
+        # Without the shardless count, the same evidence never reaches 3n.
+        for x in m.samples:
+            if x["target"] == "controller":
+                x["values"]["arca_controller_gc_snapshot_retired_shardless_generations"]["value"] = 0
+        s = series(m, bound(m))
+        self.assertFalse(any(lb is not None and lb >= 600 for _, lb, _, _ in s))
 
     def test_a_put_without_an_answer_is_counted_until_the_end(self):
         # Pending until its lease expires after the base, reclaimed with the

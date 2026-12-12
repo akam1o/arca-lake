@@ -117,7 +117,7 @@ Then for a controller sample `t`, every term an upper bound:
 ```
 LB(t) = [R(t) − R(c2)]
         − Σ_i pending_i(s_i)          records retired by the node's read, not counted by c2
-        − 3·(max(0, Q − K) + P)        other generations queued or pending at the snapshot
+        − 3·(max(0, Q − S − K) + P)    other generations queued or pending at the snapshot
         − 3·E(b0 − δ, t)              generations the load retired after b0
         − 3·F(b0 − δ, t)              shard-bearing failures the counters show after b0
         − RC(t)                       reconciliation removals after the base
@@ -136,6 +136,16 @@ LB(t) = [R(t) − R(c2)]
   - acknowledged PUTs of a key with any earlier PUT attempt whose result
     is not `refused` or `not-sent` (an `unknown` one may have committed);
   - PUTs whose result is neither `ack`, `refused` nor `not-sent`.
+- `S` counts the retired generations the snapshot checked (the first 256
+  of the queue) and found with no chunk record and no cache placement, and
+  whose header is not a multipart root's. GC deletes the shards those
+  records name and nothing else (collecting a multipart root retires its
+  parts, so a root is never in `S`), and a retired generation takes
+  no new record of either kind (an append requires it pending; cache
+  population and tier switches require it committed), so GC retires no
+  record of theirs; shards they stored but never appended are orphans,
+  counted by `RC`. A `reserve_chunk` refusal (throttled) leaves such a
+  generation.
 - `K` counts the cohort's deletes acknowledged by `b0 − δ` that are
   proven to have retired an existing generation: the key's last earlier
   attempt (in any ledger) is an acknowledged PUT that ended before the
@@ -186,10 +196,16 @@ them).
 (A remark on evaluability, not on the bound: the cohort's own records are
 reclaimable no earlier than `t_s + 540 s`, so none is counted by `c2`.)
 
-**Objects of one chunk.** The proof takes a `SlowDown` from admission,
-`reserve_chunk` or placement as shard-free: true for an object of one
-chunk, which every configuration enforces (`object_size ≤ chunk_bytes`,
-§12.1 of r110-next-plan.md).
+**Preconditions on the load.** The proof takes a `SlowDown` from
+admission, `reserve_chunk` or placement as shard-free: true for an object
+of one chunk, which every configuration enforces (`object_size ≤
+chunk_bytes`, §12.1 of r110-next-plan.md). `S` and `K` are disjoint only
+if every object the load writes has a non-empty body (a zero-byte object
+has no chunk record, so its generation could be in both): every
+configuration fixes `object_size` at 1,024. The loads upload no multipart
+object (`Q`'s 3 records per generation and `S` both assume it).
+A binary that exports the snapshot without the shardless count (built
+before it was added) gives no bound: every snapshot key is required.
 
 **The end's delay.** The bound reaches `3n` once the cohort and every
 other generation it subtracts have been counted. Another generation
@@ -198,15 +214,18 @@ a write with no answer) delays the end, by up to its own chain: the
 window is then longer and the rate lower than the truth, on the safe
 side for the gate's conditions 13 and 14.
 
-**P2's viability.** A snapshot taken during the cohort's deletes holds
-cohort generations that `K` cannot credit (acknowledged after `b0`), so
-P2 needs a snapshot before its first delete whose queue holds only
-generations of three records each (`Q − K` counts 3 for each). A
-shard-free generation queued there (a `reserve_chunk` refusal while the
-tier is throttled, one GC grace before stage 5) keeps P2 short of `3n`:
-not evaluable, never passed. This is a risk to P2's evaluability, not to
-its soundness; the result records, per base and snapshot, what was
-subtracted.
+**P2's viability.** P2's cohort deletes last longer than the GC grace,
+and a snapshot taken during them holds cohort generations `K` cannot
+credit (acknowledged within `δ` of `b0`); an older snapshot taken while
+stage 4's fill had PUTs in flight counts them as pending (`P`), and one
+before D1's collection counts D1 in `E`. So P2 usually rests on a
+snapshot of the refusal's last seconds before stage 5, whose queue holds
+the throttled `reserve_chunk` refusals: `S` takes them out
+(`tests/test_accounting.py`, `test_p2_after_throttled_refusals_with_a_long_cohort`:
+evaluable with `S`, never without). A generation left in that queue
+*with* a chunk record and fewer than 3 records (a write failed after a
+partial placement) still keeps P2 short: not evaluable, never passed.
+The result records, per base and snapshot, what was subtracted.
 
 **When it is evaluable.** In a run without failures, the subtracted terms
 are the true numbers:
@@ -237,6 +256,10 @@ values are exported from one locked snapshot:
 
 - `arca_controller_gc_snapshot_retired_generations`;
 - `arca_controller_gc_snapshot_pending_generations`;
+- `arca_controller_gc_snapshot_retired_shardless_generations` (of the
+  first 256 retired generations, those with no chunk record and no cache
+  placement, and not multipart roots, read in the same transaction; a lower
+  bound; the number checked is `min(256, retired)`);
 - `arca_controller_gc_snapshot_truncated` (1 if either range exceeded the
   cap: the counts are then lower bounds);
 - `arca_controller_gc_snapshot_started_timestamp_seconds` and
@@ -255,8 +278,9 @@ former leader keeps its last snapshot.
 - the persistent format and the metadata schema;
 - every existing metric.
 
-**Cost.** One read transaction of at most 2 × 10,001 keys per GC pass
-(30 s interval). The cost is measured in §7.
+**Cost.** One read transaction of at most 2 × 10,001 keys and up to
+3 × 256 one-key reads, made one after another, per GC pass (30 s
+interval). The cost is measured in §7.
 
 ## 6. The protocol revision
 
@@ -314,8 +338,13 @@ campaign. Runs and campaigns before it keep their rules.
   Equivalent changes are not entries: a base later than `t_s + grace`
   (still sound, by `K`'s argument above), a node sample older than the
   gap and a failure counter missing (both already refused by the
-  coverage checks of the repair/migration and gateway counters).
+  coverage checks of the repair/migration and gateway counters), and
+  dropping the clamp `max(0, Q − S − K)` (`S` and `K` count disjoint
+  generations each in `Q` under the non-empty-body precondition, so the
+  difference is never negative).
 - **The product's export** is tested by itself (PR #131): the metadata
   count, the controller's export, the real GC pass through `/metrics`,
-  and a FoundationDB count and cost sample (CI: p50 9.6 ms at 2 × 10,000
-  keys, against 6.3 ms for the existing paged backlog read).
+  and a FoundationDB count and cost sample (CI, #131: p50 9.6 ms at
+  2 × 10,000 keys, against 6.3 ms for the existing paged backlog read;
+  with the shardless check of 256 entries, the figure CI prints for this
+  PR is recorded in its merge).

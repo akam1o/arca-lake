@@ -200,29 +200,70 @@ pub struct QueueCounts {
     pub pending: usize,
     /// A range had more than `cap` entries: the counts are lower bounds.
     pub truncated: bool,
+    /// Of the retired generations, those checked (the first `check` of the
+    /// queue) and found with no chunk record and no cache placement, and not
+    /// a multipart root: GC deletes no shard of theirs (it deletes what
+    /// those records name; a root's parts are retired when it is
+    /// collected), and a retired generation gets no new record of
+    /// either kind (appends require it pending; cache population and tier
+    /// switches require it committed). A lower bound of such generations in
+    /// the queue.
+    pub retired_shardless: usize,
 }
 
-/// [`QueueCounts`] of the store now, read only.
+/// [`QueueCounts`] of the store now, read only: each range up to `cap`,
+/// and the first `check` retired generations checked for chunk records,
+/// cache placements and their header's kind (up to three reads each).
 ///
 /// # Errors
 ///
 /// Backend errors.
-pub async fn queue_counts<S: KvStore>(store: &S, cap: usize) -> Result<QueueCounts> {
-    transact(store, cap, |tx, cap| {
+pub async fn queue_counts<S: KvStore>(store: &S, cap: usize, check: usize) -> Result<QueueCounts> {
+    transact(store, (cap, check), |tx, env| {
         Box::pin(async move {
+            let (cap, check) = *env;
             let want = cap.saturating_add(1);
             let retired = tx
                 .get_range(&keys::retired_until_range(u64::MAX), want, false)
-                .await?
-                .len();
+                .await?;
             let pending = tx
                 .get_range(&keys::pending_expired_range(u64::MAX), want, false)
                 .await?
                 .len();
+            let mut shardless = 0;
+            for (k, _) in retired.iter().take(check.min(cap)) {
+                let Some(generation) = keys::gen_from_index_key(k) else {
+                    continue;
+                };
+                if tx
+                    .get_range(&keys::gen_chunks_range(&generation), 1, false)
+                    .await?
+                    .is_empty()
+                    && tx
+                        .get_range(&keys::cache_placements_range(&generation), 1, false)
+                        .await?
+                        .is_empty()
+                {
+                    // A multipart root keeps no chunk record of its own, but
+                    // collecting it retires its parts (through its part
+                    // references, then the upload's part records): never
+                    // shardless. No header, or one that does not decode: not
+                    // counted (the count is a lower bound).
+                    let root = match generation_header(tx, &generation).await {
+                        Ok(h) => matches!(h.kind, GenKind::MultipartRoot { .. }),
+                        Err(MetaError::NoSuchGeneration | MetaError::Codec(_)) => true,
+                        Err(e) => return Err(e),
+                    };
+                    if !root {
+                        shardless += 1;
+                    }
+                }
+            }
             Ok(QueueCounts {
-                retired: retired.min(*cap),
-                pending: pending.min(*cap),
-                truncated: retired > *cap || pending > *cap,
+                retired: retired.len().min(cap),
+                pending: pending.min(cap),
+                truncated: retired.len() > cap || pending > cap,
+                retired_shardless: shardless,
             })
         })
     })

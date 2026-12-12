@@ -807,10 +807,10 @@ muts = [
  ("c4: the recomputed gate's M digest not compared", 'r110/campaign.py', '    if c4:\n        want["m_manifest_sha256"]', '    if False:\n        want["m_manifest_sha256"]', 'test_c4'),
  ("acct: the nodes' pending at the base not subtracted", 'r110/accounting.py', '                lb = reclaimed - b["r_c2"] - b["pend"] - RECORDS_PER_OBJECT * gens - rc', '                lb = reclaimed - b["r_c2"] - RECORDS_PER_OBJECT * gens - rc', 'test_accounting'),
  ("acct: reconciliation's removals not subtracted", 'r110/accounting.py', '                lb = reclaimed - b["r_c2"] - b["pend"] - RECORDS_PER_OBJECT * gens - rc', '                lb = reclaimed - b["r_c2"] - b["pend"] - RECORDS_PER_OBJECT * gens', 'test_accounting'),
- ("acct: the snapshot's queue not subtracted", 'r110/accounting.py', '                gens = max(0, x["retired"] - k) + x["pending"] + e + f', '                gens = x["pending"] + e + f', 'test_accounting'),
- ("acct: the snapshot's pending not subtracted", 'r110/accounting.py', '                gens = max(0, x["retired"] - k) + x["pending"] + e + f', '                gens = max(0, x["retired"] - k) + e + f', 'test_accounting'),
- ("acct: the load's events not subtracted", 'r110/accounting.py', '                gens = max(0, x["retired"] - k) + x["pending"] + e + f', '                gens = max(0, x["retired"] - k) + x["pending"] + f', 'test_accounting'),
- ('acct: the counted failures not subtracted', 'r110/accounting.py', '                gens = max(0, x["retired"] - k) + x["pending"] + e + f', '                gens = max(0, x["retired"] - k) + x["pending"] + e', 'test_accounting'),
+ ("acct: the snapshot's queue not subtracted", 'r110/accounting.py', '                gens = max(0, x["retired"] - x["shardless"] - k) + x["pending"] + e + f', '                gens = x["pending"] + e + f', 'test_accounting'),
+ ("acct: the snapshot's pending not subtracted", 'r110/accounting.py', '                gens = max(0, x["retired"] - x["shardless"] - k) + x["pending"] + e + f', '                gens = max(0, x["retired"] - x["shardless"] - k) + e + f', 'test_accounting'),
+ ("acct: the load's events not subtracted", 'r110/accounting.py', '                gens = max(0, x["retired"] - x["shardless"] - k) + x["pending"] + e + f', '                gens = max(0, x["retired"] - x["shardless"] - k) + x["pending"] + f', 'test_accounting'),
+ ('acct: the counted failures not subtracted', 'r110/accounting.py', '                gens = max(0, x["retired"] - x["shardless"] - k) + x["pending"] + e + f', '                gens = max(0, x["retired"] - x["shardless"] - k) + x["pending"] + e', 'test_accounting'),
  ("acct: the cohort's deletes taken from the queue unproven", 'r110/accounting.py', '            if before and before[-1][2] == "PUT" and before[-1][3] == "ack":', '            if True:', 'test_accounting'),
  ('acct: a reclaim pass across the base taken as over', 'r110/accounting.py', 'pred=lambda v: v == 0 or v * 1000 > s_max + DELTA_MS)', 'pred=lambda v: True)', 'test_accounting'),
  ("acct: the base's count read with the running mark", 'r110/accounting.py', '        c2 = None if c is None else self.ctl.first_started_after(c[1], RECLAIMED)', '        c2 = c', 'test_accounting'),
@@ -840,6 +840,7 @@ muts = [
  ('acct: K credits after an attempt still running', 'r110/accounting.py', '            if any(x[1] is None or x[1] > start or x[3] not in ("ack", "refused", "not-sent") for x in h[:k]):', '            if any(x[3] not in ("ack", "refused", "not-sent") for x in h[:k]):', 'test_accounting'),
  ('acct: K credits a key of another ledger', 'r110/accounting.py', 'if r.get("op_id") in cohort and r.get("key") not in keys0}', 'if r.get("op_id") in cohort}', 'test_accounting'),
  ('acct: events subtracted before they can be counted only', 'r110/accounting.py', '        t_e = t - (self.grace_s + earliest_reclaim_s(self.cfg)) * 1000 + DELTA_MS', '        t_e = t + 10 ** 9', 'test_accounting'),
+ ('acct: the shardless count not subtracted', 'r110/accounting.py', '                gens = max(0, x["retired"] - x["shardless"] - k) + x["pending"] + e + f', '                gens = max(0, x["retired"] - k) + x["pending"] + e + f', 'test_accounting'),
 ]
 
 # Entries whose removal makes the code under test wait for ever: their

@@ -29,6 +29,7 @@ TASK_ERRORS = "arca_controller_task_errors_total"
 RECONCILE_ERRORS = "arca_controller_reconcile_errors_total"
 SNAP = {"retired": "arca_controller_gc_snapshot_retired_generations",
         "pending": "arca_controller_gc_snapshot_pending_generations",
+        "shardless": "arca_controller_gc_snapshot_retired_shardless_generations",
         "truncated": "arca_controller_gc_snapshot_truncated",
         "started": "arca_controller_gc_snapshot_started_timestamp_seconds",
         "finished": "arca_controller_gc_snapshot_finished_timestamp_seconds"}
@@ -50,6 +51,7 @@ CONSTANT = ("arca_controller_leader_token", "arca_controller_leader_acquired_tot
             "arca_controller_passes_skipped_by_state_total")
 # Families the bound reads that the third campaign did not sample.
 CONTROLLER_FAMILIES = ("arca_controller_reconcile_errors_total", "arca_controller_gc_snapshot_retired_generations",
+                       "arca_controller_gc_snapshot_retired_shardless_generations",
                        "arca_controller_gc_snapshot_pending_generations", "arca_controller_gc_snapshot_truncated",
                        "arca_controller_gc_snapshot_started_timestamp_seconds",
                        "arca_controller_gc_snapshot_finished_timestamp_seconds",
@@ -395,12 +397,15 @@ class Bound:
                 e = n_intent - bisect.bisect_left(self.ev_done, min(b0, t_e))
                 f = f_end - self._failures_before(b0)
                 k = bisect.bisect_right(self.cohort_acks, b0)
-                gens = max(0, x["retired"] - k) + x["pending"] + e + f
+                # Retired generations with no chunk record put no record on
+                # the nodes through GC (their unappended shards are RC's).
+                gens = max(0, x["retired"] - x["shardless"] - k) + x["pending"] + e + f
                 lb = reclaimed - b["r_c2"] - b["pend"] - RECORDS_PER_OBJECT * gens - rc
                 if best is None or lb > best[0]:
                     best = (lb, {"base_node_reads_ms": [b["s_min"], b["s_max"]], "c2_ms": b["c2_ms"],
                                  "reclaimed_at_c2": b["r_c2"], "pending_at_base": b["pend"],
-                                 "snapshot": {k_: x[k_] for k_ in ("retired", "pending", "started", "finished")},
+                                 "snapshot": {k_: x[k_] for k_ in ("retired", "shardless", "pending", "started",
+                                                                   "finished")},
                                  "cohort_in_queue": k, "events_after": e, "failures": f, "reconcile_removed": rc,
                                  "reclaimed_since_c2": reclaimed - b["r_c2"]})
         parts.update(best[1])

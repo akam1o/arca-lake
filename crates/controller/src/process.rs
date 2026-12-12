@@ -1078,6 +1078,10 @@ const GC_PASS_BUDGET: Duration = Duration::from_secs(30);
 /// Entries of each range the GC snapshot counts at most.
 const GC_SNAPSHOT_CAP: usize = 10_000;
 
+/// Retired generations the GC snapshot checks for chunk records at most
+/// (three one-key reads each, in its one transaction).
+const GC_SNAPSHOT_CHECK: usize = 256;
+
 async fn gc_pass<S: KvStore>(
     meta: &S,
     clients: &NodeClients,
@@ -1152,7 +1156,8 @@ async fn gc_pass<S: KvStore>(
     // The retired queue and the pending index in one transaction (R-110
     // cohort accounting): observation only, nothing decided from it.
     let started_ms = now_ms();
-    let counted = arca_lake_metadata::ops::gc::queue_counts(meta, GC_SNAPSHOT_CAP).await;
+    let counted =
+        arca_lake_metadata::ops::gc::queue_counts(meta, GC_SNAPSHOT_CAP, GC_SNAPSHOT_CHECK).await;
     metrics.note_gc_snapshot(counted.as_ref().ok(), started_ms, now_ms());
     let expire_before = (!cfg.multipart_expiry.is_zero())
         .then(|| now_ms().saturating_sub(ms(cfg.multipart_expiry)));

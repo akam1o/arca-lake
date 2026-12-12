@@ -1106,3 +1106,48 @@ fn sweep_candidates_page_through_many_uploads() {
         assert_eq!(c.len(), 1000, "expired open uploads, at most the limit");
     });
 }
+
+/// R-110 cohort accounting: a retired multipart root keeps no chunk record
+/// of its own, but collecting it retires its parts; the GC snapshot never
+/// counts it as shardless, with its part references present or cleared.
+#[test]
+fn a_retired_multipart_root_is_never_counted_shardless() {
+    run(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Disabled, 1)
+            .await
+            .unwrap();
+        let up = multipart::create_upload(&kv, "b", "k", &UploadInfo::default(), 1)
+            .await
+            .unwrap();
+        let uid = up.upload_id;
+        upload_part(&kv, "b", "k", &uid, 1, 100, "e1", None, 2)
+            .await
+            .unwrap();
+        let root = new_gen_id();
+        multipart::complete(
+            &kv,
+            "b",
+            "k",
+            &uid,
+            &complete_req(&listed(&[(1, "e1")]), root, &Precondition::default(), "x"),
+            3,
+        )
+        .await
+        .unwrap();
+        object::delete_object(&kv, "b", "k", 4).await.unwrap();
+        let q = gc::queue_counts(&kv, 10, 10).await.unwrap();
+        assert_eq!((q.retired, q.retired_shardless), (1, 0));
+        // Its part references cleared (as a root step does): still a root.
+        transact(&kv, root, |tx, root| {
+            Box::pin(async move {
+                arca_lake_metadata::Txn::clear_range(tx, &keys::part_refs_range(root));
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        let q = gc::queue_counts(&kv, 10, 10).await.unwrap();
+        assert_eq!(q.retired_shardless, 0);
+    });
+}
