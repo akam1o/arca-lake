@@ -61,6 +61,7 @@ The proposed next steps are a repeatable training benchmark and a design
 for staging one dataset. The milestones above have no assigned releases
 or dates.
 
+- [Implementation order, dependencies and tests](docs/roadmap/tiering-implementation.md)
 - [Dataset-aware tiering: use case and completion criteria](docs/roadmap/dataset-aware-tiering.md)
 - [Engineering roadmap and phase records](docs/roadmap/README.md)
 - [Verification reports](docs/verification/README.md) and [known limitations](docs/guide/known-limitations.md)
