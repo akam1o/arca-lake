@@ -9,6 +9,7 @@ import random
 import statistics
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -70,6 +71,24 @@ def put_delta(before, after):
     return result
 
 
+def source_counts(url):
+    names = ["arca_gateway_put_in_flight", 'arca_gateway_put_phase_seconds_count{phase="total"}',
+             'arca_gateway_put_phase_seconds_count{phase="shard_write"}', replay.GET["streamed"]]
+    raw = replay.scrape(url, names)
+    return [raw[name] for name in names]
+
+
+def verify_setup(urls):
+    """Fresh gateways only: check both uploads, including the unused layout."""
+    expected = [[0, KEYS, KEYS * (SIZE // chunk), 0] for chunk in (4 * MIB, MIB)]
+    for i in range(3):
+        if i:
+            time.sleep(1)
+        if [source_counts(url) for url in urls] != expected:
+            raise ValueError("expected idle gateways with only 4 MiB and 1 MiB source uploads respectively")
+    return {"placements": [counts[2] for counts in expected], "idle_samples": 3}
+
+
 def trial(args):
     args.node, args.controller = [], None
     chunk = ORDER[args.index] * MIB
@@ -78,7 +97,8 @@ def trial(args):
     writes, reads = (FIXED_WRITES, FIXED_READS) if fixed else (WRITES, READS)
     common = [args.arcabench, "--endpoint", args.endpoint]
     data, control, paired = (f"{args.prefix}-{name}" for name in ("data", "control", "paired"))
-    for prefix in (data, control, paired):
+    sources = [data, f"{args.prefix}-small"] if args.source_metrics else [data]
+    for prefix in (*sources, control, paired):
         subprocess.run(common + ["--bucket-prefix", prefix, "--workload", "create-buckets"],
                        stdout=subprocess.DEVNULL, timeout=30, check=True)
     options = ["--concurrency", "1", "--size", str(SIZE), "--seed", str(seed)]
@@ -90,11 +110,18 @@ def trial(args):
         check(report, count, SIZE)
         return report
 
-    put(data, KEYS, args.source_endpoint if fixed else args.endpoint)
+    result = dict(index=args.index, chunk_bytes=chunk, seed=seed)
+    if args.source_metrics:
+        put(sources[0], KEYS, args.endpoint)
+        put(sources[1], KEYS, args.source_endpoint)
+        result["equal_setup"] = verify_setup((args.metrics, args.source_metrics))
+        data = sources[0] if chunk == 4 * MIB else sources[1]
+    else:
+        put(data, KEYS, args.source_endpoint if fixed else args.endpoint)
     rows = ranges(seed, reads)
     if fixed:
         baseline = put_snapshot(args.metrics)
-    result = dict(index=args.index, chunk_bytes=chunk, seed=seed, control=put(control, writes, args.endpoint))
+    result["control"] = put(control, writes, args.endpoint)
     if fixed:
         result["control_phases"] = put_delta(baseline, put_snapshot(args.metrics))
     for name, text, count, size, expected in (
@@ -144,6 +171,8 @@ def summarize(rows):
         raise ValueError("need all six trials in schedule order")
     if len({"paired_phases" in row for row in rows}) != 1:
         raise ValueError("cannot mix fixed and variable writer trials")
+    if any(row.get("equal_setup") != rows[0].get("equal_setup") for row in rows):
+        raise ValueError("cannot mix different source setups")
     for i, row in enumerate(rows):
         seed = 1 + i // 2
         if (row["index"], row["chunk_bytes"], row["seed"]) != (i, ORDER[i] * MIB, seed):
@@ -168,6 +197,7 @@ def main():
     run.add_argument("--arcabench", default="target/release/arcabench")
     run.add_argument("--endpoint", required=True)
     run.add_argument("--source-endpoint", help="fixed 4 MiB writer protocol: upload sources via this second gateway")
+    run.add_argument("--source-metrics", help="enable equal setup: second gateway metrics (1 MiB uploads)")
     run.add_argument("--metrics", required=True)
     run.add_argument("--prefix", required=True, help="fresh disposable bucket prefix")
     run.add_argument("--index", type=int, choices=range(len(ORDER)), required=True)
@@ -176,6 +206,10 @@ def main():
     if hasattr(args, "files"):
         print(json.dumps(summarize([json.loads(p.read_text()) for p in args.files]), indent=2))
     else:
+        if args.source_metrics is not None and (not args.source_metrics or not args.source_endpoint
+                                                or args.source_endpoint == args.endpoint
+                                                or args.source_metrics == args.metrics):
+            parser.error("equal setup needs two distinct gateways and metrics URLs")
         print(json.dumps(trial(args), sort_keys=True))
 
 

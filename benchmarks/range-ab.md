@@ -83,3 +83,25 @@ show two shard placements per object, one commit and one successful PUT.
 measures manifest batches and `commit` measures publication. These timers
 can overlap; do not add them or infer a request p99 from them. No other
 writes may reach the measured gateway.
+
+## Equal source setup
+
+To remove differences in preparation before the standalone PUT control,
+use fresh clusters with `GATEWAYS=2 CHUNK=4194304 GW1_CHUNK=1048576`
+**for every index**. Forward both gateway metrics (9500 and 9501).
+Supply the second URL to enable this protocol:
+
+```bash
+python3 -I benchmarks/linux/range_ab.py trial --index "$i" --prefix "equal-$i" \
+  --endpoint "$S3" --metrics "$METRICS" --source-endpoint "$SOURCE_S3" \
+  --source-metrics "$SOURCE_METRICS" > "equal-$i.json"
+python3 -I benchmarks/linux/range_ab.py compare equal-{0..5}.json  # after all six
+```
+
+Upload the same 16 objects first at 4 MiB via gateway 0 and then at
+1 MiB via gateway 1. Total per trial: 544 × 8 MiB. Require three
+gateway samples a second apart with 16 completed PUTs each, respectively
+32 and 128 chunk placements, no PUT in flight and no streamed GET bytes.
+This checks gateway activity, not device or controller quiescence.
+Only the source bucket selected for GETs varies within each pair.
+Keep the fixed-writer traffic, order and acceptance limits above.
