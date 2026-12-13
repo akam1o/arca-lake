@@ -22,6 +22,8 @@ This directory holds benchmark harnesses and *published* benchmark reports.
 
 [Replay verified GET traces](tier-replay.md) to compare a single durable
 tier, read-through caching and durable migration on the same inputs.
+Use the [range A/B protocol](range-ab.md) to test smaller chunks with
+full reads and independent writers as controls.
 
 ## Micro-benchmarks
 
