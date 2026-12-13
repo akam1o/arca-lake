@@ -1,6 +1,8 @@
-# R-110, a fifth campaign: plan (approved, not started)
+# R-110, a fifth campaign: plan (approved; closed 2026-12-13 after M1 and CAP1)
 
-Status: **revised to the user's decisions of 2026-12-12** (five slots,
+Status: **closed on 2026-12-13** after M1 and CAP1, both Complete; CAP2
+and S1 not run (r110-next-plan.md §15 "r110-c5: M1 and CAP1 Complete;
+S's stage 4 cannot judge C1 at 1 KiB"). Before that: **revised to the user's decisions of 2026-12-12** (five slots,
 CAP2 then S1 allowed; P2's evaluability risk mitigated first, §5; P2's
 refusal rules not applied under the revision), recorded in
 r110-next-plan.md §15; **approved by the user on 2026-12-12** (this text
