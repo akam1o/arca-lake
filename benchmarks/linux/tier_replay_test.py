@@ -26,6 +26,7 @@ class Replay(unittest.TestCase):
                    for phase in ("first", "repeat")] for mode in ("single", "cache", "migration")]
         self.assertEqual(len(list(compare.compare(trials))), 6)
         for change in (dict(trace_sha256="other"), dict(settle_s=5), dict(arcabench=report | {"size": 48}),
+                       dict(arcabench=report | {"reader": {"batch_reads": 2}}),
                        dict(checkpoint=dict(first=0, arcabench=report))):
             with self.assertRaisesRegex(ValueError, "different"):
                 list(compare.compare(trials[:2] + [[trials[2][0], trials[2][1] | change]]))
