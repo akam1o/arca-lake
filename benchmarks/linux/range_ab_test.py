@@ -12,6 +12,17 @@ spec.loader.exec_module(ab)
 
 
 class RangeAB(unittest.TestCase):
+    def test_both_layouts_are_stable_before_control(self):
+        good = [[0, 16, 32, 0], [0, 16, 128, 0]]
+        with patch.object(ab.time, "sleep"), patch.object(ab, "source_counts", side_effect=good * 3):
+            self.assertEqual(ab.verify_setup(("a", "b"))["placements"], [32, 128])
+        for bad in ([0, 16, 32, 0], [1, 16, 128, 0], [0, 16, 128, 1], [0, 0, 0, 0]):
+            with patch.object(ab.time, "sleep"), patch.object(ab, "source_counts", side_effect=good * 2 + [good[0], bad]):
+                with self.assertRaisesRegex(ValueError, "idle gateways"):
+                    ab.verify_setup(("a", "b"))
+        with self.assertRaisesRegex(ValueError, "source setups"):
+            ab.summarize([{"equal_setup": {}}] + [{}] * 5)
+
     def test_fixed_writer_histograms(self):
         def scrape(n):
             text = ""
