@@ -3676,3 +3676,60 @@ stay closed; H, its binary and its record are untouched.
 4. Next: r110-c5's operator area on HOST_C (tools from a `git archive` of
    the pin, checked against `tools_sha256`), its ledger, M1's
    configuration and approval, and M1's formal preflight.
+
+### 2026-12-13, r110-c5: M1 and CAP1 Complete; S's stage 4 cannot judge C1 at 1 KiB; r110-c5 closed (R-110 unresolved)
+
+No S run. r110-c5's CAP2 and S1 (and M2) are **not run, and their slots
+are not used**; the campaign is closed by the user's decision of
+2026-12-13 ("not to go at a snail's pace; close it for now"). H′, the
+tools pin (`c229ae75`, `57499403…`), the ledger, configurations,
+approvals and evidence are unchanged.
+
+1. **M1** `r110-c5-m1-20261212T160653Z` (slot 1), **Complete** (ledger
+   seq 4, `result.json` `b5684981…bb40`), run from 16:07 to about 17:58
+   UTC on 2026-12-12 (the run log's times): M1 to M9 measured, no stop,
+   no finding; each of the three points on the leader's GC snapshot read
+   after its wait began, nothing retired or pending; evidence manifest
+   complete (111 files). `R_b` 105,876 (`derive-s` and its `s_values`:
+   L0 63,525, D1 15,881, stage 4 at most 63,525, L1 31,762), the value
+   r110-c3's M2 gave.
+2. **CAP1** `r110-c5-cap1-20261212T175932Z` (slot 2, cohort accounting),
+   **Complete** (ledger seq 7, `result.json` `620c367f…a069b`), 8.0 h, no
+   stop, no finding; its `R_b` checked against M1's evidence at the
+   claim. CAP rows (`result.json` `gate`): 11 PASS (28,658 s), **13 PASS**
+   (D1's records reclaimed by 964 s after D1, limit 1,200 s), **14 PASS**
+   (D1's chain over by 1,362 s, limit 3,000 s), churn PASS. The cohort
+   accounting made P1 and P2 evaluable, where r110-c4's CAP1 could not
+   (§15 "after c4 CAP1").
+3. **The finding: S's stage 4 cannot judge C1a or C1b at 1 KiB.** Stage 4
+   runs D1, then the fill to the refusal, and only then waits for D1's
+   chain (`driver.s4`: that wait's limit is C1b's deadline, already past
+   by then, so it checks once). In CAP1's timeline, timed from D1's last
+   delete: D1's chain over by 1,362 s (row 14); C1b's deadline 3,000 s;
+   the refusal from 5,455 s, ended at 5,480 s (`refusal_ended_by` "D1's
+   chain over"); the quiet point recorded at 5,482 s;
+   `reclaimed_before_refusal` 47,643 (3 × D1's 15,881). S1 on this order
+   would get **C1b Failed** (the quiet point after the deadline, although
+   the reclaim met it; Inconclusive if its counters were not sampled) and
+   **C1a at best Inconclusive** (a 25 s refusal, under
+   `c1a_min_refusal_s` 600 s; Failed if reclaim refusals or errors rose
+   in it). **S could not be Passed**, and a C1b failure would be a tools
+   artifact, not the product's. The plan's own table (§5, stage 4: fill
+   "at most 107 min", C1b deadline "50 min after D1") shows the overlap;
+   c3's CAP1 showed the same timing (its refusal 6,231 s from stage 4's
+   start, D1's start: also past the deadline). The gate does not detect
+   it (rows 13 and 14 time the reclaim, not where the judge reads it).
+   Found by the independent review of the L design (#139), confirmed in
+   the code and in CAP1's timeline.
+4. **What a next campaign needs first** (not decided here): a plan
+   change of stage 4's order so that C1a and C1b see D1's reclaim under
+   the refusal (for example the fill to the refusal first, then D1 under
+   the refusal), its tools change reviewed, and a CAP of the new order
+   before any S. The cohort accounting and the GC snapshot (#131, #134)
+   carry over.
+5. **Hosts** (read after CAP1, 2026-12-13): boot IDs unchanged (HOST_A
+   `75c30dbc`, HOST_B `297ed286`, HOST_C `983ff1f2`); no test process on
+   HOST_B and no driver session on HOST_C. M1's (509 MiB) and CAP1's
+   (1.1 GiB) run directories stay on HOST_B's data mount (28.9 GB free;
+   their evidence collected on HOST_C); removing them needs the
+   maintainer's approval.
