@@ -11,8 +11,10 @@ T3 has an [operator guide](../guide/tiering.md). The first
 [range experiment](../../benchmarks/reports/2026-12-14-range-ab.md)
 reduced amplification but missed the concurrent PUT latency limit.
 The [fixed-writer comparison](../../benchmarks/reports/2026-12-14-fixed-writer.md)
-passed that limit but failed the standalone PUT control. Equalize source
-setup before reconsidering the default. T4–T8 remain proposals.
+passed that limit but failed the standalone PUT control. With
+[equal source setup](../../benchmarks/reports/2026-12-14-equal-setup.md)
+the control still varied before any reads. Check repeatability before
+reconsidering the 4 MiB default. T4–T8 remain proposals.
 
 | Order | Deliverable | Depends on | First users |
 | --- | --- | --- | --- |
