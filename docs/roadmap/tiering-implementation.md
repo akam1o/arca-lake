@@ -9,8 +9,10 @@ and a [three-mode smoke comparison with checkpoint PUTs](../../benchmarks/report
 Reader waits, sustained interference and heterogeneous media remain open.
 T3 has an [operator guide](../guide/tiering.md). The first
 [range experiment](../../benchmarks/reports/2026-12-14-range-ab.md)
-reduced amplification but missed the concurrent PUT latency limit;
-a change meeting both targets remains open. T4–T8 remain proposals.
+reduced amplification but missed the concurrent PUT latency limit.
+The [fixed-writer comparison](../../benchmarks/reports/2026-12-14-fixed-writer.md)
+passed that limit but failed the standalone PUT control. Equalize source
+setup before reconsidering the default. T4–T8 remain proposals.
 
 | Order | Deliverable | Depends on | First users |
 | --- | --- | --- | --- |
