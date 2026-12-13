@@ -105,9 +105,11 @@ FoundationDB runs (r110-next-plan.md §9); memory ≥ 1 GiB and root
 ≥ 3 GiB on every host.
 
 **No session while an R-110 run holds the hosts.** The hosts carry one
-load at a time (r110-next-plan.md §8); r110-c5 is under way, and its
-runs, run directories, binaries, ledgers and evidence are never read,
-written or used by this plan.
+load at a time (r110-next-plan.md §8). r110-c5 is closed
+(r110-next-plan.md §15 "2026-12-13, r110-c5: M1 and CAP1 Complete; S's
+stage 4 cannot judge C1 at 1 KiB; r110-c5 closed (R-110 unresolved)");
+the runs, run directories, binaries, ledgers and evidence of every R-110
+campaign are never read, written or used by this plan.
 
 Layouts (P), each the one an earlier baseline was measured on, so that
 the reference values stay comparable in shape:

@@ -72,22 +72,29 @@ it would not by itself close R-110 (r110-next-plan.md §2, §12).
 None holds today. L's plan is not approved, and no L run is made, before
 all of these:
 
-1. **An S run Passed** in a campaign (today r110-c5's S1, which runs only
-   after a Complete CAP with the gate met; r110-c5-plan.md §4, §5). r110-c3
-   and r110-c4 closed with no S run (r110-next-plan.md §15, 2026-12-12).
-2. **M's, CAP's and S's measurements reviewed** in a dated record: `c_r`
+1. **S's stage-4 order changed** by a reviewed plan change (D13, L-T14).
+   S's present order (D1, then the fill to the refusal, then the quiet
+   point) cannot judge C1a or C1b at 1 KiB objects: established at S's
+   scale by r110-c5's CAP1 (§5.5; r110-next-plan.md §15 "2026-12-13, r110-c5: M1 and CAP1 Complete; S's stage 4 cannot judge C1 at 1 KiB; r110-c5 closed (R-110 unresolved)" (PR #140)). L inherits the order, so it is
+   blocked by the same finding.
+2. **An S run Passed** in a campaign, **on the changed order**. This is
+   blocked until precondition 1 holds: r110-c3 and r110-c4 closed with no
+   S run (r110-next-plan.md §15, 2026-12-12), and r110-c5 closed after M1
+   and CAP1, both Complete, with CAP2 and S1 not run (the user's decision,
+   §15 record above). An S Passed needs a new campaign with the new order.
+3. **M's, CAP's and S's measurements reviewed** in a dated record: `c_r`
    and `R_b` (M1), memory per process (M3), rates and latencies at the
    bucket (M4), pass times and the reclaim (M5; the CAP phases P1–P3), the
    scrub (M6), the private FoundationDB's size (M7), node directories (M8)
    and evidence per attempt (M9). Every E of this design is replaced by an
    L pre-measurement (§7), never by S's numbers alone.
-3. **The tooling changes of §9** implemented, reviewed and merged, with
+4. **The tooling changes of §9** implemented, reviewed and merged, with
    their tests and mutation entries, as T1–T8 were (r110-next-plan.md §13).
-4. **The hosts**: free space and memory re-read at a preflight (the
+5. **The hosts**: free space and memory re-read at a preflight (the
    figures of §3 are 2026-12-13's); c5's run directories collected and
    removed only with the user's approval; no other work stream on the
    hosts during an L run (r110-next-plan.md §8).
-5. **The maintainer's decisions** of §11, and the plan's approval.
+6. **The maintainer's decisions** of §11, and the plan's approval.
 
 ## 3. Environment constraints
 
@@ -96,7 +103,7 @@ all of these:
 | Hosts | HOST_A, HOST_B, HOST_C: 4 CPUs, about 7.5 GB RAM each, no swap | the maintainer; [phase-4.0](phase-4.0-scalability.md) §1 (4 vCPUs, 7.7 GB) |
 | Failure domains | one virtualisation host for all three: not independent | r110-next-plan.md §4.1; §15 "after CAP2" item 6 |
 | System FoundationDB | on HOST_A and HOST_B: `status minimal` only, never touched | r110-next-plan.md §4.1, §8 |
-| Data mount `/mnt/arca-fdb` | 33.5 GB on each host; free 2026-12-13: HOST_A about 30.6 GB, HOST_B about 30.0 GB (r110-c5 M1's run directory kept: reported by the operator, not yet recorded in §15), HOST_C about 31.8 GB | the maintainer |
+| Data mount `/mnt/arca-fdb` | 33.5 GB on each host; free 2026-12-13: HOST_A about 30.6 GB, HOST_B about 30.0 GB (r110-c5's M1 run directory kept), HOST_C about 31.8 GB | the maintainer |
 | Root file systems | about 89–109 GB free | the maintainer |
 | Free-space stop | every written file system: below max(10 GiB, 20 %) = 10 GiB (10.74 GB; 20 % of 33.5 GB is 6.7 GB); `/` with a system FoundationDB: 7 % stop, 10 % preflight | r110-next-plan.md §9 (T4, T5) |
 | Watchdog floors | free memory ≥ 1 GiB and free root ≥ 3 GiB on every host | the maintainer; r110-next-plan.md §9; retest plan §4.2 (`MIN_DISK_GB`) |
@@ -122,7 +129,7 @@ the later record is shorter and has none).
 
 | Quantity | Value | Source |
 | --- | --- | --- |
-| Node capacity per 1 KiB record, `c_r` | 8,192.4096 B (5,120,256 / 625): a 4 KiB-aligned record and its 4 KiB delete reserve | r110-c3 M2, r110-next-plan.md §15 "S1 values" item 2; r110-c5 M1 (Complete, `R_b` 105,876) gives the same figure: reported by the operator, not yet recorded in §15 |
+| Node capacity per 1 KiB record, `c_r` | 8,192.4096 B (5,120,256 / 625): a 4 KiB-aligned record and its 4 KiB delete reserve | r110-c3 M2, r110-next-plan.md §15 "S1 values" item 2; r110-c5's M1 (Complete, `R_b` 105,876) gives the same `R_b`: r110-next-plan.md §15 "2026-12-13, r110-c5: M1 and CAP1 Complete; S's stage 4 cannot judge C1 at 1 KiB; r110-c5 closed (R-110 unresolved)" (PR #140) |
 | Fixed reserve, 64 MiB segments | 201,326,592 B (192 MiB): `max(2 × 64 MiB + 64 MiB, A / 50)`, at most `A / 4`; 192 MiB for any allotment `A` from 768 MiB to 9.375 GiB | `Reserve::default_for`, `crates/storage-node/src/capacity.rs` |
 | Delete reserve | `(records + 1024) × 4,096` B (the slack 1,024 records is 4 MiB) | `delete_reserve`, `DELETE_SLACK_RECORDS`, same file |
 | Records at the refusal | `R_b ≈ (A − 192 MiB − 4 MiB) / c_r` (E; the plan's exact rule is M's derivation, r110-next-plan.md §15 "R_b derivation fixed") | r110-next-plan.md §4.2 |
@@ -329,7 +336,7 @@ S's seven stages, order and exit conditions are kept (r110-next-plan.md
 | 1 Preflight | every host (§9 L-T2) | minutes | 30 min |
 | 2 Smoke | as S | minutes | 30 min |
 | 3 Fill and baseline | 600,000 PUTs at 100/s, then the settle | 1.9 h | 180 min |
-| 4 Pressure | D1's 150,000 deletes at 100/s (25 min, longer than the reclaim lag: §5.5, L-T12); the fill to the refusal at half rate, 50/s (about 550,000 PUTs, 3.1 h); the hold; D1's chain and C1b's deadline inside it | 4.0 h | 330 min |
+| 4 Pressure | **S's order, which cannot judge C1 at small objects (§5.5, D13): a changed order is a precondition (§2).** As S runs it today: D1's 150,000 deletes at 100/s (25 min, longer than the reclaim lag: §5.5, L-T12); the fill to the refusal at half rate, 50/s (about 550,000 PUTs, 3.1 h); the hold; D1's chain and C1b's deadline inside it | 4.0 h | 330 min |
 | 5 Drain and recovery | 750,000 deletes at 100/s (2.1 h); the last records' chain (about 1,290 s and one reclaim interval); then about 22 min after the reclaim ends (a compaction pass, C2's 600 s hold, C3a's 600 s window); longer if the reclaim is below the eligibility rate (§5.5) | 2.8–3.7 h | 300 min |
 | 6 Steady churn | 5,400 s, as S | 1.5 h | 100 min |
 | 7 Integrity | settle 25 min; verification of about 1.23 × 10⁶ keys (300,000 live, 150,000 + 750,000 + 27,000 deleted) at 100/s (3.4 h); manifests and the scrub of every group (0.5–1.5 h, below) | 4.3–5.3 h | 390 min |
@@ -397,8 +404,51 @@ Re-derived for L (P):
 
 ### 5.5 Conditions that depend on the reclaim
 
+**S's stage-4 order cannot judge C1a or C1b at small objects
+(established at S's scale).** S's stage 4 runs D1, then the fill to the
+refusal, then waits for the quiet point (`Driver.s4`,
+`benchmarks/linux/r110/driver.py`). r110-c5's CAP1 ran it at S's values
+(`R_b` 105,876; r110-next-plan.md §15 "2026-12-13, r110-c5: M1 and CAP1 Complete; S's stage 4 cannot judge C1 at 1 KiB; r110-c5 closed (R-110 unresolved)" (PR #140)). Timed from D1's last delete:
+
+| Event | Time |
+| --- | --- |
+| all 47,643 of D1's records reclaimed (gate row 13: 964 s after D1; row 14: 1,362 s) | before the refusal |
+| C1b's deadline | 3,000 s |
+| the refusal began | 5,455 s |
+| the refusal ended | 5,480 s (25 s) |
+| the quiet point recorded | 5,482 s |
+
+On this timeline the judge gives **C1b Failed**, a tools artifact: the
+driver records the quiet point only after the fill, and `judge.c1b`
+fails a quiet point after the deadline ("D1's chain over at …, after the
+deadline"), though D1 was reclaimed long before it. It gives **C1a
+Inconclusive**: the refusal lasted 25 s against `c1a_min_refusal_s`
+600 s, and D1's reclaim was over before it began, so nothing of D1 could
+be reclaimed during it. The user closed r110-c5 on this finding (CAP2 and
+S1 not run). CAP1's other gate rows (11, 13, 14 and the churn) passed.
+
+**L inherits it, worse**: at L the fill to the refusal takes about 3 h
+after D1 (§5.3) against about 1.5 h at S. So **a changed stage-4 order is
+a precondition of L** (§2, D13, L-T14), as a reviewed plan change made
+for S first. One candidate: the fill to the refusal first, then D1 under
+the refusal (deletes are never refused, `crates/storage-node/src/capacity.rs`
+module doc), then the hold and the quiet point within C1b's deadline. What
+such an order must also settle, before it is adopted:
+
+- **the refusal must last through D1's reclaim**: C1a needs 10 % of D1's
+  records reclaimed during the refusal, and D1's reclaim returns space,
+  which can end the refusal early, as it did in the retest of 2026-11-21
+  ("the space they returned ended the refusal about 3 min before D1
+  matured", [risk register](../architecture/risks.md) R-110,
+  [results](phase-4.1-r110-retest-results.md));
+- **CAP's P1** is defined as D1 reclaimed with no refusal ("P1 keeps its
+  refusal-free rule", r110-c5-plan.md §5; cohort accounting §6), so a CAP
+  of the new order needs its P1 redefined and its bound reviewed again;
+- the quiet point and C1b's deadline counted from D1's last delete, not
+  from the fill.
+
 **How the judge counts D1 today, and why it matters at 100/s** (H1 of
-the review). `judge.c1b` takes D1's reclaimed records only from
+the first review). This holds under either order. `judge.c1b` takes D1's reclaimed records only from
 `d1_done_ms`, D1's last acknowledged delete
 (`d1_reclaimed_bound(samples, t_d, t_q + 2 * iv, …)` in
 `benchmarks/linux/r110/judge.py`), and needs `3 × d1` of them; a
@@ -420,26 +470,53 @@ lost. Two ways, one of them required before LM (D12):
   r110-next-plan.md §15 "CAP1" R7). That is a per-step rate above the
   run's 100/s bucket (L-T6), and at D1 ≤ 165,000 (the ceiling) about
   147/s.
-- **Count from D1's first delete** (L-T12): the reclaimed count and every
-  subtraction (reconciliation's removals, node capacity refusals, the
-  commit queue's refusals) taken from D1's first delete. Stage 3 ends
-  only when the GC backlog is 0 and no node has a pending record
-  (`driver.py` `_quiet`), and no other delete runs during D1, so a
-  record reclaimed from D1's first delete on is D1's or one of the
-  subtracted kinds. This argument must be reviewed, with tests and
-  mutation entries, as **not loosening** C1b; in S's shape (D1 shorter
-  than the lag) it counts the same records as today.
+- **Count from D1's first delete** (L-T12): the reclaimed count taken
+  from D1's first delete, and every subtraction from a quiet point
+  before any write that could leave records: reconciliation's removals,
+  node capacity refusals, the commit queue's refusals, and **PUTs that
+  failed after placement with `TooManyRetries`**, bounded by
+  `arca_gateway_meta_txn_exhausted_total` (process-wide, so an upper
+  bound: r110-next-plan.md §15 "after c4 CAP1" item 5), 3 records each.
+  The quiet point must rest on the **GC snapshot**, not only on the
+  backlog gauge: H does not export the gauge's freshness, and it keeps
+  its last value when its read fails (§15 "after c4 CAP1" item 5). Today
+  stage 3 ends on `_quiet` (the gauge and the nodes' pending records);
+  `_snapshot_quiet` (the leader's snapshot read after the wait began,
+  nothing retired or pending, not truncated) is applied only at
+  r110-c5's M points (`driver.py`). L-T12 adds it at the quiet point it
+  counts from.
+
+  Why nothing else can be counted. A reclaim removes a record a node
+  holds as pending; a record becomes pending only when GC retires its
+  generation. At the snapshot-quiet point no generation is retired or
+  pending in the metadata and no node holds a pending record, so every
+  record reclaimed later belongs to a generation retired later. In the
+  span the only deletes are D1's (the baseline probe only reads); any
+  other retirement is of a write that failed or was aborted, each kind
+  with a counter subtracted above at 3 records per event, or an orphan
+  reconciliation removed (subtracted one for one). Repair, migration and
+  cache writes are not configured, and a rise of their counters leaves
+  the phase not evaluable, as under the cohort accounting
+  (r110-c5-plan.md §5; cohort accounting §2). So the
+  bound counts **no more** of D1's records than were reclaimed, and,
+  since its window contains today's `[d1_done_ms, quiet + 2 intervals]`,
+  it counts **no fewer** than today's; with no write between the quiet
+  point and D1's end (S's present order) its subtractions are today's.
+  Under a changed order (D13) the fill and the hold write before and
+  during D1, so the subtractions start at stage 3's snapshot-quiet point
+  and cover every failed write of the fill: the bound is lower, never
+  higher. This argument must be reviewed, with tests and mutation
+  entries, as **not loosening** C1b.
+
+**What of H1 still applies under the changed order.** D1 under the
+refusal still lasts 1,500 s at 100/s, more than the 1,200 s lag, so the
+first records can still be reclaimed before D1's last delete: D12 and
+L-T12 still apply. What changes is the reasoning above (the fill's failed
+writes now precede and accompany D1, so the subtraction window starts at
+stage 3) and C1a, whose window is the refusal: with D1 inside the
+refusal, D1's reclaim can fall inside it, provided the refusal lasts.
 
 Recommended: L-T12, which keeps one bucket rate and S's meaning.
-
-**C1a, an observation to settle with S's result.** C1a needs 10 % of
-D1's records reclaimed during the refusal (`c1a_min_fraction`), and fails
-when none is shown after D1's chain. If D1's reclaim ends before the
-refusal starts, nothing of it falls inside the refusal. At L the fill to
-the refusal takes about 3 h after D1 (§5.3); in S about 1.6 h at 10/s.
-When admission first refuses (its horizon and backlog inputs) is not
-measured at either scale, and r110-c3's CAP rules expect D1's drain to
-end before the refusal (§15 "CAP1" R5). Not analysed further here.
 
 **C1b's deadline at L.** C1b's 3,000 s, counted from D1's last
 acknowledged delete (r110-next-plan.md §6.4), is not loosened. With
@@ -579,8 +656,9 @@ independent review of this design (H1–H3):
 | L-T9 | **Collection** from three hosts within the window: per-host manifests, the 10 GiB evidence cap, `--log-cap` from LM's M9 so that no log is capped |
 | L-T10 | **Snapshot and backlog at L's sizes**: the analysis waits for a base whose GC snapshot is not truncated (§5.5) and treats the 200,000 backlog cap as a lower bound; whether the product's 10,000 snapshot cap needs raising for L is a product question (D9) |
 | L-T11 | **Every gateway and every node in the judge and the accounting**: today the judge reads `gateway0` only for the commit queue's and the nodes' capacity refusals (`judge._queue_refusals`, `judge.d1_reclaimed_bound`, and C2's attribution in `judge.c2`), and `c3a`, `c3b`, `c4`, `judge` and `judge_m` default to `gateways=("gateway0",)`; `accounting.py` reads `gateway0` and its process only; `cap.py` samples `gateway0` as a process (`PROCESSES`) and `analyse` and `judge_cap` default to `gateway0` and to four nodes (`judge_cap`'s default `node0`–`node3`); `remote.gateways()` returns `["gateway0"]`. With O2's two gateways, the refusals at gateway 1 would not be subtracted: a silent loosening. Every subtraction, admission check and process check is summed or checked over every configured gateway, and the node set comes from the configuration (six in O3), with tests that fail when a gateway or a node is left out |
-| L-T12 | **C1b's counting at a D1 longer than the reclaim lag** (§5.5, D12; C1a's window, the refusal, is not changed by it): D1's reclaimed records and every subtraction from D1's first delete, recorded in the timeline, with its "not loosening" argument reviewed, tests and mutation entries; or, if D12 chooses the faster D1, a per-step rate and a check that D1 ended before its first record could be reclaimed |
+| L-T12 | **C1b's counting at a D1 longer than the reclaim lag** (§5.5, D12; C1a's window, the refusal, is not changed by it): D1's reclaimed records from D1's first delete, recorded in the timeline; every subtraction, `meta_txn_exhausted` included (×3), from a quiet point resting on `_snapshot_quiet` at stage 3's end; with its "not loosening" argument reviewed, tests and mutation entries; or, if D12 chooses the faster D1, a per-step rate and a check that D1 ended before its first record could be reclaimed |
 | L-T13 | **Judgement values at L's allotment** (§5.4, D11): either S's absolute limits pinned in bytes (C4's 10.7 MB/h and 107 MB, C2's reclaimable bound at S's scale) while `allotment_bytes` follows the allotment, or the fractions kept as a recorded plan change; the judge refuses any other combination |
+| L-T14 | **Stage 4's order** (§5.5, D13), first for S: the driver's `s4` reordered (for example the fill to the refusal, then D1 under it, then the hold and the quiet point within C1b's deadline); `judge.c1a` and `judge.c1b` on the new timeline; CAP's P1 redefined for a D1 under refusal and the cohort bound reviewed again; the offline stage-path tests (r110-next-plan.md §15 "CAP1" item 8) on the new order, including a timeline shaped like r110-c5 CAP1's |
 
 Testing on the hosts, as r110-next-plan.md §13.1: smoke scale only, own
 areas, never a source of plan values.
@@ -601,6 +679,7 @@ areas, never a source of plan values.
 | R10 | First execution of L's program at its scale | a tooling fault in a 20 h run | the offline stage-path tests as CAP's (r110-next-plan.md §15 "CAP1" item 8), extended to three hosts; LM first |
 | R11 | The judge and the accounting reading one gateway and four nodes | refusals at gateway 1 not subtracted (a silent loosening); O3's nodes 4 and 5 unread | L-T11 |
 | R12 | Judgement limits that are fractions of the allotment | C4 and C2 about eight times looser in bytes at 8 GiB | D11, L-T13 |
+| R13 | S's stage-4 order cannot judge C1a or C1b at small objects (established by r110-c5's CAP1, §5.5) | C1b Failed as a tools artifact, C1a Inconclusive, at S and at L | precondition 1 (§2), D13, L-T14 |
 
 ## 11. Open decisions for the maintainer
 
@@ -618,6 +697,7 @@ areas, never a source of plan values.
 | D10 | Budget | at most 4 counted runs, about 58 h of host time | as stated |
 | D11 | C4's and C2's limits at 8 GiB | keep S's absolute limits in bytes (10.7 MB/h, 107 MB; C2's bound at S's scale), or keep the fractions of the allotment as an explicit plan change with its reason; decided before LM | S's absolute limits, so that nothing is loosened |
 | D12 | D1 longer than the reclaim lag at 100/s | D1 at a per-step rate of at least about 134/s (147/s at the ceiling), or the judge counting from D1's first delete (L-T12) | L-T12 |
+| D13 | Stage 4's order (a precondition, §2) | for example the fill to the refusal, then D1 under it; or another order that keeps D1's reclaim inside a refusal and the quiet point within C1b's deadline; a plan change for S first, reviewed, then L | decide with S's next campaign; L waits for it |
 
 ## 12. Recommended option
 
@@ -644,8 +724,10 @@ controller, a gateway and the system FoundationDB, §4.5; M3 per host),
 the reclaim above about 140 records/s at D1 and near 300/s in stage 5,
 **GC at about 100 generations/s**, above the 44–80/s measured under load
 (LCAP), the load's memory through verification (L-T5), and no outage of
-the virtualisation host for about 20 h. Before LM, too: L-T11 (every
-gateway), L-T12 (D1's counting) and D11 (the judgement limits).
+the virtualisation host for about 20 h. Before any of it: **the stage-4
+order changed and an S Passed on it** (§2, D13, L-T14); before LM,
+L-T11 (every gateway), L-T12 (D1's counting) and D11 (the judgement
+limits).
 
 ## 13. Sources
 

@@ -78,8 +78,10 @@ the environments described in their reports.
    Inconclusive (test hosts unreachable in stage 6). Since then the
    [0.2.0 campaign](../verification/0.2.0-r110-results.md)'s run 3
    Passed (small-allotment step only); r110-c3 and r110-c4 closed with
-   R-110 unresolved; [r110-c5](../verification/r110-c5-plan.md) is under
-   way; the 10⁶-object step is [designed, not
+   R-110 unresolved; [r110-c5](../verification/r110-c5-plan.md) closed
+   after its M1 and CAP1, both Complete, with S not run because S's
+   stage-4 order cannot judge C1 at small objects
+   ([next-plan](../verification/r110-next-plan.md) §15 "2026-12-13, r110-c5: M1 and CAP1 Complete; S's stage 4 cannot judge C1 at 1 KiB; r110-c5 closed (R-110 unresolved)"); the 10⁶-object step is [designed, not
    run](../verification/r110-l-design.md).* The
    implementation uses batched read-only
    judgments per listing page, bounded parallelism, settle time from the
