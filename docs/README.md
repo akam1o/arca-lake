@@ -17,6 +17,7 @@ before evaluating it.
 | Check the operating system, toolchain, and FoundationDB requirements | [Supported platforms](guide/supported-platforms.md) |
 | Check an S3 operation or client difference | [S3 compatibility](guide/s3-compatibility.md) |
 | Configure gateways, storage nodes, and controllers | [Configuration](guide/configuration.md) |
+| Choose cache, durable migration or range tuning | [Tiering guide](guide/tiering.md) |
 | Understand deployment assumptions and capacity behavior | [Operational requirements](guide/operations.md) |
 | Configure identities, authorization, and transport security | [Security model](guide/security-model.md) |
 | Back up metadata and recover a cluster | [Backup and restore](guide/backup-restore.md) |
