@@ -1,0 +1,162 @@
+# RFC-016: Planning a dataset of retained object versions
+
+- Status: draft
+- Created: 2026-12-14
+- Depends on: RFC-002, RFC-003, RFC-006, RFC-007, RFC-012
+- Scope: [T4](../roadmap/tiering-implementation.md#t4t6-one-job-one-retained-input-set)
+
+## 1. Problem
+
+An operator needs to estimate the cache space required by a training
+input list before scheduling the job. A list of current keys can change
+between planning and reading. Summing object sizes also double counts
+reused chunks and ignores protection.
+
+## 2. Goals
+
+Identify exact versions, estimate unique protected payload for one cache
+tier, and distinguish already recorded copies from missing ones. Make
+the estimate reproducible without reading object bodies.
+
+## 3. Non-goals
+
+No automatic retention, durable migration, cache mutation, job records,
+claims, new S3 operations, GPU integration or atomic dataset snapshot.
+The output is neither a reservation nor proof of readiness.
+
+## 4. Requirements
+
+- **Verified:** [version publication](../../crates/metadata/src/ops/object.rs)
+  can use the mutable `null` slot. A non-null version can remain readable
+  after an overwrite. Explicit deletion may remove it.
+- **Verified:** [cache population](../../crates/tiering/src/cache.rs)
+  charges protected bytes and records a placement separately from the
+  durable chunk. A placement alone does not verify a copy.
+- **Assumption:** a trusted operator controls the manifest, cluster
+  credentials, allowed buckets and retention for the duration of the job.
+- **Open:** delegating authority to tenants or long-running workers needs
+  its own review. No such delegation in this interface.
+
+## 5. Proposed design
+
+### Input and authority
+
+`arca-lake admin dataset-plan --manifest FILE --cache-tier TIER
+--allow-bucket BUCKET` is an operator-only dry run. Repeat `--allow-bucket`
+for every permitted bucket. The authority is the operator's direct
+metadata access, **not** a gateway identity. The allow-list narrows scope;
+it cannot grant access. Do not expose this command as a tenant API.
+Check each entry against the exact, case-sensitive list before any
+lookup of that bucket or key. Denied entries never disclose existence.
+
+Version 1 is one UTF-8 JSON document:
+
+```json
+{
+  "format": 1,
+  "entries": [
+    {"bucket":"inputs","key":"train/part-0","version_id":"01940427ab0070008000000000000001"}
+  ]
+}
+```
+
+Require at least one entry. Reject unknown fields, unsupported formats,
+empty strings, missing or `null` IDs (JSON null or the literal S3 `null`)
+and noncanonical IDs before metadata access. For this format use the
+server's 32 lowercase hexadecimal characters. Do not trim, normalize,
+URL-decode or interpret keys as paths. Reject oversized input before
+unbounded allocation. Bound bytes, entries, metadata rows per transaction
+and total retained identities; publish limits with the implementation.
+
+### Resolution and accounting
+
+1. Deduplicate authorized `(bucket, key, version_id)` tuples. Resolve each
+   in its bucket, never by object key alone. Check the current pointer
+   for an exact ID or scan version records in bounded pages. Bind the
+   bucket ID, version record and generation; a delete marker is not data.
+   Revalidate the binding before including the entry. Never substitute
+   a newer version, including after bucket recreation.
+2. Read committed chunk metadata in bounded pages. For multipart roots,
+   page the ordered part references, then page the referenced parts.
+   Validate identity, offsets, counts and sizes. Count a shared physical
+   chunk once by `(owning generation, chunk index)`, not by root, ETag
+   or content hash. A zero-byte object contributes no payload. Do not
+   use whole-manifest helpers that fetch unbounded part or placement
+   ranges. Read cache metadata only for the page being processed.
+3. Report recorded copies on the requested tier using their charged
+   bytes. Flag conflicting placements on other tiers separately; a
+   chunk has one cache placement slot. For absent copies use the same
+   active-group selection and stripe alignment as population. Raw copies
+   cost the chunk length; coded copies cost aligned shard length times
+   the number of data and parity shards. Use checked arithmetic. Missing
+   groups or unknown protection cannot yield a successful zero estimate.
+4. Emit JSON with format, tier, input and duplicate counts, unique chunk
+   count, recorded chunks and charged bytes, additional protected bytes,
+   total protected bytes and unresolved entries by input index and reason.
+   Do not echo credentials, keys or object metadata. A nonempty unresolved
+   list makes the estimate incomplete and the command unsuccessful.
+   Exclude contributions of failed entries. On backend, decoding, overflow
+   or limit failure abort instead of publishing a plausible partial total.
+
+Each metadata page observes its own transaction read version. The final
+binding check is an observation of that entry, not a global linearization
+point. Cache eviction and group changes may make estimates stale. The
+planner does not write access records, touch LRU, schedule repairs, pin
+copies or contact storage nodes.
+
+### Readers and revocation
+
+Readers issue ordinary authenticated `GetObject` requests with the
+manifest's exact `versionId` and their own credentials. The gateway
+authorizes each request under its normal policy. A plan conveys no
+credential. After a denial or deletion, stop the affected read; never
+retry without the version. Recheck scope and retention on every new
+plan. Revocation cannot recall bytes already returned. A future worker
+must define reauthorization and cancellation before it may stage data.
+
+## 6. Alternatives considered
+
+- Prefix enumeration or current-key prefetch avoids managing versions
+  but can silently change the input after overwrite.
+- An atomic cross-key snapshot or persistent lease could give stronger
+  guarantees but introduces lifecycle, GC and recovery obligations for
+  a read-only estimate.
+
+## 7. Failure scenarios
+
+On process loss discard incomplete output and rerun. On partition,
+corrupt metadata or incompatible schema fail closed. If a version is
+deleted during traversal, report it unresolved or abort; never use a
+partial generation. Unavailable disks and corrupt cache payloads may be
+invisible to this metadata-only operation. A later reader must still
+validate bytes and handle failures normally.
+
+## 8. Consistency and durability guarantees
+
+Immutable version identity survives ordinary overwrite while retained.
+The operator must keep versions available separately. Planning adds no
+durability, changes no storage format and creates no recovery dependency.
+
+## 9. Performance considerations
+
+**Hypothesis:** cost is dominated by scanned version, part and chunk
+records and cache lookups. Deduplication trades memory for avoiding
+duplicate charges. Measure page count, elapsed time and peak memory
+against large and highly shared manifests before raising limits.
+
+## 10. Open questions
+
+Before acceptance, validate practical memory and transaction bounds,
+behavior under heavy version churn and how operators audit direct
+metadata access. Persistent manifests and delegated authorization are
+separate future decisions.
+
+## 11. Acceptance criteria
+
+Test malformed input, denied lookups without metadata disclosure, old
+versions after overwrite, delete markers, removal during pagination,
+duplicate inputs, shared multipart references, page boundaries, empty
+objects, missing groups, protection padding, overflow and limits.
+Compare estimated protected bytes with actual cache charges on a test
+cluster. Check that metadata and cache state do not change. This draft
+specifies the contract; implementation and verification remain open.
