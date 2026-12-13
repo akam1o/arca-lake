@@ -727,6 +727,32 @@ def judge_cap(samples, records, tl, stop, cfg, nodes=("node0", "node1", "node2",
 DIAGNOSTIC = "diagnostic / non-admissible: a replay under rules the run did not run under"
 
 
+def c1_timing(tl, p1, values):
+    """Offline stage-4 timing screen, not a CAP gate or an S verdict.
+
+    Rows 13/14 measure the drain, not when the driver observes quiet.
+    A compatible timeline alone proves neither attribution nor progress.
+    """
+    stage = tl.get("4") or {}
+    start, end = stage.get("refusal_start_ms"), stage.get("refusal_end_ms")
+    done, quiet = stage.get("d1_done_ms"), stage.get("d1_quiet_ms")
+    drained = p1.get("end_ms") if p1.get("evaluable") else None
+    fields = {"refusal_start_ms": start, "refusal_end_ms": end, "d1_done_ms": done,
+              "d1_quiet_ms": quiet, "P1.end_ms": drained}
+    missing = [key for key, value in fields.items() if value is None]
+    issues = []
+    if start is not None and end is not None and end - start < values["c1a_min_refusal_s"] * 1000:
+        issues.append("C1a: refusal shorter than the minimum")
+    if drained is not None and start is not None and drained < start:
+        issues.append("C1a: D1 already drained before refusal")
+    if done is not None and quiet is not None:
+        if quiet < done + values["d1_chain_s"] * 1000:
+            issues.append("C1b: quiet point before chain time")
+        if quiet > done + values["c1b_deadline_s"] * 1000:
+            issues.append("C1b: quiet point after deadline")
+    return {"diagnostic_only": True, "missing": missing, "issues": issues, **fields}
+
+
 def report(d, replay_accounting=False):
     """The analysis and the gate's reclaim conditions of the run whose
     evidence is in ``d`` (offline: its config.json, timeline.json,
@@ -744,6 +770,7 @@ def report(d, replay_accounting=False):
     smoke = accounting.read_smoke(d) if accounted(cfg) else None
     a = analyse(samples, records, tl, cfg, nodes, smoke=smoke)
     out = {"run_id": cfg["run_id"], "kind": tl.get("kind"), "analysis": a, "gate": gate(a, tl, cfg)}
+    out["c1_timing"] = c1_timing(tl, a["P1"], dict(judge.VALUES, **(cfg.get("judgement") or {})))
     if replay:
         # No gate verdict from a replay: diagnostic only, never admissible.
         out = {"label": DIAGNOSTIC, **out, "gate": None, "analysis": {"label": DIAGNOSTIC, **a}}

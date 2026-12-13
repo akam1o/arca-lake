@@ -549,6 +549,32 @@ class CarriedRefusal(unittest.TestCase):
         self.assertTrue(any("not drained" in x for x in self.phase(s)["problems"]))
 
 
+class Stage4Timing(unittest.TestCase):
+    def test_c5_cap1_shape_despite_fast_drain(self):
+        # Seconds relative to D1's last delete, r110-l-design §5.5.
+        tl = {"4": {"d1_done_ms": 0, "refusal_start_ms": 5_455_000,
+                    "refusal_end_ms": 5_480_000, "d1_quiet_ms": 5_482_000}}
+        p1 = {"evaluable": True, "end_ms": 964_000}
+        result = cap.c1_timing(tl, p1, judge.VALUES)
+        self.assertEqual(result["missing"], [])
+        self.assertEqual(result["issues"], ["C1a: refusal shorter than the minimum",
+                                            "C1a: D1 already drained before refusal",
+                                            "C1b: quiet point after deadline"])
+
+    def test_refusal_first_and_deadline_edges(self):
+        stage = {"refusal_start_ms": 0, "d1_done_ms": 100_000, "refusal_end_ms": 600_000,
+                 "d1_quiet_ms": 3_100_000}
+        p1 = {"evaluable": True, "end_ms": 1_500_000}
+        result = cap.c1_timing({"4": stage}, p1, judge.VALUES)
+        self.assertEqual(result["issues"], [])
+        self.assertTrue(result["diagnostic_only"])
+        stage["d1_quiet_ms"] = 1_599_999
+        del stage["refusal_end_ms"]
+        result = cap.c1_timing({"4": stage}, {"evaluable": False}, judge.VALUES)
+        self.assertEqual(result["missing"], ["refusal_end_ms", "P1.end_ms"])
+        self.assertEqual(result["issues"], ["C1b: quiet point before chain time"])
+
+
 class Gate(unittest.TestCase):
     """R8: T13 includes the 60 s and the 15 s; no further margin."""
 
@@ -1031,6 +1057,7 @@ class StagePaths(td.EngineBase):
         ev.save("ledger.json", c.ledger_records())
         ev.save("config.json", {"config": c.cfg})
         rep = cap.report(ev.dir)
+        self.assertTrue(rep["c1_timing"]["diagnostic_only"])
         self.assertEqual(json.loads(json.dumps(rep["gate"])), json.loads(json.dumps(g)))
         self.assertEqual(tl["m9"]["manifest_complete"], True)
 
