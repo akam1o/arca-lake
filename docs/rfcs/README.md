@@ -43,6 +43,7 @@ acceptance criteria are testable.
 | [RFC-013](RFC-013-operations-guide.md) | Operations and Observability | 001, 006, 008, 011, 012, 014, 015 | draft (Phase 3.0 design) | metric registry, runbooks, alert rules |
 | [RFC-014](RFC-014-upgrade-and-compatibility.md) | Rolling Upgrade and Compatibility | 003, 005, 008, 011 | draft (Phase 3.0 design) | format and protocol versions, layout key, mixed-version tests |
 | [RFC-015](RFC-015-backup-restore-and-disaster-recovery.md) | Backup, Restore and Disaster Recovery | 003, 004, 006, 008, 011, 014 | draft (Phase 3.0 design) | FoundationDB backup, restore verification, drills |
+| [RFC-016](RFC-016-versioned-dataset-planning.md) | Planning a Dataset of Retained Object Versions | 002, 003, 006, 007, 012 | draft | [T4](../roadmap/tiering-implementation.md) |
 
 ## Initial planning context
 

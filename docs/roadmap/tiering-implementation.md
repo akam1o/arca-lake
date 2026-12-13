@@ -79,7 +79,7 @@ negative result when the existing settings suffice.
 
 ## T4–T6: one job, one retained input set
 
-**T4 · RFC, then a read-only planner.** Define manifest entries as bucket,
+**T4 · [RFC-016](../rfcs/RFC-016-versioned-dataset-planning.md), then a read-only planner.** Define manifest entries as bucket,
 key and explicit retained version ID. Specify who authorizes each lookup,
 what happens after access revocation or source deletion, and how readers
 request those exact versions. Begin with operator-managed retention.
