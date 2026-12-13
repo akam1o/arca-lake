@@ -61,6 +61,16 @@ Missing attribution is inconclusive, not evidence of a stall. Neither
 calculation depends on a last-ACK baseline: early D1 deletes can progress
 while later ones are outstanding.
 
+The test-only `refusal_first_witnesses` in `test_accounting.py` isolates
+these two thresholds. With 200 synthetic deletes spread over 200 seconds,
+the first qualifying progress sample can precede the full drain. Ending
+the supplied interval one millisecond before that sample ends removes
+the progress evidence but leaves the later drain unchanged. Conversely,
+ending observation before full drain can leave only the progress
+evidence. Missing smoke accounting supplies neither. These are candidate
+timestamps for review, not verdicts: the model supplies the refusal
+interval and does not certify admission coverage, GC, hold ticks or fences.
+
 ## Conditions for a live implementation
 
 1. **Fill before D1.** In a new campaign only, fill until admission
