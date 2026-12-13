@@ -4,9 +4,10 @@
 breaks the [product roadmap](../../ROADMAP.md) into reviewable changes.
 The IDs below are work items, not releases or issued RFC numbers.
 [T1 counters](../architecture/object-lifecycle.md#measuring-get-amplification)
-are implemented. T2 has a [verified GET replay harness](../../benchmarks/tier-replay.md);
-cluster comparisons, concurrent checkpoints and reader-level measurements
-are still open. Use those results to choose T3 work. T4–T8 remain proposals.
+are implemented. T2 has a [verified GET replay harness](../../benchmarks/tier-replay.md)
+and a [three-mode smoke comparison with checkpoint PUTs](../../benchmarks/reports/2026-12-14-tier-smoke.md).
+Reader waits, sustained interference and heterogeneous media remain open.
+The first T3 experiment targets range amplification. T4–T8 remain proposals.
 
 | Order | Deliverable | Depends on | First users |
 | --- | --- | --- | --- |
