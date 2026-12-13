@@ -103,15 +103,18 @@ all of these:
 | Hosts | HOST_A, HOST_B, HOST_C: 4 CPUs, about 7.5 GB RAM each, no swap | the maintainer; [phase-4.0](phase-4.0-scalability.md) §1 (4 vCPUs, 7.7 GB) |
 | Failure domains | one virtualisation host for all three: not independent | r110-next-plan.md §4.1; §15 "after CAP2" item 6 |
 | System FoundationDB | on HOST_A and HOST_B: `status minimal` only, never touched | r110-next-plan.md §4.1, §8 |
-| Data mount `/mnt/arca-fdb` | 33.5 GB on each host; free 2026-12-13: HOST_A about 30.6 GB, HOST_B about 30.0 GB (r110-c5's M1 run directory kept), HOST_C about 31.8 GB | the maintainer |
+| Data mount `/mnt/arca-fdb` | 33.5 GB on each host; free 2026-12-13: HOST_A about 30.6 GB, HOST_B about 30.0 GB with r110-c5's M1 run directory kept, 28.9 GB after CAP1's was kept too (r110-next-plan.md §15 "r110-c5: M1 and CAP1 Complete…" item 5), HOST_C about 31.8 GB | the maintainer |
 | Root file systems | about 89–109 GB free | the maintainer |
 | Free-space stop | every written file system: below max(10 GiB, 20 %) = 10 GiB (10.74 GB; 20 % of 33.5 GB is 6.7 GB); `/` with a system FoundationDB: 7 % stop, 10 % preflight | r110-next-plan.md §9 (T4, T5) |
 | Watchdog floors | free memory ≥ 1 GiB and free root ≥ 3 GiB on every host | the maintainer; r110-next-plan.md §9; retest plan §4.2 (`MIN_DISK_GB`) |
 | Placement so far | every test process on HOST_B, HOST_C the operator | r110-c5-plan.md §8 |
 | Rate so far | one bucket of 20 requests/s, burst 5, concurrency 4 | r110-next-plan.md §5.1 |
 
-Space above the 10 GiB floor today: HOST_A 19.86 GB, HOST_B 19.26 GB,
-HOST_C 21.06 GB. These are the budgets of §4.4.
+Space above the 10 GiB floor: HOST_A 19.86 GB, HOST_B 19.26 GB,
+HOST_C 21.06 GB, the budgets of §4.4. With r110-c5's CAP1 run directory
+also kept, HOST_B's is 18.16 GB: O2's and O3's HOST_B margin falls by
+1.1 GB (no fit verdict in §4.4 changes); removing the c5 run directories
+(the maintainer's approval) restores it.
 
 Host outages recorded: the virtualisation host rebooted or stopped all
 three VMs on 2026-11-22, 23, 24 and 28 (r110-next-plan.md §4.1), and
@@ -418,12 +421,13 @@ refusal, then waits for the quiet point (`Driver.s4`,
 | the refusal ended | 5,480 s (25 s) |
 | the quiet point recorded | 5,482 s |
 
-On this timeline the judge gives **C1b Failed**, a tools artifact: the
-driver records the quiet point only after the fill, and `judge.c1b`
-fails a quiet point after the deadline ("D1's chain over at …, after the
-deadline"), though D1 was reclaimed long before it. It gives **C1a
-Inconclusive**: the refusal lasted 25 s against `c1a_min_refusal_s`
-600 s, and D1's reclaim was over before it began, so nothing of D1 could
+On this timeline the judge gives **C1b Failed** (Inconclusive if its
+counters were not sampled), a tools artifact: the driver records the
+quiet point only after the fill, and `judge.c1b` fails a quiet point
+after the deadline ("D1's chain over at …, after the deadline"), though
+D1 was reclaimed long before it. It gives **C1a at best Inconclusive**
+(Failed if reclaim refusals or errors rose): the refusal lasted 25 s
+against `c1a_min_refusal_s` 600 s, and D1's reclaim was over before it began, so nothing of D1 could
 be reclaimed during it. The user closed r110-c5 on this finding (CAP2 and
 S1 not run). CAP1's other gate rows (11, 13, 14 and the churn) passed.
 
@@ -656,7 +660,7 @@ independent review of this design (H1–H3):
 | L-T9 | **Collection** from three hosts within the window: per-host manifests, the 10 GiB evidence cap, `--log-cap` from LM's M9 so that no log is capped |
 | L-T10 | **Snapshot and backlog at L's sizes**: the analysis waits for a base whose GC snapshot is not truncated (§5.5) and treats the 200,000 backlog cap as a lower bound; whether the product's 10,000 snapshot cap needs raising for L is a product question (D9) |
 | L-T11 | **Every gateway and every node in the judge and the accounting**: today the judge reads `gateway0` only for the commit queue's and the nodes' capacity refusals (`judge._queue_refusals`, `judge.d1_reclaimed_bound`, and C2's attribution in `judge.c2`), and `c3a`, `c3b`, `c4`, `judge` and `judge_m` default to `gateways=("gateway0",)`; `accounting.py` reads `gateway0` and its process only; `cap.py` samples `gateway0` as a process (`PROCESSES`) and `analyse` and `judge_cap` default to `gateway0` and to four nodes (`judge_cap`'s default `node0`–`node3`); `remote.gateways()` returns `["gateway0"]`. With O2's two gateways, the refusals at gateway 1 would not be subtracted: a silent loosening. Every subtraction, admission check and process check is summed or checked over every configured gateway, and the node set comes from the configuration (six in O3), with tests that fail when a gateway or a node is left out |
-| L-T12 | **C1b's counting at a D1 longer than the reclaim lag** (§5.5, D12; C1a's window, the refusal, is not changed by it): D1's reclaimed records from D1's first delete, recorded in the timeline; every subtraction, `meta_txn_exhausted` included (×3), from a quiet point resting on `_snapshot_quiet` at stage 3's end; with its "not loosening" argument reviewed, tests and mutation entries; or, if D12 chooses the faster D1, a per-step rate and a check that D1 ended before its first record could be reclaimed |
+| L-T12 | **C1b's counting at a D1 longer than the reclaim lag** (§5.5, D12; C1a's window, the refusal, is not changed by it): D1's reclaimed records from D1's first delete, recorded in the timeline; every subtraction, `meta_txn_exhausted` included (×3), from a quiet point resting on `_snapshot_quiet` at stage 3's end; a rise of the repair, migration or cache-write counters in the window leaves C1a and C1b not evaluable (in the judge, as the cohort accounting already does); with its "not loosening" argument reviewed, tests and mutation entries; or, if D12 chooses the faster D1, a per-step rate and a check that D1 ended before its first record could be reclaimed |
 | L-T13 | **Judgement values at L's allotment** (§5.4, D11): either S's absolute limits pinned in bytes (C4's 10.7 MB/h and 107 MB, C2's reclaimable bound at S's scale) while `allotment_bytes` follows the allotment, or the fractions kept as a recorded plan change; the judge refuses any other combination |
 | L-T14 | **Stage 4's order** (§5.5, D13), first for S: the driver's `s4` reordered (for example the fill to the refusal, then D1 under it, then the hold and the quiet point within C1b's deadline); `judge.c1a` and `judge.c1b` on the new timeline; CAP's P1 redefined for a D1 under refusal and the cohort bound reviewed again; the offline stage-path tests (r110-next-plan.md §15 "CAP1" item 8) on the new order, including a timeline shaped like r110-c5 CAP1's |
 
