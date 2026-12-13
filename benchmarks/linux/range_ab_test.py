@@ -1,6 +1,7 @@
 """Offline checks for the T3 range comparison."""
 
 import importlib.util
+import io
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +12,31 @@ spec.loader.exec_module(ab)
 
 
 class RangeAB(unittest.TestCase):
+    def test_fixed_writer_histograms(self):
+        def scrape(n):
+            text = ""
+            for phase in ab.PHASES:
+                count = n * (2 if phase == "shard_write" else 1)
+                label = f'phase="{phase}"'
+                text += (f'arca_gateway_put_phase_seconds_count{{{label}}} {count}\n'
+                         f'arca_gateway_put_phase_seconds_sum{{{label}}} {count / 32}\n'
+                         f'arca_gateway_put_phase_seconds_bucket{{{label},le="0.05"}} {count - n // 8}\n')
+            with patch.object(ab.replay.urllib.request, "urlopen", return_value=io.BytesIO(text.encode())):
+                return ab.put_snapshot("fixture")
+
+        before, after = scrape(16), scrape(16 + ab.FIXED_WRITES)
+        delta = ab.put_delta(before, after)
+        self.assertEqual(delta["shard_write"], dict(count=512, seconds=16, over_50ms=32))
+        with self.assertRaises(ValueError):
+            ab.put_delta(after, before)
+        after["shard_write"][0] += 512
+        with self.assertRaisesRegex(ValueError, "profile"):
+            ab.put_delta(before, after)
+
+    def test_do_not_compare_different_writer_protocols(self):
+        with self.assertRaisesRegex(ValueError, "mix"):
+            ab.summarize([{"paired_phases": {}}] + [{}] * 5)
+
     def test_geometry(self):
         for seed in (1, 2, 3):
             rows = ab.ranges(seed)

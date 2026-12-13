@@ -34,7 +34,7 @@ def phases(a):
     return [("first", keys), ("repeat", keys)]
 
 
-def scrape(url, names):
+def scrape(url, names, parse=int):
     with urllib.request.urlopen(url, timeout=10) as response:
         values = {}
         for line in response:
@@ -42,7 +42,7 @@ def scrape(url, names):
             if parts and parts[0] in names:
                 if len(parts) < 2 or parts[0] in values:
                     raise ValueError(f"invalid sample for {parts[0]}")
-                values[parts[0]] = int(parts[1])
+                values[parts[0]] = parse(parts[1])
     missing = set(names) - values.keys()
     if missing:
         raise ValueError(f"missing metrics: {sorted(missing)}")
