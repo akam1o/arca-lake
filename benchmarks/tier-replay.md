@@ -1,10 +1,10 @@
 # Replaying S3 reads across storage tiers
 
-This is the read-only portion of [T2](../docs/roadmap/tiering-implementation.md).
+This is the S3 replay portion of [T2](../docs/roadmap/tiering-implementation.md).
 It targets an isolated distributed test gateway accepting unsigned HTTP
 requests. The runner does not provision a cluster, change policies, evict
 cache entries or populate source objects. GETs can still trigger cache
-fills and automatic tiering.
+fills and automatic tiering. By default it sends only GETs.
 
 ## Prepare a disposable dataset
 
@@ -55,6 +55,63 @@ fills may still be pending. Record cache budget, protection, topology,
 initial state and policy timings alongside the JSON lines. Keep a trial's
 own configuration and source version with it.
 
+## Concurrent checkpoint writes
+
+Pass `--checkpoint-prefix` only on a disposable cluster. Create a fresh,
+separate bucket first; the writer can overwrite existing keys. Example:
+
+```sh
+target/release/arcabench --endpoint "$S3" --workload create-buckets --bucket-prefix ckpt
+python3 -I benchmarks/linux/tier_replay.py --endpoint "$S3" --metrics "$METRICS" \
+  --bucket-prefix tierbench --mode single --trace shards --checkpoint-prefix ckpt \
+  --checkpoint-objects 4 --settle-secs 3 > single-shards-put.jsonl
+```
+
+Each phase starts a second client with one writer, the same object size
+and seed, and a fresh contiguous key range (0–3, then 4–7 above). The
+runner checks PUT completion and byte counts, not subsequent readback.
+`checkpoint` contains its arcabench report, first index and overlap of
+the two client processes in seconds, including startup. This is a finite
+burst, not a constant write rate or proof of simultaneous server I/O.
+Compare with a fresh GET-only trial and a standalone PUT baseline; keep
+client CPU and network headroom in mind. A phase waits for both clients,
+then includes `--settle-secs` in the counter window so asynchronous work
+can be observed. Neither waiting time enters the client histograms.
+
+## Three-mode comparison
+
+On disposable Linux hosts the [cluster harness](linux/bench-cluster.sh)
+can create each configuration. It **removes** `RUN_DIR` on both hosts
+and `FDB_DATA` on A during setup and teardown. Use dedicated, fresh,
+absolute paths, a private FDB port and a trusted test network. Set
+`HOST_A`, `HOST_B` and `REMOTE_REPO` (same release build on both).
+With `NODES_A=3`, `NODES_B=0`, EC 2+1 and 4 MiB chunks, use one row
+per fresh setup:
+
+| Mode | `CACHE` | `HOT_TIER` | `CONTROLLER_EXTRA_ARGS` |
+| --- | --- | --- | --- |
+| single | none | 0 | `--evict-interval-secs 1` |
+| cache | repl | 0 | `--evict-interval-secs 1` |
+| migration | none | 1 | `--evict-interval-secs 1 --tiering-tier default --tiering-tier hot --tiering-promote-reads 2 --tiering-interval-secs 1` |
+
+Set `GW_EXTRA_ARGS="--access-flush-interval-ms 200"` for all three.
+Run `bash benchmarks/linux/bench-cluster.sh setup`, prepare data, replay,
+then run `bash benchmarks/linux/bench-cluster.sh teardown` with the same
+paths. Forward loopback `/metrics` from B (gateway 9500) and A (controller
+9901, nodes 9700–9702 plus 9800–9801 for cache or 9800–9802 for migration).
+These tier names and device labels do not imply different physical media.
+The short policy intervals help observe movement, not tune production.
+
+```sh
+python3 -I benchmarks/linux/tier_compare.py single-ranges.jsonl cache-ranges.jsonl \
+  migration-ranges.jsonl > ranges.csv
+```
+
+The comparison checks phase completeness, trace hashes, client settings,
+checkpoint ranges and observation intervals. Empty CSV cells mean omitted
+measurements. Check topology, initial state, background work and policy
+separately. A zero migration delta only covers the observation window.
+
 ## Custom traces
 
 Use `arcabench --workload get --get-trace FILE` with the same dataset
@@ -71,5 +128,4 @@ by a zero-based offset and **length**. For example:
 The entire trace is parsed before I/O. Every response must match the
 expected bytes, including the requested range. The client regenerates
 whole objects for verification, so check client CPU before interpreting
-throughput. These traces do not measure GPU input stalls or the impact
-of concurrent checkpoint writes.
+throughput. These traces do not measure GPU input stalls.

@@ -24,6 +24,8 @@
 #   replicated below it) [0], GROUP_COUNT [1], NODE_CAP (allotment per node)
 #   [6 GiB], RETENTION (--reclaim-retention-secs; empty = the release's
 #   default) [], CACHE (none | repl: two cache nodes and a cache tier) [none],
+#   HOT_TIER [0] (1: K+M extra nodes on A for a durable tier named hot;
+#   set controller policy separately; mutually exclusive with CACHE=repl),
 #   FDB_PROCS [1], GW_BIN (another arca-lake binary for the gateways, for
 #   A/B runs of a gateway change), CTL_BIN (likewise for the controller,
 #   applied by setup and restart-controller),
@@ -38,6 +40,10 @@ NODES_A="${NODES_A:-4}"; NODES_B="${NODES_B:-0}"; GATEWAYS="${GATEWAYS:-1}"
 GW_HOST="${GW_HOST:-b}"; LOAD_HOST="${LOAD_HOST:-a}"
 K="${K:-2}"; M="${M:-1}"; CHUNK="${CHUNK:-$((4 << 20))}"; SMALL="${SMALL:-0}"; GROUP_COUNT="${GROUP_COUNT:-1}"
 NODE_CAP="${NODE_CAP:-$((6 << 30))}"; RETENTION="${RETENTION:-}"; CACHE="${CACHE:-none}"
+HOT_TIER="${HOT_TIER:-0}"
+if [ "$HOT_TIER" = 1 ] && [ "$CACHE" != none ]; then
+  echo "HOT_TIER requires CACHE=none" >&2; exit 1
+fi
 REMOTE_REPO="${REMOTE_REPO:-/mnt/arca-fdb/p40-src}"; RUN_DIR="${RUN_DIR:-/mnt/arca-fdb/p40-run}"
 FDB_DATA="${FDB_DATA:-/mnt/arca-fdb/p40-fdb}"; FDB_PORT="${FDB_PORT:-4730}"; FDB_PROCS="${FDB_PROCS:-1}"
 OUT="${OUT:-benchmarks/linux/results/phase40}"
@@ -123,9 +129,14 @@ cmd_setup() {
     done
   done
   local total=$i
-  if [ "$CACHE" = repl ]; then
-    for c in 0 1; do start a "c$c" "$BIN storage-node --listen $ADDR_A:$((9200 + c)) --dir $RUN_DIR/c$c --metrics-listen 127.0.0.1:$((9800 + c)) --capacity-bytes $((2 << 30))"; done
+  local extra=0 capacity=$((2 << 30)) extra_args=""
+  if [ "$CACHE" = repl ]; then extra=2; fi
+  if [ "$HOT_TIER" = 1 ]; then
+    extra=$((K + M)); capacity=$NODE_CAP; extra_args="$reclaim ${NODE_EXTRA_ARGS:-}"
   fi
+  for ((c=0; c<extra; c++)); do
+    start a "c$c" "$BIN storage-node --listen $ADDR_A:$((9200 + c)) --dir $RUN_DIR/c$c --metrics-listen 127.0.0.1:$((9800 + c)) --capacity-bytes $capacity $extra_args"
+  done
   sleep 3
   sa "$ADMIN init" > /dev/null 2>&1 || true
   i=0
@@ -138,8 +149,12 @@ cmd_setup() {
     done
   done
   once a "$RUN_DIR/.admin/groups" "$ADMIN create-groups --tier default --device-class hdd --failure-domain node --count $GROUP_COUNT --k $K --m $M --chunk-bytes $CHUNK --small-threshold $SMALL" > /dev/null
-  if [ "$CACHE" = repl ]; then
-    for c in 0 1; do once a "$RUN_DIR/.admin/register-c$c" "$ADMIN register-node --address $ADDR_A:$((9200 + c)) --label node=c$c --label device_class=nvme" > /dev/null; done
+  for ((c=0; c<extra; c++)); do
+    once a "$RUN_DIR/.admin/register-c$c" "$ADMIN register-node --address $ADDR_A:$((9200 + c)) --label node=c$c --label device_class=nvme" > /dev/null
+  done
+  if [ "$HOT_TIER" = 1 ]; then
+    once a "$RUN_DIR/.admin/hot-groups" "$ADMIN create-groups --tier hot --device-class nvme --failure-domain node --count 1 --k $K --m $M --chunk-bytes $CHUNK --small-threshold $SMALL" > /dev/null
+  elif [ "$CACHE" = repl ]; then
     once a "$RUN_DIR/.admin/cache-groups" "$ADMIN create-cache-groups --tier fast --device-class nvme --protection replication --replicas 2 --failure-domain node --count 1" > /dev/null
   fi
   start a controller "$(controller_cmd)"
@@ -149,6 +164,7 @@ cmd_setup() {
   {
     echo "nodes_a=$NODES_A nodes_b=$NODES_B total_nodes=$total gateways=$GATEWAYS gw_host=$GW_HOST load_host=$LOAD_HOST"
     echo "k=$K m=$M chunk=$CHUNK small=$SMALL groups=$GROUP_COUNT node_cap=$NODE_CAP retention=${RETENTION:-default} cache=$CACHE fdb_procs=$FDB_PROCS"
+    echo "hot_tier=$HOT_TIER"
     echo "controller_extra=${CONTROLLER_EXTRA_ARGS:-} gw_extra=${GW_EXTRA_ARGS:-} node_extra=${NODE_EXTRA_ARGS:-}"
   } | sa "cat > $RUN_DIR/layout.txt"
   sa "$ADMIN status" 2>/dev/null | strip | head -20

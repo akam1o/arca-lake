@@ -10,9 +10,53 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("tier_replay", Path(__file__).with_name("tier_replay.py"))
 replay = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(replay)
+spec = importlib.util.spec_from_file_location("tier_compare", Path(__file__).with_name("tier_compare.py"))
+compare = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(compare)
 
 
 class Replay(unittest.TestCase):
+    def test_compare_rejects_partial_or_different_trials(self):
+        report = dict(seed=1, size=32, objects=2, concurrency=1, total_ops=2,
+                      ops={"get": {"lat_ms_p99": 20}})
+        trials = [[dict(trace="shards", phase=phase, mode=mode, trace_sha256="same", idle_s=0,
+                        get_bytes=dict(streamed=64, durable=64, cache=0), arcabench=report,
+                        logical_amplification=1, cache_usage_before_bytes=None, cache_usage_after_bytes=None,
+                        cache_admissions_rejected=0, migration_payload_bytes=0)
+                   for phase in ("first", "repeat")] for mode in ("single", "cache", "migration")]
+        self.assertEqual(len(list(compare.compare(trials))), 6)
+        for change in (dict(trace_sha256="other"), dict(settle_s=5), dict(arcabench=report | {"size": 48}),
+                       dict(checkpoint=dict(first=0, arcabench=report))):
+            with self.assertRaisesRegex(ValueError, "different"):
+                list(compare.compare(trials[:2] + [[trials[2][0], trials[2][1] | change]]))
+        trials[0].pop()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            list(compare.compare(trials))
+
+    def test_checkpoint_distinct_indices_and_overlapping_clients(self):
+        args = SimpleNamespace(checkpoint_prefix="ck", checkpoint_objects=4, size=100,
+                               arcabench="bench", endpoint="test", seed=1, timeout=5)
+        writes = dict(total_ops=4, total_errors=0, integrity_violations=0, ops={"put": {"bytes": 400}})
+
+        def client(cmd, timeout):
+            if cmd == ["reader"]:
+                return 10, 12, {"get": True}
+            self.assertEqual(cmd[cmd.index("--first") + 1], "4")
+            self.assertEqual(cmd[cmd.index("--bucket-prefix") + 1], "ck")
+            return 11, 13, writes
+
+        with patch.object(replay, "run_client", side_effect=client):
+            report, checkpoint = replay.run_phase(args, ["reader"], 1)
+            self.assertTrue(report["get"])
+            self.assertEqual(checkpoint["client_overlap_s"], 1)
+            writes["total_errors"] = 1
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                replay.run_phase(args, ["reader"], 1)
+        with patch.object(replay, "run_client", side_effect=lambda cmd, _: (
+                (1, 2, {}) if cmd == ["reader"] else (2, 3, writes))):
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                replay.run_phase(args, ["reader"], 1)
+
     def test_ranges_repeat_with_all_keys_and_valid_offsets(self):
         args = SimpleNamespace(objects=33, seed=2, size=4096, sample=128, trace="ranges")
         phases = replay.phases(args)

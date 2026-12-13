@@ -1,4 +1,4 @@
-"""Read-only T2 replay against an isolated, pre-populated gateway."""
+"""T2 GET replay with optional checkpoint PUTs on an isolated gateway."""
 
 import argparse
 import hashlib
@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 GET = {k: f"arca_gateway_get_{k}_bytes_total" for k in ("cache", "durable", "streamed")}
@@ -66,17 +67,44 @@ def delta(before, after, expected):
     return change
 
 
+def run_client(command, timeout):
+    start = time.monotonic()
+    output = subprocess.check_output(command, timeout=timeout)
+    return start, time.monotonic(), json.loads(output)
+
+
+def run_phase(a, command, index):
+    if not a.checkpoint_prefix:
+        return run_client(command, a.timeout)[2], None
+    put = [a.arcabench, "--endpoint", a.endpoint, "--bucket-prefix", a.checkpoint_prefix,
+           "--workload", "put", "--objects", str(a.checkpoint_objects),
+           "--first", str(index * a.checkpoint_objects), "--size", str(a.size),
+           "--concurrency", "1", "--seed", str(a.seed)]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(run_client, put, a.timeout)
+        start, end, report = run_client(command, a.timeout)
+        p_start, p_end, writes = writer.result()
+    overlap = min(end, p_end) - max(start, p_start)
+    if overlap <= 0:
+        raise ValueError("checkpoint and GET clients did not overlap")
+    if (writes["total_ops"] != a.checkpoint_objects or writes["total_errors"]
+            or writes["integrity_violations"] or writes["ops"]["put"]["bytes"] != a.checkpoint_objects * a.size):
+        raise ValueError("incomplete checkpoint PUTs")
+    return report, {"client_overlap_s": overlap, "first": index * a.checkpoint_objects, "arcabench": writes}
+
+
 def replay(a, path):
     command = [a.arcabench, "--endpoint", a.endpoint, "--bucket-prefix", a.bucket_prefix,
                "--workload", "get", "--objects", str(a.objects), "--size", str(a.size),
                "--concurrency", str(a.concurrency), "--seed", str(a.seed), "--get-trace", str(path)]
-    for name, rows in phases(a):
+    for index, (name, rows) in enumerate(phases(a)):
         trace = "".join(f"{row}\n" for row in rows).encode()
         path.write_bytes(trace)
         before, initial = snapshot(a)
         if name == "rollback":
             time.sleep(a.idle_secs)  # include migration during the idle window
-        report = json.loads(subprocess.check_output(command, timeout=a.timeout))
+        report, checkpoint = run_phase(a, command, index)
+        time.sleep(a.settle_secs)
         after, final = snapshot(a)
         if (report.get("trace_requests") != len(rows) or report["total_ops"] != len(rows)
                 or report["total_errors"] or report["integrity_violations"] or report["ops"]["get"]["missing"]):
@@ -90,6 +118,7 @@ def replay(a, path):
             "mode": a.mode, "trace": a.trace, "phase": name,
             "trace_sha256": hashlib.sha256(trace).hexdigest(),
             "idle_s": a.idle_secs if name == "rollback" else 0,
+            "settle_s": a.settle_secs, "checkpoint": checkpoint,
             "get_bytes": {k: change[k] for k in ("cache", "durable", "streamed")},
             "logical_amplification": assembled / change["streamed"],
             "cache_admissions_rejected": change["rejected"],
@@ -115,8 +144,15 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--bucket-prefix", default="bench")
     parser.add_argument("--idle-secs", type=int, default=0)
+    parser.add_argument("--settle-secs", type=int, default=0, help="observe background work after each phase")
+    parser.add_argument("--checkpoint-prefix", help="enable PUTs to a separate disposable bucket prefix")
+    parser.add_argument("--checkpoint-objects", type=int, default=4, help="PUTs per phase")
     parser.add_argument("--timeout", type=int, default=120, help="per arcabench phase, seconds")
     a = parser.parse_args()
+    if a.settle_secs < 0 or a.checkpoint_objects < 1:
+        parser.error("need nonnegative settle time and positive checkpoint count")
+    if a.checkpoint_prefix is not None and (not a.checkpoint_prefix or a.checkpoint_prefix == a.bucket_prefix):
+        parser.error("checkpoint prefix must be nonempty and distinct from the source")
     if a.objects < 2 or min(a.size, a.concurrency, a.timeout) < 1:
         parser.error("need at least two objects and positive size, concurrency and timeout")
     if a.trace == "ranges" and not 0 < a.sample <= a.size:
