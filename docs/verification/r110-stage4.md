@@ -1,7 +1,7 @@
 # R-110: making stage 4 observable
 
-**Open, proposed order for review.** No new campaign or host run. The
-existing driver, CAP gate, C1 judgements and closed campaigns retain
+**Open, proposed order under offline rehearsal.** No new campaign or host run. The
+live driver, CAP gate, C1 judgements and closed campaigns retain
 their original rules. This is the S prerequisite in
 [L design §5.5, D13](r110-l-design.md), not a plan to start L.
 
@@ -21,7 +21,24 @@ refusal was shorter than 600 s and saw none of D1's drain. The driver
 did not check quiet by 3,000 s. That last observation is not evidence
 that the product took 5,482 s to reclaim the data.
 
-## Proposed implementation sequence
+## Rehearse the candidate order
+
+From `benchmarks/linux`, run `python3 -m unittest r110.tests.test_cap.RefusalFirst`.
+`Run.rehearse_refusal_first` uses the real stage wrapper, protection checks,
+load interface and quiet predicate with a fake clock and one simulated
+gateway. It is not reachable from campaign dispatch. The simulation
+models a fill lasting 5,455 s, not an estimate of a reordered run's cost.
+It reserves a baseline probe slot and the load's live headroom before
+the fill. It checks D1 against the acknowledged key set and anchors the
+deadline to the ledger's last ACK, not when the driver retrieves it.
+
+The tests exercise C1a and C1b on synthetic, uncontaminated counters.
+An observed recovery during D1 prevents starting a hold on a later
+refusal. The driver can still observe quiet for C1b. A gap beyond the
+sampling tolerance stops the rehearsal. A completed stage alone says
+nothing about whether 10% of D1 was reclaimed under refusal.
+
+## Conditions for a live implementation
 
 1. **Fill before D1.** In a new campaign only, fill until admission
    refuses writes. Record the first rejecting sample. Submit D1 deletes
@@ -41,7 +58,7 @@ that the product took 5,482 s to reclaim the data.
    acknowledgement. Review the live-key and attempt budgets for a fill
    that no longer benefits from D1's freed space. A reordered list of
    driver steps alone would invalidate the evidence.
-4. **Exercise the actual driver and judge offline.** Include early
+4. **Extend the driver and judge rehearsal to the reviewed P1.** Include early
    recovery during deletes, a missed admission sample, an incomplete
    hold, a late quiet point, a timely drain with no overlap and a clean
    positive control. Keep historical replays reproducible. Only after

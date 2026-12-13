@@ -966,6 +966,97 @@ class SimCluster(td.FakeCluster):
         return {"sha256": self.cfg["binary"]["sha256"], "ok": True}
 
 
+class RefusalFirst(td.EngineBase):
+    """D13 candidate order, never a campaign configuration."""
+
+    def setUp(self):
+        super().setUp()
+        cfg = cap_cfg()
+        cfg["local_dir"] = self.cfg["local_dir"]
+        cfg["fdb_memory"] = "3GiB"
+        cfg = driver.validate(cfg)
+        cfg["settings"].update(l0=600, d1=150, stage4_max_new=600, l1=300)
+        cfg["limits"]["max_live"] = 1200
+        self.c = SimCluster(cfg, self.clock, fill_s=5455)
+        ev = driver.Evidence(os.path.join(self.dir, "evidence"), cfg["run_id"])
+        self.engine = driver.Run(cfg, self.c, ev, self.clock)
+        self.stage = driver.stages(cfg)[3]
+
+    def rehearse(self, expected):
+        self.assertEqual(self.engine.stage(self.stage, self.engine.rehearse_refusal_first), expected)
+        return self.engine.tl["4"]
+
+    def criteria(self):
+        self.c._advance(60)  # coverage for the counters after quiet
+        return [fn(self.c.samples(), self.c.ledger_records(), self.engine.tl, judge.VALUES, NODES)["outcome"]
+                for fn in (judge.c1a, judge.c1b)]
+
+    def test_slow_fill_precedes_d1_and_both_windows_observe_the_drain(self):
+        tl = self.rehearse(True)
+        self.assertEqual([s["kind"] for s in self.c.steps], ["put-until-refused", "delete", "hold"])
+        self.assertEqual(self.c.steps[0]["max_new"], 595)
+        self.assertLess(tl["refusal_start_ms"], tl["d1_start_ms"])
+        self.assertEqual(tl["d1_done_ms"], self.c.led.records[-1]["wall_ms"])
+        self.assertLessEqual(tl["d1_quiet_ms"] - tl["d1_done_ms"], 3_000_000)
+        self.assertEqual(self.criteria(), [judge.PASSED, judge.PASSED])
+
+    def test_recovery_during_deletes_is_not_joined_to_a_later_refusal(self):
+        original = self.c._deletes
+
+        def recover(keys, stage):
+            self.c.admission = 0
+            result = original(keys, stage, rate=4)
+            self.c.admission = 3
+            self.c._advance(30)
+            return result
+
+        self.c._deletes = recover
+        tl = self.rehearse(False)
+        self.assertLess(tl["refusal_end_ms"], tl["d1_done_ms"])
+        self.assertNotIn("hold", [s["kind"] for s in self.c.steps])
+        self.assertEqual(self.criteria(), [judge.INCONCLUSIVE, judge.PASSED])
+
+    def test_gap_is_not_continuous_refusal(self):
+        samples = self.c.samples
+        self.c.samples = lambda: [s for s in samples() if s["target"] != "gateway0"
+                                  or not 5600 <= (s["ended_wall_ms"] - self.engine.tl["4"]["start_ms"]) / 1000 < 5670]
+        tl = self.rehearse(False)
+        self.assertTrue(tl["admission_gap"])
+        self.assertNotIn("d1_quiet_ms", tl)
+
+    def test_no_quiet_point_past_the_deadline(self):
+        self.c.chain.retention = 3000
+        tl = self.rehearse(False)
+        self.assertNotIn("d1_quiet_ms", tl)
+        self.assertEqual(self.criteria()[1], judge.FAILED)
+
+    def test_lost_hold_result_prevents_success(self):
+        self.c.wait_step = lambda n, deadline: None
+        tl = self.rehearse(False)
+        self.assertIsNone(tl["hold_live_limit"])
+        self.assertEqual(self.criteria(), [judge.INCONCLUSIVE, judge.PASSED])
+
+    def test_a_skipped_hold_tick_is_inconclusive(self):
+        self.c.wait_step = lambda n, deadline: {"attempts": 100, "counts": {"hold-live-limit": 1}}
+        self.assertEqual(self.rehearse(False)["hold_live_limit"], 1)
+        self.assertEqual(self.criteria()[0], judge.INCONCLUSIVE)
+
+    def test_no_d1_without_room_to_fill(self):
+        self.engine.cfg["limits"]["max_live"] = 605
+        self.rehearse(False)
+        self.assertFalse(self.c.steps)
+
+    def test_missing_delete_ack_cannot_start_a_hold(self):
+        self.c.ledger_records = lambda: self.c.led.records[:-1]
+        self.assertNotIn("d1_done_ms", self.rehearse(False))
+        self.assertNotIn("hold", [s["kind"] for s in self.c.steps])
+
+    def test_no_credit_if_reclaim_could_start_before_the_final_ack(self):
+        deletes = self.c._deletes
+        self.c._deletes = lambda keys, stage: deletes(keys, stage, rate=0.1)
+        self.assertTrue(self.rehearse(False)["early_reclaim_possible"])
+
+
 class StagePaths(td.EngineBase):
     """Every stage path of S (the fill to its refusal, the hold, D1's chain,
     stage 5's probes, deletes, settle and C3a's loop, the churn's T8
