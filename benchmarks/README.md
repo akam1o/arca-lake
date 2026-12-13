@@ -18,6 +18,11 @@ This directory holds benchmark harnesses and *published* benchmark reports.
    about other hardware are labelled *Hypothesis*.
 4. **No non-public information.** See `docs/CONTRIBUTING-POLICY.md`.
 
+## Native tiering replay
+
+[Replay verified GET traces](tier-replay.md) to compare a single durable
+tier, read-through caching and durable migration on the same inputs.
+
 ## Micro-benchmarks
 
 Criterion benchmarks live inside the crates:

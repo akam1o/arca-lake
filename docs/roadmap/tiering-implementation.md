@@ -1,9 +1,12 @@
 # Native tiering implementation plan
 
-**Proposed work order.** [Phase 4](phase-4.md) remains active. This plan
+**Implementation status.** [Phase 4](phase-4.md) remains active. This plan
 breaks the [product roadmap](../../ROADMAP.md) into reviewable changes.
-The IDs below are work items, not releases or issued RFC numbers. Start
-with T1 and the T4 design discussion. Use T2 results to choose T3 work.
+The IDs below are work items, not releases or issued RFC numbers.
+[T1 counters](../architecture/object-lifecycle.md#measuring-get-amplification)
+are implemented. T2 has a [verified GET replay harness](../../benchmarks/tier-replay.md);
+cluster comparisons, concurrent checkpoints and reader-level measurements
+are still open. Use those results to choose T3 work. T4–T8 remain proposals.
 
 | Order | Deliverable | Depends on | First users |
 | --- | --- | --- | --- |
