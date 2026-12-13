@@ -50,6 +50,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 
 mod retry;
+mod trace;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Workload {
@@ -172,6 +173,10 @@ struct Args {
     /// Range GET of this many bytes at a random offset (0: whole object).
     #[arg(long, default_value_t = 0)]
     range_bytes: u64,
+    /// Replay verified GETs from a file: one absolute key index per line,
+    /// optionally followed by a byte offset and length (decimal).
+    #[arg(long)]
+    get_trace: Option<String>,
     #[arg(long, default_value_t = 1)]
     seed: u64,
     #[arg(long, default_value = "")]
@@ -639,6 +644,7 @@ fn xml_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
 
 struct Ctx {
     args: Args,
+    trace: Option<Vec<trace::Read>>,
     client: HttpClient,
     stats: Stats,
     keys: KeyState,
@@ -861,25 +867,23 @@ impl Ctx {
 
     /// GET or HEAD `index`, checked against the versions acknowledged or
     /// in flight while it ran.
-    async fn read(&self, index: u64, head: bool, check: bool) {
+    async fn read(&self, index: u64, head: bool, check: bool, mut range: Option<(u64, u64)>) {
         let slot = usize::try_from(index - self.args.first).unwrap_or(0);
         let a0 = self.keys.acked[slot].load(Ordering::SeqCst);
         let p0 = self.keys.pending[slot].load(Ordering::SeqCst);
         let (bucket, key) = key_name(&self.args, index);
         let uri = self.uri(&bucket, &key);
         let mut headers = Vec::new();
-        let mut range = None;
         if !head && self.args.range_bytes > 0 {
             let size = size_of(&self.args, index, a0 & !TOMB);
             if size > self.args.range_bytes {
                 let off = mix(index ^ self.seq.fetch_add(1, Ordering::Relaxed))
                     % (size - self.args.range_bytes);
                 range = Some((off, off + self.args.range_bytes - 1));
-                headers.push((
-                    "range",
-                    format!("bytes={off}-{}", off + self.args.range_bytes - 1),
-                ));
             }
+        }
+        if let Some((first, last)) = range {
+            headers.push(("range", format!("bytes={first}-{last}")));
         }
         let started = Instant::now();
         let r = self
@@ -1136,12 +1140,13 @@ async fn worker_loop(ctx: Arc<Ctx>, w: usize, deadline: Option<Instant>, next: A
     let mut rng = Rng(mix(a.seed ^ ((w as u64 + 1) << 48) ^ mix(a.client_id + 1)));
     let c = a.concurrency.max(1) as u64;
     let n = a.objects.max(1);
+    let limit = ctx.trace.as_ref().map_or(n, |reads| reads.len() as u64);
     loop {
         if ctx.stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d) {
             return;
         }
         let seq = next.fetch_add(1, Ordering::Relaxed);
-        if deadline.is_none() && seq >= n && a.workload != Workload::List {
+        if deadline.is_none() && seq >= limit && a.workload != Workload::List {
             return;
         }
         let check = a.verify_every > 0 && mix(seq ^ a.seed).is_multiple_of(a.verify_every);
@@ -1192,17 +1197,23 @@ async fn worker_loop(ctx: Arc<Ctx>, w: usize, deadline: Option<Instant>, next: A
                 }
             }
             Workload::Get | Workload::Verify | Workload::Head => {
-                let i = if deadline.is_none() {
-                    a.first + seq
+                if let Some(reads) = &ctx.trace {
+                    let entry = reads[seq as usize];
+                    ctx.read(entry.index, false, true, entry.range).await;
                 } else {
-                    ctx.chooser.pick(&mut rng, seq)
-                };
-                ctx.read(
-                    i,
-                    a.workload == Workload::Head,
-                    check || a.workload == Workload::Verify,
-                )
-                .await;
+                    let i = if deadline.is_none() {
+                        a.first + seq
+                    } else {
+                        ctx.chooser.pick(&mut rng, seq)
+                    };
+                    ctx.read(
+                        i,
+                        a.workload == Workload::Head,
+                        check || a.workload == Workload::Verify,
+                        None,
+                    )
+                    .await;
+                }
             }
             Workload::List => {
                 if deadline.is_none() && seq >= a.buckets.max(1) {
@@ -1215,7 +1226,7 @@ async fn worker_loop(ctx: Arc<Ctx>, w: usize, deadline: Option<Instant>, next: A
                 let u = rng.unit();
                 if u < a.read_ratio {
                     let i = ctx.chooser.pick(&mut rng, seq);
-                    ctx.read(i, rng.unit() < a.head_share, check).await;
+                    ctx.read(i, rng.unit() < a.head_share, check, None).await;
                 } else if u < a.read_ratio + a.delete_ratio {
                     let i = own(&mut rng);
                     if (i - a.first) % c == w as u64 {
@@ -1388,6 +1399,13 @@ fn main() {
 }
 
 async fn run(args: Args) -> i32 {
+    let trace = match trace::load(&args) {
+        Ok(reads) => reads,
+        Err(error) => {
+            eprintln!("--get-trace: {error}");
+            return 1;
+        }
+    };
     let mut connector = HttpConnector::new();
     connector.set_nodelay(args.tcp_nodelay);
     let client: HttpClient = Client::builder(TokioExecutor::new())
@@ -1454,6 +1472,7 @@ async fn run(args: Args) -> i32 {
     let (canceller, cancel) = retry::cancellation();
     let canceller = Arc::new(canceller);
     let ctx = Arc::new(Ctx {
+        trace,
         chooser,
         keys,
         client,
@@ -1596,7 +1615,10 @@ async fn run(args: Args) -> i32 {
         (end - m0).as_secs_f64()
     }
     .max(1e-9);
-    let s = summary(&ctx, wall, u.cpu_s - mu.cpu_s, u, max_rss, max_fds);
+    let mut s = summary(&ctx, wall, u.cpu_s - mu.cpu_s, u, max_rss, max_fds);
+    if let Some(reads) = &ctx.trace {
+        s["trace_requests"] = reads.len().into();
+    }
     println!("{s}");
     if let Some(p) = &ctx.args.state_file {
         ctx.keys.save(p);
@@ -1605,9 +1627,15 @@ async fn run(args: Args) -> i32 {
         eprintln!("a worker task failed");
         return 4;
     }
+    if let Some(reads) = &ctx.trace
+        && s["total_ops"].as_u64() != Some(reads.len() as u64)
+    {
+        eprintln!("trace incomplete: not every GET returned the expected bytes");
+        return 5;
+    }
     let bad = ctx.stats.integrity_violations.load(Ordering::Relaxed) > 0;
     if !bad
-        && ctx.args.workload == Workload::Verify
+        && (ctx.args.workload == Workload::Verify || ctx.trace.is_some())
         && ctx.stats.unverified.load(Ordering::Relaxed) > 0
     {
         eprintln!("keys not verified (errors other than 404)");
@@ -1634,6 +1662,7 @@ mod tests {
 
     fn ctx(args: Args) -> Ctx {
         Ctx {
+            trace: None,
             chooser: Chooser::new(&args),
             keys: KeyState::new(args.objects, 1),
             client: Client::builder(TokioExecutor::new()).build(HttpConnector::new()),
@@ -1686,6 +1715,76 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn replay_sends_the_specified_ranges_and_verifies_each_response() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut a = args("128");
+        a.endpoint = vec![format!("http://{}", listener.local_addr().unwrap())];
+        a.objects = 2;
+        let mut c = ctx(a);
+        c.stats.measuring.store(true, Ordering::Relaxed);
+        c.trace = Some(vec![
+            trace::Read {
+                index: 1,
+                range: Some((120, 127)),
+            },
+            trace::Read {
+                index: 0,
+                range: None,
+            },
+            trace::Read {
+                index: 1,
+                range: Some((120, 127)),
+            },
+        ]);
+        let c = Arc::new(c);
+        let server = tokio::spawn(async move {
+            for (index, corrupt) in [(1, false), (0, false), (1, true)] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert_ne!(socket.read_line(&mut request).await.unwrap(), 0);
+                }
+                assert!(request.starts_with(&format!("GET /bench-0/obj/{index:010} ")));
+                let range = request
+                    .to_ascii_lowercase()
+                    .contains("\r\nrange: bytes=120-127\r\n");
+                assert_eq!(range, index == 1);
+                let full = body_of(1, index, 1, 128);
+                let mut bytes = if range {
+                    full[120..].to_vec()
+                } else {
+                    full.to_vec()
+                };
+                if corrupt {
+                    bytes[0] ^= 1;
+                }
+                let status = if range {
+                    "206 Partial Content"
+                } else {
+                    "200 OK"
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(&bytes).await.unwrap();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            worker(Arc::clone(&c), 0, None, Arc::new(AtomicU64::new(0))).await;
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+        let ops = c.stats.ops.lock().unwrap();
+        assert_eq!(ops["get"].bytes, 136);
+        assert_eq!(ops["get"].mismatches, 1);
     }
 
     /// Phase 4.0: `--retries` retries a 503 and counts each retry; beyond
