@@ -6,6 +6,9 @@ See [S3 compatibility](../guide/s3-compatibility.md) for the implemented API
 surface and [Known limitations](../guide/known-limitations.md) for the scope
 of verification.
 
+For a worked example, follow [one S3 object from key to disk and back](object-lifecycle.md),
+including shard layout, range reads, tier changes and reclamation.
+
 ## Components
 
 | Component | Responsibility |
