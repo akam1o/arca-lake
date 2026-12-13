@@ -156,6 +156,9 @@ pub async fn partial_hits_and_range_gets<S: KvStore + 'static>(start: impl Start
         .await
         .unwrap();
     assert_eq!(&r[..], &data[(CHUNK_USIZE + 10)..=(CHUNK_USIZE + 100)]);
+    let cold = c.backend.cache_stats();
+    assert_eq!(cold.get_durable_bytes, CHUNK);
+    assert_eq!(cold.get_streamed_bytes, 91);
     c.wait_cached(BUCKET, "o", 1, Duration::from_secs(10)).await;
     assert_eq!(c.cache_placements(BUCKET, "o").await[0].0, 1);
 
@@ -164,6 +167,8 @@ pub async fn partial_hits_and_range_gets<S: KvStore + 'static>(start: impl Start
     assert_eq!(got, data);
     let s = c.backend.cache_stats();
     assert_eq!((s.hits, s.misses), (1, 3), "{s:?}");
+    assert_eq!(s.get_cache_bytes, CHUNK);
+    assert_eq!(s.get_durable_bytes, data.len() as u64);
     c.wait_cached(BUCKET, "o", 3, Duration::from_secs(10)).await;
 
     // A range across chunks 1 and 2: two hits, byte-exact.
@@ -173,6 +178,8 @@ pub async fn partial_hits_and_range_gets<S: KvStore + 'static>(start: impl Start
     assert_eq!(&r[..], &data[(2 * CHUNK_USIZE - 5)..=(2 * CHUNK_USIZE + 5)]);
     let s = c.backend.cache_stats();
     assert_eq!(s.hits, 3, "{s:?}");
+    assert_eq!(s.get_cache_bytes, data.len() as u64);
+    assert_eq!(s.get_streamed_bytes, 91 + data.len() as u64 + 11);
     c.shutdown().await;
 }
 
@@ -354,9 +361,10 @@ pub async fn corrupt_cache_copy_falls_back_and_is_invalidated<S: KvStore + 'stat
     .unwrap();
     s3::get(&c.backend, BUCKET, "o").await.unwrap();
     c.wait_cached(BUCKET, "o", 2, Duration::from_secs(10)).await;
-    let generation = c.manifest(BUCKET, "o").await.pointer.generation;
-    let placements = c.cache_placements(BUCKET, "o").await;
-    let (index, p) = &placements[0];
+    let manifest = c.manifest(BUCKET, "o").await;
+    let generation = manifest.pointer.generation;
+    let (index, p) = &manifest.cache[0];
+    let failed = u64::from(manifest.chunks[*index as usize].1.len);
     let node = c
         .groups()
         .await
@@ -372,6 +380,8 @@ pub async fn corrupt_cache_copy_falls_back_and_is_invalidated<S: KvStore + 'stat
     let (got, _) = s3::get(&c.backend, BUCKET, "o").await.unwrap();
     assert_eq!(got, data, "corrupt copy never served");
     let s = c.backend.cache_stats();
+    assert_eq!(s.get_cache_bytes, data.len() as u64 - failed);
+    assert_eq!(s.get_durable_bytes, data.len() as u64 + failed);
     assert_eq!((s.hits, s.fallbacks), (1, 1), "{s:?}");
     wait_until("invalidation", Duration::from_secs(10), async || {
         c.cache_placements(BUCKET, "o").await.len() == 1

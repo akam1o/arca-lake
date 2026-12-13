@@ -586,6 +586,12 @@ impl PutStats {
 /// Counters of the read-through cache (per gateway process).
 #[derive(Debug, Default)]
 pub struct CacheStats {
+    /// Validated whole chunk bytes assembled for GetObject from cache.
+    pub get_cache_bytes: std::sync::atomic::AtomicU64,
+    /// Whole chunk bytes assembled for GetObject from durable storage.
+    pub get_durable_bytes: std::sync::atomic::AtomicU64,
+    /// GetObject bytes accepted by the response channel after range clipping.
+    pub get_streamed_bytes: std::sync::atomic::AtomicU64,
     /// Chunks served from a validated cache copy.
     pub hits: std::sync::atomic::AtomicU64,
     /// Chunks with no cache record (served from durable placement).
@@ -643,6 +649,9 @@ impl CacheStats {
     fn snapshot(&self) -> CacheStatsSnapshot {
         use std::sync::atomic::Ordering::Relaxed;
         CacheStatsSnapshot {
+            get_cache_bytes: self.get_cache_bytes.load(Relaxed),
+            get_durable_bytes: self.get_durable_bytes.load(Relaxed),
+            get_streamed_bytes: self.get_streamed_bytes.load(Relaxed),
             hits: self.hits.load(Relaxed),
             misses: self.misses.load(Relaxed),
             fallbacks: self.fallbacks.load(Relaxed),
@@ -675,6 +684,12 @@ impl CacheStats {
 /// A copy of [`CacheStats`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStatsSnapshot {
+    /// See [`CacheStats::get_cache_bytes`].
+    pub get_cache_bytes: u64,
+    /// See [`CacheStats::get_durable_bytes`].
+    pub get_durable_bytes: u64,
+    /// See [`CacheStats::get_streamed_bytes`].
+    pub get_streamed_bytes: u64,
     /// See [`CacheStats::hits`].
     pub hits: u64,
     /// See [`CacheStats::misses`].
@@ -2205,7 +2220,13 @@ impl<S: KvStore + 'static> S3 for ClusterBackend<S> {
         };
         let map = self.map_up_to_date().await.map_err(meta_err)?;
         self.note_access(src_manifest.pointer.generation);
-        let body = self.stream_range(map, &src_manifest, 0, src_manifest.header.size);
+        let body = self.stream_range(
+            map,
+            &src_manifest,
+            0,
+            src_manifest.header.size,
+            super::read::ReadPurpose::Copy,
+        );
         let committed = self
             .write_object(
                 &input.bucket,
@@ -2557,7 +2578,7 @@ impl<S: KvStore + 'static> S3 for ClusterBackend<S> {
             content_md5: None,
         };
         let map = self.map_up_to_date().await.map_err(meta_err)?;
-        let body = self.stream_range(map, &m, start, end);
+        let body = self.stream_range(map, &m, start, end, super::read::ReadPurpose::Copy);
         let sealed = self
             .write_part(
                 &input.bucket,
