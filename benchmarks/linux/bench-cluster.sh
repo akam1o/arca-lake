@@ -29,7 +29,8 @@
 #   FDB_PROCS [1], GW_BIN (another arca-lake binary for the gateways, for
 #   A/B runs of a gateway change), CTL_BIN (likewise for the controller,
 #   applied by setup and restart-controller),
-#   CONTROLLER_EXTRA_ARGS, GW_EXTRA_ARGS, NODE_EXTRA_ARGS.
+#   CONTROLLER_EXTRA_ARGS, GW_EXTRA_ARGS, NODE_EXTRA_ARGS. GW1_CHUNK
+#   overrides only gateway index 1's upload chunk limit (range A/B).
 # Paths: REMOTE_REPO [/mnt/arca-fdb/p40-src] (release build of arca-lake
 #   with --features fdb and arcabench), RUN_DIR [/mnt/arca-fdb/p40-run],
 #   FDB_DATA [/mnt/arca-fdb/p40-fdb], FDB_PORT [4730], OUT [results dir].
@@ -93,9 +94,11 @@ stop_host() { # <host>: only this harness's processes (pid files)
   on "$1" "for p in $RUN_DIR/*.pid; do [ -f \"\$p\" ] && kill \"\$(cat \"\$p\")\" 2>/dev/null || true; done; sleep 2; for p in $RUN_DIR/*.pid; do [ -f \"\$p\" ] && kill -9 \"\$(cat \"\$p\")\" 2>/dev/null || true; done; rm -f $RUN_DIR/*.pid; rm -rf $RUN_DIR/.started" || true
 }
 gateway_cmd() { # <i>
+  local chunk="$CHUNK"
+  if [ "$1" = 1 ]; then chunk="${GW1_CHUNK:-$CHUNK}"; fi
   local cache=""; [ "$CACHE" = repl ] && cache="--cache-tier fast --cache-capacity-bytes 0 --cache-high-watermark 0.9 --cache-low-watermark 0.8"
   local bin="$BIN"; [ -n "${GW_BIN:-}" ] && bin="env ARCA_INSECURE_PLAINTEXT=1 ARCA_FDB_INSECURE_PLAINTEXT=1 $GW_BIN"
-  echo "$bin gateway --backend cluster --cluster-file $CF --allow-anonymous --listen $(addr "$(gw_host "$1")"):$((9000 + $1)) --metrics-listen 127.0.0.1:$((9500 + $1)) --k $K --m $M --chunk-bytes $CHUNK --small-threshold $SMALL --failure-domain node $cache ${GW_EXTRA_ARGS:-}"
+  echo "$bin gateway --backend cluster --cluster-file $CF --allow-anonymous --listen $(addr "$(gw_host "$1")"):$((9000 + $1)) --metrics-listen 127.0.0.1:$((9500 + $1)) --k $K --m $M --chunk-bytes $chunk --small-threshold $SMALL --failure-domain node $cache ${GW_EXTRA_ARGS:-}"
 }
 controller_cmd() {
   local cache=""; [ "$CACHE" = repl ] && cache="--cache-tier fast --cache-capacity-bytes 0 --cache-high-watermark 0.9 --cache-low-watermark 0.8"
@@ -165,6 +168,7 @@ cmd_setup() {
     echo "nodes_a=$NODES_A nodes_b=$NODES_B total_nodes=$total gateways=$GATEWAYS gw_host=$GW_HOST load_host=$LOAD_HOST"
     echo "k=$K m=$M chunk=$CHUNK small=$SMALL groups=$GROUP_COUNT node_cap=$NODE_CAP retention=${RETENTION:-default} cache=$CACHE fdb_procs=$FDB_PROCS"
     echo "hot_tier=$HOT_TIER"
+    echo "gw1_chunk=${GW1_CHUNK:-$CHUNK}"
     echo "controller_extra=${CONTROLLER_EXTRA_ARGS:-} gw_extra=${GW_EXTRA_ARGS:-} node_extra=${NODE_EXTRA_ARGS:-}"
   } | sa "cat > $RUN_DIR/layout.txt"
   sa "$ADMIN status" 2>/dev/null | strip | head -20

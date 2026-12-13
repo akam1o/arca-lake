@@ -54,3 +54,32 @@ Within each pair check identical traces; summarize by median of the three
 ≤1.05. Range p99 is descriptive. Treat a near-threshold result cautiously:
 128 writes give few tail samples. Do not infer performance on different
 media or a production recommendation from this test alone.
+
+## Fixed writer follow-up
+
+To isolate source layout, keep **both** gateways on B throughout every
+trial. Set `GATEWAYS=2`, `CHUNK=4194304` and set `GW1_CHUNK` to the
+scheduled value in the table above. Gateway 1 (port 9001) only uploads
+the source objects. Gateway 0 (port 9000, metrics 9500) serves all GETs
+and writes the control and paired objects at 4 MiB. The two gateways
+share the same durable group, EC shape, tier and metadata. Only the
+maximum chunk length used to split the source uploads changes.
+
+```bash
+python3 -I benchmarks/linux/range_ab.py trial --index "$i" --prefix "fixed-$i" \
+  --endpoint "$S3" --metrics "$METRICS" --source-endpoint "$SOURCE_S3" > "fixed-$i.json"
+python3 -I benchmarks/linux/range_ab.py compare fixed-{0..5}.json  # after all six
+```
+
+Each trial now writes **528 × 8 MiB**: 16 sources and two bursts of 256
+writes. Use 6,144 range reads to cover the longer burst. Keep all other
+gates, including 95% client overlap and the same median ratio limits.
+Do not mix protocols. Compare the two arms within this experiment.
+
+`control_phases` and `paired_phases` contain deltas of gateway PUT
+histogram counts, seconds and observations above 50 ms. Each burst must
+show two shard placements per object, one commit and one successful PUT.
+`shard_write` covers pipelined placement until collection, `append`
+measures manifest batches and `commit` measures publication. These timers
+can overlap; do not add them or infer a request p99 from them. No other
+writes may reach the measured gateway.
