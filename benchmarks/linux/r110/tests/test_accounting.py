@@ -12,7 +12,7 @@ failures). Synthetic runs only; never a host measurement."""
 import random
 import unittest
 
-from r110 import accounting
+from r110 import accounting, judge
 from r110.tests import acct_model as am
 
 CFG = {"settings": {"reclaim_retention_secs": 600, "reclaim_skew_secs": 60}}
@@ -55,6 +55,32 @@ def series(m, b):
         lb, _parts, why = b.at(x["ended_wall_ms"], x["values"][accounting.RECLAIMED]["value"])
         out.append((x["ended_wall_ms"], lb, m.cohort_counted_by(inst[x["ended_wall_ms"]]), why))
     return out
+
+
+def refusal_first_witnesses(m, b, start, end):
+    """Test only: two accounting witnesses, not a verdict. Assume an
+    independently checked continuous refusal and complete D1 ledger.
+    Since refusal precedes every D1 intent, no D1 credit can predate it.
+    The full drain can be observed later, even after admission recovers.
+    """
+    required = accounting.RECORDS_PER_OBJECT * len(m.cohort)
+    if not required or start >= am.ms(T_S) or end <= start:
+        raise ValueError("expected a refusal before the D1 cohort")
+    progress = drain = None
+    long_enough = end - start >= judge.VALUES["c1a_min_refusal_s"] * 1000
+    for began, t, values in b.ctl.rows:
+        if t < am.ms(T_S) or accounting.RECLAIMED not in values:
+            continue
+        lb, _, why = b.at(t, values[accounting.RECLAIMED]["value"])
+        if why is not None or lb is None:
+            continue
+        if (progress is None and long_enough and start <= began <= t <= end
+                and lb >= required * judge.VALUES["c1a_min_fraction"]):
+            progress = t
+        if lb >= required:
+            drain = t
+            break
+    return progress, drain
 
 
 class Oracle(unittest.TestCase):
@@ -113,6 +139,33 @@ class Oracle(unittest.TestCase):
                             and truth == 0 and lb == 0 for t, lb, truth, _ in series_at))
         self.assertTrue(any(t <= am.ms(T_S + 1475) and lb is not None and lb >= 60
                             for t, lb, _, _ in series_at))
+        false_end = next(t for t, lb, truth, _ in series_at
+                         if t >= am.ms(T_S + 600) and counts[t] - base >= 60 and truth == 0 and lb == 0)
+        progress, drain = refusal_first_witnesses(m, bound(m), am.ms(T_S - 15), false_end)
+        self.assertIsNone(progress)
+        self.assertGreater(drain, false_end)
+
+    def test_refusal_progress_and_full_drain_have_separate_witnesses(self):
+        m = scenario(rate=1)
+        s, b = self.check(m)
+        start = am.ms(T_S - 15)
+        progress, drain = refusal_first_witnesses(m, b, start, am.ms(T_S + 1500))
+        truth = {t: actual for t, _, actual, _ in s}
+        self.assertGreaterEqual(truth[progress], 60)
+        self.assertLess(truth[progress], 600)
+        self.assertEqual(truth[drain], 600)
+        # Moving the independently established end by one millisecond
+        # excludes the crossing sample. Never interpolate across it.
+        self.assertEqual(refusal_first_witnesses(m, b, start, progress - 1), (None, drain))
+        self.assertEqual(refusal_first_witnesses(m, b, start, progress), (progress, drain))
+        with self.assertRaises(ValueError):
+            refusal_first_witnesses(m, b, am.ms(T_S + 1), drain)
+
+    def test_partial_progress_is_not_proof_of_drain(self):
+        m = scenario(rate=1, until=T_S + 1340)
+        progress, drain = refusal_first_witnesses(m, bound(m), am.ms(T_S - 15), am.ms(T_S + 1310))
+        self.assertIsNotNone(progress)
+        self.assertIsNone(drain)
 
     def test_shard_free_refusals_add_nothing(self):
         def extra(m):
@@ -415,6 +468,8 @@ class Unknown(unittest.TestCase):
     def test_a_smoke_ledger_missing(self):
         b = bound(self.m, ledgers=[self.m.ledgers[0], self.m.ledgers[1], None, self.m.ledgers[3]])
         self.no_bound(b, "ledger not read")
+        self.assertEqual(refusal_first_witnesses(self.m, b, am.ms(T_S - 15), am.ms(T_S + 1500)),
+                         (None, None))
 
     def test_no_snapshot(self):
         self.no_bound(bound(self.m, samples=self.strip(tuple(accounting.SNAP.values()))), "no GC snapshot")
