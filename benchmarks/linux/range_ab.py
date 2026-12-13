@@ -17,7 +17,7 @@ spec.loader.exec_module(replay)
 
 MIB = 1 << 20
 SIZE, SAMPLE = 8 * MIB, 64 << 10
-KEYS, WRITES, READS = 16, 128, 1536
+KEYS, WRITES, READS = 16, 128, 3072
 ORDER = (4, 1, 1, 4, 4, 1)
 
 
@@ -88,7 +88,8 @@ def trial(args):
         if checkpoint:
             check(checkpoint["arcabench"], WRITES, SIZE)
             if checkpoint["client_overlap_s"] < 0.95 * checkpoint["arcabench"]["measured_s"]:
-                raise ValueError("range client did not cover the PUT burst")
+                raise ValueError(f"range client overlap {checkpoint['client_overlap_s']:.3f}s "
+                                 f"too short for {checkpoint['arcabench']['measured_s']:.3f}s of PUTs")
         result[name] = dict(sha256=digest(text), delta=delta, get=report, checkpoint=checkpoint)
     return result
 
