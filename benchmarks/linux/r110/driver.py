@@ -1153,6 +1153,109 @@ class Run:
         self.tl["3"]["baseline_probe_started"] = True
         return bool(self.wait("3", deadline, lambda s: self._quiet(s) and self._admission(s, 0) and self._complete(s)))
 
+    def rehearse_refusal_first(self, st, deadline):
+        """D13: exercise the proposed S order on a virtual clock only.
+
+        Not dispatched by execute(): live use needs a new CAP P1 bound
+        and a reviewed campaign. Do not reinterpret old run IDs.
+        """
+        if not isinstance(self.clock, common.FakeClock) or list(self.c.gateways()) != ["gateway0"]:
+            raise ValueError("refusal-first rehearsal requires a simulated single gateway")
+        d1, fill, hold = st["steps"]
+        tl = self.tl["4"]
+        tl.update(order="refusal-first-rehearsal", fill_start_ms=self.host_ms(), hold_live_limit=None)
+        # D1 no longer frees any slots before the fill. Retain the probe
+        # object and the same headroom as the load's own live-set guard.
+        slots = self.cfg["limits"]["max_live"] - self.cfg["settings"]["l0"] - 1 - fill["live_headroom"]
+        if slots <= 0:
+            return False
+        result = self.run_step(dict(fill, stage="4", max_new=min(slots, fill["max_new"])), deadline)
+        if not result or result.get("headroom_reached") or not result.get("refusal_reached") or self._stopped("4"):
+            return False
+        if not self.wait("4", deadline, lambda s: self._admission(s, 3)):
+            return False
+
+        key = "arca_gateway_admission_state"
+        points = judge.series(self.c.samples(), "gateway0", key, tl["fill_start_ms"])
+        start = next((t for t, state in points if self._rejecting(state)), None)
+        if start is None:
+            return False
+        tl["refusal_start_ms"] = start
+
+        def observing(samples):
+            # Include samples taken during the blocking DELETE step. A
+            # recovery followed by a second refusal is not one long hold.
+            if "refusal_end_ms" in tl:
+                return False
+            now = self.host_ms()
+            pts = judge.series(samples, "gateway0", key, start, now)
+            end = next((t for t, state in pts if not self._rejecting(state)), None)
+            until = now if end is None else end
+            window = [(t, state) for t, state in pts if t <= until]
+            if not judge.covered(window, start, until, self.iv_ms, judge.VALUES["max_gap_factor"]):
+                tl["admission_gap"] = True
+                return False
+            if end is not None:
+                tl.update(refusal_end_ms=end, refusal_ended_by="natural recovery")
+                return False
+            return True
+
+        if not observing(self.c.samples()) or self.clock.monotonic() >= deadline:
+            return False
+        tl["d1_start_ms"] = self.host_ms()
+        if not self.run_step(dict(d1, stage="4"), deadline) or self._stopped("4"):
+            return False
+        records = self.c.ledger_records()
+        acked = ledger_mod.acknowledged(records, "DELETE", stage="4")
+        if sorted(acked) != sorted(d1["keys"]):
+            return False
+        _, first, _, done = cap._deletes(records, ("4",))
+        if done is None or not tl["d1_start_ms"] <= first <= done <= self.host_ms():
+            return False
+        tl["d1_done_ms"] = done
+        # C1b counts from the last ACK. A delete old enough to be
+        # reclaimed during D1 requires a different attribution rule.
+        floor = cap.GC_GRACE_S + self.cfg["settings"]["reclaim_retention_secs"]
+        if done - first >= floor * 1000:
+            tl["early_reclaim_possible"] = True
+            return False
+        due = done + judge.VALUES["c1b_deadline_s"] * 1000
+        limit = min(deadline, self.clock.monotonic() + (due - self.host_ms()) / 1000)
+        if self.clock.monotonic() >= limit:
+            return False
+        active = observing(self.c.samples())
+        if tl.get("admission_gap"):
+            return False
+        pending = None
+        if active:
+            pending = self.c.send_step(dict(hold, stage="4", max_seconds=limit - self.clock.monotonic()))
+
+        def quiet(samples):
+            nonlocal active
+            if active and not observing(samples):
+                active = False
+                self.c.step_done(pending)
+            if tl.get("admission_gap"):
+                return True  # stop the wait, never record a quiet point
+            now = self.host_ms()
+            if done + CHAIN_S * 1000 <= now <= due and self.clock.monotonic() <= limit and self._quiet(samples):
+                tl["d1_quiet_ms"] = now
+                return True
+            return False
+
+        try:
+            self.wait("4", limit, quiet)
+        finally:
+            if active:
+                tl.update(refusal_end_ms=self.host_ms(),
+                          refusal_ended_by="D1's chain over" if "d1_quiet_ms" in tl else "stage end")
+                self.c.step_done(pending)
+            if pending is not None:
+                result = self.c.wait_step(pending, deadline)
+                if result and result.get("attempts", 0) > 0 and not result.get("error"):
+                    tl["hold_live_limit"] = live_limit(result, "hold")
+        return "d1_quiet_ms" in tl and tl["hold_live_limit"] == 0
+
     def s4(self, st, deadline):
         d1, fill, hold = st["steps"]
         tl = self.tl["4"]
