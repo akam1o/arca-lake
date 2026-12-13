@@ -94,6 +94,26 @@ class Oracle(unittest.TestCase):
     def test_a_clean_run_is_sound_and_evaluable(self):
         self.check(scenario())
 
+    def test_refusal_first_fill_can_fake_ten_percent_progress(self):
+        def extra(m):
+            for i in range(25):
+                m.put(T_S - 240 + i, f"fill{i}", how="failure", stage="4",
+                      counter="arca_gateway_meta_txn_exhausted_total")
+            for i in range(150):
+                m.put(T_S - 15 + i * 10, f"probe{i}", how="admission", stage="4", kind="probe")
+
+        m = scenario(extra=extra)
+        series_at, _ = self.check(m)
+        counts = {x["ended_wall_ms"]: x["values"][accounting.RECLAIMED]["value"]
+                  for x in m.samples if x["target"] == "controller"}
+        base = counts[max(t for t in counts if t < am.ms(T_S - 15))]
+        # Even a long, uninterrupted rejection interval can see enough
+        # unrelated records for 10% of D1 before any D1 record is counted.
+        self.assertTrue(any(t >= am.ms(T_S + 600) and counts[t] - base >= 60
+                            and truth == 0 and lb == 0 for t, lb, truth, _ in series_at))
+        self.assertTrue(any(t <= am.ms(T_S + 1475) and lb is not None and lb >= 60
+                            for t, lb, _, _ in series_at))
+
     def test_shard_free_refusals_add_nothing(self):
         def extra(m):
             for i in range(500):

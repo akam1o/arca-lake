@@ -38,6 +38,29 @@ refusal. The driver can still observe quiet for C1b. A gap beyond the
 sampling tolerance stops the rehearsal. A completed stage alone says
 nothing about whether 10% of D1 was reclaimed under refusal.
 
+## Proposed refusal-first attribution (offline only)
+
+Use the [cohort lower bound](r110-cohort-accounting.md) with all smoke
+ledgers and the entire main ledger, including the fill. Do not start
+subtracting failed writes at D1 completion. In `test_accounting.Oracle`
+(`test_refusal_first_fill_can_fake_ten_percent_progress`), 25 aborted
+three-record PUTs precede the first rejected probe. The raw counter rises
+by at least 60 records (10% of 200 deletes × 3) while **zero** D1 records
+have been counted. The bound stays at zero there, later reaches 60 during
+the probe series, and ultimately reaches 600. The model checks attribution,
+not the continuity of admission state between probes.
+
+For a future single-gateway revision require the first rejecting sample
+before the first D1 intent. Then no D1 record can already be in that
+sample. For C1a take a covered controller read wholly inside that same
+continuous refusal, before recovery, and compare its D1 bound with the
+10% threshold. Do not subtract two lower bounds or use a read straddling
+recovery. For P1 separately find the first proven full drain (3n), even
+if later than recovery, retaining the chain floor, window and fence checks.
+Missing attribution is inconclusive, not evidence of a stall. Neither
+calculation depends on a last-ACK baseline: early D1 deletes can progress
+while later ones are outstanding.
+
 ## Conditions for a live implementation
 
 1. **Fill before D1.** In a new campaign only, fill until admission
