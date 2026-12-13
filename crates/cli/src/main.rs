@@ -5676,6 +5676,16 @@ fn render_cache_stats(
             "arca_gateway_cache_population_failures_corrupt_total",
             s.population_failures_corrupt,
         ),
+    ] {
+        let _ = writeln!(out, "# TYPE {name} counter\n{name} {value}");
+    }
+    render_rpc_stats(&mut out, r);
+    out
+}
+
+fn render_rpc_stats(out: &mut String, r: &arca_lake_protocol::client::RpcStatsSnapshot) {
+    use std::fmt::Write as _;
+    for (name, value) in [
         ("arca_gateway_node_rpc_stalled_total", r.stalled),
         (
             "arca_gateway_node_rpc_deadline_exceeded_total",
@@ -5696,7 +5706,6 @@ fn render_cache_stats(
     ] {
         let _ = writeln!(out, "# TYPE {name} counter\n{name} {value}");
     }
-    out
 }
 
 fn render_integrity_stats(
