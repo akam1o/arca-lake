@@ -52,6 +52,7 @@ platforms and prerequisites.
 | Document | Purpose |
 | --- | --- |
 | [Architecture overview](docs/architecture/overview.md) | Components, planes, data flow |
+| [From an S3 key to disk and back](docs/architecture/object-lifecycle.md) | A worked example of storage layout, reads and tier changes |
 | [S3 compatibility](docs/guide/s3-compatibility.md) | What is implemented, verified, not supported |
 | [Configuration](docs/guide/configuration.md) | The settings that matter and where they are documented |
 | [Operational requirements](docs/guide/operations.md) | What a deployment must provide |
@@ -60,7 +61,9 @@ platforms and prerequisites.
 | [Known limitations](docs/guide/known-limitations.md) | What is experimental, not supported or not verified |
 | [Documentation index](docs/README.md) | All guides, design decisions, verification evidence, and historical material |
 
-For development status, start with the [current roadmap](docs/roadmap/README.md)
+For everyday S3 tiering use cases and dataset-aware staging milestones, see the
+[roadmap](ROADMAP.md). For development status, start with the
+[engineering roadmap](docs/roadmap/README.md)
 and [verification index](docs/verification/README.md). The
 [changelog](CHANGELOG.md) summarizes user-visible capabilities; detailed
 pre-release work records are retained in the [archive](docs/archive/README.md).

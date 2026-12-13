@@ -1,5 +1,8 @@
 # Roadmap and phase records
 
+The [product roadmap](../../ROADMAP.md) covers native tiering for ordinary
+S3 clients and planned placement for AI/ML training.
+
 The active plan is [Phase 4](phase-4.md). arca-lake is experimental;
 0.2.1, a maintenance release of the 0.2 line, is the latest (2026-11-30 (JST; 2026-11-29 23:15 UTC), [0.2.1 release](https://github.com/akam1o/arca-lake/releases/tag/v0.2.1));
 0.2.0 is the second experimental release (2026-11-29, [0.2.0 release](https://github.com/akam1o/arca-lake/releases/tag/v0.2.0));
@@ -24,6 +27,25 @@ The [known limitations](../guide/known-limitations.md) and
 [risk register](../architecture/risks.md) describe current operating
 boundaries. [Public repository readiness](../release/public-readiness.md)
 tracks publication work separately from these implementation phases.
+
+## Proposed work: evaluating native tiering
+
+Start with [ordinary S3 workloads](../architecture/object-lifecycle.md#choosing-tiers-for-ordinary-s3-applications):
+bursty downloads, aging build artifacts and a one-pass restore. Compare
+cache reuse and durable migration against a single tier. Measure both
+the benefit to readers and the cost to other clients before tuning policy.
+
+## Proposed work: dataset-aware tiering
+
+The [engineering milestones](dataset-aware-tiering.md) start with a
+training benchmark and a design for staging one dataset. Three questions
+connect this proposal to Phase 4:
+
+| Phase 4 work | Question for dataset staging |
+| --- | --- |
+| Metadata and read-access recording | How much of each batch wait comes from looking up objects and recording reads, even on a warm cache? |
+| Capacity recovery and background processing | How much staging traffic can run alongside writes, repair and reclamation without starving them? |
+| Scale-out and capacity efficiency | When more training workers read concurrently, which limits throughput first: gateways, metadata, storage or the network? |
 
 ## Historical phase records
 

@@ -28,9 +28,11 @@ before evaluating it.
 | Document | Purpose |
 | --- | --- |
 | [Architecture overview](architecture/overview.md) | Current components, data flow, and safety boundaries |
+| [Object lifecycle](architecture/object-lifecycle.md) | Follow a 1 GiB PUT through shard placement, range reads, tiering and reclamation |
 | [Repository layout](architecture/repository-layout.md) | Where implementation, tests, and tools live |
 | [Contributing](../CONTRIBUTING.md) | Development setup, review process, and DCO sign-off |
-| [Current roadmap](roadmap/README.md) | Active work and the boundary between delivered work and open criteria |
+| [Product roadmap](../ROADMAP.md) | Native tiering for S3 applications and planned placement for training jobs |
+| [Engineering roadmap](roadmap/README.md) | Active work and the boundary between delivered work and open criteria |
 | [ADR index](adr/README.md) | Decisions, alternatives, and the invariants later changes must respect |
 | [RFC index](rfcs/README.md) | Detailed designs, API matrices, runbooks, and acceptance criteria |
 | [Risk register](architecture/risks.md) | Risks and the evidence behind their mitigations and residual limits |
