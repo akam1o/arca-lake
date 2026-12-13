@@ -55,6 +55,27 @@ fills may still be pending. Record cache budget, protection, topology,
 initial state and policy timings alongside the JSON lines. Keep a trial's
 own configuration and source version with it.
 
+## Ordered reader timing
+
+Add `--batch-reads 4 --concurrency 8` to the replay command to group
+consecutive trace rows in fours. The last batch can be shorter. Workers
+still pull independently, with no barrier between batches. `arcabench`
+also accepts `--batch-reads` directly with `--get-trace`.
+
+On a complete verified phase, `arcabench.reader.first_batch_us` measures
+from the client measurement start through verification of every row in
+the first batch. This excludes trace parsing and process startup. For
+later batches, readiness is the latest completion across **all** rows
+through that batch. `wait_total_us`, `wait_max_us` and `wait_p99_ms`
+describe successive readiness gaps, excluding startup. A later batch
+already available behind a straggler contributes a zero wait. `waits`
+counts all gaps and `positive_waits` counts gaps above zero microseconds.
+One batch has no gaps and a null p99.
+
+These are waits for an ordered consumer that takes no time to process a
+batch. They include client verification, not data decoding, model compute
+or GPU stalls. Compare the same trace, batch size and concurrency.
+
 ## Concurrent checkpoint writes
 
 Pass `--checkpoint-prefix` only on a disposable cluster. Create a fresh,

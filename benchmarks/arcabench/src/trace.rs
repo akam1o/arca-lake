@@ -2,6 +2,54 @@
 //! issuing a request: a bad row must not leave the cache partially warm.
 
 use super::{Args, TOMB, Workload, size_of};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A zero-compute consumer takes batches in trace order. Workers can
+/// finish in any order, so retain the last completion of each batch.
+pub(super) struct Batches {
+    pub start: std::sync::OnceLock<std::time::Instant>,
+    size: usize,
+    last: Vec<AtomicU64>,
+}
+
+impl Batches {
+    pub fn new(rows: usize, size: usize) -> Self {
+        Self {
+            start: std::sync::OnceLock::new(),
+            size,
+            last: (0..rows.div_ceil(size))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        }
+    }
+
+    pub fn complete(&self, row: usize) {
+        self.record(row, super::elapsed_us(*self.start.get().unwrap()));
+    }
+
+    fn record(&self, row: usize, us: u64) {
+        self.last[row / self.size].fetch_max(us, Ordering::Relaxed);
+    }
+
+    pub fn report(&self) -> serde_json::Value {
+        let first = self.last[0].load(Ordering::Relaxed);
+        let mut ready = first;
+        let mut waits = super::Hist::default();
+        let mut stalled = 0usize;
+        for batch in &self.last[1..] {
+            let next = ready.max(batch.load(Ordering::Relaxed));
+            waits.add(next - ready);
+            stalled += usize::from(next > ready);
+            ready = next;
+        }
+        serde_json::json!({
+            "batch_reads": self.size, "batches": self.last.len(),
+            "first_batch_us": first, "waits": waits.n, "positive_waits": stalled,
+            "wait_total_us": waits.sum_us, "wait_max_us": waits.max_us,
+            "wait_p99_ms": (waits.n > 0).then(|| waits.pct_ms(0.99)),
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Read {
@@ -95,6 +143,23 @@ mod tests {
             "--size",
             "16",
         ])
+    }
+
+    #[test]
+    fn ordered_reader_waits_for_stragglers_and_includes_short_tail() {
+        let batches = Batches::new(5, 2);
+        for (row, us) in [(1, 12), (0, 7), (2, 8), (3, 11), (4, 20)] {
+            batches.record(row, us);
+        }
+        let report = batches.report();
+        assert_eq!(report["first_batch_us"], 12);
+        assert_eq!(report["waits"], 2);
+        assert_eq!(report["positive_waits"], 1);
+        assert_eq!(report["wait_total_us"], 8);
+        assert_eq!(report["wait_max_us"], 8);
+        let single = Batches::new(1, 4);
+        single.record(0, 55);
+        assert!(single.report()["wait_p99_ms"].is_null());
     }
 
     #[test]

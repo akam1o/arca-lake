@@ -97,6 +97,8 @@ def replay(a, path):
     command = [a.arcabench, "--endpoint", a.endpoint, "--bucket-prefix", a.bucket_prefix,
                "--workload", "get", "--objects", str(a.objects), "--size", str(a.size),
                "--concurrency", str(a.concurrency), "--seed", str(a.seed), "--get-trace", str(path)]
+    if a.batch_reads:
+        command.extend(["--batch-reads", str(a.batch_reads)])
     for index, (name, rows) in enumerate(phases(a)):
         trace = "".join(f"{row}\n" for row in rows).encode()
         path.write_bytes(trace)
@@ -109,6 +111,11 @@ def replay(a, path):
         if (report.get("trace_requests") != len(rows) or report["total_ops"] != len(rows)
                 or report["total_errors"] or report["integrity_violations"] or report["ops"]["get"]["missing"]):
             raise ValueError("incomplete trace or unsupported arcabench")
+        if a.batch_reads:
+            reader = report.get("reader", {})
+            if (reader.get("batch_reads") != a.batch_reads
+                    or reader.get("batches") != (len(rows) + a.batch_reads - 1) // a.batch_reads):
+                raise ValueError("missing or inconsistent reader measurements")
         expected = len(rows) * (a.sample if a.trace == "ranges" else a.size)
         if report["ops"]["get"]["bytes"] != expected:
             raise ValueError("GET body size does not match trace")
@@ -141,6 +148,7 @@ def main():
     parser.add_argument("--size", type=int, default=8 << 20)
     parser.add_argument("--sample", type=int, default=64 << 10)
     parser.add_argument("--concurrency", type=int, default=1)
+    parser.add_argument("--batch-reads", type=int, help="trace rows per ordered reader batch")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--bucket-prefix", default="bench")
     parser.add_argument("--idle-secs", type=int, default=0)
@@ -149,6 +157,8 @@ def main():
     parser.add_argument("--checkpoint-objects", type=int, default=4, help="PUTs per phase")
     parser.add_argument("--timeout", type=int, default=120, help="per arcabench phase, seconds")
     a = parser.parse_args()
+    if a.batch_reads is not None and a.batch_reads < 1:
+        parser.error("batch size must be positive")
     if a.settle_secs < 0 or a.checkpoint_objects < 1:
         parser.error("need nonnegative settle time and positive checkpoint count")
     if a.checkpoint_prefix is not None and (not a.checkpoint_prefix or a.checkpoint_prefix == a.bucket_prefix):

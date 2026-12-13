@@ -13,6 +13,7 @@ def signature(row):
     cp = row.get("checkpoint")
     return (row["trace"], row["phase"], row["trace_sha256"], row["idle_s"], row.get("settle_s", 0),
             row["get_bytes"]["streamed"], client(row["arcabench"]),
+            row["arcabench"].get("reader", {}).get("batch_reads"),
             (cp["first"], client(cp["arcabench"])) if cp else None)
 
 

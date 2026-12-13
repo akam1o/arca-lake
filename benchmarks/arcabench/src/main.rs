@@ -177,6 +177,9 @@ struct Args {
     /// optionally followed by a byte offset and length (decimal).
     #[arg(long)]
     get_trace: Option<String>,
+    /// Measure in-order reader waits for this many consecutive trace rows per batch.
+    #[arg(long, requires = "get_trace")]
+    batch_reads: Option<std::num::NonZeroUsize>,
     #[arg(long, default_value_t = 1)]
     seed: u64,
     #[arg(long, default_value = "")]
@@ -645,6 +648,7 @@ fn xml_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
 struct Ctx {
     args: Args,
     trace: Option<Vec<trace::Read>>,
+    batches: Option<trace::Batches>,
     client: HttpClient,
     stats: Stats,
     keys: KeyState,
@@ -1200,6 +1204,9 @@ async fn worker_loop(ctx: Arc<Ctx>, w: usize, deadline: Option<Instant>, next: A
                 if let Some(reads) = &ctx.trace {
                     let entry = reads[seq as usize];
                     ctx.read(entry.index, false, true, entry.range).await;
+                    if let Some(batches) = &ctx.batches {
+                        batches.complete(seq as usize);
+                    }
                 } else {
                     let i = if deadline.is_none() {
                         a.first + seq
@@ -1472,6 +1479,10 @@ async fn run(args: Args) -> i32 {
     let (canceller, cancel) = retry::cancellation();
     let canceller = Arc::new(canceller);
     let ctx = Arc::new(Ctx {
+        batches: trace.as_ref().and_then(|rows| {
+            args.batch_reads
+                .map(|size| trace::Batches::new(rows.len(), size.get()))
+        }),
         trace,
         chooser,
         keys,
@@ -1490,6 +1501,9 @@ async fn run(args: Args) -> i32 {
     });
     let timed = ctx.args.duration_secs > 0;
     let start = Instant::now();
+    if let Some(batches) = &ctx.batches {
+        batches.start.set(start).unwrap();
+    }
     let warm_end = start + Duration::from_secs(if timed { ctx.args.warmup_secs } else { 0 });
     let deadline = timed.then(|| warm_end + Duration::from_secs(ctx.args.duration_secs));
     ctx.stats
@@ -1618,6 +1632,16 @@ async fn run(args: Args) -> i32 {
     let mut s = summary(&ctx, wall, u.cpu_s - mu.cpu_s, u, max_rss, max_fds);
     if let Some(reads) = &ctx.trace {
         s["trace_requests"] = reads.len().into();
+        if let Some(batches) = &ctx.batches
+            && !worker_failed.load(Ordering::SeqCst)
+            && s["total_ops"] == reads.len()
+            && s["total_errors"] == 0
+            && s["unverified"] == 0
+            && s["integrity_violations"] == 0
+            && s["ops"]["get"]["missing"] == 0
+        {
+            s["reader"] = batches.report();
+        }
     }
     println!("{s}");
     if let Some(p) = &ctx.args.state_file {
@@ -1663,6 +1687,7 @@ mod tests {
     fn ctx(args: Args) -> Ctx {
         Ctx {
             trace: None,
+            batches: None,
             chooser: Chooser::new(&args),
             keys: KeyState::new(args.objects, 1),
             client: Client::builder(TokioExecutor::new()).build(HttpConnector::new()),
