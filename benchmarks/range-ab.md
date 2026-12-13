@@ -105,3 +105,9 @@ gateway samples a second apart with 16 completed PUTs each, respectively
 This checks gateway activity, not device or controller quiescence.
 Only the source bucket selected for GETs varies within each pair.
 Keep the fixed-writer traffic, order and acceptance limits above.
+
+`compare` also regenerates each scheduled trace from its seed and checks
+the archived hash, byte counts, chunk geometry, client settings, verified
+operations, writer counts and overlap before computing ratios. A matching
+pair of incorrect hashes is rejected. These consistency checks cannot
+establish the origin of a file or detect every change to a summary.

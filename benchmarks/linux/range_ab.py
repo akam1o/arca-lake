@@ -89,6 +89,12 @@ def verify_setup(urls):
     return {"placements": [counts[2] for counts in expected], "idle_samples": 3}
 
 
+def traces(seed, reads, chunk):
+    rows = ranges(seed, reads)
+    yield "full", "".join(f"{i % KEYS}\n" for i in range(128)), 128, SIZE, 128 * SIZE
+    yield "range", "".join(f"{k} {off} {n}\n" for k, off, n in rows), reads, SAMPLE, assembled(rows, chunk)
+
+
 def trial(args):
     args.node, args.controller = [], None
     chunk = ORDER[args.index] * MIB
@@ -118,16 +124,12 @@ def trial(args):
         data = sources[0] if chunk == 4 * MIB else sources[1]
     else:
         put(data, KEYS, args.source_endpoint if fixed else args.endpoint)
-    rows = ranges(seed, reads)
     if fixed:
         baseline = put_snapshot(args.metrics)
     result["control"] = put(control, writes, args.endpoint)
     if fixed:
         result["control_phases"] = put_delta(baseline, put_snapshot(args.metrics))
-    for name, text, count, size, expected in (
-        ("full", "".join(f"{i % KEYS}\n" for i in range(128)), 128, SIZE, 128 * SIZE),
-        ("range", "".join(f"{k} {off} {n}\n" for k, off, n in rows), reads, SAMPLE, assembled(rows, chunk)),
-    ):
+    for name, text, count, size, expected in traces(seed, reads, chunk):
         settings = SimpleNamespace(arcabench=args.arcabench, endpoint=args.endpoint, seed=seed, size=SIZE,
                                    checkpoint_prefix=paired if name == "range" else None,
                                    checkpoint_objects=writes, timeout=180 if fixed else 120)
@@ -157,7 +159,48 @@ def trial(args):
     return result
 
 
+def validate_evidence(row):
+    """Check saved summaries against the schedule, not just against their partner."""
+    fixed = "paired_phases" in row
+    writes, reads = (FIXED_WRITES, FIXED_READS) if fixed else (WRITES, READS)
+    if "equal_setup" in row and (not fixed or row["equal_setup"] != {"idle_samples": 3, "placements": [32, 128]}):
+        raise ValueError("invalid equal source setup")
+    if fixed != ("control_phases" in row):
+        raise ValueError("incomplete writer phases")
+    if fixed:
+        for phases in (row["control_phases"], row["paired_phases"]):
+            for p in PHASES:
+                v = phases[p]
+                if (not 0 <= v["over_50ms"] <= v["count"] or not 0 <= v["seconds"] < math.inf
+                        or v["count"] <= 0 or (p != "append" and v["count"] != writes * (2 if p == "shard_write" else 1))):
+                    raise ValueError("invalid writer phase evidence")
+
+    def client(report, workload, count, size):
+        check(report, count, size)
+        if (report["workload"] != workload or report["size"] != SIZE or report["seed"] != row["seed"]
+                or report["objects"] != (KEYS if workload == "get" else writes)
+                or report["concurrency"] != 1 or report["unverified"] or report["ops"][workload]["missing"]
+                or not 0 < report["measured_s"] < math.inf):
+            raise ValueError("client settings or verification mismatch")
+
+    cp = row["range"]["checkpoint"]
+    client(row["control"], "put", writes, SIZE)
+    client(cp["arcabench"], "put", writes, SIZE)
+    if cp["first"] != 0 or row["full"]["checkpoint"] is not None:
+        raise ValueError("unexpected checkpoint schedule")
+    if not 0.95 * cp["arcabench"]["measured_s"] <= cp["client_overlap_s"] < math.inf:
+        raise ValueError("insufficient client overlap")
+    for name, text, count, size, expected in traces(row["seed"], reads, row["chunk_bytes"]):
+        phase = row[name]
+        client(phase["get"], "get", count, size)
+        delta = phase["delta"]
+        if (phase["sha256"] != digest(text) or phase["get"]["trace_requests"] != count
+                or delta["streamed"] != count * size or delta["durable"] != expected or delta["cache"]):
+            raise ValueError("trace or geometry mismatch")
+
+
 def metrics(row):
+    validate_evidence(row)
     r = row["range"]
     return dict(amplification=r["delta"]["durable"] / r["delta"]["streamed"],
                 full_mib_s=row["full"]["get"]["ops"]["get"]["mib_per_s"],
@@ -180,6 +223,8 @@ def summarize(rows):
         if i % 2 and any(row[k]["sha256"] != rows[i - 1][k]["sha256"] for k in ("full", "range")):
             raise ValueError("trace mismatch")
     measurements = [metrics(r) for r in rows]
+    if any(not 0 < v < math.inf for measurement in measurements for v in measurement.values()):
+        raise ValueError("invalid comparison metric")
     ratios = []
     for i in range(0, len(rows), 2):
         a, b = sorted(range(i, i + 2), key=lambda j: -ORDER[j])

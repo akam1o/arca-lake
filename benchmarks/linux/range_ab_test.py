@@ -2,6 +2,7 @@
 
 import importlib.util
 import io
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +13,26 @@ spec.loader.exec_module(ab)
 
 
 class RangeAB(unittest.TestCase):
+    def test_archived_trials_are_checked_against_the_schedule(self):
+        root = Path(__file__).parent / "results"
+        for directory, prefix in (("t3-range", "trial"), ("t3-fixed", "fixed")):
+            rows = [json.loads((root / directory / f"{prefix}-{i}.json").read_text()) for i in range(6)]
+            self.assertFalse(all(ab.summarize(rows)["limits_met"].values()))
+        for target, key, value in (
+            (rows[0]["range"]["delta"], "durable", 1),
+            (rows[1]["control"], "unverified", 1),
+            (rows[2]["paired_phases"]["shard_write"], "count", 1),
+            (rows[3]["range"]["checkpoint"], "client_overlap_s", 0),
+            (rows[4]["full"]["get"]["ops"]["get"], "mib_per_s", float("inf")),
+        ):
+            with self.subTest(key=key), patch.dict(target, {key: value}), self.assertRaises(ValueError):
+                ab.summarize(rows)
+        # Matching hashes within a pair are insufficient if both are wrong.
+        for row in rows[:2]:
+            row["range"]["sha256"] = "same"
+        with self.assertRaisesRegex(ValueError, "geometry"):
+            ab.summarize(rows)
+
     def test_both_layouts_are_stable_before_control(self):
         good = [[0, 16, 32, 0], [0, 16, 128, 0]]
         with patch.object(ab.time, "sleep"), patch.object(ab, "source_counts", side_effect=good * 3):
