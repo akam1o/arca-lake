@@ -1,0 +1,332 @@
+//! Read-only, version-bound metadata for dataset estimates (RFC-016).
+//! Each page is a separate transaction, never a snapshot across entries.
+
+use super::{bucket_by_name, read};
+use crate::error::Result;
+use crate::kv::KeyRange;
+use crate::records::{
+    CachePlacement, ChunkRecord, GenId, GenKind, GenState, GenerationHeader, PartRef,
+    VersionRecord, decode,
+};
+use crate::{KvStore, MetaError, Txn, keys, transact};
+
+const PAGE: u32 = 64;
+
+/// Advance by the last returned key, not by a numeric part or version
+/// ordinal: both ranges may contain gaps.
+async fn next_page<S: KvStore>(store: &S, range: &mut KeyRange) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let rows = transact(store, &*range, |tx, range| {
+        Box::pin(async move { Ok(tx.get_range(range, PAGE as usize, false).await?) })
+    })
+    .await?;
+    if let Some((key, _)) = rows.last() {
+        range.begin.clone_from(key);
+        range.begin.push(0);
+    }
+    Ok(rows)
+}
+
+/// A non-null version record, not a current-key alias. The record key
+/// includes the bucket ID, object key and immutable version ordinal.
+#[derive(Debug)]
+pub struct Retained {
+    bucket: String,
+    bucket_id: u64,
+    record_key: Vec<u8>,
+    record: VersionRecord,
+    header: GenerationHeader,
+}
+
+impl Retained {
+    /// Exact object identity observed during resolution.
+    #[must_use]
+    pub fn version(&self) -> &VersionRecord {
+        &self.record
+    }
+
+    /// Check that the named bucket still owns this exact version, even
+    /// if a newer version has since become current.
+    ///
+    /// # Errors
+    ///
+    /// Missing bucket, backend or decoding errors.
+    pub async fn still_present<S: KvStore>(&self, store: &S) -> Result<bool> {
+        transact(store, self, |tx, bound| {
+            Box::pin(async move {
+                let bucket = bucket_by_name(tx, &bound.bucket).await?;
+                Ok(bucket.id == bound.bucket_id
+                    && read::<VersionRecord, _>(tx, &bound.record_key)
+                        .await?
+                        .as_ref()
+                        == Some(&bound.record))
+            })
+        })
+        .await
+    }
+}
+
+/// Result of a lookup; a delete marker never exposes a data generation.
+#[derive(Debug)]
+pub enum Lookup {
+    /// The version was not found.
+    Missing,
+    /// The version identifies a delete marker.
+    DeleteMarker,
+    /// A committed object or multipart root.
+    Object(Box<Retained>),
+}
+
+/// Whether this is a canonical non-null S3 version ID issued by this server.
+#[must_use]
+pub fn valid_version(version: &str) -> bool {
+    version.len() == 32
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Read cache group candidates in bounded pages, limiting retained state.
+///
+/// # Errors
+///
+/// Backend and codec errors, or more than 4096 groups on this cache tier.
+pub async fn cache_groups<S: KvStore>(
+    store: &S,
+    tier: &str,
+) -> Result<Vec<crate::records::GroupRecord>> {
+    let mut range = KeyRange::prefix(&keys::groups_prefix());
+    let mut groups = Vec::new();
+    loop {
+        let page = next_page(store, &mut range).await?;
+        let more = page.len() == PAGE as usize;
+        for (_, value) in page {
+            let group = decode::<crate::records::GroupRecord>(&value)?;
+            if group.is_cache() && group.tier == tier {
+                if groups.len() >= 4096 {
+                    return Err(MetaError::InvalidArgument("too many cache groups".into()));
+                }
+                groups.push(group);
+            }
+        }
+        if !more {
+            return Ok(groups);
+        }
+    }
+}
+
+/// Resolve a retained version in bounded pages, without loading its
+/// manifest or touching access records. Every non-null version, including
+/// the current one, has a version record. Never fall back to the pointer.
+///
+/// # Errors
+///
+/// Invalid version syntax, missing bucket, inconsistent records, backend
+/// or decoding errors.
+pub async fn resolve<S: KvStore>(
+    store: &S,
+    bucket: &str,
+    key: &str,
+    version: &str,
+) -> Result<Lookup> {
+    if !valid_version(version) {
+        return Err(MetaError::InvalidArgument(
+            "expected a retained version ID".into(),
+        ));
+    }
+    let bucket_id = transact(store, bucket, |tx, name| {
+        Box::pin(async move { Ok(bucket_by_name(tx, name).await?.id) })
+    })
+    .await?;
+    let mut range = keys::versions_range(bucket_id, key);
+    loop {
+        let page = next_page(store, &mut range).await?;
+        let more = page.len() == PAGE as usize;
+        for (record_key, bytes) in page {
+            let record = decode::<VersionRecord>(&bytes)?;
+            if record.version_id == version {
+                if record.delete_marker {
+                    return Ok(Lookup::DeleteMarker);
+                }
+                let header = super::object::get_generation(store, &record.generation).await?;
+                if header.state != GenState::Committed {
+                    return Ok(Lookup::Missing);
+                }
+                if header.bucket_id != bucket_id
+                    || header.key != key
+                    || header.size != record.size
+                    || header.etag != record.etag
+                    || matches!(header.kind, GenKind::Part { .. })
+                {
+                    return Err(MetaError::Codec("inconsistent dataset version".into()));
+                }
+                let bound = Retained {
+                    bucket: bucket.into(),
+                    bucket_id,
+                    record_key,
+                    record,
+                    header,
+                };
+                return Ok(Lookup::Object(Box::new(bound)));
+            }
+        }
+        if !more {
+            return Ok(Lookup::Missing);
+        }
+    }
+}
+
+/// One physical chunk and its optional recorded copy. Multipart chunks
+/// belong to the part generation, never the root.
+#[derive(Debug)]
+pub struct DatasetChunk {
+    /// Immutable owner.
+    pub generation: GenId,
+    /// Zero-based index within the owner.
+    pub index: u32,
+    /// Unprotected length in bytes.
+    pub len: u32,
+    /// Metadata observation only, without reading any cached bytes.
+    pub placement: Option<CachePlacement>,
+}
+
+fn invalid() -> MetaError {
+    MetaError::Codec("inconsistent dataset manifest".into())
+}
+
+async fn chunks<S: KvStore>(
+    store: &S,
+    generation: GenId,
+    header: &GenerationHeader,
+    limit: usize,
+    out: &mut Vec<DatasetChunk>,
+) -> Result<()> {
+    if header.chunk_count as usize > limit.saturating_sub(out.len()) {
+        return Err(MetaError::InvalidArgument(
+            "dataset chunk limit exceeded".into(),
+        ));
+    }
+    let mut offset = 0u64;
+    let mut index = 0;
+    while index < header.chunk_count {
+        let end = header.chunk_count.min(index.saturating_add(PAGE));
+        let (rows, copies) = transact(store, (generation, index, end), |tx, env| {
+            Box::pin(async move {
+                let (g, start, end) = *env;
+                let records = keys::gen_chunks_subrange(&g, start..end);
+                let placements = KeyRange::new(
+                    keys::cache_placement(&g, start),
+                    keys::cache_placement(&g, end),
+                );
+                Ok((
+                    tx.get_range(&records, PAGE as usize, false).await?,
+                    tx.get_range(&placements, PAGE as usize, false).await?,
+                ))
+            })
+        })
+        .await?;
+        let mut copies = copies.into_iter().peekable();
+        for (k, v) in rows {
+            let chunk = decode::<ChunkRecord>(&v)?;
+            if keys::chunk_index_from(&k) != Some(index)
+                || chunk.offset != offset
+                || chunk.chunk_id != arca_lake_common::chunk_id(&generation, index)
+            {
+                return Err(invalid());
+            }
+            let placement = copies
+                .next_if(|(k, _)| keys::cache_index_from(k) == Some(index))
+                .map(|(_, value)| decode::<CachePlacement>(&value))
+                .transpose()?;
+            out.push(DatasetChunk {
+                generation,
+                index,
+                len: chunk.len,
+                placement,
+            });
+            offset = offset
+                .checked_add(u64::from(chunk.len))
+                .ok_or_else(invalid)?;
+            index += 1;
+        }
+        if index != end || copies.next().is_some() {
+            return Err(invalid());
+        }
+    }
+    if offset != header.size {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+impl Retained {
+    /// Collect at most `limit` chunk observations using bounded metadata
+    /// pages. A version deleted before the final check returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// Backend, limit or consistency failures (including concurrent GC).
+    pub async fn chunks<S: KvStore>(
+        &self,
+        store: &S,
+        limit: usize,
+    ) -> Result<Option<Vec<DatasetChunk>>> {
+        let mut out = Vec::new();
+        match self.header.kind {
+            GenKind::Object => {
+                chunks(store, self.record.generation, &self.header, limit, &mut out).await?;
+            }
+            GenKind::MultipartRoot {
+                upload_id,
+                part_count,
+            } => {
+                if !(1..=10_000).contains(&part_count) || self.header.chunk_count != 0 {
+                    return Err(invalid());
+                }
+                let mut range = keys::part_refs_range(&self.record.generation);
+                let (mut offset, mut count, mut previous) = (0u64, 0, 0);
+                loop {
+                    let refs = next_page(store, &mut range).await?;
+                    let more = refs.len() == PAGE as usize;
+                    for (k, v) in refs {
+                        let part = decode::<PartRef>(&v)?;
+                        if keys::part_ref_number_from(&k) != Some(part.part_number)
+                            || part.part_number <= previous
+                            || part.part_number > 10_000
+                            || part.offset != offset
+                            || count >= part_count
+                        {
+                            return Err(invalid());
+                        }
+                        let h = super::object::get_generation(store, &part.generation).await?;
+                        let kind = GenKind::Part {
+                            upload_id,
+                            part_number: part.part_number,
+                        };
+                        if h.kind != kind
+                            || h.state != GenState::Committed
+                            || h.bucket_id != self.bucket_id
+                            || h.key != self.header.key
+                            || h.size != part.size
+                            || h.chunk_count != part.chunk_count
+                            || h.etag != part.etag
+                        {
+                            return Err(invalid());
+                        }
+                        chunks(store, part.generation, &h, limit, &mut out).await?;
+                        offset = offset.checked_add(part.size).ok_or_else(invalid)?;
+                        count += 1;
+                        previous = part.part_number;
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+                if count != part_count || offset != self.header.size {
+                    return Err(invalid());
+                }
+            }
+            GenKind::Part { .. } => return Err(invalid()),
+        }
+        Ok(self.still_present(store).await?.then_some(out))
+    }
+}

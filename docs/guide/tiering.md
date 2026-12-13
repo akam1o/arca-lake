@@ -49,6 +49,57 @@ Miss history is per gateway and chunk: traffic split over many gateways
 can make a higher threshold counterproductive. Check the hot set again
 after the scan, not just the scan's own hit rate.
 
+## Estimate cache space for a retained dataset
+
+The experimental `admin dataset-plan` command reads cluster metadata
+directly. Run it only as an authorized cluster operator on a trusted
+manifest. It does not check a tenant's S3 policy. Limit the command to
+the buckets you have approved with repeated `--allow-bucket` arguments.
+Never expose this as a service for untrusted manifests.
+
+Use explicit version IDs returned by the versioned bucket. Preserve the
+original key string, including slashes and spaces. Example `inputs.json`:
+
+```json
+{
+  "format": 1,
+  "entries": [
+    {"bucket": "training", "key": "epoch/part 1", "version_id": "01940427ab0070008000000000000001"}
+  ]
+}
+```
+
+```sh
+arca-lake admin --cluster-file "$CLUSTER_FILE" dataset-plan \
+  --manifest inputs.json --cache-tier fast --allow-bucket training
+```
+
+Use a build with the `fdb` feature and the usual FoundationDB transport
+configuration. Version IDs are 32 lowercase hex characters. The mutable
+`null` version, omitted IDs, current-key aliases and unknown fields are
+invalid. The command accepts at most 4 MiB of UTF-8 JSON, 10,000 entries,
+4,096 groups on the chosen cache tier and 1,000,000 chunk observations
+across distinct entries. Shared chunks count toward the traversal bound
+before deduplication. Metadata ranges are read in pages of up to 64 rows.
+
+The JSON result counts duplicate entries after their first occurrence,
+then charges each `(generation, chunk index)` once, including multipart
+chunks. `protected_bytes` is the sum of `recorded_bytes` on that tier and
+`additional_bytes` estimated using current active cache groups, including
+replication or EC padding. It excludes metadata and storage-engine overhead.
+No capacity is reserved. Recorded placements can be stale or unreadable.
+
+Check **both** exit status and `unresolved`. A nonempty list gives
+zero-based input indexes and reasons (`denied`, `missing`, `delete_marker`,
+`removed` or `other_cache_tier`); totals exclude those entries and the
+command exits unsuccessfully. Invalid input, inconsistent metadata, limits
+and missing protection for a required fill can abort with no report.
+
+This is a read-only estimate, not an atomic snapshot. Retain the versions
+separately and have readers use their own credentials with the same
+`versionId` on every GET. Stop on a denial or missing version. The plan
+does not populate, pin, verify or authorize reads.
+
 ## Durable migration
 
 Use this when the authoritative placement should change. Check the active

@@ -1,0 +1,455 @@
+//! Operator-only dataset estimates. No storage RPCs, credentials or pinning.
+
+use std::collections::HashSet;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use arca_lake_metadata::ops::{cluster, compat, dataset};
+use arca_lake_metadata::records::{GenId, GroupRecord};
+use arca_lake_metadata::{KvStore, MetaError};
+use arca_lake_tiering::{cache, durable::Coders};
+use serde::{Deserialize, Serialize};
+
+const MAX_BYTES: usize = 4 << 20;
+const MAX_ENTRIES: usize = 10_000;
+const MAX_CHUNKS: usize = 1_000_000;
+
+#[derive(Debug, clap::Args)]
+pub(super) struct Args {
+    /// Local format-1 JSON file (at most 4 MiB).
+    #[arg(long)]
+    manifest: PathBuf,
+    /// Target cache tier.
+    #[arg(long)]
+    cache_tier: String,
+    /// Operator-approved bucket, repeated for each permitted bucket.
+    #[arg(long = "allow-bucket", required = true)]
+    allowed: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    format: u32,
+    entries: Vec<Entry>,
+}
+
+#[derive(Deserialize, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    bucket: String,
+    key: String,
+    version_id: String,
+}
+
+fn parse(input: &[u8]) -> Result<Manifest, &'static str> {
+    if input.len() > MAX_BYTES {
+        return Err("manifest exceeds 4 MiB");
+    }
+    let manifest: Manifest =
+        serde_json::from_slice(input).map_err(|_| "invalid manifest JSON or fields")?;
+    // Serde also accepts positional arrays for structs. Require named
+    // fields on the wire; the typed pass above rejects duplicate fields.
+    let shape: serde_json::Value =
+        serde_json::from_slice(input).map_err(|_| "invalid manifest JSON")?;
+    if !shape["entries"]
+        .as_array()
+        .is_some_and(|items| items.iter().all(serde_json::Value::is_object))
+    {
+        return Err("expected a manifest object with named entry fields");
+    }
+    if manifest.format != 1 || !(1..=MAX_ENTRIES).contains(&manifest.entries.len()) {
+        return Err("expected format 1 with 1 to 10000 entries");
+    }
+    for entry in &manifest.entries {
+        if entry.bucket.is_empty()
+            || entry.key.is_empty()
+            || !dataset::valid_version(&entry.version_id)
+        {
+            return Err("expected bucket, key and explicit retained version_id");
+        }
+    }
+    Ok(manifest)
+}
+
+#[derive(Serialize)]
+struct Unresolved {
+    index: usize,
+    reason: &'static str,
+}
+
+#[derive(Default, Serialize)]
+struct Report {
+    format: u32,
+    tier: String,
+    entries: usize,
+    duplicates: usize,
+    unique_chunks: usize,
+    recorded_chunks: usize,
+    recorded_bytes: u64,
+    additional_bytes: u64,
+    protected_bytes: u64,
+    unresolved: Vec<Unresolved>,
+}
+
+#[derive(Default)]
+struct Estimate {
+    report: Report,
+    seen: HashSet<(GenId, u32)>,
+    coders: Coders,
+}
+
+impl Estimate {
+    fn include(
+        &mut self,
+        chunks: Vec<dataset::DatasetChunk>,
+        groups: &[GroupRecord],
+    ) -> Result<(), &'static str> {
+        let report = &mut self.report;
+        for chunk in chunks {
+            if !self.seen.insert((chunk.generation, chunk.index)) {
+                continue;
+            }
+            let bytes = if let Some(copy) = chunk.placement {
+                report.recorded_chunks += 1;
+                report.recorded_bytes = report
+                    .recorded_bytes
+                    .checked_add(copy.bytes)
+                    .ok_or("cache charge overflow")?;
+                copy.bytes
+            } else {
+                let id = arca_lake_common::chunk_id(&chunk.generation, chunk.index);
+                let group = cache::choose_group(groups.iter(), &report.tier, &id)
+                    .ok_or("no active cache group")?;
+                let bytes = cache::protected_bytes(&self.coders, group, chunk.len)
+                    .map_err(|_| "invalid cache protection")?;
+                report.additional_bytes = report
+                    .additional_bytes
+                    .checked_add(bytes)
+                    .ok_or("cache charge overflow")?;
+                bytes
+            };
+            report.protected_bytes = report
+                .protected_bytes
+                .checked_add(bytes)
+                .ok_or("cache charge overflow")?;
+        }
+        report.unique_chunks = self.seen.len();
+        Ok(())
+    }
+}
+
+// check_startup can initialize a store: use the read-only gate instead.
+async fn context<S: KvStore>(store: &S) -> Result<([u8; 16], u64), &'static str> {
+    let gate = compat::gate(store)
+        .await
+        .map_err(|_| "cannot read metadata gate")?;
+    let caps = arca_lake_controller::capabilities();
+    if !gate.schema.is_some_and(|s| caps.reads_schema(s))
+        || !gate.schema_write.is_some_and(|s| caps.reads_schema(s))
+    {
+        return Err("uninitialized or incompatible metadata schema");
+    }
+    let state = gate
+        .cluster
+        .filter(|c| c.state.admits_client_reads())
+        .ok_or("cluster not readable")?;
+    let map = cluster::map_version(store)
+        .await
+        .map_err(|_| "cannot read map version")?;
+    Ok((state.incarnation, map))
+}
+
+async fn estimate<S: KvStore>(
+    store: &S,
+    args: &Args,
+    manifest: Manifest,
+) -> Result<Report, &'static str> {
+    let mut plan = Estimate::default();
+    plan.report.format = 1;
+    plan.report.tier.clone_from(&args.cache_tier);
+    plan.report.entries = manifest.entries.len();
+    let mut entries = HashSet::new();
+    let mut start = None;
+    let mut groups = Vec::new();
+    let mut remaining = MAX_CHUNKS;
+    for (index, entry) in manifest.entries.iter().enumerate() {
+        if !entries.insert(entry) {
+            plan.report.duplicates += 1;
+            continue;
+        }
+        let issue = |reason| Unresolved { index, reason };
+        if !args.allowed.contains(&entry.bucket) {
+            plan.report.unresolved.push(issue("denied"));
+            continue;
+        }
+        if start.is_none() {
+            start = Some(context(store).await?);
+            groups = dataset::cache_groups(store, &args.cache_tier)
+                .await
+                .map_err(|_| "cannot read cache groups")?;
+        }
+        let bound =
+            match dataset::resolve(store, &entry.bucket, &entry.key, &entry.version_id).await {
+                Ok(dataset::Lookup::Object(bound)) => bound,
+                Ok(dataset::Lookup::Missing) | Err(MetaError::NoSuchBucket) => {
+                    plan.report.unresolved.push(issue("missing"));
+                    continue;
+                }
+                Ok(dataset::Lookup::DeleteMarker) => {
+                    plan.report.unresolved.push(issue("delete_marker"));
+                    continue;
+                }
+                Err(_) => return Err("cannot resolve dataset version"),
+            };
+        let Some(chunks) = bound
+            .chunks(store, remaining)
+            .await
+            .map_err(|_| "cannot read dataset chunks or limit exceeded")?
+        else {
+            plan.report.unresolved.push(issue("removed"));
+            continue;
+        };
+        remaining -= chunks.len();
+        if chunks.iter().any(|c| {
+            c.placement
+                .as_ref()
+                .is_some_and(|p| p.tier != args.cache_tier)
+        }) {
+            plan.report.unresolved.push(issue("other_cache_tier"));
+            continue;
+        }
+        plan.include(chunks, &groups)?;
+    }
+    if let Some(before) = start
+        && before != context(store).await?
+    {
+        return Err("cluster incarnation or topology changed during planning");
+    }
+    Ok(plan.report)
+}
+
+pub(super) async fn run<S: KvStore>(store: &S, args: &Args) -> ExitCode {
+    if args.cache_tier.is_empty() || args.allowed.iter().any(String::is_empty) {
+        return super::fail("cache tier and bucket scope cannot be empty");
+    }
+    let mut bytes = Vec::new();
+    if let Err(e) = std::fs::File::open(&args.manifest)
+        .and_then(|file| file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
+    {
+        return super::fail(e);
+    }
+    let manifest = match parse(&bytes) {
+        Ok(m) => m,
+        Err(e) => return super::fail(e),
+    };
+    let report = match estimate(store, args, manifest).await {
+        Ok(r) => r,
+        Err(e) => return super::fail(e),
+    };
+    match serde_json::to_string(&report) {
+        Ok(json) => println!("{json}"),
+        Err(e) => return super::fail(e),
+    }
+    if report.unresolved.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arca_lake_metadata::mem::MemKv;
+    use arca_lake_metadata::ops::{bucket, cluster, object};
+    use arca_lake_metadata::records::{
+        CachePlacement, ChunkRecord, DurablePlacement, GroupMember, GroupRole, GroupState,
+        Versioning,
+    };
+
+    fn group(scheme: &str, k: u16, m: u16) -> GroupRecord {
+        GroupRecord {
+            id: 1,
+            profile: "cache".into(),
+            tier: "fast".into(),
+            scheme: scheme.into(),
+            data_shards: k,
+            parity_shards: m,
+            epoch: 1,
+            state: GroupState::Active,
+            members: (1..=k + m)
+                .map(|i| GroupMember {
+                    node_id: u64::from(i),
+                    device_id: 0,
+                })
+                .collect(),
+            repair_cursor: None,
+            role: GroupRole::Cache,
+        }
+    }
+
+    fn args() -> Args {
+        Args {
+            manifest: PathBuf::new(),
+            cache_tier: "fast".into(),
+            allowed: vec!["inputs".into()],
+        }
+    }
+
+    fn entry(version: &str) -> Entry {
+        Entry {
+            bucket: "inputs".into(),
+            key: "a/b".into(),
+            version_id: version.into(),
+        }
+    }
+
+    #[test]
+    fn reject_mutable_malformed_or_oversized_manifests() {
+        for body in [
+            r#"{"format":1,"entries":[]}"#,
+            r#"{"format":1,"entries":[{"bucket":"b","key":"k"}]}"#,
+            r#"{"format":1,"entries":[{"bucket":"b","key":"k","version_id":"null"}]}"#,
+            r#"{"format":1,"entries":[["b","k","01940427ab0070008000000000000001"]]}"#,
+            r#"{"format":1,"entries":[{"bucket":"b","key":"k","version_id":"01940427ab0070008000000000000001","latest":true}]}"#,
+        ] {
+            assert!(parse(body.as_bytes()).is_err());
+        }
+        assert!(parse(&vec![b' '; MAX_BYTES + 1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn denied_without_even_an_initialized_store() {
+        let manifest = parse(br#"{"format":1,"entries":[{"bucket":"other","key":"private","version_id":"01940427ab0070008000000000000001"}]}"#).unwrap();
+        let kv = MemKv::default();
+        let report = estimate(&kv, &args(), manifest).await.unwrap();
+        assert_eq!(report.unresolved[0].reason, "denied");
+        assert!(!serde_json::to_string(&report).unwrap().contains("private"));
+        assert!(kv.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plan_retained_data_under_a_delete_marker_without_touching_cache() {
+        let kv = MemKv::default();
+        compat::init(&kv, &arca_lake_controller::capabilities(), "test", 1)
+            .await
+            .unwrap();
+        bucket::create_bucket(&kv, "inputs", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let g = object::begin_put(&kv, "inputs", "a/b", 1, 60_000)
+            .await
+            .unwrap()
+            .generation;
+        let chunks = [0, 1].map(|i| {
+            (
+                i,
+                ChunkRecord {
+                    chunk_id: arca_lake_common::chunk_id(&g, i),
+                    offset: u64::from(i) * 5,
+                    len: 5,
+                    scheme: "rs-gf8-v1".into(),
+                    data_shards: 2,
+                    parity_shards: 1,
+                    crc32c: 0,
+                    placement: DurablePlacement {
+                        group_id: 10,
+                        epoch: 1,
+                    },
+                },
+            )
+        });
+        object::append_chunks(&kv, &g, &chunks, 2).await.unwrap();
+        let info = object::CommitInfo {
+            size: 10,
+            chunk_count: 2,
+            ..Default::default()
+        };
+        let v = object::commit_put(&kv, &g, &info, &object::Precondition::default(), 3)
+            .await
+            .unwrap()
+            .version_id;
+        let marker = object::delete_object(&kv, "inputs", "a/b", 4)
+            .await
+            .unwrap()
+            .delete_marker_version
+            .unwrap();
+        let make = || Manifest {
+            format: 1,
+            entries: vec![entry(&v), entry(&v), entry(&marker), entry(&"0".repeat(32))],
+        };
+        assert!(estimate(&kv, &args(), make()).await.is_err());
+        let group = cluster::create_group(&kv, group("replication-v1", 1, 1))
+            .await
+            .unwrap();
+        let placement = CachePlacement {
+            tier: "fast".into(),
+            group_id: group.id,
+            epoch: 1,
+            bytes: 10,
+            pinned: false,
+            last_access_ms: 4,
+            created_ms: 4,
+        };
+        arca_lake_metadata::ops::cache::insert(&kv, &g, 1, &placement, 0)
+            .await
+            .unwrap();
+        let before = kv.dump_prefix(b"");
+        let report = estimate(&kv, &args(), make()).await.unwrap();
+        assert_eq!(report.duplicates, 1);
+        assert_eq!(report.unique_chunks, 2);
+        assert_eq!(report.recorded_chunks, 1);
+        assert_eq!(report.recorded_bytes, 10);
+        assert_eq!(report.additional_bytes, 10);
+        assert_eq!(report.protected_bytes, 20);
+        assert_eq!(report.unresolved[0].reason, "delete_marker");
+        assert_eq!(report.unresolved[1].reason, "missing");
+        assert_eq!(kv.dump_prefix(b""), before);
+    }
+
+    #[test]
+    fn raw_copy_charges_exact_length_and_total_cannot_wrap() {
+        let mut plan = Estimate::default();
+        plan.report.tier = "fast".into();
+        let groups = [group(cache::CACHE_SCHEME, 1, 0)];
+        let raw = |index| dataset::DatasetChunk {
+            generation: [1; 16],
+            index,
+            len: 13,
+            placement: None,
+        };
+        plan.include(vec![raw(0)], &groups).unwrap();
+        assert_eq!(plan.report.additional_bytes, 13);
+        plan.report.protected_bytes = u64::MAX - 12;
+        assert!(plan.include(vec![raw(1)], &groups).is_err());
+    }
+
+    #[test]
+    fn shared_part_is_charged_once_and_coded_charge_matches_encoding() {
+        let mut plan = Estimate::default();
+        plan.report.tier = "fast".into();
+        let groups = [group("rs-gf8-v1", 2, 1)];
+        let coder = plan.coders.for_group(&groups[0]).unwrap();
+        let (_, shards) =
+            arca_lake_tiering::durable::encode_chunk(coder.as_ref(), 2, &[0; 129]).unwrap();
+        for _ in 0..2 {
+            plan.include(
+                vec![dataset::DatasetChunk {
+                    generation: [1; 16],
+                    index: 7,
+                    len: 129,
+                    placement: None,
+                }],
+                &groups,
+            )
+            .unwrap();
+        }
+        assert_eq!(plan.report.unique_chunks, 1);
+        assert_eq!(
+            plan.report.protected_bytes,
+            shards.iter().map(|s| s.len() as u64).sum::<u64>()
+        );
+    }
+}

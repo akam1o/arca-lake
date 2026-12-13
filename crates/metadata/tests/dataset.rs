@@ -1,0 +1,174 @@
+//! Explicit-version planning across history, chunk and multipart pages.
+
+use arca_lake_metadata::MetaError;
+use arca_lake_metadata::mem::MemKv;
+use arca_lake_metadata::ops::dataset::{Lookup, resolve};
+use arca_lake_metadata::ops::{bucket, cache, multipart, object};
+use arca_lake_metadata::records::{
+    CachePlacement, ChunkRecord, DurablePlacement, GenId, Versioning, new_gen_id,
+};
+use futures::executor::block_on;
+
+async fn append(kv: &MemKv, g: &GenId, count: u32) {
+    let chunks: Vec<_> = (0..count)
+        .map(|i| {
+            (
+                i,
+                ChunkRecord {
+                    chunk_id: arca_lake_common::chunk_id(g, i),
+                    offset: u64::from(i),
+                    len: 1,
+                    scheme: "rs-gf8-v1".into(),
+                    data_shards: 2,
+                    parity_shards: 1,
+                    crc32c: i,
+                    placement: DurablePlacement {
+                        group_id: 1,
+                        epoch: 1,
+                    },
+                },
+            )
+        })
+        .collect();
+    object::append_chunks(kv, g, &chunks, 2).await.unwrap();
+}
+
+async fn put(kv: &MemKv, count: u32) -> object::Committed {
+    let g = object::begin_put(kv, "b", "k", 1, 60_000)
+        .await
+        .unwrap()
+        .generation;
+    if count > 0 {
+        append(kv, &g, count).await;
+    }
+    let info = object::CommitInfo {
+        size: u64::from(count),
+        chunk_count: count,
+        ..Default::default()
+    };
+    object::commit_put(kv, &g, &info, &object::Precondition::default(), 3)
+        .await
+        .unwrap()
+}
+
+#[test]
+fn historical_chunks_and_cache_are_read_only_and_bound_to_the_version() {
+    block_on(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let old = put(&kv, 65).await;
+        let placement = CachePlacement {
+            tier: "fast".into(),
+            group_id: 2,
+            epoch: 1,
+            bytes: 2,
+            pinned: false,
+            last_access_ms: 3,
+            created_ms: 3,
+        };
+        cache::insert(&kv, &old.generation, 64, &placement, 0)
+            .await
+            .unwrap();
+        for _ in 0..65 {
+            put(&kv, 0).await;
+        }
+        let marker = object::delete_object(&kv, "b", "k", 4)
+            .await
+            .unwrap()
+            .delete_marker_version
+            .unwrap();
+        let snapshot = kv.dump_prefix(b"");
+        assert!(matches!(
+            resolve(&kv, "b", "k", &marker).await.unwrap(),
+            Lookup::DeleteMarker
+        ));
+        assert!(matches!(
+            resolve(&kv, "b", "other", &old.version_id).await.unwrap(),
+            Lookup::Missing
+        ));
+        for bad in ["null", "", "latest"] {
+            assert!(matches!(
+                resolve(&kv, "b", "k", bad).await,
+                Err(MetaError::InvalidArgument(_))
+            ));
+        }
+        let Lookup::Object(bound) = resolve(&kv, "b", "k", &old.version_id).await.unwrap() else {
+            panic!("historical version missing");
+        };
+        assert!(bound.chunks(&kv, 64).await.is_err());
+        let chunks = bound.chunks(&kv, 65).await.unwrap().unwrap();
+        assert_eq!(chunks.len(), 65);
+        assert_eq!(chunks[64].generation, old.generation);
+        assert_eq!(chunks[64].placement.as_ref(), Some(&placement));
+        assert_eq!(kv.dump_prefix(b""), snapshot);
+        let empty = put(&kv, 0).await;
+        let Lookup::Object(zero) = resolve(&kv, "b", "k", &empty.version_id).await.unwrap() else {
+            panic!("empty object missing");
+        };
+        assert!(zero.chunks(&kv, 0).await.unwrap().unwrap().is_empty());
+        assert!(bound.still_present(&kv).await.unwrap());
+        object::delete_version(&kv, "b", "k", &old.version_id, 5)
+            .await
+            .unwrap();
+        assert!(bound.chunks(&kv, 65).await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn multipart_chunks_belong_to_the_parts_across_page_boundaries() {
+    block_on(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let upload = multipart::create_upload(&kv, "b", "k", &multipart::UploadInfo::default(), 1)
+            .await
+            .unwrap()
+            .upload_id;
+        let mut parts = Vec::new();
+        let mut owners = Vec::new();
+        for n in 1..=65 {
+            let g = multipart::begin_part(&kv, "b", "k", &upload, n, 1, 60_000)
+                .await
+                .unwrap()
+                .generation;
+            append(&kv, &g, 1).await;
+            let info = multipart::PartInfo {
+                size: 1,
+                etag: n.to_string(),
+                checksum: None,
+                chunk_count: 1,
+            };
+            multipart::seal_part(&kv, &g, &info, 3).await.unwrap();
+            parts.push(multipart::CompletePart {
+                part_number: n,
+                etag: info.etag,
+                checksum: None,
+            });
+            owners.push(g);
+        }
+        let req = multipart::CompleteRequest {
+            parts: &parts,
+            root: new_gen_id(),
+            pre: &object::Precondition::default(),
+            min_part_size: 1,
+            etag: "root",
+            expected_checksum: None,
+            derive_checksum: &|_, _, _| None,
+        };
+        let done = multipart::complete(&kv, "b", "k", &upload, &req, 4)
+            .await
+            .unwrap();
+        let Lookup::Object(bound) = resolve(&kv, "b", "k", &done.version_id).await.unwrap() else {
+            panic!("multipart version missing");
+        };
+        let chunks = bound.chunks(&kv, 65).await.unwrap().unwrap();
+        assert_eq!(
+            chunks.iter().map(|c| c.generation).collect::<Vec<_>>(),
+            owners
+        );
+        assert!(chunks.iter().all(|c| c.index == 0));
+    });
+}
