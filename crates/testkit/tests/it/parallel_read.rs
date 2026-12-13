@@ -36,6 +36,40 @@ fn payload(chunks: u64, seed: u64) -> Bytes {
 }
 
 #[tokio::test]
+async fn range_bytes_without_cache_count_whole_chunks_and_clipped_output() {
+    const SIZE: u64 = 4 << 20;
+    const SAMPLE: u64 = 64 << 10;
+    let c = TestCluster::start(ClusterOptions::rs(3, 2, 1, SIZE, 0)).await;
+    s3::create_bucket(&c.backend, BUCKET).await.unwrap();
+    let data = Bytes::from(random_bytes(8 << 20, 42));
+    s3::put(
+        &c.backend,
+        BUCKET,
+        "ranges",
+        data.clone(),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    for (start, assembled) in [(SAMPLE, SIZE), (SIZE - SAMPLE / 2, 2 * SIZE)] {
+        let before = c.backend.cache_stats();
+        let bytes = s3::get_range(&c.backend, BUCKET, "ranges", start, start + SAMPLE - 1)
+            .await
+            .unwrap();
+        let offset = usize::try_from(start).unwrap();
+        assert_eq!(&bytes[..], &data[offset..offset + (64 << 10)]);
+        let after = c.backend.cache_stats();
+        assert_eq!(after.get_cache_bytes, 0);
+        assert_eq!(
+            after.get_durable_bytes - before.get_durable_bytes,
+            assembled
+        );
+        assert_eq!(after.get_streamed_bytes - before.get_streamed_bytes, SAMPLE);
+    }
+    c.shutdown().await;
+}
+
+#[tokio::test]
 async fn parallel_and_sequential_reads_return_the_same_bytes() {
     for parallelism in [1usize, 4, 16] {
         let c = cluster(parallelism).await;
@@ -137,6 +171,7 @@ async fn unreadable_chunk_behind_prefetched_ones_ends_the_stream_with_an_error()
         .output;
     let collected = s3::collect(out.body).await;
     assert!(collected.is_err(), "the stream must end with an error");
+    assert_eq!(c.backend.cache_stats().get_streamed_bytes, 4 * CHUNK);
     // The chunks before the unreadable one are still served correctly.
     let r = s3::get_range(&c.backend, BUCKET, "o", 0, 4 * CHUNK - 1)
         .await
@@ -158,6 +193,7 @@ async fn dropping_the_body_cancels_the_prefetch_and_later_reads_succeed() {
     )
     .await
     .unwrap();
+    let mut consumed = 0;
     for _ in 0..5 {
         let out = c
             .backend
@@ -172,10 +208,14 @@ async fn dropping_the_body_cancels_the_prefetch_and_later_reads_succeed() {
         // Take the first frame only, then drop the body.
         let mut body = out.body.unwrap();
         let first = futures::StreamExt::next(&mut body).await;
-        assert!(first.is_some());
+        consumed += first.unwrap().unwrap().len() as u64;
         drop(body);
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
+    let stats = c.backend.cache_stats();
+    // One frame consumed and at most one more buffered per cancelled GET.
+    assert!((consumed..=consumed + 5 * CHUNK).contains(&stats.get_streamed_bytes));
+    assert!(stats.get_cache_bytes + stats.get_durable_bytes >= stats.get_streamed_bytes);
     let (got, _) = s3::get(&c.backend, BUCKET, "o").await.unwrap();
     assert_eq!(got, data);
     c.shutdown().await;

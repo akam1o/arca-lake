@@ -1159,6 +1159,9 @@ async fn copy_object_is_a_physical_copy_with_fixed_source_version() {
     let out = copy(s3, "copy/src", None, "copy/dst", None, None)
         .await
         .unwrap();
+    let stats = s3.cache_stats();
+    assert_eq!(stats.get_cache_bytes + stats.get_durable_bytes, 0);
+    assert_eq!(stats.get_streamed_bytes, 0);
     let res = out.copy_object_result.unwrap();
     assert_eq!(
         etag_of(res.e_tag.as_ref()),

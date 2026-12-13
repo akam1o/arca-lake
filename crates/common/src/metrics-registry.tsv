@@ -202,6 +202,9 @@ arca_gateway_cache_shard_repairs_skipped_total	counter	gateway	events	-	read-thr
 arca_gateway_cache_shards_repaired_total	counter	gateway	events	-	read-through cache: shards repaired (RFC-006 §5.3)
 arca_gateway_credentials_reload_failures_total	counter	gateway	reloads	-	credential file reloads refused
 arca_gateway_degraded_reads_total	counter	gateway	reads	-	GETs decoded around a missing or corrupt shard
+arca_gateway_get_cache_bytes_total	counter	gateway	bytes	-	GetObject logical chunk bytes assembled from validated cache copies before range clipping
+arca_gateway_get_durable_bytes_total	counter	gateway	bytes	-	GetObject logical chunk bytes assembled from durable placement before range clipping, including fallback
+arca_gateway_get_streamed_bytes_total	counter	gateway	bytes	-	GetObject body bytes accepted by the response channel after range clipping
 arca_gateway_integrity_reports_dropped_total	counter	gateway	reports	-	read-path integrity reports dropped (queue full or error)
 arca_gateway_integrity_reports_total	counter	gateway	reports	-	integrity findings reported to metadata by the read path
 arca_gateway_meta_txn_attempts_total	counter	gateway	transactions	-	metadata transaction attempts

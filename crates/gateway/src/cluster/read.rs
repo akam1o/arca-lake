@@ -31,6 +31,13 @@ use crate::checksum;
 /// An in-flight chunk read.
 type ChunkTask = tokio::task::JoinHandle<Result<Vec<Bytes>, S3Error>>;
 
+/// Server-side copies share this pipeline but do not emit a GET response.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadPurpose {
+    Get,
+    Copy,
+}
+
 fn addr_of(map: &ClusterMap) -> impl Fn(u64) -> Option<String> + Sync + '_ {
     move |node_id| map.node_addr(node_id).map(str::to_string)
 }
@@ -296,7 +303,7 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
         };
         let version_id =
             (manifest.pointer.version_id != "null").then(|| manifest.pointer.version_id.clone());
-        let body = self.stream_range(Arc::clone(&map), &manifest, start, end);
+        let body = self.stream_range(Arc::clone(&map), &manifest, start, end, ReadPurpose::Get);
         let mut resp = S3Response::new(GetObjectOutput {
             body: Some(body),
             content_length: Some(i64::try_from(end - start).unwrap_or(i64::MAX)),
@@ -418,6 +425,7 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
         manifest: &Manifest,
         start: u64,
         end: u64,
+        purpose: ReadPurpose,
     ) -> StreamingBlob {
         let mut source = ChunkSource {
             inline: std::collections::VecDeque::new(),
@@ -477,7 +485,14 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
                     let record = chunk.clone();
                     let task = tokio::spawn(async move {
                         backend
-                            .read_chunk_bytes(&map, generation, index, &record, cached.as_ref())
+                            .read_chunk_bytes(
+                                &map,
+                                generation,
+                                index,
+                                &record,
+                                cached.as_ref(),
+                                purpose,
+                            )
                             .await
                     });
                     pending.push_back((chunk, task));
@@ -519,6 +534,12 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
                         if tx.send(Ok(piece)).await.is_err() {
                             abort_all(&mut pending);
                             return;
+                        }
+                        if purpose == ReadPurpose::Get {
+                            backend
+                                .cache_stats
+                                .get_streamed_bytes
+                                .fetch_add((hi - lo) as u64, Ordering::Relaxed);
                         }
                     }
                     pos = p_end;
@@ -582,18 +603,26 @@ impl ChunkSource {
 impl<S: KvStore + 'static> ClusterBackend<S> {
     /// One whole chunk: from the cache when a validated copy exists,
     /// otherwise from the durable placement (then possibly populated).
-    pub(super) async fn read_chunk_bytes(
+    async fn read_chunk_bytes(
         &self,
         map: &Arc<ClusterMap>,
         generation: GenId,
         index: u32,
         chunk: &ChunkRecord,
         cached: Option<&CachePlacement>,
+        purpose: ReadPurpose,
     ) -> Result<Vec<Bytes>, S3Error> {
+        // Count completed speculative reads even if the consumer later cancels.
+        let bytes = u64::from(chunk.len);
         if let (Some(_), Some(p)) = (self.cfg.cache.as_ref(), cached) {
             self.cache_stats.lookup_hits.fetch_add(1, Ordering::Relaxed);
             if let Some(parts) = self.try_cache_hit(map, generation, index, chunk, p).await {
                 self.cache_stats.hits.fetch_add(1, Ordering::Relaxed);
+                if purpose == ReadPurpose::Get {
+                    self.cache_stats
+                        .get_cache_bytes
+                        .fetch_add(bytes, Ordering::Relaxed);
+                }
                 self.touch_cache(generation, index);
                 return Ok(parts);
             }
@@ -604,6 +633,11 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
         let parts = self
             .read_durable_current(map, generation, index, chunk)
             .await?;
+        if purpose == ReadPurpose::Get {
+            self.cache_stats
+                .get_durable_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
         if self.cfg.cache.is_some() && cached.is_none() {
             // Populating needs the contiguous chunk (one copy, off the
             // GET's path once queued).

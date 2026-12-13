@@ -5594,6 +5594,12 @@ fn render_cache_stats(
     use std::fmt::Write as _;
     let mut out = String::new();
     for (name, value) in [
+        ("arca_gateway_get_cache_bytes_total", s.get_cache_bytes),
+        ("arca_gateway_get_durable_bytes_total", s.get_durable_bytes),
+        (
+            "arca_gateway_get_streamed_bytes_total",
+            s.get_streamed_bytes,
+        ),
         ("arca_gateway_cache_hits_total", s.hits),
         ("arca_gateway_cache_misses_total", s.misses),
         ("arca_gateway_cache_fallbacks_total", s.fallbacks),
@@ -6292,6 +6298,36 @@ mod metrics_registry {
     //! R-62): the expositions below are built by the same renderers the
     //! processes serve, with every optional part enabled.
     use super::*;
+
+    #[tokio::test]
+    async fn scrape_get_byte_counters() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_gateway_metrics(listener, || {
+            let stats = arca_lake_gateway::cluster::CacheStatsSnapshot {
+                get_cache_bytes: 1024,
+                get_durable_bytes: 2048,
+                get_streamed_bytes: 42,
+                ..Default::default()
+            };
+            arca_lake_common::metrics::annotate(&render_cache_stats(&stats, &Default::default()))
+        }));
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        socket
+            .write_all(b"GET /metrics HTTP/1.0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut text = String::new();
+        socket.read_to_string(&mut text).await.unwrap();
+        server.abort();
+        assert!(text.starts_with("HTTP/1.1 200"));
+        for (source, bytes) in [("cache", 1024), ("durable", 2048), ("streamed", 42)] {
+            let name = format!("arca_gateway_get_{source}_bytes_total");
+            assert!(text.contains(&format!("# TYPE {name} counter\n")));
+            assert!(text.contains(&format!("\n{name} {bytes}\n")));
+        }
+    }
 
     fn tls(on: bool) -> Option<arca_lake_protocol::tls::TlsStats> {
         on.then(arca_lake_protocol::tls::TlsStats::default)

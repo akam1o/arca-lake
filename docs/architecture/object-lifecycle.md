@@ -106,6 +106,26 @@ disk I/O, network traffic or latency. Staging can change which device
 serves the read; it does not remove this amplification. Measure sequential
 reads and shuffled ranges separately when evaluating a training workload.
 
+### Measuring GET amplification
+
+On a distributed gateway built from this tree, scrape `--metrics-listen`.
+For a window with nonzero streamed bytes, divide the sum of the first two
+counter increases by the third:
+
+| Counter | Counts |
+| --- | --- |
+| `arca_gateway_get_cache_bytes_total` | Whole chunks successfully assembled from validated cache copies |
+| `arca_gateway_get_durable_bytes_total` | Whole chunks assembled from durable storage, including cache fallback and cache-disabled reads |
+| `arca_gateway_get_streamed_bytes_total` | Bytes accepted by the GET body channel after range clipping |
+
+Compute increases per gateway before summing across gateways. The counters
+include full, ranged and part-number GetObject requests, not server-side
+copies or operator prefetch. A corrupt cache attempt adds no cache bytes.
+Completed speculative chunks still count if a later read fails or the
+client cancels. Buffered frames count as streamed even if the client
+disconnects before receiving them. Compare completed, isolated workloads
+when attributing the ratio specifically to range reads.
+
 ## What changes when the data moves?
 
 | Operation | What changes | What stays authoritative |
