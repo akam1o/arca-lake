@@ -39,7 +39,7 @@ Each trial uploads 16 source objects and measures:
 
 1. 128 independent PUTs without readers.
 2. Eight full sequential passes (128 verified GETs, one client).
-3. 1,536 verified 64 KiB random reads alongside another 128 PUTs in a
+3. 3,072 verified 64 KiB random reads alongside another 128 PUTs in a
    separate bucket. Every fourth request crosses the shared 4 MiB
    boundary. The rest use uniform offsets, which may also cross a
    boundary. The GET client process must overlap at least 95% of the
