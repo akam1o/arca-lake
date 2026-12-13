@@ -7,7 +7,10 @@ The IDs below are work items, not releases or issued RFC numbers.
 are implemented. T2 has a [verified GET replay harness](../../benchmarks/tier-replay.md)
 and a [three-mode smoke comparison with checkpoint PUTs](../../benchmarks/reports/2026-12-14-tier-smoke.md).
 Reader waits, sustained interference and heterogeneous media remain open.
-The first T3 experiment targets range amplification. T4–T8 remain proposals.
+T3 has an [operator guide](../guide/tiering.md). The first
+[range experiment](../../benchmarks/reports/2026-12-14-range-ab.md)
+reduced amplification but missed the concurrent PUT latency limit;
+a change meeting both targets remains open. T4–T8 remain proposals.
 
 | Order | Deliverable | Depends on | First users |
 | --- | --- | --- | --- |
