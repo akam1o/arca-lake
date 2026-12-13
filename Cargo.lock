@@ -116,6 +116,8 @@ dependencies = [
  "arca-lake-tiering",
  "clap",
  "libc",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

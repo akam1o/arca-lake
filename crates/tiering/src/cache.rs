@@ -96,6 +96,29 @@ pub fn is_raw(group: &GroupRecord) -> bool {
     group.scheme == CACHE_SCHEME
 }
 
+/// Estimate the protected payload charged by [`populate`] without
+/// allocating a chunk or writing any shards.
+///
+/// # Errors
+///
+/// Invalid cache group shape, unsupported scheme or size overflow.
+pub fn protected_bytes(coders: &Coders, group: &GroupRecord, len: u32) -> Result<u64, TierError> {
+    let k = usize::from(group.data_shards);
+    let total = k + usize::from(group.parity_shards);
+    if !group.is_cache() || group.members.len() != total || (is_raw(group) && (k, total) != (1, 1))
+    {
+        return Err(TierError::Other("invalid cache group".into()));
+    }
+    if is_raw(group) {
+        return Ok(u64::from(len));
+    }
+    let coder = coders.for_group(group)?;
+    let layout = arca_lake_ec::StripeLayout::new(len as usize, k, coder.shard_alignment());
+    (layout.shard_len() as u64)
+        .checked_mul(total as u64)
+        .ok_or_else(|| TierError::Other("protected cache size overflow".into()))
+}
+
 /// Choose the cache group for a chunk: active cache groups of `tier`,
 /// spread by a hash of the chunk ID so that the choice is stable across
 /// gateways (duplicate populations then write the same bytes to the same

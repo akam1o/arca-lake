@@ -12,6 +12,7 @@ pub mod bucket;
 pub mod cache;
 pub mod cluster;
 pub mod compat;
+pub mod dataset;
 pub mod delete_fence;
 pub mod epoch_intent;
 pub mod gc;

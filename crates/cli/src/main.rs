@@ -12,6 +12,8 @@ use std::time::Duration;
 use arca_lake_common::{EcProfile, SmallObjectPolicy};
 use clap::{Parser, Subcommand};
 
+mod dataset;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "arca-lake",
@@ -1001,6 +1003,8 @@ enum AdminCommand {
         #[arg(long, default_value = "host")]
         failure_domain: String,
     },
+    /// Estimate protected cache space for retained versions (read-only, JSON).
+    DatasetPlan(dataset::Args),
     /// Print the bytes recorded as cached on a tier (JSON).
     CacheUsage {
         /// Cache tier name.
@@ -2353,6 +2357,7 @@ async fn run_admin(args: AdminArgs) -> ExitCode {
                 Err(e) => fail(e),
             }
         }
+        AdminCommand::DatasetPlan(plan) => dataset::run(meta.as_ref(), &plan).await,
         AdminCommand::CacheUsage { tier } => {
             match arca_lake_metadata::ops::cache::usage(meta.as_ref(), &tier).await {
                 Ok(bytes) => {
