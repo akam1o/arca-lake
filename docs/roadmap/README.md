@@ -30,6 +30,9 @@ tracks publication work separately from these implementation phases.
 
 ## Proposed work: evaluating native tiering
 
+The [implementation plan](tiering-implementation.md) lists the first
+code changes, dependencies and acceptance tests for both tracks.
+
 Start with [ordinary S3 workloads](../architecture/object-lifecycle.md#choosing-tiers-for-ordinary-s3-applications):
 bursty downloads, aging build artifacts and a one-pass restore. Compare
 cache reuse and durable migration against a single tier. Measure both
