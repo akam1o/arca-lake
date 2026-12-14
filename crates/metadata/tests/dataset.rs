@@ -243,6 +243,66 @@ fn sparse_cache_tail_after_an_exact_page_is_not_ignored() {
 }
 
 #[test]
+fn overwrites_ahead_of_the_cursor_do_not_extend_a_history_walk() {
+    struct Churn(Counting);
+
+    impl KvStore for Churn {
+        type Tx = <MemKv as KvStore>::Tx;
+
+        async fn begin(&self) -> Result<Self::Tx, KvError> {
+            let Counting(kv, reads) = &self.0;
+            // After the bucket and first history page, prepend a full page
+            // before every transaction, including final binding checks.
+            let n = reads.load(Ordering::Relaxed);
+            assert!(n < 11, "history scan chased new versions");
+            if n >= 2 {
+                for _ in 0..64 {
+                    put(kv, 0).await;
+                }
+            }
+            self.0.begin().await
+        }
+
+        fn limits(&self) -> Limits {
+            self.0.limits()
+        }
+    }
+
+    block_on(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let old = put(&kv, 65).await;
+        for _ in 0..128 {
+            put(&kv, 0).await;
+        }
+        let recent = put(&kv, 1).await;
+        let store = Churn(Counting(kv, AtomicUsize::new(0)));
+        let missing = "0".repeat(32);
+        let ids = [old.version_id.as_str(), &missing, &recent.version_id];
+        let results = resolve_many(&store, "b", "k", &ids).await.unwrap();
+        let [Lookup::Object(a), Lookup::Missing, Lookup::Object(b)] = results.as_slice() else {
+            panic!("unexpected versions under overwrite");
+        };
+        let mut remaining = 66;
+        for (bound, expected, count) in [(a, old.generation, 65), (b, recent.generation, 1)] {
+            let chunks = bound
+                .chunks_with_budget(&store, &mut remaining)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(chunks.len(), count);
+            assert!(chunks.iter().all(|chunk| chunk.generation == expected));
+        }
+        assert_eq!(remaining, 0);
+        // Bucket, three history pages, two headers, three chunk pages, two checks.
+        let Churn(Counting(_, reads)) = store;
+        assert_eq!(reads.load(Ordering::Relaxed), 11);
+    });
+}
+
+#[test]
 fn version_removed_between_chunk_pages_discards_the_entire_entry() {
     // Interleave an explicit removal in MemKv before the second page,
     // leaving both the old chunk records and a newer current key readable.
@@ -285,7 +345,15 @@ fn version_removed_between_chunk_pages_discards_the_entire_entry() {
             version: old.version_id,
             reads: AtomicUsize::new(0),
         };
-        assert!(bound.chunks(&race, 65).await.unwrap().is_none());
+        let mut remaining = 65;
+        assert!(
+            bound
+                .chunks_with_budget(&race, &mut remaining)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(remaining, 0);
         assert!(race.reads.load(Ordering::Relaxed) >= 3);
         let Lookup::Object(newer) = resolve(&race.kv, "b", "k", &current.version_id)
             .await
@@ -294,6 +362,10 @@ fn version_removed_between_chunk_pages_discards_the_entire_entry() {
             panic!("newer version lost");
         };
         assert_eq!(newer.version().generation, current.generation);
+        assert!(matches!(
+            newer.chunks_with_budget(&race.kv, &mut remaining).await,
+            Err(MetaError::InvalidArgument(_))
+        ));
     });
 }
 
