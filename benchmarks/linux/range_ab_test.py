@@ -81,7 +81,8 @@ class RangeAB(unittest.TestCase):
             result = ab.trial(args)
         self.assertEqual((result["chunk_bytes"], result["seed"]), (4 * ab.MIB, 2))
         self.assertEqual([c.args[1] for c in totals.call_args_list], [256, 256, 512])
-        self.assertEqual(totals.call_args.args[2:], tuple(sum(p["delta"][k] for p in phases)
+        self.assertEqual([c.args[4] for c in totals.call_args_list[1:]], [128, 6272])
+        self.assertEqual(totals.call_args.args[2:4], tuple(sum(p["delta"][k] for p in phases)
                                                         for k in ("durable", "streamed")))
         self.assertEqual([call.args[0][2] for call in puts.call_args_list], ["writer", "small", "writer"])
         for call in gets.call_args_list:
@@ -168,8 +169,10 @@ class RangeAB(unittest.TestCase):
             ab.summarize([{"equal_setup": {}}] + [{}] * 5)
 
     def test_full_read_totals_distinguish_assembled_and_streamed_bytes(self):
-        def scrape():
-            text = ('arca_gateway_put_in_flight 0\n'
+        def scrape(extra=""):
+            text = ('arca_gateway_s3_requests_total{op="PutObject",status="2xx"} 528\n'
+                    'arca_gateway_s3_requests_total{op="GetObject",status="2xx"} 1\n'
+                    'arca_gateway_put_in_flight 0\n'
                     'arca_gateway_put_phase_seconds_count{phase="total"} 528\n'
                     'arca_gateway_put_phase_seconds_count{phase="commit"} 528\n'
                     'arca_gateway_put_phase_seconds_count{phase="shard_write"} 1056\n'
@@ -177,9 +180,34 @@ class RangeAB(unittest.TestCase):
                     'arca_gateway_get_durable_bytes_total 4194304\n'
                     'arca_gateway_get_cache_bytes_total 0\n'
                     'arca_gateway_cache_admissions_rejected_total 0\n')
-            return io.BytesIO(text.encode())
+            return io.BytesIO((text + extra).encode())
         with patch.object(ab.replay.urllib.request, "urlopen", return_value=scrape()):
-            self.assertEqual(ab.source_counts("fixture"), [0, 528, 1056, 528, 0, 4194304, 65536, 0])
+            self.assertEqual(ab.source_counts("fixture", 1), [0, 528, 1056, 528, 0, 4194304, 65536, 0])
+        for extra, gets in (("", 0), ("", 2),
+                            ('arca_gateway_s3_requests_total{op="GetObject",status="4xx"} 1\n', 1),
+                            ('arca_gateway_s3_requests_total{op="PutObject",status="5xx"} 1\n', 1)):
+            with (self.subTest(extra=extra, gets=gets),
+                  patch.object(ab.replay.urllib.request, "urlopen", return_value=scrape(extra)),
+                  self.assertRaisesRegex(ValueError, "request counts")):
+                ab.source_counts("fixture", gets)
+
+    def test_setup_rejects_bodyless_traffic_before_any_read(self):
+        text = ('arca_gateway_s3_requests_total{op="PutObject",status="2xx"} 16\n'
+                'arca_gateway_put_in_flight 0\n'
+                'arca_gateway_put_phase_seconds_count{phase="total"} 16\n'
+                'arca_gateway_put_phase_seconds_count{phase="commit"} 16\n'
+                'arca_gateway_put_phase_seconds_count{phase="shard_write"} 128\n'
+                'arca_gateway_get_streamed_bytes_total 0\n'
+                'arca_gateway_get_durable_bytes_total 0\n'
+                'arca_gateway_get_cache_bytes_total 0\n'
+                'arca_gateway_cache_admissions_rejected_total 0\n')
+        with patch.object(ab.replay.urllib.request, "urlopen", return_value=io.BytesIO(text.encode())):
+            self.assertEqual(ab.source_counts("fixture"), [0, 16, 128, 16, 0, 0, 0, 0])
+        for bad in (text.split("\n", 1)[1], text.replace('2xx"} 16', '2xx"} 17'),
+                    text + 'arca_gateway_s3_requests_total{op="GetObject",status="4xx"} 1\n'):
+            with (patch.object(ab.replay.urllib.request, "urlopen", return_value=io.BytesIO(bad.encode())),
+                  self.assertRaises(ValueError)):
+                ab.source_counts("fixture")
 
     def test_fixed_writer_histograms(self):
         def scrape(n):

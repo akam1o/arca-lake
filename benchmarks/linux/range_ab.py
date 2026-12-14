@@ -73,18 +73,28 @@ def put_delta(before, after):
     return result
 
 
-def source_counts(url):
+def source_counts(url, gets=0):
     names = ["arca_gateway_put_in_flight", 'arca_gateway_put_phase_seconds_count{phase="total"}',
              'arca_gateway_put_phase_seconds_count{phase="shard_write"}',
              'arca_gateway_put_phase_seconds_count{phase="commit"}',
              replay.GET["cache"], replay.GET["durable"], replay.GET["streamed"], replay.GET["rejected"]]
-    raw = replay.scrape(url, names)
+    def request(op, status):
+        return f'arca_gateway_s3_requests_total{{op="{op}Object",status="{status}xx"}}'
+
+    # Only observed operation/status pairs are exported. Both gateways
+    # have completed PUTs, so that series must always exist.
+    put, get = request("Put", 2), request("Get", 2)
+    failures = {request(op, status) for op in ("Put", "Get") for status in (3, 4, 5)}
+    raw = replay.scrape(url, [*names, put], optional=failures | {get})
+    if raw[put] != raw[names[1]] or raw.get(get, 0) != gets or any(raw.get(k, 0) for k in failures):
+        raise ValueError("unexpected GET or PUT request counts or status")
     return [raw[name] for name in names]
 
 
-def verify_totals(urls, writes=0, durable=0, streamed=0):
+def verify_totals(urls, writes=0, durable=0, streamed=0, gets=0):
     """Absolute counts catch traffic between phase snapshots on either gateway."""
-    return check_totals([source_counts(url) for url in urls], writes, durable, streamed)
+    writer, uploader = urls
+    return check_totals([source_counts(writer, gets), source_counts(uploader)], writes, durable, streamed)
 
 
 def check_totals(observed, writes, durable, streamed):
@@ -153,7 +163,7 @@ def trial(args):
         result["control_phases"] = put_delta(baseline, put_snapshot(args.metrics))
     if args.source_metrics:
         verify_totals(urls, writes)
-    durable = streamed = 0
+    durable = streamed = gets = 0
     for name, text, count, size, expected in traces(seed, reads, chunk):
         settings = SimpleNamespace(arcabench=args.arcabench, endpoint=args.endpoint, seed=seed, size=SIZE,
                                    checkpoint_prefix=paired if name == "range" else None,
@@ -183,7 +193,8 @@ def trial(args):
         if args.source_metrics:
             durable += expected
             streamed += count * size
-            verify_totals(urls, writes * (2 if checkpoint else 1), durable, streamed)
+            gets += count
+            verify_totals(urls, writes * (2 if checkpoint else 1), durable, streamed, gets)
         result[name] = dict(sha256=digest(text), delta=delta, get=report, checkpoint=checkpoint)
     return result
 
