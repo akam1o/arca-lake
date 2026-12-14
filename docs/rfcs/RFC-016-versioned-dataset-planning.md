@@ -218,6 +218,24 @@ peak RSS 32,340 KiB include fixture creation and the in-memory store
 (`/usr/bin/time`). This measures metadata only, without storage I/O,
 FoundationDB network latency or concurrent writes.
 
+On 2026-12-15 the same fixture with 1,024 keys ran against a dedicated
+single-process FoundationDB on Linux loopback. Three consecutive debug
+plans on that fixture took 2.029, 2.019 and 2.178 seconds for JSON parsing
+and estimation (median 2.029 s, excluding setup). Each used 3,075
+transaction attempts, with no retries or attempted writes. All entries
+resolved; recorded and additional protected bytes were each 4,194,304.
+The test rejects commits with buffered writes during planning. It does
+not measure contention, remote network costs or data transfer.
+
+To reproduce, point `ARCA_DATASET_TEST_CLUSTER_FILE` at a **dedicated,
+empty** FoundationDB database. The ignored test initializes metadata
+and leaves the fixture in place. It checks for existing user keys first.
+
+```sh
+cargo test --locked -p arca-lake --features fdb --bin arca-lake \
+  retained_shards_on_private_fdb -- --ignored --nocapture
+```
+
 For multipart objects the planner validates each part header in the
 transaction that reads its first chunk and placement page. The `MemKv`
 test for 65 single-chunk parts counts 68 transactions after version

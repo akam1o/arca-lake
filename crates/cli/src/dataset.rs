@@ -580,9 +580,9 @@ mod tests {
         ));
     }
 
-    struct Counting(MemKv, AtomicUsize);
-    impl KvStore for Counting {
-        type Tx = <MemKv as KvStore>::Tx;
+    struct Counting<S = MemKv>(S, AtomicUsize);
+    impl<S: KvStore> KvStore for Counting<S> {
+        type Tx = S::Tx;
         async fn begin(&self) -> Result<Self::Tx, KvError> {
             self.1.fetch_add(1, Ordering::Relaxed);
             self.0.begin().await
@@ -592,21 +592,22 @@ mod tests {
         }
     }
 
+    async fn init_manifest_store<S: KvStore>(kv: &S) {
+        compat::init(kv, &arca_lake_controller::capabilities(), "test", 1)
+            .await
+            .unwrap();
+        bucket::create_bucket(kv, "inputs", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+    }
+
     async fn manifest_store() -> Counting {
         let store = Counting(MemKv::default(), AtomicUsize::new(0));
-        compat::init(&store.0, &arca_lake_controller::capabilities(), "test", 1)
-            .await
-            .unwrap();
-        bucket::create_bucket(&store.0, "inputs", Versioning::Enabled, 1)
-            .await
-            .unwrap();
+        init_manifest_store(&store.0).await;
         store
     }
 
-    #[tokio::test]
-    async fn full_manifest_of_retained_shards_accounts_for_partial_cache() {
-        let store = manifest_store().await;
-        let kv = &store.0;
+    async fn retained_shards<S: KvStore>(kv: &S, count: usize) -> (String, u64) {
         let cache_group = cluster::create_group(kv, group("replication-v1", 1, 1))
             .await
             .unwrap();
@@ -624,8 +625,8 @@ mod tests {
             chunk_count: 1,
             ..Default::default()
         };
-        let mut entries = Vec::with_capacity(MAX_ENTRIES);
-        for i in (0..MAX_ENTRIES).rev() {
+        let mut entries = Vec::with_capacity(count);
+        for i in (0..count).rev() {
             let key = format!("shard-{i}");
             let generation = object::begin_put(kv, "inputs", &key, 1, 60_000)
                 .await
@@ -665,9 +666,12 @@ mod tests {
         let usage = arca_lake_metadata::ops::cache::usage(kv, "fast")
             .await
             .unwrap();
-        let before = kv.version();
+        (json, usage)
+    }
+
+    async fn check_shards<S: KvStore>(store: &S, json: &str, usage: u64, count: usize) {
         let start = std::time::Instant::now();
-        let report = estimate(&store, &args(), parse(json.as_bytes()).unwrap())
+        let report = estimate(store, &args(), parse(json.as_bytes()).unwrap())
             .await
             .unwrap();
         eprintln!(
@@ -675,14 +679,58 @@ mod tests {
             start.elapsed()
         );
         assert_eq!(report.unresolved.len(), 0);
-        assert_eq!(report.unique_chunks, MAX_ENTRIES);
-        assert_eq!(report.recorded_chunks, MAX_ENTRIES / 2);
+        assert_eq!(report.unique_chunks, count);
+        assert_eq!(report.recorded_chunks, count / 2);
         assert_eq!(report.recorded_bytes, usage);
         assert_eq!(report.additional_bytes, usage);
-        assert_eq!(report.protected_bytes, MAX_ENTRIES as u64 * 8192);
-        assert_eq!(kv.version(), before);
+        assert_eq!(report.protected_bytes, count as u64 * 8192);
+    }
+
+    #[tokio::test]
+    async fn full_manifest_of_retained_shards_accounts_for_partial_cache() {
+        let store = manifest_store().await;
+        let (json, usage) = retained_shards(&store.0, MAX_ENTRIES).await;
+        let before = store.0.version();
+        check_shards(&store, &json, usage, MAX_ENTRIES).await;
+        assert_eq!(store.0.version(), before);
         // Per key: history with header, chunk with placement, final binding.
         assert_eq!(store.1.load(Ordering::Relaxed), MAX_ENTRIES * 3 + 3);
+    }
+
+    #[cfg(feature = "fdb")]
+    #[tokio::test]
+    #[ignore = "requires a dedicated empty FoundationDB database for fixture creation"]
+    async fn retained_shards_on_private_fdb() {
+        use arca_lake_metadata::Txn;
+        use arca_lake_metadata::fault::{CommitFault, FaultKv};
+        use arca_lake_metadata::fdb::FdbKv;
+        use arca_lake_metadata::kv::KeyRange;
+
+        const COUNT: usize = 1024;
+        let path = std::env::var("ARCA_DATASET_TEST_CLUSTER_FILE").unwrap();
+        assert_ne!(path.trim(), "");
+        let kv = FdbKv::open(Some(&path)).unwrap();
+        let user_keys = KeyRange::new(vec![], vec![0xff]);
+        let rows = kv
+            .begin()
+            .await
+            .unwrap()
+            .get_range(&user_keys, 1, false)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 0, "fixture requires an empty database");
+        init_manifest_store(&kv).await;
+        let (json, usage) = retained_shards(&kv, COUNT).await;
+        let guard = FaultKv::new(kv);
+        guard.inject(|writes| !writes.is_empty(), CommitFault::Unavailable, 1);
+        let store = Counting(guard, AtomicUsize::new(0));
+        for _ in 0..3 {
+            check_shards(&store, &json, usage, COUNT).await;
+            let attempts = store.1.swap(0, Ordering::Relaxed);
+            eprintln!("transaction attempts: {attempts}");
+            assert!(attempts >= COUNT * 3 + 3);
+        }
+        assert_eq!(store.0.fired().len(), 0);
     }
 
     #[tokio::test]
