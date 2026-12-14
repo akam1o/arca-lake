@@ -40,6 +40,11 @@ models a fill lasting 5,455 s, not an estimate of a reordered run's cost.
 It reserves a baseline probe slot and the load's live headroom before
 the fill. It checks D1 against the acknowledged key set and anchors the
 deadline to the ledger's last ACK, not when the driver retrieves it.
+In this single-attempt simulation each planned D1 key needs one distinct
+DELETE intent and exactly one matching ACK. Concurrent operations may
+finish out of order. Every ACK must follow its own intent in the ledger
+and have a timestamp between that intent and the driver's poll. A
+duplicate intent cannot borrow another operation's ACK to start a hold.
 
 The rehearsal requires a rejecting sample strictly before the first D1
 intent. For the last-ACK baseline, it stops if the delete span reaches

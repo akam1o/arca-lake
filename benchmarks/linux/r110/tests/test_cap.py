@@ -1209,6 +1209,34 @@ class RefusalFirst(td.EngineBase):
         self.assertNotIn("d1_done_ms", self.rehearse(False))
         self.assertNotIn("hold", [s["kind"] for s in self.c.steps])
 
+    def test_duplicate_delete_intent_cannot_borrow_an_ack(self):
+        self.c.ledger_records = lambda: [*self.c.led.records, self.c.led.records[-2]]
+        self.assertNotIn("d1_done_ms", self.rehearse(False))
+        self.assertNotIn("hold", [s["kind"] for s in self.c.steps])
+
+    def test_d1_window_pairs_concurrent_intents_before_using_the_last_ack(self):
+        ledger = Ledger()
+        ledger.op_("4", "op", "PUT", "fill", 10, "refused")
+        ledger.op_("4", "op", "DELETE", "a", 100)
+        ledger.op_("4", "op", "DELETE", "b", 120)
+        fill, refused, a, ack_a, b, ack_b = ledger.records
+        ack_a["wall_ms"] = 190
+        rows = [fill, refused, a, b, ack_b, ack_a]
+
+        def window(records):
+            return driver.rehearsal_d1_window(records, ["b", "a"], 100, 190)
+
+        self.assertEqual(window(rows), (100, 190))
+        for bad in ([a, ack_a, ack_b, b], [*rows, ack_b], [*rows, dict(b, op_id=99)],
+                    [*rows, dict(ack_b, result="refused")], [*rows, dict(b, attempt=2)]):
+            self.assertIsNone(window(bad))
+        for row, change in ((ack_b, dict(wall_ms=119)), (ack_b, dict(wall_ms=191)),
+                            (ack_b, dict(wall_ms=None)), (b, dict(kind="probe")), (b, dict(key="a")),
+                            (ack_b, dict(attempt=2)), (ack_b, dict(result="unknown")),
+                            (ack_b, dict(attempt=True)), (b, dict(op_id=[]))):
+            with self.subTest(change=change), patch.dict(row, change):
+                self.assertIsNone(window(rows))
+
     def test_no_credit_if_reclaim_could_start_before_the_final_ack(self):
         deletes = self.c._deletes
         self.c._deletes = lambda keys, stage: deletes(keys, stage, rate=0.1)
