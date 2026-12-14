@@ -5,6 +5,7 @@ import io
 import json
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("range_ab", Path(__file__).with_name("range_ab.py"))
@@ -13,6 +14,48 @@ spec.loader.exec_module(ab)
 
 
 class RangeAB(unittest.TestCase):
+    def test_repeated_trial_reads_only_the_baseline_after_both_uploads(self):
+        args = SimpleNamespace(index=8, endpoint="writer", source_endpoint="small", metrics="a",
+                               source_metrics="b", arcabench="bench", prefix="aa")
+        root = Path(__file__).parent / "results" / "t3-equal"
+        baseline = json.loads((root / "equal-3.json").read_text())
+        phases = [baseline["full"], baseline["range"]]
+        with (patch.object(ab.subprocess, "run"),
+              patch.object(ab.replay, "run_client", return_value=(0, 1, baseline["control"])) as puts,
+              patch.object(ab, "verify_setup", return_value=baseline["equal_setup"]),
+              patch.object(ab, "put_snapshot"), patch.object(ab, "put_delta"),
+              patch.object(ab.replay, "snapshot", return_value=({}, None)),
+              patch.object(ab.replay, "delta", side_effect=[p["delta"] for p in phases]),
+              patch.object(ab.replay, "run_phase", side_effect=[(p["get"], p["checkpoint"]) for p in phases]) as gets,
+              patch.object(ab, "check")):
+            result = ab.trial(args)
+        self.assertEqual((result["chunk_bytes"], result["seed"]), (4 * ab.MIB, 2))
+        self.assertEqual([call.args[0][2] for call in puts.call_args_list], ["writer", "small", "writer"])
+        for call in gets.call_args_list:
+            self.assertIn("aa-data", call.args[1])
+            self.assertNotIn("aa-small", call.args[1])
+
+    def test_identical_layout_controls_do_not_cancel_opposite_drift(self):
+        root = Path(__file__).parent / "results" / "t3-equal"
+        original = [json.loads((root / f"equal-{i}.json").read_text()) for i in range(6)]
+        with self.assertRaisesRegex(ValueError, "order"):
+            ab.repeatability(original)
+        rows = []
+        for index, source in zip(range(6, 12), (0, 0, 3, 3, 4, 4), strict=True):
+            row = json.loads((root / f"equal-{source}.json").read_text())
+            row["index"] = index
+            rows.append(row)
+        for row, latency in zip(rows, (10, 20, 20, 10, 10, 10), strict=True):
+            row["control"]["ops"]["put"]["lat_ms_p99"] = latency
+        spreads = ab.repeatability(rows)
+        self.assertEqual(spreads["control_p99_ms"], [2, 2, 1])
+        self.assertEqual(spreads["amplification"], [1, 1, 1])
+        with self.assertRaisesRegex(ValueError, "order"):
+            ab.summarize(rows)
+        rows[0].pop("equal_setup")
+        with self.assertRaisesRegex(ValueError, "equal source"):
+            ab.repeatability(rows)
+
     def test_archived_trials_are_checked_against_the_schedule(self):
         root = Path(__file__).parent / "results"
         for directory, prefix in (("t3-range", "trial"), ("t3-fixed", "fixed")):
