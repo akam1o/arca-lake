@@ -75,20 +75,30 @@ def put_delta(before, after):
 
 def source_counts(url):
     names = ["arca_gateway_put_in_flight", 'arca_gateway_put_phase_seconds_count{phase="total"}',
-             'arca_gateway_put_phase_seconds_count{phase="shard_write"}', replay.GET["streamed"]]
+             'arca_gateway_put_phase_seconds_count{phase="shard_write"}',
+             'arca_gateway_put_phase_seconds_count{phase="commit"}',
+             replay.GET["cache"], replay.GET["durable"], replay.GET["streamed"], replay.GET["rejected"]]
     raw = replay.scrape(url, names)
     return [raw[name] for name in names]
 
 
+def verify_totals(urls, writes=0, durable=0, streamed=0):
+    """Absolute counts catch traffic between phase snapshots on either gateway."""
+    expected = [[0, KEYS + writes, (KEYS + writes) * (SIZE // (4 * MIB)), KEYS + writes,
+                 0, durable, streamed, 0],
+                [0, KEYS, KEYS * (SIZE // MIB), KEYS, 0, 0, 0, 0]]
+    if [source_counts(url) for url in urls] != expected:
+        raise ValueError("expected idle gateways with only scheduled source and trial traffic")
+    return [counts[2] for counts in expected]
+
+
 def verify_setup(urls):
     """Fresh gateways only: check both uploads, including the unused layout."""
-    expected = [[0, KEYS, KEYS * (SIZE // chunk), 0] for chunk in (4 * MIB, MIB)]
     for i in range(3):
         if i:
             time.sleep(1)
-        if [source_counts(url) for url in urls] != expected:
-            raise ValueError("expected idle gateways with only 4 MiB and 1 MiB source uploads respectively")
-    return {"placements": [counts[2] for counts in expected], "idle_samples": 3}
+        placements = verify_totals(urls)
+    return {"placements": placements, "idle_samples": 3}
 
 
 def traces(seed, reads, chunk):
@@ -127,7 +137,8 @@ def trial(args):
     if args.source_metrics:
         put(sources[0], KEYS, args.endpoint)
         put(sources[1], KEYS, args.source_endpoint)
-        result["equal_setup"] = verify_setup((args.metrics, args.source_metrics))
+        urls = (args.metrics, args.source_metrics)
+        result["equal_setup"] = verify_setup(urls)
         data = sources[0] if chunk == 4 * MIB else sources[1]
     else:
         put(data, KEYS, args.source_endpoint if fixed else args.endpoint)
@@ -136,6 +147,9 @@ def trial(args):
     result["control"] = put(control, writes, args.endpoint)
     if fixed:
         result["control_phases"] = put_delta(baseline, put_snapshot(args.metrics))
+    if args.source_metrics:
+        verify_totals(urls, writes)
+    durable = streamed = 0
     for name, text, count, size, expected in traces(seed, reads, chunk):
         settings = SimpleNamespace(arcabench=args.arcabench, endpoint=args.endpoint, seed=seed, size=SIZE,
                                    checkpoint_prefix=paired if name == "range" else None,
@@ -153,7 +167,7 @@ def trial(args):
         check(report, count, size)
         delta = replay.delta(before, after, count * size)
         if (report.get("trace_requests") != count or report["ops"]["get"]["missing"]
-                or delta["cache"] or delta["durable"] != expected):
+                or delta["cache"] or delta["rejected"] or delta["durable"] != expected):
             raise ValueError("check trace, tier isolation and chunk geometry")
         if checkpoint:
             check(checkpoint["arcabench"], writes, SIZE)
@@ -162,6 +176,10 @@ def trial(args):
             if checkpoint["client_overlap_s"] < 0.95 * checkpoint["arcabench"]["measured_s"]:
                 raise ValueError(f"range client overlap {checkpoint['client_overlap_s']:.3f}s "
                                  f"too short for {checkpoint['arcabench']['measured_s']:.3f}s of PUTs")
+        if args.source_metrics:
+            durable += expected
+            streamed += count * size
+            verify_totals(urls, writes * (2 if checkpoint else 1), durable, streamed)
         result[name] = dict(sha256=digest(text), delta=delta, get=report, checkpoint=checkpoint)
     return result
 
@@ -202,7 +220,8 @@ def validate_evidence(row):
         client(phase["get"], "get", count, size)
         delta = phase["delta"]
         if (phase["sha256"] != digest(text) or phase["get"]["trace_requests"] != count
-                or delta["streamed"] != count * size or delta["durable"] != expected or delta["cache"]):
+                or delta["streamed"] != count * size or delta["durable"] != expected
+                or delta["cache"] or delta["rejected"]):
             raise ValueError("trace or geometry mismatch")
 
 
