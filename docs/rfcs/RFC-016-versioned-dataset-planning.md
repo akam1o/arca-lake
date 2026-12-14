@@ -105,6 +105,10 @@ and total retained identities; publish limits with the implementation.
    cost the chunk length; coded copies cost aligned shard length times
    the number of data and parity shards. Use checked arithmetic. Missing
    groups or unknown protection cannot yield a successful zero estimate.
+   Check each group record's ID against its metadata key before filtering
+   by tier. This prevents two rows from supplying conflicting protection
+   for one ID across page boundaries. Only cache groups on the requested
+   tier count toward the 4,096-group limit.
 4. Emit JSON with format, tier, input and duplicate counts, unique chunk
    count, recorded chunks and charged bytes, additional protected bytes,
    total protected bytes and unresolved entries by input index and reason.
