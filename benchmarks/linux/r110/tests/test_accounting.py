@@ -137,30 +137,7 @@ def corroborated_drain(samples, last_ack, quiet, drain):
 
 
 def complete_hold(records, result, start, stop):
-    """Model only: match the one-second hold schedule to its own ledger slice."""
-    if driver.rehearsal_hold_limit(result, stop - start, 1) != 0:
-        return False
-    if len(records) != 2 * result["attempts"]:
-        return False
-    seen = set()
-    counts = {"ack": 0, "refused": 0}
-    previous = start
-    for tick, (intent, outcome) in enumerate(zip(records[::2], records[1::2], strict=True)):
-        op = intent.get("op_id")
-        if (intent.get("type") != "intent" or intent.get("stage") != "4" or intent.get("kind") != "op"
-                or intent.get("op") != "PUT" or intent.get("key") != f"h{tick:06d}" or op is None or op in seen
-                or outcome.get("type") != "outcome" or outcome.get("op_id") != op
-                or not intent.get("attempt") == outcome.get("attempt") == 1 or outcome.get("result") not in counts
-                or any(type(r.get("wall_ms")) is not int for r in (intent, outcome))):
-            return False
-        due = start + tick * 1000
-        if not (max(previous, due) <= intent["wall_ms"] < min(stop, due + 1000)
-                and intent["wall_ms"] <= outcome["wall_ms"]):
-            return False
-        previous = outcome["wall_ms"]
-        seen.add(op)
-        counts[outcome["result"]] += 1
-    return all(result["counts"].get(f"op-PUT-{k}", 0) == v for k, v in counts.items())
+    return driver.rehearsal_hold_complete(records, result, start, stop, stop)
 
 
 class Oracle(unittest.TestCase):

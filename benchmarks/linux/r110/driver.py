@@ -571,6 +571,36 @@ def rehearsal_hold_limit(result, elapsed_ms, interval_s):
     return 0
 
 
+def rehearsal_hold_complete(records, result, start, stop, observed, interval_s=1, prefix="h"):
+    """Match a simulated hold's ledger slice to dispatch slots and reported outcomes."""
+    if rehearsal_hold_limit(result, stop - start, interval_s) != 0:
+        return False
+    if len(records) != 2 * result["attempts"] or observed < stop:
+        return False
+    seen = set()
+    counts = {"ack": 0, "refused": 0}
+    previous = start
+    interval = interval_s * 1000
+    for tick, (intent, outcome) in enumerate(zip(records[::2], records[1::2], strict=True)):
+        op = intent.get("op_id")
+        if (intent.get("type") != "intent" or intent.get("stage") != "4" or intent.get("kind") != "op"
+                or intent.get("op") != "PUT" or intent.get("key") != f"{prefix}{tick:06d}"
+                or type(op) is not int or op in seen or outcome.get("type") != "outcome"
+                or type(outcome.get("op_id")) is not int or outcome["op_id"] != op
+                or outcome.get("result") not in ("ack", "refused")
+                or any(type(r.get("wall_ms")) is not int or type(r.get("attempt")) is not int
+                       or r["attempt"] != 1 for r in (intent, outcome))):
+            return False
+        due = start + tick * interval
+        if not (max(previous, due) <= intent["wall_ms"] < min(stop, due + interval)
+                and intent["wall_ms"] <= outcome["wall_ms"] <= observed):
+            return False
+        previous = outcome["wall_ms"]
+        seen.add(op)
+        counts[outcome["result"]] += 1
+    return all(result["counts"].get(f"op-PUT-{k}", 0) == v for k, v in counts.items())
+
+
 def churn_end(result, planned_seconds, rate):
     """The churn step's end as the load reported it: its reason, iterations
     and seconds, and ``done`` only when it ran its planned schedule
@@ -1330,7 +1360,8 @@ class Run:
             return False
         if not self.run_step(dict(d1, stage="4"), deadline) or self._stopped("4"):
             return False
-        window = rehearsal_d1_window(self.c.ledger_records(), d1["keys"], tl["d1_start_ms"], self.host_ms())
+        before_hold = [r.copy() for r in self.c.ledger_records()]
+        window = rehearsal_d1_window(before_hold, d1["keys"], tl["d1_start_ms"], self.host_ms())
         if window is None:
             return False
         first, done = window
@@ -1383,6 +1414,15 @@ class Run:
             if pending is not None:
                 result = self.c.wait_step(pending, deadline)
                 tl["hold_live_limit"] = rehearsal_hold_limit(result, hold_end - hold_start, hold["interval"])
+                if tl["hold_live_limit"] == 0:
+                    records = self.c.ledger_records()
+                    offset = len(before_hold)
+                    prior_ids = {r.get("op_id") for r in before_hold if r.get("type") == "intent"}
+                    tail = records[offset:]
+                    if (records[:offset] != before_hold or not rehearsal_hold_complete(
+                            tail, result, hold_start, hold_end, self.host_ms(),
+                            hold["interval"], hold["prefix"]) or any(r["op_id"] in prior_ids for r in tail)):
+                        tl["hold_live_limit"] = None
         if "d1_quiet_ms" not in tl or tl["hold_live_limit"] != 0:
             return False
         # Polling uses scrape ends to stop the hold. Recheck the bounded

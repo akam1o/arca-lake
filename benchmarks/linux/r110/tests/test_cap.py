@@ -911,7 +911,7 @@ class SimCluster(td.FakeCluster):
             self.p_keys = [f"p{i:06d}" for i in range(step["max_new"] // 2)]
             self.admission = 3
             counts = {"op-PUT-ack": len(self.p_keys)}
-            if getattr(self, "model_fill_ledger", False):
+            if getattr(self, "model_stage4_ledger", False):
                 for i, key in enumerate(self.p_keys):
                     self.led.op_(st, "op", "PUT", key, start + i * 100)
                 for i in range(2):
@@ -955,6 +955,14 @@ class SimCluster(td.FakeCluster):
         step, t0 = self.sent.get(n, ({}, None))
         if step.get("kind") == "hold":
             self.hold_ticks = math.ceil((self.clock.wall_ms() - t0) / (1000 * step["interval"]))
+            if getattr(self, "model_stage4_ledger", False):
+                for tick in range(self.hold_ticks):
+                    due = t0 + int(tick * step["interval"] * 1000)
+                    self.led.op_("4", "op", "PUT", f"{step['prefix']}{tick:06d}", due, "refused")
+                if self.hold_ticks:
+                    intent, outcome = self.led.records[-2:]
+                    outcome["wall_ms"] = min(outcome["wall_ms"], self.clock.wall_ms())
+                    outcome["seconds"] = (outcome["wall_ms"] - intent["wall_ms"]) / 1000
         if step.get("kind") == "probe" and not step.get("_done"):
             step["_done"] = True
             t = t0
@@ -1042,7 +1050,7 @@ class RefusalFirst(td.EngineBase):
         cfg["settings"].update(l0=600, d1=150, stage4_max_new=600, l1=300)
         cfg["limits"]["max_live"] = 1200
         self.c = SimCluster(cfg, self.clock, fill_s=5455)
-        self.c.model_fill_ledger = True
+        self.c.model_stage4_ledger = True
         ev = driver.Evidence(os.path.join(self.dir, "evidence"), cfg["run_id"])
         self.engine = driver.Run(cfg, self.c, ev, self.clock)
         self.stage = driver.stages(cfg)[3]
@@ -1065,7 +1073,7 @@ class RefusalFirst(td.EngineBase):
                                          tl["d1_start_ms"], judge.VALUES)
         self.assertIsNotNone(window)
         self.assertLessEqual(window[1], tl["refusal_end_ms"])
-        self.assertEqual(tl["d1_done_ms"], self.c.led.records[-1]["wall_ms"])
+        self.assertEqual(tl["d1_done_ms"], cap._deletes(self.c.led.records, {"4"})[-1])
         self.assertLessEqual(tl["d1_quiet_ms"] - tl["d1_done_ms"], 3_000_000)
         self.assertEqual(self.criteria(), [judge.PASSED, judge.PASSED])
 
@@ -1169,6 +1177,37 @@ class RefusalFirst(td.EngineBase):
         tl = self.rehearse(False)
         self.assertNotIn("d1_quiet_ms", tl)
         self.assertEqual(self.criteria()[1], judge.FAILED)
+
+    def test_hold_counts_cannot_hide_a_missing_ledger_tick(self):
+        done = self.c.step_done
+
+        def omit_last(n):
+            done(n)
+            self.c.led.records = self.c.led.records[:-2]
+
+        self.c.step_done = omit_last
+        tl = self.rehearse(False)
+        self.assertIn("d1_quiet_ms", tl)
+        self.assertIsNone(tl["hold_live_limit"])
+        self.assertEqual(self.criteria()[0], judge.INCONCLUSIVE)
+
+    def test_hold_attempt_cannot_reuse_a_fill_operation_id(self):
+        done = self.c.step_done
+
+        def reuse_id(n):
+            done(n)
+            for row in self.c.led.records[-2:]:
+                row["op_id"] = self.c.led.records[0]["op_id"]
+
+        self.c.step_done = reuse_id
+        self.assertIsNone(self.rehearse(False)["hold_live_limit"])
+
+    def test_last_hold_outcome_must_be_observed_by_result_collection(self):
+        ledger = Ledger()
+        ledger.op_("4", "op", "PUT", "h000000", 100)
+        result = {"attempts": 1, "counts": {"op-PUT-ack": 1}}
+        self.assertTrue(driver.rehearsal_hold_complete(ledger.records, result, 100, 120, 150))
+        self.assertFalse(driver.rehearsal_hold_complete(ledger.records, result, 100, 120, 149))
 
     def test_lost_hold_result_prevents_success(self):
         self.c.wait_step = lambda n, deadline: None
