@@ -108,9 +108,16 @@ def validate_reader(report):
             if p99 != longest / 1000:
                 raise ValueError("reader p99 must equal the maximum")
             return
-        edge = p99 * 1000
-        low = max(1, math.ceil(edge / 1.02 - 1e-6))
-        high = math.floor(edge + 1e-6)
+        # Reconstruct the actual bucket. An uncapped percentile must
+        # be a power of 1.02; a capped one shares the maximum's bucket.
+        if p99 == longest / 1000:
+            bucket = math.floor(math.log(longest) / math.log(1.02))
+        else:
+            bucket = round(math.log(p99 * 1000) / math.log(1.02)) - 1
+            if bucket < 0 or not math.isclose(p99 * 1000, 1.02 ** (bucket + 1), rel_tol=1e-12):
+                raise ValueError("reader p99 is not a histogram edge")
+        low = max(1, math.ceil(1.02 ** bucket - 1e-6))
+        high = min(longest, math.floor(1.02 ** (bucket + 1) + 1e-6))
         # Of the positive waits, one is the maximum. The rank and all
         # later waits are >= low; those through the rank are <= high.
         through_rank = positive - tail
