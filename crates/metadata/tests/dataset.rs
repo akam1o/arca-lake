@@ -104,11 +104,11 @@ fn one_history_walk_serves_an_out_of_order_batch() {
                 Lookup::Object(_)
             ));
         }
-        assert_eq!(store.1.swap(0, Ordering::Relaxed), 258);
+        assert_eq!(store.1.swap(0, Ordering::Relaxed), 194);
         let results = resolve_many(&store, "b", "k", &ids).await.unwrap();
         assert_eq!(results.len(), ids.len());
-        // One bucket, three history pages and two header batches (62 + 2).
-        assert_eq!(store.1.swap(0, Ordering::Relaxed), 6);
+        // Three history pages including the bucket lookup, two header batches (62 + 2).
+        assert_eq!(store.1.swap(0, Ordering::Relaxed), 5);
         for (result, expected) in results.iter().zip(&versions) {
             let Lookup::Object(bound) = result else {
                 panic!("lost version")
@@ -120,7 +120,7 @@ fn one_history_walk_serves_an_out_of_order_batch() {
             .map(|v| v.version_id.as_str())
             .collect();
         let results = resolve_many(&store, "b", "k", &recent).await.unwrap();
-        assert_eq!(store.1.load(Ordering::Relaxed), 3);
+        assert_eq!(store.1.load(Ordering::Relaxed), 2);
         for (result, expected) in results.iter().zip(&versions[66..]) {
             let Lookup::Object(bound) = result else {
                 panic!("lost recent version")
@@ -322,8 +322,8 @@ fn overwrites_ahead_of_the_cursor_do_not_extend_a_history_walk() {
             // After the bucket and first history page, prepend a full page
             // before every transaction, including final binding checks.
             let n = reads.load(Ordering::Relaxed);
-            assert!(n < 11, "history scan chased new versions");
-            if n >= 2 {
+            assert!(n < 10, "history scan chased new versions");
+            if n >= 1 {
                 for _ in 0..64 {
                     put(kv, 0).await;
                 }
@@ -364,9 +364,9 @@ fn overwrites_ahead_of_the_cursor_do_not_extend_a_history_walk() {
             assert!(chunks.iter().all(|chunk| chunk.generation == expected));
         }
         assert_eq!(remaining, 0);
-        // Bucket, three history pages, two headers, three chunk pages, two checks.
+        // Three history pages, two headers, three chunk pages, two checks.
         let Churn(Counting(_, reads)) = store;
-        assert_eq!(reads.load(Ordering::Relaxed), 11);
+        assert_eq!(reads.load(Ordering::Relaxed), 10);
     });
 }
 
