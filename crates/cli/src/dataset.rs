@@ -681,8 +681,8 @@ mod tests {
         assert_eq!(report.additional_bytes, usage);
         assert_eq!(report.protected_bytes, MAX_ENTRIES as u64 * 8192);
         assert_eq!(kv.version(), before);
-        // Per key: history, header, chunk with placement, final binding.
-        assert_eq!(store.1.load(Ordering::Relaxed), MAX_ENTRIES * 4 + 3);
+        // Per key: history with header, chunk with placement, final binding.
+        assert_eq!(store.1.load(Ordering::Relaxed), MAX_ENTRIES * 3 + 3);
     }
 
     #[tokio::test]
