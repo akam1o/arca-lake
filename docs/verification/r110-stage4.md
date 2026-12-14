@@ -38,7 +38,14 @@ load interface and a rehearsal-specific quiet check with a fake clock and one si
 gateway. It is not reachable from campaign dispatch. The simulation
 models a fill lasting 5,455 s, not an estimate of a reordered run's cost.
 It reserves a baseline probe slot and the load's live headroom before
-the fill. It checks D1 against the acknowledged key set and anchors the
+the fill. Before D1 it checks the simulated fill's sequential PUT keys,
+attempts and outcomes against the capped key budget and reported counts.
+The refusal flag alone is insufficient: two refused completions must
+span at least 30 seconds strictly after the last ACK, if any. A tied
+timestamp does not prove order. This checks the endpoints of the load's
+refusal interval; continuous admission coverage still needs the scrapes.
+
+It checks D1 against the acknowledged key set and anchors the
 deadline to the ledger's last ACK, not when the driver retrieves it.
 In this single-attempt simulation each planned D1 key needs one distinct
 DELETE intent and exactly one matching ACK. Concurrent operations may
