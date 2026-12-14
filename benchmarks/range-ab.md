@@ -186,6 +186,16 @@ Start each simulated cluster with the two uploads. Add the archived
 PUT phase counts and GET byte deltas after each control, full and range
 step. Check the cumulative totals against the trace geometry at all 36
 boundaries. Carry counters into period two without repeating the uploads.
+Use the archived clients' whole-run HTTP attempts as simulated successful
+requests, after checking that no retries or failures occurred. These are
+not historical gateway status samples. Starting with 16 source PUTs,
+check the writer against these cumulative counts in either order:
+
+| Period | After control (PUT / GET) | After full | After range |
+| --- | ---: | ---: | ---: |
+| 1 | 272 / 0 | 272 / 128 | 528 / 6,272 |
+| 2 | 784 / 6,272 | 784 / 6,400 | 1,040 / 12,544 |
+
 The writer ends with 1,040 PUTs, 2,080 placements and 2,952,790,016
 streamed bytes. The other gateway stays at 16 PUTs and 128 placements.
 
