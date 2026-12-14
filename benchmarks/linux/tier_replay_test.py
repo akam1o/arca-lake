@@ -15,9 +15,34 @@ spec.loader.exec_module(replay)
 spec = importlib.util.spec_from_file_location("tier_compare", Path(__file__).with_name("tier_compare.py"))
 compare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(compare)
+spec = importlib.util.spec_from_file_location("reader_pairs", Path(__file__).with_name("reader_pairs.py"))
+pairs = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pairs)
 
 
 class Replay(unittest.TestCase):
+    def test_reader_pairs_preserve_ratio_direction_and_reject_retried_controls(self):
+        order = []
+        get = dict(ops=1023, bytes=1023 * 65536, missing=0, errors=0, mismatches=0)
+        plain = dict(trace_requests=1023, total_ops=1023, measured_s=1, ops={"get": get},
+                     total_errors=0, integrity_violations=0, unverified=0, ops_cancelled=0,
+                     ops_rejected=0, retries=0)
+
+        def client(args, path, timed):
+            order.append(timed)
+            return plain | dict(measured_s=2, reader=dict(first_batch_us=10, wait_total_us=30,
+                                                         wait_p99_ms=0.01)) if timed else plain
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pairs, "run", side_effect=client):
+            trace = Path(tmp) / "trace"
+            lines = pairs.pairs(None, trace, 65536)
+            self.assertEqual(order, [False, True, True, False] * 3)
+            self.assertTrue(lines[1].endswith("median=2"))
+            self.assertEqual(len(trace.read_text().splitlines()), 1023)
+            plain["retries"] = 1
+            with self.assertRaisesRegex(ValueError, "retried"):
+                pairs.pairs(None, trace, 65536)
+
     def test_reader_evidence_fits_verified_measurement_window(self):
         reader = dict(batch_reads=2, batches=3, waits=2, positive_waits=1,
                       first_batch_us=130, wait_total_us=70, wait_max_us=70, wait_p99_ms=0.07)

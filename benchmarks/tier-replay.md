@@ -84,6 +84,10 @@ These are waits for an ordered consumer that takes no time to process a
 batch. They include client verification, not data decoding, model compute
 or GPU stalls. Compare the same trace, batch size and concurrency.
 
+For a short instrumentation check, [reader pairs](linux/reader_pairs.py)
+alternates the same verified trace with and without reader timing.
+See the [loopback results and setup](reports/2026-12-14-reader-pairs.md).
+
 ## Concurrent checkpoint writes
 
 Pass `--checkpoint-prefix` only on a disposable cluster. Create a fresh,
