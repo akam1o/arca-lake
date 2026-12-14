@@ -450,8 +450,8 @@ def live_limit(result, kind):
     return result.get("counts", {}).get(f"{kind}-live-limit", 0)
 
 
-def rehearsal_d1_window(records, keys, start, now):
-    """Single-attempt simulation: bind every planned delete to its own ACK."""
+def _rehearsal_operations(records, keys, start, now, method, allowed):
+    """Single-attempt simulation: bind every planned key to its own outcome."""
     remaining = set(keys)
     if not remaining or len(remaining) != len(keys):
         return None
@@ -459,11 +459,11 @@ def rehearsal_d1_window(records, keys, start, now):
     for r in records:
         if r.get("type") in ("intent", "outcome") and type(r.get("op_id")) is not int:
             return None
-        if r.get("type") == "intent" and r.get("stage") == "4" and r.get("op") == "DELETE":
+        if r.get("type") == "intent" and r.get("stage") == "4" and r.get("op") == method:
             ids.add(r["op_id"])
     if len(ids) != len(keys):
         return None
-    intents, acked = {}, {}
+    intents, outcomes = {}, {}
     for record in records:
         op = record.get("op_id")
         if record.get("type") not in ("intent", "outcome") or op not in ids:
@@ -475,18 +475,50 @@ def rehearsal_d1_window(records, keys, start, now):
         if record.get("type") == "intent":
             key = record.get("key")
             if (op in intents or record.get("kind") != "op" or not isinstance(key, str) or key not in remaining
-                    or record.get("stage") != "4" or record.get("op") != "DELETE"):
+                    or record.get("stage") != "4" or record.get("op") != method):
                 return None
             remaining.remove(key)
             intents[op] = t
-        elif (record.get("type") == "outcome" and record.get("result") == "ack"
-              and op in intents and op not in acked and t >= intents[op]):
-            acked[op] = t
+        elif (record.get("type") == "outcome" and record.get("result") in allowed
+              and op in intents and op not in outcomes and t >= intents[op]):
+            outcomes[op] = (t, record["result"])
         else:
             return None
-    if remaining or acked.keys() != ids:
+    if remaining or outcomes.keys() != ids:
         return None
-    return min(intents.values()), max(acked.values())
+    return min(intents.values()), list(outcomes.values())
+
+
+def rehearsal_d1_window(records, keys, start, now):
+    bound = _rehearsal_operations(records, keys, start, now, "DELETE", ("ack",))
+    if bound is None:
+        return None
+    first, outcomes = bound
+    return first, max(t for t, _ in outcomes)
+
+
+def rehearsal_fill_complete(records, step, result, start, now):
+    """Require a terminal refusal span corroborated by the simulated PUT ledger."""
+    if (not isinstance(result, dict) or result.get("error") or result.get("headroom_reached")
+            or result.get("refusal_reached") is not True or not isinstance(result.get("counts"), dict)):
+        return False
+    counts = result["counts"]
+    ack, refused = counts.get("op-PUT-ack", 0), counts.get("op-PUT-refused")
+    if (type(ack) is not int or type(refused) is not int or ack < 0 or refused < 2
+            or ack + refused > step["max_new"]
+            or any(k.startswith("op-PUT-") and k not in ("op-PUT-ack", "op-PUT-refused") for k in counts)):
+        return False
+    keys = [f"{step['prefix']}{i:06d}" for i in range(ack + refused)]
+    bound = _rehearsal_operations(records, keys, start, now, "PUT", ("ack", "refused"))
+    if bound is None:
+        return False
+    _, outcomes = bound
+    acks = [t for t, result in outcomes if result == "ack"]
+    # A simultaneous ACK makes the start ambiguous. Require both refusal
+    # endpoints strictly after the last successful completion.
+    last = max(acks, default=start - 1)
+    tail = [t for t, result in outcomes if result == "refused" and t > last]
+    return len(acks) == ack and len(tail) >= 2 and max(tail) - min(tail) >= step["refused_for"] * 1000
 
 
 def rehearsal_quiet(samples, nodes, floor, now, interval_ms):
@@ -1258,8 +1290,10 @@ class Run:
         slots = self.cfg["limits"]["max_live"] - self.cfg["settings"]["l0"] - 1 - fill["live_headroom"]
         if slots <= 0:
             return False
-        result = self.run_step(dict(fill, stage="4", max_new=min(slots, fill["max_new"])), deadline)
-        if not result or result.get("headroom_reached") or not result.get("refusal_reached") or self._stopped("4"):
+        step = dict(fill, stage="4", max_new=min(slots, fill["max_new"]))
+        result = self.run_step(step, deadline)
+        if self._stopped("4") or not rehearsal_fill_complete(
+                self.c.ledger_records(), step, result, tl["fill_start_ms"], self.host_ms()):
             return False
         if not self.wait("4", deadline, lambda s: self._admission(s, 3)):
             return False

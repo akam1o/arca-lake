@@ -906,11 +906,20 @@ class SimCluster(td.FakeCluster):
                 self.release_base = self.chain.state(self.clock.monotonic())["reclaimed"]
             return self._deletes(step["keys"], st)
         if k == "put-until-refused":
+            start = self.clock.wall_ms()
             self._advance(self.fill_s)
             self.p_keys = [f"p{i:06d}" for i in range(step["max_new"] // 2)]
             self.admission = 3
+            counts = {"op-PUT-ack": len(self.p_keys)}
+            if getattr(self, "model_fill_ledger", False):
+                for i, key in enumerate(self.p_keys):
+                    self.led.op_(st, "op", "PUT", key, start + i * 100)
+                for i in range(2):
+                    key = f"p{len(self.p_keys) + i:06d}"
+                    self.led.op_(st, "op", "PUT", key, self.clock.wall_ms() - 50 + i * 30_000, "refused")
+                counts["op-PUT-refused"] = 2
             self._advance(30)
-            return {"refusal_reached": True, "counts": {"op-PUT-ack": len(self.p_keys)}}
+            return {"refusal_reached": True, "counts": counts}
         if k == "churn":
             start, n = self.clock.wall_ms(), int(step["seconds"] * step["rate"])
             t0 = self.clock.monotonic()
@@ -1033,6 +1042,7 @@ class RefusalFirst(td.EngineBase):
         cfg["settings"].update(l0=600, d1=150, stage4_max_new=600, l1=300)
         cfg["limits"]["max_live"] = 1200
         self.c = SimCluster(cfg, self.clock, fill_s=5455)
+        self.c.model_fill_ledger = True
         ev = driver.Evidence(os.path.join(self.dir, "evidence"), cfg["run_id"])
         self.engine = driver.Run(cfg, self.c, ev, self.clock)
         self.stage = driver.stages(cfg)[3]
@@ -1190,6 +1200,32 @@ class RefusalFirst(td.EngineBase):
             with self.subTest(result=result):
                 self.assertIsNone(check(result, 2000, 1))
 
+    def test_refusal_flag_without_fill_ledger_cannot_start_d1(self):
+        self.c.ledger_records = lambda: []
+        self.rehearse(False)
+        self.assertEqual([s["kind"] for s in self.c.steps], ["put-until-refused"])
+
+    def test_fill_refusal_span_restarts_after_the_last_ack(self):
+        step = dict(prefix="p", max_new=4, refused_for=30)
+        result = dict(refusal_reached=True, counts={"op-PUT-ack": 1, "op-PUT-refused": 3})
+        ledger = Ledger()
+        for i, t in enumerate((0, 5000, 6000, 36000)):
+            ledger.op_("4", "op", "PUT", f"p{i:06d}", t, "ack" if i == 1 else "refused")
+
+        def check():
+            return driver.rehearsal_fill_complete(ledger.records, step, result, 0, 36050)
+
+        self.assertTrue(check())
+        for obj, change in ((ledger.records[-1], dict(wall_ms=36049)),
+                            (ledger.records[3], dict(wall_ms=6050)),
+                            (ledger.records[3], dict(wall_ms=7000)),
+                            (ledger.records[0], dict(key="p000004")),
+                            (ledger.records[-1], dict(result="ack")),
+                            (step, dict(max_new=3)), (result, dict(headroom_reached=True)),
+                            (result["counts"], {"op-PUT-ack": True})):
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.assertFalse(check())
+
     def test_no_d1_without_room_to_fill(self):
         self.engine.cfg["limits"]["max_live"] = 605
         self.rehearse(False)
@@ -1205,12 +1241,14 @@ class RefusalFirst(td.EngineBase):
         self.assertEqual([s["kind"] for s in self.c.steps], ["put-until-refused"])
 
     def test_missing_delete_ack_cannot_start_a_hold(self):
-        self.c.ledger_records = lambda: self.c.led.records[:-1]
+        self.c.ledger_records = lambda: (self.c.led.records[:-1] if self.c.steps[-1]["kind"] == "delete"
+                                         else self.c.led.records)
         self.assertNotIn("d1_done_ms", self.rehearse(False))
         self.assertNotIn("hold", [s["kind"] for s in self.c.steps])
 
     def test_duplicate_delete_intent_cannot_borrow_an_ack(self):
-        self.c.ledger_records = lambda: [*self.c.led.records, self.c.led.records[-2]]
+        self.c.ledger_records = lambda: ([*self.c.led.records, self.c.led.records[-2]]
+                                         if self.c.steps[-1]["kind"] == "delete" else self.c.led.records)
         self.assertNotIn("d1_done_ms", self.rehearse(False))
         self.assertNotIn("hold", [s["kind"] for s in self.c.steps])
 
