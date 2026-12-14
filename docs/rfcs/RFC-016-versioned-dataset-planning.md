@@ -251,6 +251,12 @@ the first history page. The scan of 130 original versions still needs
 only three history pages: new ordinals sort before the cursor. Both
 requested generations stay bound and an absent ID remains unresolved.
 This deterministic interleaving does not measure live contention.
+An injected conflict on the first commit of each of two history pages,
+two chunk pages and the final binding check takes ten attempts. The
+65 chunk observations arrive once each, in order, consuming exactly
+65 budget units. Exhausting all retries on the final check instead
+returns an error even after observing every chunk. These are simulated
+commit faults, not measured FoundationDB retry rates.
 The [CLI tests](../../crates/cli/src/dataset.rs) compare metadata before
 and after planning, and check coded estimates against the encoder.
 

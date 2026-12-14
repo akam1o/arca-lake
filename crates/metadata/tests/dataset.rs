@@ -132,6 +132,75 @@ fn one_history_walk_serves_an_out_of_order_batch() {
 }
 
 #[test]
+fn retried_history_and_chunk_pages_publish_once_and_require_final_binding() {
+    use arca_lake_metadata::fault::{CommitFault, FaultKv};
+    use arca_lake_metadata::kv::MAX_ATTEMPTS;
+
+    block_on(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let old = put(&kv, 65).await;
+        for _ in 0..63 {
+            put(&kv, 0).await;
+        }
+        let recent = put(&kv, 1).await;
+        let before = kv.version();
+        let store = FaultKv::new(Counting(kv.clone(), AtomicUsize::new(0)));
+        // Fail the first commit of each page after it has computed its
+        // result: two history pages, two chunk pages and a binding check.
+        let commits = AtomicUsize::new(0);
+        store.inject(
+            move |writes| {
+                assert_eq!(writes.len(), 0);
+                commits.fetch_add(1, Ordering::Relaxed).is_multiple_of(2)
+            },
+            CommitFault::Conflict,
+            5,
+        );
+        let ids = [old.version_id.as_str(), &"0".repeat(32), &recent.version_id];
+        let results = resolve_many(&store, "b", "k", &ids).await.unwrap();
+        let [Lookup::Object(first), Lookup::Missing, Lookup::Object(last)] = results.as_slice()
+        else {
+            panic!("retry lost a version or changed request order");
+        };
+        assert_eq!(first.version().generation, old.generation);
+        assert_eq!(last.version().generation, recent.generation);
+        let mut remaining = 65;
+        let mut indices = Vec::new();
+        assert!(
+            first
+                .visit_chunks(&store, &mut remaining, |chunk| indices.push(chunk.index))
+                .await
+                .unwrap()
+        );
+        assert_eq!(indices, (0..65).collect::<Vec<_>>());
+        assert_eq!(remaining, 0);
+        assert_eq!(store.fired(), vec![CommitFault::Conflict; 5]);
+        assert_eq!(store.inner().1.load(Ordering::Relaxed), 10);
+
+        // Exhaust only the final check. Even a fully observed version
+        // must not produce a successful collection without that check.
+        let blocked = FaultKv::new(kv.clone());
+        let commits = AtomicUsize::new(0);
+        blocked.inject(
+            move |_| commits.fetch_add(1, Ordering::Relaxed) >= 2,
+            CommitFault::Conflict,
+            MAX_ATTEMPTS,
+        );
+        let mut remaining = 65;
+        assert!(matches!(
+            first.chunks_with_budget(&blocked, &mut remaining).await,
+            Err(MetaError::TooManyRetries)
+        ));
+        assert_eq!(remaining, 0);
+        assert_eq!(blocked.fired().len(), MAX_ATTEMPTS);
+        assert_eq!(kv.version(), before);
+    });
+}
+
+#[test]
 fn a_nul_extended_key_has_an_independent_version_history() {
     block_on(async {
         let kv = MemKv::default();
