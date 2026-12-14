@@ -36,6 +36,22 @@ def validate_bytes(row):
         raise ValueError("inconsistent GET amplification")
 
 
+def validate_mode(row):
+    """Reject observed activity incompatible with the isolated replay modes."""
+    mode = row["mode"]
+    before, after = row["cache_usage_before_bytes"], row["cache_usage_after_bytes"]
+    rejected, migrated = row["cache_admissions_rejected"], row["migration_payload_bytes"]
+    if ((before is None) != (after is None) or rejected is None
+            or any(type(v) is not int or v < 0 for v in (before, after, rejected, migrated) if v is not None)):
+        raise ValueError("invalid tier counters")
+    if mode != "cache" and (row["get_bytes"]["cache"] or rejected or before or after):
+        raise ValueError(f"{mode}: unexpected cache activity")
+    if mode == "migration" and migrated is None:
+        raise ValueError("missing migration counters")
+    if mode != "migration" and migrated:
+        raise ValueError(f"{mode}: unexpected migration activity")
+
+
 def validate_reader(report):
     """A zero-compute reader cannot finish after its verified GET phase."""
     if "reader" not in report:
@@ -157,6 +173,7 @@ def compare(trials):
         validate_schedule(rows)
         for row in rows:
             validate_bytes(row)
+            validate_mode(row)
         initial = rows[0].get("checkpoint")
         if any(row.get("checkpoint") is not None for row in rows):
             if not initial:

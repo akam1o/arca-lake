@@ -37,6 +37,13 @@ measurements are null. Keep the gateway free of other reads, including
 between phases. Discard trials with restarts, resets, errors or incomplete
 output. A decrease detects some, but not all, counter resets.
 
+Both replay and comparison reject cache reads, admission rejections or
+nonzero sampled cache occupancy outside `cache`, and migration writes
+outside `migration`. Migration requires a measured payload delta, which
+may be zero. When supplied, occupancy must be sampled at both ends of a
+phase; it may fall during eviction. These checks can expose a mislabeled
+run, but zero activity does not establish the configured policy.
+
 | `--trace` | Phases |
 | --- | --- |
 | `release` | Launch, repeat the same hot keys, then switch to new ones |

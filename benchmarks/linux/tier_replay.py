@@ -136,6 +136,7 @@ def replay(a, path):
             "arcabench": report,
         }
         checks["validate_bytes"](row)
+        checks["validate_mode"](row)
         print(json.dumps(row, sort_keys=True), flush=True)
 
 
