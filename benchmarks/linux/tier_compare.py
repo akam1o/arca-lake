@@ -127,14 +127,27 @@ def validate_checkpoint(cp, index, count, size, seed):
     writes = cp["arcabench"]
     if (writes["workload"] != "put" or writes["objects"] != count or writes["total_ops"] != count
             or writes["size"] != size or writes["seed"] != seed or writes["concurrency"] != 1
+            or writes["layout"] != "sequential" or writes["size_max"] != 0
+            or writes["buckets"] != 1 or writes["endpoints"] != 1
             or cp["first"] != index * count or not 0 < cp["client_overlap_s"] < math.inf):
         raise ValueError("invalid checkpoint schedule or overlap")
     put = writes["ops"]["put"]
     validate_attempts(writes, count)
     if (put["ops"] != count or put["bytes"] != count * size or put["missing"] or put["errors"]
-            or put["mismatches"] or not 0 <= put["lat_ms_p99"] < math.inf
+            or put["mismatches"] or writes["unverified"]
             or any(writes[k] for k in ("total_errors", "ops_rejected", "ops_cancelled", "integrity_violations"))):
         raise ValueError("incomplete checkpoint PUTs")
+    # One writer: request times cannot overlap one another. The outer
+    # client overlap includes startup, so use only the writer's own clock.
+    elapsed = writes["measured_s"]
+    mean, p99, longest = (put[k] for k in ("lat_ms_mean", "lat_ms_p99", "lat_ms_max"))
+    if (any(type(v) not in (int, float) or not 0 <= v < math.inf
+            for v in (elapsed, mean, p99, longest, put["mib_per_s"]))
+            or not elapsed or not math.isclose(put["mib_per_s"], count * size / 1048576 / elapsed)
+            or mean > longest or longest > mean * count + 1e-9
+            or mean * count > elapsed * 1000 + 1e-9 or p99 > longest
+            or (count < 100 and not math.isclose(p99, longest))):
+        raise ValueError("inconsistent checkpoint throughput or latency")
 
 
 def signature(row):
