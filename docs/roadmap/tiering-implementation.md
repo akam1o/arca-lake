@@ -14,7 +14,9 @@ The [fixed-writer comparison](../../benchmarks/reports/2026-12-14-fixed-writer.m
 passed that limit but failed the standalone PUT control. With
 [equal source setup](../../benchmarks/reports/2026-12-14-equal-setup.md)
 the control still varied before any reads. Check repeatability before
-reconsidering the 4 MiB default. T4–T8 remain proposals.
+reconsidering the 4 MiB default. T4 has an experimental
+[read-only planner](../guide/tiering.md#estimate-cache-space-for-a-retained-dataset);
+RFC review and scale testing remain open. T5–T8 remain proposals.
 
 | Order | Deliverable | Depends on | First users |
 | --- | --- | --- | --- |
@@ -88,13 +90,12 @@ request those exact versions. Begin with operator-managed retention.
 Reject unsupported mutable references rather than silently using the
 current key. Do not claim an atomic cross-key snapshot.
 
-Implement a dry run in the [admin CLI](../../crates/cli/src/main.rs)
-using [metadata lookups](../../crates/metadata/src/ops/object.rs). Walk
-multipart references in bounded pages. Report unique chunks, protected
-cache bytes needed, placements already recorded and unresolved entries.
-An estimate neither reserves capacity nor verifies availability.
-Test duplicates, shared part references, overwrites, delete markers,
-missing versions and denied access. Verify no cache mutation.
+The [admin dry run](../../crates/cli/src/dataset.rs) uses
+[paged metadata lookups](../../crates/metadata/src/ops/dataset.rs).
+It reports unique chunks, protected cache bytes needed, placements
+already recorded and unresolved entries. An estimate neither reserves
+capacity nor verifies availability. Before raising limits, measure memory
+and transaction cost for large manifests and long version histories.
 
 **T5 · Version-bound worker.** Extract the current-key resolution from
 `all_chunks` in the gateway reader. Pass the resolved generation and
