@@ -126,6 +126,7 @@ keeps them all; a replay of one under it is diagnostic only.
 
 import bisect
 import json
+import math
 import os
 import statistics
 import sys
@@ -735,24 +736,39 @@ def refusal_first_window(samples, start, stop, first_intent, values):
     at which recovery was detected. Missing coverage gives no window.
     This is neither a CAP gate nor a change to historical verdicts.
     """
-    if None in (start, stop, first_intent) or not start < first_intent <= stop:
+    def timestamp(t):
+        return type(t) is int or (type(t) is float and math.isfinite(t))
+
+    if not all(map(timestamp, (start, stop, first_intent))) or not start < first_intent <= stop:
         return None
-    if any(s.get("target", "").startswith("gateway") and s["target"] != "gateway0" for s in samples):
-        return None
-    rows = accounting.Rows(samples, "gateway0")
+    # Rows normally omits scrapes without a start. Here that could hide
+    # recovery between two rejecting reads exactly two intervals apart.
+    rows = []
+    for sample in samples:
+        target = sample.get("target", "")
+        if target.startswith("gateway") and target != "gateway0":
+            return None
+        if target != "gateway0" or sample.get("status") not in ("ok", "partial"):
+            continue
+        metrics = sample.get("values") or {}
+        if ADMISSION not in metrics:
+            continue
+        ended = sample.get("ended_wall_ms")
+        if not timestamp(ended):
+            return None
+        if start <= ended <= stop:
+            rows.append((ended, sample.get("started_wall_ms"), metrics[ADMISSION]))
     points = []
     last = None
-    for began, ended, metrics in rows.rows:
-        if not start <= ended <= stop or ADMISSION not in metrics:
-            continue
-        state = metrics[ADMISSION]["value"]
-        if began > ended or state not in (0, 1, 2, 3, 4):
+    for ended, began, metric in sorted(rows, key=lambda row: row[0]):
+        state = metric.get("value") if isinstance(metric, dict) else None
+        if not timestamp(began) or began > ended or state not in (0, 1, 2, 3, 4):
+            return None
+        if points and (began < points[-1][0] or ended == points[-1][0]):
             return None
         if state < 3:
             break
         if not points and ended != start:
-            return None
-        if points and began < points[-1][0]:
             return None
         points.append((ended, state))
         last = began

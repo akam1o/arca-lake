@@ -90,7 +90,11 @@ the last rejecting scrape. A gateway may read its state anywhere inside
 a scrape. Neither the remainder of the last scrape nor the time until
 the first recovery sample earns credit. A gap over two sampling intervals
 invalidates coverage; a later refusal cannot extend the first one. The
-600 s minimum applies to the bracket itself. This bounds what the samples
+screen distinguishes a missing metric from a reported recovery with no
+scrape start. Omitting the latter could join two refusals across an
+otherwise permissible 30 s gap. Ambiguous timestamps, coincident ends
+and overlapping reads through the first recovery invalidate the bracket.
+The 600 s minimum applies to the bracket itself. This bounds what the samples
 show, not unobserved transitions between them. The offline helper does
 not issue a verdict or certify GC, hold ticks or fences.
 

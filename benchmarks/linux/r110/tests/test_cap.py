@@ -991,6 +991,34 @@ class RefusalWindow(unittest.TestCase):
         self.assertIsNone(self.window(states[:10] + states[12:]))
         self.assertIsNone(self.window(states[:10] + [(165000, 0)] + states[11:]))
 
+    def test_a_recovery_without_a_read_start_is_not_a_missing_sample(self):
+        samples = [{"target": "gateway0", "status": "ok", "started_wall_ms": t - 1000,
+                    "ended_wall_ms": t, "values": {cap.ADMISSION: {"value": 3}}}
+                   for t in range(15000, 690001, 15000)]
+
+        def window(rows):
+            return cap.refusal_first_window(rows, 15000, 690000, 16000, judge.VALUES)
+
+        # A missing family alone leaves a permissible 30 s sampling gap.
+        samples[10] = dict(samples[10], status="partial", values={})
+        self.assertEqual(window(samples), (15000, 689000))
+        samples[10]["values"] = {cap.ADMISSION: {"value": 0}}
+        samples[10].pop("started_wall_ms")
+        self.assertIsNone(window(samples))
+
+    def test_ambiguous_final_scrapes_cannot_certify_a_long_refusal(self):
+        rows = [{"target": "gateway0", "status": "ok", "started_wall_ms": t - 1000,
+                 "ended_wall_ms": t, "values": {cap.ADMISSION: {"value": 3}}}
+                for t in range(15000, 630001, 15000)]
+        recovery = dict(rows[-1], ended_wall_ms=645000, values={cap.ADMISSION: {"value": 2}})
+        for change in (dict(started_wall_ms=629999), dict(started_wall_ms=630000, ended_wall_ms=630000),
+                       dict(started_wall_ms=float("nan")), dict(ended_wall_ms=float("inf"))):
+            with self.subTest(change=change):
+                self.assertIsNone(cap.refusal_first_window(rows + [recovery | change], 15000, 690000,
+                                                           16000, judge.VALUES))
+        rows[-1]["started_wall_ms"] = float("nan")
+        self.assertIsNone(cap.refusal_first_window(rows, 15000, 690000, 16000, judge.VALUES))
+
 
 class RefusalFirst(td.EngineBase):
     """D13 candidate order, never a campaign configuration."""
