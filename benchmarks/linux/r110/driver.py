@@ -450,6 +450,33 @@ def live_limit(result, kind):
     return result.get("counts", {}).get(f"{kind}-live-limit", 0)
 
 
+def rehearsal_quiet(samples, nodes, floor, now, interval_ms):
+    """Fake clock only: corroborate quiet with reads wholly inside the window."""
+    required = {node: cap.PENDING for node in nodes}
+    required[cap.CONTROLLER] = "arca_controller_gc_backlog"
+    latest = {}
+    seen = set()
+    for sample in samples:
+        target = sample.get("target")
+        key = required.get(target)
+        if not key or sample.get("status") not in ("ok", "partial") or key not in sample["values"]:
+            continue
+        end = sample.get("ended_wall_ms")
+        if type(end) not in (int, float) or not math.isfinite(end) or end > now:
+            return False
+        if end < max(floor, now - interval_ms):
+            continue
+        start = sample.get("started_wall_ms")
+        if type(start) not in (int, float) or not floor <= start <= end:
+            return False
+        if (target, end) in seen:
+            return False
+        seen.add((target, end))
+        if target not in latest or latest[target][0] < end:
+            latest[target] = (end, sample["values"][key]["value"])
+    return len(latest) == len(required) and all(value == 0 for _, value in latest.values())
+
+
 def rehearsal_hold_limit(result, elapsed_ms, interval_s):
     """Fake-clock hold: every scheduled tick needs a known PUT outcome."""
     if not isinstance(result, dict) or result.get("error") or not isinstance(result.get("counts"), dict):
@@ -1268,7 +1295,9 @@ class Run:
             if tl.get("admission_gap"):
                 return True  # stop the wait, never record a quiet point
             now = self.host_ms()
-            if done + CHAIN_S * 1000 <= now <= due and self.clock.monotonic() <= limit and self._quiet(samples):
+            floor = done + CHAIN_S * 1000
+            if (floor <= now <= due and self.clock.monotonic() <= limit
+                    and rehearsal_quiet(samples, self.c.nodes(), floor, now, self.iv_ms)):
                 tl["d1_quiet_ms"] = now
                 return True
             return False
