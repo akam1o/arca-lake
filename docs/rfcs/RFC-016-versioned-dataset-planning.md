@@ -183,6 +183,13 @@ cluster. Check that metadata and cache state do not change.
 The [metadata tests](../../crates/metadata/tests/dataset.rs) include a
 65-chunk version removed between two pages in the in-memory store. The
 estimate discards the entry despite the newer version remaining readable.
+Its 65 observed chunks still consume the plan's one-million-observation
+budget. Repeated binding losses cannot bypass that bound. A separate
+test prepends 64 newer versions before each of nine transactions after
+the first history page. The scan of 130 original versions still needs
+only three history pages: new ordinals sort before the cursor. Both
+requested generations stay bound and an absent ID remains unresolved.
+This deterministic interleaving does not measure live contention.
 The [CLI tests](../../crates/cli/src/dataset.rs) compare metadata before
 and after planning, and check coded estimates against the encoder.
 

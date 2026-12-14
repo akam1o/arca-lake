@@ -268,14 +268,13 @@ async fn estimate<S: KvStore>(
                     }
                 };
                 let Some(chunks) = bound
-                    .chunks(store, remaining)
+                    .chunks_with_budget(store, &mut remaining)
                     .await
                     .map_err(|_| "cannot read dataset chunks or limit exceeded")?
                 else {
                     plan.report.unresolved.push(issue("removed"));
                     continue;
                 };
-                remaining -= chunks.len();
                 if chunks.iter().any(|c| {
                     c.placement
                         .as_ref()

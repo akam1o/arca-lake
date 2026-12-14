@@ -361,8 +361,23 @@ impl Retained {
     pub async fn chunks<S: KvStore>(
         &self,
         store: &S,
-        limit: usize,
+        mut limit: usize,
     ) -> Result<Option<Vec<DatasetChunk>>> {
+        self.chunks_with_budget(store, &mut limit).await
+    }
+
+    /// As [`Self::chunks`], sharing a chunk observation budget across a plan.
+    /// A lost binding discards the estimate, not the work already performed.
+    ///
+    /// # Errors
+    ///
+    /// Any traversal error aborts the plan; do not reuse its budget.
+    pub async fn chunks_with_budget<S: KvStore>(
+        &self,
+        store: &S,
+        remaining: &mut usize,
+    ) -> Result<Option<Vec<DatasetChunk>>> {
+        let limit = *remaining;
         let mut out = Vec::new();
         match self.header.kind {
             GenKind::Object => {
@@ -418,6 +433,7 @@ impl Retained {
             }
             GenKind::Part { .. } => return Err(invalid()),
         }
+        *remaining -= out.len();
         Ok(self.still_present(store).await?.then_some(out))
     }
 }
