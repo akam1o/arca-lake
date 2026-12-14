@@ -102,7 +102,13 @@ python3 -I benchmarks/linux/range_ab.py compare equal-{0..5}.json  # after all s
 ```
 
 Upload the same 16 objects first at 4 MiB via gateway 0 and then at
-1 MiB via gateway 1. Total per trial: 544 × 8 MiB. Require three
+1 MiB via gateway 1. Total per trial: 544 × 8 MiB. Before sampling,
+check both upload reports against the scheduled seed, object count,
+fixed size, sequential keys, single bucket, endpoint and concurrency.
+This includes the unused layout, whose contents no GET will verify.
+The upload reports are not archived. Keep reader timing disabled on
+all T3 GETs so the comparison uses the same client instrumentation.
+Require three
 gateway samples a second apart with 16 completed PUTs each, respectively
 32 and 128 chunk placements, 16 commits, no PUT in flight, no assembled
 or streamed GET bytes and no cache admission rejections. Recheck both

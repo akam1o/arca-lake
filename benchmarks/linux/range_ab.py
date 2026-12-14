@@ -44,18 +44,30 @@ def digest(rows):
     return hashlib.sha256(rows.encode()).hexdigest()
 
 
-def check(report, count, size):
+def check(report, workload, count, size, seed):
     # Warmup can alter cache state even when measured operations match.
     # These single-request workloads must have no extra HTTP attempts.
-    if (report["warmup_s"] or report["ops_rejected_whole_run"]
+    if ("reader" in report or report["warmup_s"] or report["ops_rejected_whole_run"]
             or report["client"]["max_in_flight"] != 1 or report["retries"]
             or any(r["requests"] != count or r["http_attempts"] != count or r["retries"]
                    for r in (report["requests"], report["requests_whole_run"]))):
         raise ValueError("unexpected client activity or warmup")
+    # Source upload reports are not archived. Check even the unused layout
+    # here: aggregate PUT counters cannot identify a different key set.
+    expected = dict(size=SIZE, size_max=0, seed=seed, objects=KEYS if workload == "get" else count,
+                    concurrency=1, buckets=1, endpoints=1)
+    if (report["workload"] != workload or report["layout"] != "sequential" or report["dist"] != "uniform"
+            or any(type(report.get(k)) is not int or report[k] != v for k, v in expected.items())):
+        raise ValueError("client settings or verification mismatch")
+    op = report["ops"][workload]
     if (report["total_ops"] != count or report["total_errors"] or report["integrity_violations"]
             or report["ops_rejected"] or report["ops_cancelled"] or report["client"]["client_saturated"]
-            or report["unverified"] or report["ops"][report["workload"]]["bytes"] != count * size):
+            or report["unverified"] or op["bytes"] != count * size):
         raise ValueError("incomplete, retried or client-limited run")
+    if (op["missing"] or op["ops"] != count or op["errors"] or op["mismatches"]
+            or not 0 < report["measured_s"] < math.inf
+            or not math.isclose(op["mib_per_s"], count * size / MIB / report["measured_s"])):
+        raise ValueError("client settings or verification mismatch")
 
 
 def put_snapshot(url):
@@ -157,7 +169,7 @@ def trial(args):
         cmd = [args.arcabench, "--endpoint", endpoint, *options, "--bucket-prefix", prefix,
                "--workload", "put", "--objects", str(count)]
         report = replay.run_client(cmd, 120)[2]
-        check(report, count, SIZE)
+        check(report, "put", count, SIZE, seed)
         return report
 
     result = dict(index=args.index, chunk_bytes=chunk, seed=seed)
@@ -191,13 +203,13 @@ def trial(args):
                 baseline = put_snapshot(args.metrics)
             report, checkpoint = replay.run_phase(settings, cmd, 0)
             after, _ = replay.snapshot(args)
-        check(report, count, size)
+        check(report, "get", count, size, seed)
         delta = replay.delta(before, after, count * size)
-        if (report.get("trace_requests") != count or report["ops"]["get"]["missing"]
+        if (report.get("trace_requests") != count
                 or delta["cache"] or delta["rejected"] or delta["durable"] != expected):
             raise ValueError("check trace, tier isolation and chunk geometry")
         if checkpoint:
-            check(checkpoint["arcabench"], writes, SIZE)
+            check(checkpoint["arcabench"], "put", writes, SIZE, seed)
             if fixed:
                 result["paired_phases"] = put_delta(baseline, put_snapshot(args.metrics))
             if checkpoint["client_overlap_s"] < 0.95 * checkpoint["arcabench"]["measured_s"]:
@@ -230,27 +242,16 @@ def validate_evidence(row):
                         or v["count"] <= 0 or (p != "append" and v["count"] != writes * (2 if p == "shard_write" else 1))):
                     raise ValueError("invalid writer phase evidence")
 
-    def client(report, workload, count, size):
-        check(report, count, size)
-        op = report["ops"][workload]
-        if (report["workload"] != workload or report["size"] != SIZE or report["seed"] != row["seed"]
-                or report["objects"] != (KEYS if workload == "get" else writes)
-                or report["concurrency"] != 1 or op["missing"]
-                or op["ops"] != count or op["errors"] or op["mismatches"]
-                or not 0 < report["measured_s"] < math.inf
-                or not math.isclose(op["mib_per_s"], count * size / MIB / report["measured_s"])):
-            raise ValueError("client settings or verification mismatch")
-
     cp = row["range"]["checkpoint"]
-    client(row["control"], "put", writes, SIZE)
-    client(cp["arcabench"], "put", writes, SIZE)
+    check(row["control"], "put", writes, SIZE, row["seed"])
+    check(cp["arcabench"], "put", writes, SIZE, row["seed"])
     if cp["first"] != 0 or row["full"]["checkpoint"] is not None:
         raise ValueError("unexpected checkpoint schedule")
     if not 0.95 * cp["arcabench"]["measured_s"] <= cp["client_overlap_s"] < math.inf:
         raise ValueError("insufficient client overlap")
     for name, text, count, size, expected in traces(row["seed"], reads, row["chunk_bytes"]):
         phase = row[name]
-        client(phase["get"], "get", count, size)
+        check(phase["get"], "get", count, size, row["seed"])
         delta = phase["delta"]
         if (phase["sha256"] != digest(text) or phase["get"]["trace_requests"] != count
                 or delta["streamed"] != count * size or delta["durable"] != expected

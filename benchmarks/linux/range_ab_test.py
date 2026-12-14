@@ -66,6 +66,24 @@ class RangeAB(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "equal source"):
             ab.rehearse_crossover(rows)
 
+    def test_unused_upload_settings_must_match_before_idle_sampling(self):
+        args = SimpleNamespace(index=0, endpoint="writer", source_endpoint="small", metrics="a",
+                               source_metrics="b", arcabench="bench", prefix="ab")
+        root = Path(__file__).parent / "results" / "t3-equal"
+        upload = json.loads((root / "equal-0.json").read_text())["control"]
+        upload.update(objects=16, total_ops=16, measured_s=1)
+        upload["ops"]["put"].update(ops=16, bytes=128 * ab.MIB, mib_per_s=128)
+        for field in ("requests", "requests_whole_run"):
+            upload[field].update(requests=16, http_attempts=16)
+        for change in (dict(seed=2), dict(seed=True), dict(objects=32), dict(layout="hashed"),
+                       dict(buckets=2), dict(endpoints=2), dict(size_max=ab.SIZE), dict(concurrency=2)):
+            with (self.subTest(change=change), patch.object(ab.subprocess, "run"),
+                  patch.object(ab.replay, "run_client", side_effect=[(0, 1, upload), (0, 1, upload | change)]) as puts,
+                  patch.object(ab, "verify_setup") as idle, self.assertRaisesRegex(ValueError, "settings")):
+                ab.trial(args)
+            self.assertEqual(puts.call_count, 2)
+            idle.assert_not_called()
+
     def test_repeated_trial_reads_only_the_baseline_after_both_uploads(self):
         args = SimpleNamespace(index=8, endpoint="writer", source_endpoint="small", metrics="a",
                                source_metrics="b", arcabench="bench", prefix="aa")
@@ -170,6 +188,9 @@ class RangeAB(unittest.TestCase):
     def test_whole_run_activity_cannot_hide_outside_measurement(self):
         path = Path(__file__).parent / "results" / "t3-equal" / "equal-0.json"
         row = json.loads(path.read_text())
+        with patch.dict(row["range"]["get"], reader={"batch_reads": 4}):
+            with self.assertRaisesRegex(ValueError, "client activity"):
+                ab.validate_evidence(row)
         for report in (row["control"], row["full"]["get"], row["range"]["get"],
                        row["range"]["checkpoint"]["arcabench"]):
             count = report["total_ops"]
