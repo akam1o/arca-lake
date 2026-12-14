@@ -534,6 +534,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_group_pages_bind_ids_and_limit_only_the_selected_tier() {
+        use arca_lake_metadata::{Txn, keys, records::encode};
+
+        let kv = MemKv::default();
+        let mut tx = kv.begin().await.unwrap();
+        let mut raw = group(cache::CACHE_SCHEME, 1, 0);
+        for id in 1..=4096 {
+            raw.id = id;
+            tx.set(&keys::group(id), &encode(&raw).unwrap());
+        }
+        let mut extra = group("replication-v1", 1, 1);
+        extra.id = 4097;
+        extra.tier = "other".into();
+        tx.set(&keys::group(4097), &encode(&extra).unwrap());
+        tx.commit().await.unwrap();
+        let before = kv.version();
+        let groups = dataset::cache_groups(&kv, "fast").await.unwrap();
+        assert_eq!(groups.len(), 4096);
+        assert_eq!(kv.version(), before);
+
+        extra.tier = "fast".into();
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&keys::group(4097), &encode(&extra).unwrap());
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            dataset::cache_groups(&kv, "fast").await,
+            Err(MetaError::InvalidArgument(_))
+        ));
+
+        // The first row on page two aliases the last raw group on page
+        // one, but claims replicated protection for that same ID.
+        extra.id = 64;
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&keys::group(65), &encode(&extra).unwrap());
+        extra.id = 4097;
+        extra.tier = "other".into();
+        tx.set(&keys::group(4097), &encode(&extra).unwrap());
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            dataset::cache_groups(&kv, "fast").await,
+            Err(MetaError::Codec(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn full_manifest_of_absent_keys_needs_one_lookup_per_key() {
         use arca_lake_metadata::KvError;
         use arca_lake_metadata::kv::Limits;

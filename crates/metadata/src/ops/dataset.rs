@@ -153,7 +153,8 @@ pub fn valid_version(version: &str) -> bool {
 ///
 /// # Errors
 ///
-/// Backend and codec errors, or more than 4096 groups on this cache tier.
+/// Backend and codec errors, mismatched group IDs, or more than 4096
+/// groups on this cache tier.
 pub async fn cache_groups<S: KvStore>(
     store: &S,
     tier: &str,
@@ -163,8 +164,11 @@ pub async fn cache_groups<S: KvStore>(
     loop {
         let page = next_page(store, &mut range, &[]).await?;
         let more = page.len() == PAGE as usize;
-        for (_, value) in page {
+        for (key, value) in page {
             let group = decode::<crate::records::GroupRecord>(&value)?;
+            if key != keys::group(group.id) {
+                return Err(MetaError::Codec("inconsistent dataset group ID".into()));
+            }
             if group.is_cache() && group.tier == tier {
                 if groups.len() >= 4096 {
                     return Err(MetaError::InvalidArgument("too many cache groups".into()));
