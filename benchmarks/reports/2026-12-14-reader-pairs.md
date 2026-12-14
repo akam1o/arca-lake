@@ -43,6 +43,22 @@ resolve a small instrumentation cost or establish a speedup. A reader
 here consumes ready batches immediately: the waits include client
 verification but no decode, training, or GPU work.
 
+## Repeat with client checks (2026-12-15 JST)
+
+With the same binaries and a fresh memory gateway, all 24,552 GETs
+passed the additional client configuration, payload and throughput
+checks with no retries. The checks run after each client exits.
+
+| Read | Elapsed ratios in pair order | Median ratio | First batch (ms) | Total subsequent wait (ms) | Wait p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 256 KiB full | 1.054, 1.136, 0.933, 1.113, 1.156, 1.146 | 1.125 | 1.634 | 186.941 | 1.676 |
+| 64 KiB range | 0.939, 1.016, 1.077, 0.940, 0.794, 1.024 | 0.978 | 1.065 | 105.657 | 0.848 |
+
+Five of six full-read pairs were slower with timing enabled. The shift
+from 0.998 to 1.125 across runs rules out treating the earlier median
+as evidence of negligible overhead. Keep timing enabled on both sides
+of a tier comparison.
+
 ## Batch size sensitivity
 
 A separate run used the same binaries and setup, with one fresh memory

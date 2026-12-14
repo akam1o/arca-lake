@@ -101,6 +101,9 @@ or GPU stalls. Compare the same trace, batch size and concurrency.
 
 For a short instrumentation check, [reader pairs](linux/reader_pairs.py)
 alternates the same verified trace with and without reader timing.
+Each client must report 33 objects of 262,144 bytes, seed 1 and concurrency
+4. Both arms check GET payload and throughput against the scheduled trace
+and measured duration before computing the timed/untimed ratio.
 Its `--batch-reads` accepts 1–1,022 (default 4) for the fixed 1,023
 requests. At least two batches are needed to compare wait p99.
 See the [loopback results and setup](reports/2026-12-14-reader-pairs.md).
