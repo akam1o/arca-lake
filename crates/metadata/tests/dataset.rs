@@ -251,7 +251,7 @@ fn hidden_tail_cannot_yield_a_plausible_partial_estimate() {
         bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
             .await
             .unwrap();
-        for advertised in [0, 1, 64, 65] {
+        for advertised in [0, 1, 64, 65, 128] {
             let g = object::begin_put(&kv, "b", "k", 1, 60_000)
                 .await
                 .unwrap()
@@ -290,7 +290,9 @@ fn sparse_cache_tail_after_an_exact_page_is_not_ignored() {
         else {
             panic!("missing version");
         };
-        assert_eq!(bound.chunks(&kv, 64).await.unwrap().unwrap().len(), 64);
+        let store = Counting(kv, AtomicUsize::new(0));
+        assert_eq!(bound.chunks(&store, 64).await.unwrap().unwrap().len(), 64);
+        assert_eq!(store.1.swap(0, Ordering::Relaxed), 2); // page + binding
         let placement = CachePlacement {
             tier: "fast".into(),
             group_id: 2,
@@ -300,13 +302,17 @@ fn sparse_cache_tail_after_an_exact_page_is_not_ignored() {
             last_access_ms: 4,
             created_ms: 4,
         };
-        cache::insert(&kv, &version.generation, 900, &placement, 0)
+        cache::insert(&store.0, &version.generation, 900, &placement, 0)
             .await
             .unwrap();
+        let mut seen = 0;
+        let mut budget = 64;
         assert!(matches!(
-            bound.chunks(&kv, 64).await,
+            bound.visit_chunks(&store, &mut budget, |_| seen += 1).await,
             Err(MetaError::Codec(_))
         ));
+        assert_eq!(seen, 0);
+        assert_eq!(store.1.load(Ordering::Relaxed), 1);
     });
 }
 

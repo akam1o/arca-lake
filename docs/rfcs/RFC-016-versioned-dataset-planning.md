@@ -98,6 +98,11 @@ and total retained identities; publish limits with the implementation.
    or content hash. A zero-byte object contributes no payload. Do not
    use whole-manifest helpers that fetch unbounded part or placement
    ranges. Read cache metadata only for the page being processed.
+   When the final page contains exactly 64 chunks, probe the remaining
+   chunk and cache ranges for one row each in that transaction. Reject
+   any hit before emitting the page. For a 64-chunk object this reduces
+   transaction starts after resolution from three to two in `MemKv`
+   (one page and the final binding check).
 3. Report recorded copies on the requested tier using their charged
    bytes. Flag conflicting placements on other tiers separately; a
    chunk has one cache placement slot. For absent copies use the same
