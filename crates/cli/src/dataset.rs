@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use arca_lake_metadata::ops::{cluster, compat, dataset};
+use arca_lake_metadata::ops::dataset;
 use arca_lake_metadata::records::GenId;
 use arca_lake_metadata::{KvStore, MetaError};
 use arca_lake_tiering::{cache, durable::Coders};
@@ -240,25 +240,15 @@ impl Estimate {
     }
 }
 
-// check_startup can initialize a store: use the read-only gate instead.
-async fn context<S: KvStore>(store: &S) -> Result<([u8; 16], u64), &'static str> {
-    let gate = compat::gate(store)
+async fn context<S: KvStore>(store: &S) -> Result<dataset::Context, &'static str> {
+    let gate = dataset::context(store)
         .await
-        .map_err(|_| "cannot read metadata gate")?;
+        .map_err(|_| "cannot read planning context or cluster not readable")?;
     let caps = arca_lake_controller::capabilities();
-    if !gate.schema.is_some_and(|s| caps.reads_schema(s))
-        || !gate.schema_write.is_some_and(|s| caps.reads_schema(s))
-    {
+    if !caps.reads_schema(gate.schema) || !caps.reads_schema(gate.schema_write) {
         return Err("uninitialized or incompatible metadata schema");
     }
-    let state = gate
-        .cluster
-        .filter(|c| c.state.admits_client_reads())
-        .ok_or("cluster not readable")?;
-    let map = cluster::map_version(store)
-        .await
-        .map_err(|_| "cannot read map version")?;
-    Ok((state.incarnation, map))
+    Ok(gate)
 }
 
 async fn estimate<S: KvStore>(
@@ -337,7 +327,7 @@ async fn estimate<S: KvStore>(
     if let Some(before) = start
         && before != context(store).await?
     {
-        return Err("cluster incarnation or topology changed during planning");
+        return Err("schema, cluster incarnation or topology changed during planning");
     }
     Ok(plan.report)
 }
@@ -375,7 +365,7 @@ pub(super) async fn run<S: KvStore>(store: &S, args: &Args) -> ExitCode {
 mod tests {
     use super::*;
     use arca_lake_metadata::mem::MemKv;
-    use arca_lake_metadata::ops::{bucket, cluster, object};
+    use arca_lake_metadata::ops::{bucket, cluster, compat, object};
     use arca_lake_metadata::records::{
         CachePlacement, ChunkRecord, DurablePlacement, GroupMember, GroupRecord, GroupRole,
         GroupState, Versioning,
@@ -455,6 +445,78 @@ mod tests {
             assert!(parse(body.as_bytes()).is_err());
         }
         assert!(parse(&vec![b' '; MAX_BYTES + 1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn planning_boundary_only_reads_global_keys_in_one_transaction() {
+        use arca_lake_metadata::kv::{KeyRange, Limits};
+        use arca_lake_metadata::{KvError, Txn, keys};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Global(MemKv, AtomicUsize);
+        struct Restricted(<MemKv as KvStore>::Tx);
+        impl KvStore for Global {
+            type Tx = Restricted;
+            async fn begin(&self) -> Result<Restricted, KvError> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                Ok(Restricted(self.0.begin().await?))
+            }
+            fn limits(&self) -> Limits {
+                self.0.limits()
+            }
+        }
+        impl Txn for Restricted {
+            async fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+                assert!(
+                    [
+                        keys::schema_version(),
+                        keys::schema_write(),
+                        keys::cluster_state(),
+                        keys::map_version()
+                    ]
+                    .iter()
+                    .any(|k| k == key)
+                );
+                self.0.get(key).await
+            }
+            fn get_range(
+                &mut self,
+                _: &KeyRange,
+                _: usize,
+                _: bool,
+            ) -> impl Future<Output = Result<Vec<(Vec<u8>, Vec<u8>)>, KvError>> + Send {
+                std::future::ready(Err(KvError::Backend("unexpected range scan".into())))
+            }
+            fn set(&mut self, _: &[u8], _: &[u8]) {
+                panic!("unexpected write")
+            }
+            fn clear(&mut self, _: &[u8]) {
+                panic!("unexpected clear")
+            }
+            fn clear_range(&mut self, _: &KeyRange) {
+                panic!("unexpected range clear")
+            }
+            async fn commit(self) -> Result<u64, KvError> {
+                self.0.commit().await
+            }
+        }
+        let store = Global(MemKv::default(), AtomicUsize::new(0));
+        compat::init(&store.0, &arca_lake_controller::capabilities(), "test", 1)
+            .await
+            .unwrap();
+        bucket::create_bucket(&store.0, "private", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let before = context(&store).await.unwrap();
+        assert_eq!(store.1.load(Ordering::Relaxed), 1);
+        cluster::create_group(&store.0, group(cache::CACHE_SCHEME, 1, 0))
+            .await
+            .unwrap();
+        assert_ne!(context(&store).await.unwrap(), before);
+        let mut tx = store.0.begin().await.unwrap();
+        tx.set(&keys::map_version(), &[1, 2]);
+        tx.commit().await.unwrap();
+        assert!(context(&store).await.is_err());
     }
 
     #[tokio::test]

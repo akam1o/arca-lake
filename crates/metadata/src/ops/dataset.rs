@@ -12,6 +12,57 @@ use crate::{KvStore, MetaError, Txn, keys, transact};
 
 const PAGE: u32 = 64;
 
+/// The schema, incarnation and topology observed at one planning boundary.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Context {
+    /// Current schema.
+    pub schema: u64,
+    /// Schema used for new writes.
+    pub schema_write: u64,
+    incarnation: [u8; 16],
+    map_version: u64,
+}
+
+/// Read only global metadata, without the startup gate's bucket and
+/// generation probes. Each boundary has a single transaction read version.
+///
+/// # Errors
+///
+/// Backend errors, missing initialization, unreadable phase or corrupt records.
+pub async fn context<S: KvStore>(store: &S) -> Result<Context> {
+    fn number(bytes: &[u8]) -> Result<u64> {
+        Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| {
+            MetaError::Codec("invalid dataset context counter".into())
+        })?))
+    }
+    transact(store, (), |tx, ()| {
+        Box::pin(async move {
+            let values = tx
+                .get_many(&[
+                    keys::schema_version(),
+                    keys::schema_write(),
+                    keys::cluster_state(),
+                    keys::map_version(),
+                ])
+                .await?;
+            let [Some(schema), Some(write), Some(state), map] = values.as_slice() else {
+                return Err(MetaError::Codec("uninitialized metadata".into()));
+            };
+            let cluster = decode::<crate::records::ClusterStateRecord>(state)?;
+            if !cluster.state.admits_client_reads() {
+                return Err(MetaError::InvalidArgument("cluster not readable".into()));
+            }
+            Ok(Context {
+                schema: number(schema)?,
+                schema_write: number(write)?,
+                incarnation: cluster.incarnation,
+                map_version: map.as_deref().map(number).transpose()?.unwrap_or(0),
+            })
+        })
+    })
+    .await
+}
+
 /// Advance by the last returned key, not by a numeric part or version
 /// ordinal: both ranges may contain gaps.
 async fn next_page<S: KvStore>(store: &S, range: &mut KeyRange) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
