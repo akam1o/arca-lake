@@ -58,7 +58,8 @@ the buckets you have approved with repeated `--allow-bucket` arguments.
 Never expose this as a service for untrusted manifests.
 
 Use explicit version IDs returned by the versioned bucket. Preserve the
-original key string, including slashes and spaces. Example `inputs.json`:
+original key string, including slashes and spaces. Keys must be 1–1,024
+UTF-8 bytes after JSON escape decoding. Example `inputs.json`:
 
 ```json
 {
@@ -80,7 +81,8 @@ configuration. Version IDs are 32 lowercase hex characters. The mutable
 invalid. The command accepts at most 4 MiB of UTF-8 JSON, 10,000 entries,
 4,096 groups on the chosen cache tier and 1,000,000 chunk observations
 across distinct entries. Shared chunks count toward the traversal bound
-before deduplication. Metadata ranges are read in pages of up to 64 rows.
+before deduplication. Observations still count if a version disappears
+before its final check. Metadata ranges are read in pages of up to 64 rows.
 
 The JSON result counts duplicate entries after their first occurrence,
 then charges each `(generation, chunk index)` once, including multipart
@@ -90,10 +92,22 @@ replication or EC padding. It excludes metadata and storage-engine overhead.
 No capacity is reserved. Recorded placements can be stale or unreadable.
 
 Check **both** exit status and `unresolved`. A nonempty list gives
-zero-based input indexes and reasons (`denied`, `missing`, `delete_marker`,
-`removed` or `other_cache_tier`); totals exclude those entries and the
-command exits unsuccessfully. Invalid input, inconsistent metadata, limits
-and missing protection for a required fill can abort with no report.
+zero-based input indexes and reasons. The command exits unsuccessfully;
+the reported totals cover only resolved entries.
+
+| Reason | Operator check |
+| --- | --- |
+| `denied` | Check the approved bucket list. The planner did not look up this entry. |
+| `missing` | Confirm the bucket, exact key and retained version ID with the dataset owner. |
+| `delete_marker` | Request the intended data version ID. A marker has no payload. |
+| `removed` | The final version check failed. Reconfirm retention before retrying the same manifest. |
+| `other_cache_tier` | At least one chunk has a placement on another tier. Check the intended tier; the entire entry is excluded. |
+
+Invalid input, inconsistent metadata, limits and missing protection for
+a required fill can abort with no report. If the schema, cluster
+incarnation or topology changes during planning, wait for a stable
+cluster and rerun the whole plan. Do not add totals from split manifests:
+shared chunks can be charged once in each report.
 
 This is a read-only estimate, not an atomic snapshot. Retain the versions
 separately and have readers use their own credentials with the same

@@ -23,9 +23,18 @@ that the product took 5,482 s to reclaim the data.
 
 ## Rehearse the candidate order
 
-From `benchmarks/linux`, run `python3 -m unittest r110.tests.test_cap.RefusalFirst`.
+From `benchmarks/linux`, run the focused offline checks:
+
+```sh
+python3 -B -m unittest \
+  r110.tests.test_cap.RefusalWindow \
+  r110.tests.test_cap.RefusalFirst \
+  r110.tests.test_accounting.Oracle.test_refusal_progress_needs_covered_gc_clean_edges_and_open_fences \
+  r110.tests.test_accounting.Oracle.test_refusal_progress_and_full_drain_have_separate_witnesses
+```
+
 `Run.rehearse_refusal_first` uses the real stage wrapper, protection checks,
-load interface and quiet predicate with a fake clock and one simulated
+load interface and a rehearsal-specific quiet check with a fake clock and one simulated
 gateway. It is not reachable from campaign dispatch. The simulation
 models a fill lasting 5,455 s, not an estimate of a reordered run's cost.
 It reserves a baseline probe slot and the load's live headroom before
