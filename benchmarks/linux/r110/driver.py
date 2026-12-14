@@ -450,6 +450,45 @@ def live_limit(result, kind):
     return result.get("counts", {}).get(f"{kind}-live-limit", 0)
 
 
+def rehearsal_d1_window(records, keys, start, now):
+    """Single-attempt simulation: bind every planned delete to its own ACK."""
+    remaining = set(keys)
+    if not remaining or len(remaining) != len(keys):
+        return None
+    ids = set()
+    for r in records:
+        if r.get("type") in ("intent", "outcome") and type(r.get("op_id")) is not int:
+            return None
+        if r.get("type") == "intent" and r.get("stage") == "4" and r.get("op") == "DELETE":
+            ids.add(r["op_id"])
+    if len(ids) != len(keys):
+        return None
+    intents, acked = {}, {}
+    for record in records:
+        op = record.get("op_id")
+        if record.get("type") not in ("intent", "outcome") or op not in ids:
+            continue
+        t = record.get("wall_ms")
+        if (type(t) is not int or not start <= t <= now
+                or type(record.get("attempt")) is not int or record["attempt"] != 1):
+            return None
+        if record.get("type") == "intent":
+            key = record.get("key")
+            if (op in intents or record.get("kind") != "op" or not isinstance(key, str) or key not in remaining
+                    or record.get("stage") != "4" or record.get("op") != "DELETE"):
+                return None
+            remaining.remove(key)
+            intents[op] = t
+        elif (record.get("type") == "outcome" and record.get("result") == "ack"
+              and op in intents and op not in acked and t >= intents[op]):
+            acked[op] = t
+        else:
+            return None
+    if remaining or acked.keys() != ids:
+        return None
+    return min(intents.values()), max(acked.values())
+
+
 def rehearsal_quiet(samples, nodes, floor, now, interval_ms):
     """Fake clock only: corroborate quiet with reads wholly inside the window."""
     required = {node: cap.PENDING for node in nodes}
@@ -1257,13 +1296,10 @@ class Run:
             return False
         if not self.run_step(dict(d1, stage="4"), deadline) or self._stopped("4"):
             return False
-        records = self.c.ledger_records()
-        acked = ledger_mod.acknowledged(records, "DELETE", stage="4")
-        if sorted(acked) != sorted(d1["keys"]):
+        window = rehearsal_d1_window(self.c.ledger_records(), d1["keys"], tl["d1_start_ms"], self.host_ms())
+        if window is None:
             return False
-        _, first, _, done = cap._deletes(records, ("4",))
-        if done is None or first is None or not tl["d1_start_ms"] <= first <= done <= self.host_ms():
-            return False
+        first, done = window
         tl["d1_done_ms"] = done
         # C1b counts from the last ACK. A delete old enough to be
         # reclaimed during D1 requires a different attribution rule. Use

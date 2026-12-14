@@ -188,6 +188,9 @@ class Oracle(unittest.TestCase):
         progress, drain = refusal_first_witnesses(m, bound(m), *window)
         self.assertTrue(guarded_progress(m.samples, window, progress))
         _, _, _, last_ack = cap._deletes(m.ledgers[0], {"4"})
+        planned = [f"b{i:05d}" for i in range(len(m.cohort))]
+        self.assertEqual(driver.rehearsal_d1_window(m.ledgers[0], planned, am.ms(T_S), am.ms(T_S + 200)),
+                         (am.ms(T_S), last_ack))
         records = [r for r in m.ledgers[0] if r["wall_ms"] > last_ack]
         result = {"attempts": 1300, "counts": {"op-PUT-refused": 1300}}
         dispatch = am.ms(T_S + 200)
