@@ -1,11 +1,11 @@
 //! Read-only, version-bound metadata for dataset estimates (RFC-016).
 //! Each page is a separate transaction, never a snapshot across entries.
 
-use super::{bucket_by_name, read};
+use super::bucket_by_name;
 use crate::error::Result;
-use crate::kv::KeyRange;
+use crate::kv::{Key, KeyRange};
 use crate::records::{
-    CachePlacement, ChunkRecord, GenId, GenKind, GenState, GenerationHeader, PartRef,
+    BucketRecord, CachePlacement, ChunkRecord, GenId, GenKind, GenState, GenerationHeader, PartRef,
     VersionRecord, decode,
 };
 use crate::{KvStore, MetaError, Txn, keys, transact};
@@ -94,9 +94,8 @@ fn advance(range: &mut KeyRange, rows: &[(Vec<u8>, Vec<u8>)]) {
 /// includes the bucket ID, object key and immutable version ordinal.
 #[derive(Debug)]
 pub struct Retained {
-    bucket: String,
     bucket_id: u64,
-    record_key: Vec<u8>,
+    binding_keys: [Key; 2],
     record: VersionRecord,
     header: GenerationHeader,
 }
@@ -117,12 +116,23 @@ impl Retained {
     pub async fn still_present<S: KvStore>(&self, store: &S) -> Result<bool> {
         transact(store, self, |tx, bound| {
             Box::pin(async move {
-                let bucket = bucket_by_name(tx, &bound.bucket).await?;
-                Ok(bucket.id == bound.bucket_id
-                    && read::<VersionRecord, _>(tx, &bound.record_key)
-                        .await?
-                        .as_ref()
-                        == Some(&bound.record))
+                // Both keys are fixed at resolution. Issue the reads together,
+                // but never interpret an old bucket's record after name reuse.
+                let values = tx.get_many(&bound.binding_keys).await?;
+                let [bucket, version] = values.as_slice() else {
+                    return Err(MetaError::Codec("incomplete dataset binding".into()));
+                };
+                let bucket =
+                    decode::<BucketRecord>(bucket.as_deref().ok_or(MetaError::NoSuchBucket)?)?;
+                if bucket.id != bound.bucket_id {
+                    return Ok(false);
+                }
+                Ok(version
+                    .as_deref()
+                    .map(decode::<VersionRecord>)
+                    .transpose()?
+                    .as_ref()
+                    == Some(&bound.record))
             })
         })
         .await
@@ -306,9 +316,8 @@ fn bind(
         return Err(MetaError::Codec("inconsistent dataset version".into()));
     }
     let bound = Retained {
-        bucket: bucket.into(),
         bucket_id,
-        record_key,
+        binding_keys: [keys::bucket_by_name(bucket), record_key],
         record,
         header,
     };

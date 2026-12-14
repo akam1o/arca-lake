@@ -124,7 +124,12 @@ and total retained identities; publish limits with the implementation.
 
 Each metadata page observes its own transaction read version. The final
 binding check is an observation of that entry, not a global linearization
-point. Cache eviction and group changes may make estimates stale. The
+point. Both lookup keys are fixed at resolution, so the final transaction
+can request the bucket name mapping and exact version record together
+(`get_many`, concurrent point reads on FoundationDB). If the name now
+maps to a different bucket ID, discard the provisional charge even if
+the old record still exists. Visited chunks still consume the budget.
+Cache eviction and group changes may make estimates stale. The
 planner does not write access records, touch LRU, schedule repairs, pin
 copies or contact storage nodes.
 
