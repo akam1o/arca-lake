@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest import mock
 
-from r110 import budget, common, ledger, s3
+from r110 import budget, common, driver, ledger, s3
 from r110.load import Load
 from r110.tests import fakes
 
@@ -47,6 +47,14 @@ class Base(unittest.TestCase):
 
 
 class RefusalPacing(Base):
+    def test_rehearsal_checks_actual_hold_step_counts(self):
+        clock = common.FakeClock()
+        ld = self.load(fakes.Scripted(clock, fakes.slow_down), clock=clock)
+        result = ld.step({"stage": "4", "kind": "hold", "prefix": "h", "interval": 1.0, "max_seconds": 10})
+        self.assertEqual(result["counts"]["op-PUT-refused"], 10)
+        self.assertEqual(driver.rehearsal_hold_limit(result, 10_000, 1), 0)
+        self.assertIsNone(driver.rehearsal_hold_limit(result, 11_000, 1))
+
     def test_instant_refusals_do_not_raise_the_request_rate(self):
         """Every PUT answered 503 at once, for 120 virtual seconds: the
         cluster sees at most burst + rate in any second and the rate on

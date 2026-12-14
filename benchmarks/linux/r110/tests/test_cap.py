@@ -13,6 +13,7 @@ import bisect
 import collections
 import copy
 import json
+import math
 import os
 import tempfile
 import unittest
@@ -942,6 +943,8 @@ class SimCluster(td.FakeCluster):
 
     def step_done(self, n):
         step, t0 = self.sent.get(n, ({}, None))
+        if step.get("kind") == "hold":
+            self.hold_ticks = math.ceil((self.clock.wall_ms() - t0) / (1000 * step["interval"]))
         if step.get("kind") == "probe" and not step.get("_done"):
             step["_done"] = True
             t = t0
@@ -950,6 +953,8 @@ class SimCluster(td.FakeCluster):
                 t += 10_000
 
     def wait_step(self, n, deadline):
+        if self.sent[n][0]["kind"] == "hold":
+            return {"attempts": self.hold_ticks, "counts": {"op-PUT-refused": self.hold_ticks}}
         return {"attempts": 1, "counts": {}}
 
     def stage4_keys(self):
@@ -1067,6 +1072,25 @@ class RefusalFirst(td.EngineBase):
         self.c.wait_step = lambda n, deadline: {"attempts": 100, "counts": {"hold-live-limit": 1}}
         self.assertEqual(self.rehearse(False)["hold_live_limit"], 1)
         self.assertEqual(self.criteria()[0], judge.INCONCLUSIVE)
+
+    def test_one_reported_attempt_cannot_cover_a_long_hold(self):
+        self.c.wait_step = lambda n, deadline: {"attempts": 1, "seconds": 1, "counts": {"op-PUT-refused": 1}}
+        tl = self.rehearse(False)
+        self.assertIn("d1_quiet_ms", tl)
+        self.assertIsNone(tl["hold_live_limit"])
+        self.assertEqual(self.criteria(), [judge.INCONCLUSIVE, judge.PASSED])
+
+    def test_hold_schedule_boundary_and_incomplete_outcomes(self):
+        check = driver.rehearsal_hold_limit
+        good = {"attempts": 2, "counts": {"op-PUT-refused": 1, "op-PUT-ack": 1}}
+        self.assertEqual(check(good, 2000, 1), 0)
+        self.assertIsNone(check(good, 2001, 1))
+        for result in ({"attempts": 2}, good | {"error": "stopped"}, good | {"attempts": True},
+                       good | {"counts": {"op-PUT-refused": 1}},
+                       good | {"counts": {"op-PUT-refused": 1, "op-PUT-not-sent": 1}},
+                       good | {"counts": {"op-PUT-unknown": 2}}):
+            with self.subTest(result=result):
+                self.assertIsNone(check(result, 2000, 1))
 
     def test_no_d1_without_room_to_fill(self):
         self.engine.cfg["limits"]["max_live"] = 605
