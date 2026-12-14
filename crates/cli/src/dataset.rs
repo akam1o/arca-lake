@@ -784,6 +784,45 @@ mod tests {
                 times[1] / times[0]
             );
         }
+        // Replace current keys with empty versions, alternating cached
+        // and uncached originals. Only the writer bypasses the write guard
+        // and attempt counter. Keep the manifest bound to the old versions.
+        let completed = AtomicUsize::new(0);
+        let writer = async {
+            let kv = store.0.inner();
+            for i in 0..128 {
+                let key = format!("shard-{}", COUNT - 1 - i);
+                let pending = object::begin_put(kv, "inputs", &key, 5, 60_000)
+                    .await
+                    .unwrap();
+                object::commit_put(
+                    kv,
+                    &pending.generation,
+                    &object::CommitInfo::default(),
+                    &object::Precondition::default(),
+                    6,
+                )
+                .await
+                .unwrap();
+                completed.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let reader = async {
+            check_shards::<LOOKUP_WINDOW, _>(&store, &json, usage, COUNT).await;
+            completed.load(Ordering::Relaxed)
+        };
+        let (overlap, ()) = tokio::join!(biased; reader, writer);
+        let attempts = store.1.swap(0, Ordering::Relaxed);
+        eprintln!("overwrites completed during plan: {overlap}; transaction attempts: {attempts}");
+        assert!(overlap > 0);
+        assert!(attempts >= COUNT * 3 + 3);
+        // Even if some keys were visited before their overwrite, the
+        // second pass must now find all 128 originals in history.
+        check_shards::<LOOKUP_WINDOW, _>(&store, &json, usage, COUNT).await;
+        eprintln!(
+            "post-overwrite transaction attempts: {}",
+            store.1.load(Ordering::Relaxed)
+        );
         assert_eq!(store.0.fired().len(), 0);
     }
 

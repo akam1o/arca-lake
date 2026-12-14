@@ -21,13 +21,13 @@ reconsidering the 4 MiB default. T4 has an experimental
 [read-only planner](../guide/tiering.md#estimate-cache-space-for-a-retained-dataset);
 RFC review and live scale testing remain open. T5–T8 remain proposals.
 
-### Evidence and next decisions (2026-12-14)
+### Evidence and next decisions (2026-12-15)
 
 | Item | Evidence | Next decision |
 | --- | --- | --- |
 | T2 | The loopback reader measures time to first batch separately from later waits. At 64 reads per batch the short trace has just 15 waits. | Fix batch size and concurrency across modes. Use longer traces and a real compute consumer before drawing conclusions about training. |
 | T3 | [Equal-source trials](../../benchmarks/reports/2026-12-14-equal-setup.md#pre-get-variation) reduced median paired amplification to 0.257 of baseline, but standalone PUT p99 was 1.457 times baseline before GETs. | Keep 4 MiB. Measure [same-layout repeatability](../../benchmarks/range-ab.md#repeatability-control) before a live crossover. The [counter rehearsal](../../benchmarks/range-ab.md#rehearse-the-counter-checks) reuses archived deltas and provides no new timings. |
-| T4 | [Planner tests](../rfcs/RFC-016-versioned-dataset-planning.md#9-performance-considerations) cover 10,000 missing keys, paged histories and concurrent overwrites in memory. | Measure a populated manifest on FoundationDB under updates, including retries, total memory and lookup latency. Review operator audit requirements before expanding access. |
+| T4 | [Planner tests](../rfcs/RFC-016-versioned-dataset-planning.md#9-performance-considerations) cover 10,000 retained keys in memory. On private FoundationDB, [128 concurrent overwrites](../rfcs/RFC-016-versioned-dataset-planning.md#concurrent-current-key-updates) left all 1,024 requested versions and capacity estimates intact. | Measure sustained updates and remote lookup latency. Review operator audit requirements before expanding access. |
 | R-110 | The [offline rehearsal](../verification/r110-stage4.md#rehearse-the-candidate-order) checks refusal duration, scheduled writes and quiet observations. | Review attribution for full drain separately from progress during refusal. The rehearsal does not qualify a live campaign. |
 
 | Order | Deliverable | Depends on | First users |
