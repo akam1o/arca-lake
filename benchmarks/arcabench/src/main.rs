@@ -1516,16 +1516,19 @@ async fn run(args: Args) -> i32 {
         args,
     });
     let timed = ctx.args.duration_secs > 0;
+    // Workers may finish short traces before the first timeline tick.
+    // Sample before spawning and use the same origin as batch readiness.
+    let u0 = self_usage();
     let start = Instant::now();
     if let Some(batches) = &ctx.batches {
         batches.start.set(start).unwrap();
     }
     let warm_end = start + Duration::from_secs(if timed { ctx.args.warmup_secs } else { 0 });
     let deadline = timed.then(|| warm_end + Duration::from_secs(ctx.args.duration_secs));
-    ctx.stats
-        .measuring
-        .store(!timed || ctx.args.warmup_secs == 0, Ordering::Relaxed);
-    if ctx.stats.measuring.load(Ordering::Relaxed) {
+    let measure_now = !timed || ctx.args.warmup_secs == 0;
+    let mut cpu_at_measure = measure_now.then_some((start, u0));
+    ctx.stats.measuring.store(measure_now, Ordering::Relaxed);
+    if measure_now {
         ctx.window.lock().unwrap().0 = Some(ctx.retry.counters.values());
     } else if timed {
         // The start of the window exactly at the end of the warm-up, as
@@ -1576,12 +1579,6 @@ async fn run(args: Args) -> i32 {
         .timeline
         .as_ref()
         .and_then(|p| std::fs::File::create(p).ok());
-    let u0 = self_usage();
-    let mut cpu_at_measure = if ctx.stats.measuring.load(Ordering::Relaxed) {
-        Some((Instant::now(), u0))
-    } else {
-        None
-    };
     let mut max_rss: f64 = u0.rss_mib;
     let mut max_fds = u0.fds;
     let mut last = u0;

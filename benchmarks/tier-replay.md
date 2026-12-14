@@ -131,7 +131,13 @@ python3 -I benchmarks/linux/tier_compare.py single-ranges.jsonl cache-ranges.jso
 ```
 
 The comparison checks phase completeness, trace hashes, client settings,
-checkpoint ranges and observation intervals. Empty CSV cells mean omitted
+checkpoint ranges and observation intervals. When `reader` is present,
+it checks uniform batch size, verified operations, wait counts, p99 bounds
+and that first-batch time plus subsequent waits fits `measured_s`. Use
+the same client build for all trials: the measurement clock now starts
+before worker launch, so very short runs can differ from older builds.
+The CSV retains its existing columns; read batch timings from the JSONL.
+Empty CSV cells mean omitted
 measurements. Check topology, initial state, background work and policy
 separately. A zero migration delta only covers the observation window.
 

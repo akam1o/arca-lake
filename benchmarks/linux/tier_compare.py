@@ -3,7 +3,39 @@
 import argparse
 import csv
 import json
+import math
 import sys
+
+
+def validate_reader(report):
+    """A zero-compute reader cannot finish after its verified GET phase."""
+    if "reader" not in report:
+        return
+    reader = report["reader"]
+    fields = ("batch_reads", "batches", "waits", "positive_waits",
+              "first_batch_us", "wait_total_us", "wait_max_us")
+    if not isinstance(reader, dict) or any(type(reader.get(k)) is not int or reader[k] < 0 for k in fields):
+        raise ValueError("invalid reader counters")
+    size, batches = reader["batch_reads"], reader["batches"]
+    waits, positive = reader["waits"], reader["positive_waits"]
+    total, longest = reader["wait_total_us"], reader["wait_max_us"]
+    count = report["total_ops"]
+    if (not size or not count or batches != (count + size - 1) // size or waits != batches - 1
+            or positive > waits or bool(positive) != bool(longest)
+            or not longest + max(0, positive - 1) <= total <= positive * longest):
+        raise ValueError("inconsistent reader waits")
+    if (report["trace_requests"] != count or report["ops"]["get"]["missing"]
+            or any(report[k] for k in ("total_errors", "unverified", "integrity_violations",
+                                       "ops_cancelled", "ops_rejected"))):
+        raise ValueError("incomplete reader trace")
+    duration = report["measured_s"]
+    if not 0 < duration < math.inf or reader["first_batch_us"] + total > duration * 1e6 + 1:
+        raise ValueError("reader readiness exceeds measured interval")
+    p99 = reader.get("wait_p99_ms")
+    if ("wait_p99_ms" not in reader or (waits == 0 and p99 is not None)
+            or (waits and (type(p99) not in (int, float) or not 0 <= p99 <= longest / 1000
+                           or (p99 == 0) != (positive <= waits // 100)))):
+        raise ValueError("invalid reader p99")
 
 
 def signature(row):
@@ -28,9 +60,13 @@ def compare(trials):
             raise ValueError(f"{mode}: incomplete or out-of-order phases")
         if any(r["mode"] != mode or r["trace"] != rows[0]["trace"] for r in rows):
             raise ValueError(f"{mode}: unexpected mode or mixed traces")
+        for row in rows:
+            validate_reader(row["arcabench"])
         current = [signature(r) for r in rows]
         if reference is not None and current != reference:
             raise ValueError(f"{mode}: different replay parameters or trace")
+        if len({r["arcabench"].get("reader", {}).get("batch_reads") for r in rows}) != 1:
+            raise ValueError(f"{mode}: different batch sizes across phases")
         reference = current
     for group in zip(*trials, strict=True):
         for row in group:

@@ -2,6 +2,7 @@
 
 import importlib.util
 import io
+import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +17,39 @@ spec.loader.exec_module(compare)
 
 
 class Replay(unittest.TestCase):
+    def test_reader_evidence_fits_verified_measurement_window(self):
+        reader = dict(batch_reads=2, batches=3, waits=2, positive_waits=1,
+                      first_batch_us=130, wait_total_us=70, wait_max_us=70, wait_p99_ms=0.07)
+        report = dict(total_ops=5, trace_requests=5, measured_s=0.0002, total_errors=0, unverified=0,
+                      integrity_violations=0, ops_rejected=0, ops_cancelled=0,
+                      ops={"get": {"missing": 0}}, reader=reader)
+        compare.validate_reader(report)
+        for change in (dict(first_batch_us=140), dict(batches=2), dict(positive_waits=2),
+                       dict(wait_max_us=69), dict(wait_p99_ms=None), dict(wait_p99_ms=float("nan")),
+                       dict(wait_total_us=-1), dict(wait_p99_ms=0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                compare.validate_reader(report | {"reader": reader | change})
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            compare.validate_reader(report | {"unverified": 1})
+        with self.assertRaisesRegex(ValueError, "invalid reader counters"):
+            compare.validate_reader(report | {"reader": None})
+        single = dict(batch_reads=8, batches=1, waits=0, positive_waits=0,
+                      first_batch_us=200, wait_total_us=0, wait_max_us=0, wait_p99_ms=None)
+        compare.validate_reader(report | {"reader": single})
+        trials = [[dict(trace="shards", phase=phase, mode=mode, trace_sha256="same", idle_s=0,
+                        get_bytes={"streamed": 160}, arcabench=report | dict(seed=1, size=32, objects=5,
+                        concurrency=1, reader=single if phase == "first" else reader))
+                   for phase in ("first", "repeat")] for mode in ("single", "cache", "migration")]
+        with self.assertRaisesRegex(ValueError, "different batch sizes"):
+            list(compare.compare(trials))
+
+    def test_archives_without_reader_measurements_are_still_comparable(self):
+        root = Path(__file__).parent / "results" / "t2-smoke"
+        for suffix in ("ranges", "rangesput", "shards", "shardsput"):
+            trials = [[json.loads(line) for line in (root / f"{mode}-{suffix}.jsonl").read_text().splitlines()]
+                      for mode in ("single", "cache", "migration")]
+            self.assertEqual(len(list(compare.compare(trials))), 6)
+
     def test_compare_rejects_partial_or_different_trials(self):
         report = dict(seed=1, size=32, objects=2, concurrency=1, total_ops=2,
                       ops={"get": {"lat_ms_p99": 20}})
@@ -26,7 +60,6 @@ class Replay(unittest.TestCase):
                    for phase in ("first", "repeat")] for mode in ("single", "cache", "migration")]
         self.assertEqual(len(list(compare.compare(trials))), 6)
         for change in (dict(trace_sha256="other"), dict(settle_s=5), dict(arcabench=report | {"size": 48}),
-                       dict(arcabench=report | {"reader": {"batch_reads": 2}}),
                        dict(checkpoint=dict(first=0, arcabench=report))):
             with self.assertRaisesRegex(ValueError, "different"):
                 list(compare.compare(trials[:2] + [[trials[2][0], trials[2][1] | change]]))
