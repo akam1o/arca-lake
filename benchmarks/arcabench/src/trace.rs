@@ -42,11 +42,20 @@ impl Batches {
             stalled += usize::from(next > ready);
             ready = next;
         }
+        // Hist's first bucket combines 0 and 1 µs. Preserve exact zero
+        // when the nearest-rank p99 falls among already-ready batches.
+        let p99 = (waits.n > 0).then(|| {
+            if stalled as u64 <= waits.n / 100 {
+                0.0
+            } else {
+                waits.pct_ms(0.99)
+            }
+        });
         serde_json::json!({
             "batch_reads": self.size, "batches": self.last.len(),
             "first_batch_us": first, "waits": waits.n, "positive_waits": stalled,
             "wait_total_us": waits.sum_us, "wait_max_us": waits.max_us,
-            "wait_p99_ms": (waits.n > 0).then(|| waits.pct_ms(0.99)),
+            "wait_p99_ms": p99,
         })
     }
 }
@@ -160,6 +169,22 @@ mod tests {
         let single = Batches::new(1, 4);
         single.record(0, 55);
         assert!(single.report()["wait_p99_ms"].is_null());
+    }
+
+    #[test]
+    fn straggler_can_leave_exactly_ninety_nine_percent_ready() {
+        let batches = Batches::new(101, 1);
+        batches.record(0, 100);
+        for row in 1..100 {
+            batches.record(row, 50);
+        }
+        batches.record(100, 150);
+        let report = batches.report();
+        assert_eq!(report["wait_p99_ms"], 0.0);
+        assert_eq!(report["wait_max_us"], 50);
+        assert_eq!(report["positive_waits"], 1);
+        batches.record(99, 125);
+        assert_eq!(batches.report()["wait_p99_ms"], 0.025);
     }
 
     #[test]

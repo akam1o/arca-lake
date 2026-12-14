@@ -1394,6 +1394,22 @@ fn window_json(ctx: &Ctx) -> serde_json::Value {
     }
 }
 
+fn add_trace_metrics(ctx: &Ctx, s: &mut serde_json::Value, worker_failed: bool) {
+    if let Some(reads) = &ctx.trace {
+        s["trace_requests"] = reads.len().into();
+        if let Some(batches) = &ctx.batches
+            && !worker_failed
+            && s["total_ops"] == reads.len()
+            && s["total_errors"] == 0
+            && s["unverified"] == 0
+            && s["integrity_violations"] == 0
+            && s["ops"]["get"]["missing"] == 0
+        {
+            s["reader"] = batches.report();
+        }
+    }
+}
+
 fn main() {
     let args = Args::parse();
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1630,19 +1646,7 @@ async fn run(args: Args) -> i32 {
     }
     .max(1e-9);
     let mut s = summary(&ctx, wall, u.cpu_s - mu.cpu_s, u, max_rss, max_fds);
-    if let Some(reads) = &ctx.trace {
-        s["trace_requests"] = reads.len().into();
-        if let Some(batches) = &ctx.batches
-            && !worker_failed.load(Ordering::SeqCst)
-            && s["total_ops"] == reads.len()
-            && s["total_errors"] == 0
-            && s["unverified"] == 0
-            && s["integrity_violations"] == 0
-            && s["ops"]["get"]["missing"] == 0
-        {
-            s["reader"] = batches.report();
-        }
-    }
+    add_trace_metrics(&ctx, &mut s, worker_failed.load(Ordering::SeqCst));
     println!("{s}");
     if let Some(p) = &ctx.args.state_file {
         ctx.keys.save(p);
@@ -1742,8 +1746,7 @@ mod tests {
         format!("http://{addr}")
     }
 
-    #[tokio::test]
-    async fn replay_sends_the_specified_ranges_and_verifies_each_response() {
+    async fn replay_with_reader(corrupt_last: bool) -> serde_json::Value {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut a = args("128");
@@ -1765,9 +1768,12 @@ mod tests {
                 range: Some((120, 127)),
             },
         ]);
+        let batches = trace::Batches::new(3, 2);
+        batches.start.set(Instant::now()).unwrap();
+        c.batches = Some(batches);
         let c = Arc::new(c);
         let server = tokio::spawn(async move {
-            for (index, corrupt) in [(1, false), (0, false), (1, true)] {
+            for (index, corrupt) in [(1, false), (0, false), (1, corrupt_last)] {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let mut request = String::new();
@@ -1807,9 +1813,21 @@ mod tests {
         })
         .await
         .unwrap();
-        let ops = c.stats.ops.lock().unwrap();
-        assert_eq!(ops["get"].bytes, 136);
-        assert_eq!(ops["get"].mismatches, 1);
+        let mut s = summary(&c, 1.0, 0.0, SelfUsage::default(), 0.0, 0);
+        add_trace_metrics(&c, &mut s, false);
+        s
+    }
+
+    #[tokio::test]
+    async fn replay_sends_the_specified_ranges_and_verifies_each_response() {
+        let report = replay_with_reader(false).await;
+        assert_eq!(report["ops"]["get"]["bytes"], 144);
+        assert_eq!(report["reader"]["batches"], 2);
+        assert_eq!(report["reader"]["waits"], 1);
+        let corrupt = replay_with_reader(true).await;
+        assert_eq!(corrupt["ops"]["get"]["bytes"], 136);
+        assert_eq!(corrupt["ops"]["get"]["mismatches"], 1);
+        assert!(corrupt.get("reader").is_none());
     }
 
     /// Phase 4.0: `--retries` retries a 503 and counts each retry; beyond

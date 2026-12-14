@@ -70,7 +70,9 @@ through that batch. `wait_total_us`, `wait_max_us` and `wait_p99_ms`
 describe successive readiness gaps, excluding startup. A later batch
 already available behind a straggler contributes a zero wait. `waits`
 counts all gaps and `positive_waits` counts gaps above zero microseconds.
-One batch has no gaps and a null p99.
+One batch has no gaps and a null p99. The p99 is zero when at least
+99% of the gaps are zero. Positive values use the same approximate
+histogram as request latency.
 
 These are waits for an ordered consumer that takes no time to process a
 batch. They include client verification, not data decoding, model compute
