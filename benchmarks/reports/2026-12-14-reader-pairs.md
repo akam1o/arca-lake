@@ -42,3 +42,36 @@ Both series have ratios on either side of one. These short runs cannot
 resolve a small instrumentation cost or establish a speedup. A reader
 here consumes ready batches immediately: the waits include client
 verification but no decode, training, or GPU work.
+
+## Batch size sensitivity
+
+A separate run used the same binaries and setup, with one fresh memory
+gateway shared across four invocations. After populating the objects:
+
+```bash
+for n in 1 4 16 64; do
+  python3 -I benchmarks/linux/reader_pairs.py --endpoint "$S3" \
+    --bucket-prefix bench --batch-reads "$n"
+done
+```
+
+All 98,208 GETs verified without retries. Both trace hashes stayed
+constant across sizes. Each row summarizes six pairs as above; the wait
+count is per timed client. The worker count stayed at four.
+
+| Read | GETs/batch | Waits | Elapsed ratio | First batch (ms) | Subsequent wait total (ms) | Wait p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full | 1 | 1,022 | 0.991 | 1.61 | 190.47 | 1.08 |
+| Full | 4 | 255 | 0.992 | 1.82 | 199.37 | 1.66 |
+| Full | 16 | 63 | 0.945 | 5.00 | 187.43 | 4.20 |
+| Full | 64 | 15 | 1.039 | 14.57 | 181.50 | 13.92 |
+| Range | 1 | 1,022 | 0.970 | 1.02 | 123.26 | 0.59 |
+| Range | 4 | 255 | 1.003 | 1.18 | 128.10 | 1.03 |
+| Range | 16 | 63 | 1.002 | 3.05 | 122.68 | 2.50 |
+| Range | 64 | 15 | 1.036 | 9.36 | 118.56 | 8.96 |
+
+Larger batches delay first readiness and leave fewer waits to sample.
+At 64 GETs per batch each p99 describes just 15 waits. A lower subsequent
+wait total alone can reflect more time in the first batch. Keep batch
+size fixed when comparing tiers. The fixed sweep order and loopback
+backend limit conclusions about throughput or real training stalls.

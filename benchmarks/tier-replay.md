@@ -87,6 +87,8 @@ or GPU stalls. Compare the same trace, batch size and concurrency.
 
 For a short instrumentation check, [reader pairs](linux/reader_pairs.py)
 alternates the same verified trace with and without reader timing.
+Its `--batch-reads` accepts 1–1,022 (default 4) for the fixed 1,023
+requests. At least two batches are needed to compare wait p99.
 See the [loopback results and setup](reports/2026-12-14-reader-pairs.md).
 
 ## Concurrent checkpoint writes
