@@ -128,7 +128,11 @@ Keep the fixed-writer traffic, order and acceptance limits above.
 `compare` also regenerates each scheduled trace from its seed and checks
 the archived hash, byte counts, chunk geometry, client settings, verified
 operations, writer counts and overlap before computing ratios. A matching
-pair of incorrect hashes is rejected. These consistency checks cannot
+pair of incorrect hashes is rejected. For each single-worker client,
+the summed request latency must fit the measured duration and the
+nearest-rank p50, p95, p99 and p99.9 bounds, allowing for the 2%
+histogram buckets and maximum cap. At 16 source PUTs the p99 must
+equal the maximum. These consistency checks cannot
 establish the origin of a file or detect every change to a summary.
 
 Use `python3 -I benchmarks/linux/range_ab.py control-spread equal-{0..5}.json`
