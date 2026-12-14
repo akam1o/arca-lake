@@ -104,6 +104,12 @@ gateway samples a second apart with 16 completed PUTs each, respectively
 32 and 128 chunk placements, 16 commits, no PUT in flight, no assembled
 or streamed GET bytes and no cache admission rejections. Recheck both
 gateways' cumulative counts after the standalone PUTs and each GET phase.
+Also check S3 request counters in those same scrapes. Successful
+`PutObject` counts must match completed writes. Successful `GetObject`
+counts on gateway 0 must progress from zero to 128 to 6,272; gateway 1
+must stay at zero. Reject any 3xx, 4xx or 5xx for either operation,
+including requests that contributed no body bytes. These sparse counters
+appear only after the first request of an operation and status class.
 Only gateway 0 should see further activity. These live checks can detect
 traffic outside the phase windows; archived deltas alone cannot.
 This checks gateway activity, not device or controller quiescence.

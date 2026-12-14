@@ -35,12 +35,12 @@ def phases(a):
     return [("first", keys), ("repeat", keys)]
 
 
-def scrape(url, names, parse=int):
+def scrape(url, names, parse=int, *, optional=()):
     with urllib.request.urlopen(url, timeout=10) as response:
         values = {}
         for line in response:
             parts = line.decode().split()
-            if parts and parts[0] in names:
+            if parts and (parts[0] in names or parts[0] in optional):
                 if len(parts) < 2 or parts[0] in values:
                     raise ValueError(f"invalid sample for {parts[0]}")
                 values[parts[0]] = parse(parts[1])
