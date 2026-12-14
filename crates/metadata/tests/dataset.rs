@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arca_lake_metadata::kv::Limits;
 use arca_lake_metadata::mem::MemKv;
-use arca_lake_metadata::ops::dataset::{Lookup, resolve};
+use arca_lake_metadata::ops::dataset::{Lookup, resolve, resolve_many};
 use arca_lake_metadata::ops::{bucket, cache, multipart, object};
 use arca_lake_metadata::records::{
     CachePlacement, ChunkRecord, DurablePlacement, GenId, Versioning, new_gen_id,
@@ -52,6 +52,63 @@ async fn put(kv: &MemKv, count: u32) -> object::Committed {
     object::commit_put(kv, &g, &info, &object::Precondition::default(), 3)
         .await
         .unwrap()
+}
+
+#[test]
+fn one_history_walk_serves_an_out_of_order_batch() {
+    struct Counting(MemKv, AtomicUsize);
+    impl KvStore for Counting {
+        type Tx = <MemKv as KvStore>::Tx;
+
+        async fn begin(&self) -> Result<Self::Tx, KvError> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.begin().await
+        }
+
+        fn limits(&self) -> Limits {
+            self.0.limits()
+        }
+    }
+    block_on(async {
+        let store = Counting(MemKv::default(), AtomicUsize::new(0));
+        bucket::create_bucket(&store.0, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let mut versions = Vec::new();
+        for _ in 0..130 {
+            versions.push(put(&store.0, 0).await);
+        }
+        let ids: Vec<_> = versions[..64]
+            .iter()
+            .map(|v| v.version_id.as_str())
+            .collect();
+        for invalid in [
+            vec![],
+            vec![ids[0]; 2],
+            vec![ids[0], "null"],
+            vec![ids[0]; 65],
+        ] {
+            assert!(resolve_many(&store, "b", "k", &invalid).await.is_err());
+        }
+        assert_eq!(store.1.load(Ordering::Relaxed), 0);
+        for id in &ids {
+            assert!(matches!(
+                resolve(&store, "b", "k", id).await.unwrap(),
+                Lookup::Object(_)
+            ));
+        }
+        assert_eq!(store.1.swap(0, Ordering::Relaxed), 258);
+        let results = resolve_many(&store, "b", "k", &ids).await.unwrap();
+        assert_eq!(results.len(), ids.len());
+        // One bucket, three history pages and one header per hit.
+        assert_eq!(store.1.load(Ordering::Relaxed), 68);
+        for (result, expected) in results.iter().zip(&versions) {
+            let Lookup::Object(bound) = result else {
+                panic!("lost version")
+            };
+            assert_eq!(bound.version().generation, expected.generation);
+        }
+    });
 }
 
 #[test]
