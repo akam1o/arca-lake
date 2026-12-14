@@ -174,9 +174,9 @@ def validate_schedule(rows):
     client = rows[0]["arcabench"]
     objects = client["objects"]
     settle = rows[0].get("settle_s", 0)
-    if (type(objects) is not int or not 2 <= objects <= 1_000_000
+    replay = runpy.run_path(str(Path(__file__).with_name("tier_replay.py")))
+    if (not replay["valid_trace_settings"](objects, client["seed"])
             or any(type(client[k]) is not int or client[k] < 1 for k in ("concurrency", "size"))
-            or type(client["seed"]) is not int or not 0 <= client["seed"] < 2**64
             or type(settle) is not int or settle < 0):
         raise ValueError("invalid replay settings")
     hot = max(1, objects // 8)
@@ -205,8 +205,7 @@ def validate_schedule(rows):
             raise ValueError("invalid range payload")
         sample = streamed // objects
     args = SimpleNamespace(trace=trace, seed=client["seed"], objects=objects, size=client["size"], sample=sample)
-    phases = runpy.run_path(str(Path(__file__).with_name("tier_replay.py")))["phases"]
-    for row, (name, requests) in zip(rows, phases(args), strict=True):
+    for row, (name, requests) in zip(rows, replay["phases"](args), strict=True):
         digest = hashlib.sha256()
         for request in requests:
             digest.update(f"{request}\n".encode("ascii"))
