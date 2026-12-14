@@ -152,6 +152,38 @@ class Replay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing checkpoint"):
             list(compare.compare(trials))
 
+    def test_phase_counts_and_idle_windows_follow_all_five_workloads(self):
+        for objects in (2, 17, 64):
+            for trace in ("release", "rollback", "scan", "ranges", "shards"):
+                args = SimpleNamespace(objects=objects, trace=trace, size=128, sample=32, seed=1)
+                phases = replay.phases(args)
+                rows = [dict(trace=trace, phase=name, idle_s=30 if name == "rollback" else 0,
+                             trace_sha256="same", get_bytes=dict(streamed=len(keys) * 32),
+                             arcabench=dict(objects=objects, size=128, seed=1, concurrency=4, total_ops=len(keys)))
+                        for name, keys in phases]
+                with self.subTest(objects=objects, trace=trace):
+                    compare.validate_schedule(rows)
+                    for target, change in ((rows[-1], dict(idle_s=0 if trace == "rollback" else 1)),
+                                           (rows[-1], dict(settle_s=5)),
+                                           (rows[-1]["arcabench"], dict(seed=2)),
+                                           (rows[-1]["arcabench"], dict(total_ops=0))):
+                        with patch.dict(target, change), self.assertRaises(ValueError):
+                            compare.validate_schedule(rows)
+
+    def test_matching_modes_cannot_hide_a_changed_repeat_pass(self):
+        root = Path(__file__).parent / "results" / "t2-smoke"
+        trials = [[json.loads(line) for line in (root / f"{mode}-ranges.jsonl").read_text().splitlines()]
+                  for mode in ("single", "cache", "migration")]
+        for rows in trials:
+            rows[1]["trace_sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "repeat differs"):
+            list(compare.compare(trials))
+        for rows in trials:
+            rows[1]["trace_sha256"] = rows[0]["trace_sha256"]
+            rows[1]["get_bytes"]["streamed"] //= 2
+        with self.assertRaisesRegex(ValueError, "repeat differs"):
+            list(compare.compare(trials))
+
     def test_archive_requires_independent_get_accounting(self):
         root = Path(__file__).parent / "results" / "t2-smoke"
         trials = [[json.loads(line) for line in (root / f"{mode}-ranges.jsonl").read_text().splitlines()]
