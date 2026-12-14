@@ -196,16 +196,21 @@ def validate_evidence(row):
         for phases in (row["control_phases"], row["paired_phases"]):
             for p in PHASES:
                 v = phases[p]
-                if (not 0 <= v["over_50ms"] <= v["count"] or not 0 <= v["seconds"] < math.inf
+                if (type(v["count"]) is not int or type(v["over_50ms"]) is not int
+                        or not 0 <= v["over_50ms"] <= v["count"] or not 0 <= v["seconds"] < math.inf
+                        or v["seconds"] + 1e-9 < 0.05 * v["over_50ms"]
                         or v["count"] <= 0 or (p != "append" and v["count"] != writes * (2 if p == "shard_write" else 1))):
                     raise ValueError("invalid writer phase evidence")
 
     def client(report, workload, count, size):
         check(report, count, size)
+        op = report["ops"][workload]
         if (report["workload"] != workload or report["size"] != SIZE or report["seed"] != row["seed"]
                 or report["objects"] != (KEYS if workload == "get" else writes)
-                or report["concurrency"] != 1 or report["unverified"] or report["ops"][workload]["missing"]
-                or not 0 < report["measured_s"] < math.inf):
+                or report["concurrency"] != 1 or report["unverified"] or op["missing"]
+                or op["ops"] != count or op["errors"] or op["mismatches"]
+                or not 0 < report["measured_s"] < math.inf
+                or not math.isclose(op["mib_per_s"], count * size / MIB / report["measured_s"])):
             raise ValueError("client settings or verification mismatch")
 
     cp = row["range"]["checkpoint"]
@@ -251,6 +256,27 @@ def measurements_for(rows, indices):
     if any(not 0 < v < math.inf for measurement in measurements for v in measurement.values()):
         raise ValueError("invalid comparison metric")
     return measurements
+
+
+def control_spread(rows):
+    """Pre-GET negative control. Keep trial order, independent of the future read arm."""
+    if any(not row.get("equal_setup") for row in rows):
+        raise ValueError("control spread requires equal source setup")
+    measurements_for(rows, REPEATS if rows and rows[0]["index"] in REPEATS else range(len(ORDER)))
+
+    def control(row):
+        phases = row["control_phases"]
+        return dict(elapsed_s=row["control"]["measured_s"],
+                    p99_ms=row["control"]["ops"]["put"]["lat_ms_p99"],
+                    **{f"{p}_mean_ms": 1000 * phases[p]["seconds"] / phases[p]["count"] for p in PHASES})
+
+    pairs = []
+    for left, right in zip(rows[::2], rows[1::2], strict=True):
+        a, b = control(left), control(right)
+        if any(min(a[k], b[k]) <= 0 for k in a):
+            raise ValueError("cannot compute spread from zero control timings")
+        pairs.append({k: max(a[k], b[k]) / min(a[k], b[k]) for k in a})
+    return pairs
 
 
 def repeatability(rows):
@@ -306,6 +332,8 @@ def main():
                      help="0–5: A/B; 6–11: identical 4 MiB A/A controls with equal setup")
     sub.add_parser("compare").add_argument("files", nargs=len(ORDER), type=Path)
     sub.add_parser("repeatability").add_argument("files", nargs=len(REPEATS), type=Path)
+    sub.add_parser("control-spread", help="offline pre-GET variation for equal-source A/B or A/A").add_argument(
+        "files", nargs=len(ORDER), type=Path)
     sub.add_parser("crossover-plan", help="offline only: show balanced read order and logical byte budgets")
     args = parser.parse_args()
     if args.command == "crossover-plan":
@@ -317,7 +345,11 @@ def main():
                   f'full_sha256={p["hashes"][0]} range_sha256={p["hashes"][1]}')
     elif hasattr(args, "files"):
         rows = [json.loads(p.read_text()) for p in args.files]
-        if args.command == "repeatability":
+        if args.command == "control-spread":
+            print("Before any GET: larger / smaller within each pair (diagnostic only)")
+            for left, right, ratios in zip(rows[::2], rows[1::2], control_spread(rows), strict=True):
+                print(f'{left["index"]}/{right["index"]}: ' + " ".join(f"{k}={v:.4f}" for k, v in ratios.items()))
+        elif args.command == "repeatability":
             spreads = repeatability(rows)
             print("4 MiB A/A: larger / smaller within each pair (diagnostic only)")
             for metric, values in spreads.items():

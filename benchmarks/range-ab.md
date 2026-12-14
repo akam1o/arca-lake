@@ -116,6 +116,14 @@ operations, writer counts and overlap before computing ratios. A matching
 pair of incorrect hashes is rejected. These consistency checks cannot
 establish the origin of a file or detect every change to a summary.
 
+Use `python3 -I benchmarks/linux/range_ab.py control-spread equal-{0..5}.json`
+to isolate variation **before the first GET**. This also accepts the six
+A/A files below. It checks the full schedule, then uses only standalone
+PUTs. Each number is the larger divided by the smaller within the pair.
+Phase means use the gateway's sum divided by that phase's own count,
+not the client operation count. Read the original files for direction.
+See the [archived comparison](reports/2026-12-14-equal-setup.md#pre-get-variation).
+
 ## Repeatability control
 
 Before attributing PUT variation to read layout, repeat the equal-source

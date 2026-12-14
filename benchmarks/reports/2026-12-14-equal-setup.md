@@ -63,6 +63,31 @@ python3 -I range_ab.py compare results/t3-equal/equal-{0..5}.json
 | PUT p99 with reads | 1.000 | ≤1.05 | Pass |
 | Range GET p99 | 0.673 | Descriptive | — |
 
+## Pre-GET variation
+
+Reanalyzing the same six trials, without a new cluster run:
+
+```bash
+python3 -I range_ab.py control-spread results/t3-equal/equal-{0..5}.json
+```
+
+Larger / smaller within each seed pair, using only the standalone PUT
+burst. Elapsed time and p99 come from the client; each gateway mean is
+the phase's elapsed sum divided by its observation count.
+
+| Trials | Client elapsed | PUT p99 | Placement mean | Append mean | Commit mean | Total PUT mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0/1 | 1.014 | 1.004 | 1.000 | 1.013 | 1.032 | 1.015 |
+| 2/3 | 1.514 | 1.457 | 1.603 | 2.064 | 1.967 | 1.558 |
+| 4/5 | 1.597 | 1.961 | 1.705 | 2.176 | 2.116 | 1.647 |
+
+Trials 2 and 5 were slower than their partners across **all four**
+gateway means. Even though no append or commit crossed 50 ms, their
+means approximately doubled. Checking only the slow placement count
+misses this broader shift. The phase timers can overlap, so these ratios
+cannot apportion the slowdown or identify a device. The pre-read
+controls do not measure repeatability of the later GET workload.
+
 ## Interpretation
 
 The smaller layout reduced assembled bytes by 74.3% and range p99 by
