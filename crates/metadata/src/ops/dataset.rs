@@ -128,11 +128,41 @@ pub async fn resolve<S: KvStore>(
     key: &str,
     version: &str,
 ) -> Result<Lookup> {
-    if !valid_version(version) {
+    Ok(resolve_many(store, bucket, key, &[version])
+        .await?
+        .remove(0))
+}
+
+/// Maximum number of generation headers held in one history lookup.
+pub const VERSION_BATCH: usize = PAGE as usize;
+
+/// Resolve distinct IDs for one key in a single paged history walk.
+/// Results follow request order, not version ordinal. Callers must still
+/// recheck each binding after reading its chunks.
+///
+/// # Errors
+///
+/// As for [`resolve`], plus empty, oversized or duplicate requests.
+pub async fn resolve_many<S: KvStore>(
+    store: &S,
+    bucket: &str,
+    key: &str,
+    versions: &[&str],
+) -> Result<Vec<Lookup>> {
+    if !(1..=VERSION_BATCH).contains(&versions.len()) {
         return Err(MetaError::InvalidArgument(
-            "expected a retained version ID".into(),
+            "invalid version batch size".into(),
         ));
     }
+    let mut pending = std::collections::HashMap::new();
+    for (i, &version) in versions.iter().enumerate() {
+        if !valid_version(version) || pending.insert(version, i).is_some() {
+            return Err(MetaError::InvalidArgument(
+                "expected distinct retained version IDs".into(),
+            ));
+        }
+    }
+    let mut results: Vec<_> = versions.iter().map(|_| Lookup::Missing).collect();
     let bucket_id = transact(store, bucket, |tx, name| {
         Box::pin(async move { Ok(bucket_by_name(tx, name).await?.id) })
     })
@@ -143,36 +173,50 @@ pub async fn resolve<S: KvStore>(
         let more = page.len() == PAGE as usize;
         for (record_key, bytes) in page {
             let record = decode::<VersionRecord>(&bytes)?;
-            if record.version_id == version {
-                if record.delete_marker {
-                    return Ok(Lookup::DeleteMarker);
+            if let Some(index) = pending.remove(record.version_id.as_str()) {
+                results[index] = bind(store, bucket, bucket_id, key, record_key, record).await?;
+                if pending.is_empty() {
+                    return Ok(results);
                 }
-                let header = super::object::get_generation(store, &record.generation).await?;
-                if header.state != GenState::Committed {
-                    return Ok(Lookup::Missing);
-                }
-                if header.bucket_id != bucket_id
-                    || header.key != key
-                    || header.size != record.size
-                    || header.etag != record.etag
-                    || matches!(header.kind, GenKind::Part { .. })
-                {
-                    return Err(MetaError::Codec("inconsistent dataset version".into()));
-                }
-                let bound = Retained {
-                    bucket: bucket.into(),
-                    bucket_id,
-                    record_key,
-                    record,
-                    header,
-                };
-                return Ok(Lookup::Object(Box::new(bound)));
             }
         }
         if !more {
-            return Ok(Lookup::Missing);
+            return Ok(results);
         }
     }
+}
+
+async fn bind<S: KvStore>(
+    store: &S,
+    bucket: &str,
+    bucket_id: u64,
+    key: &str,
+    record_key: Vec<u8>,
+    record: VersionRecord,
+) -> Result<Lookup> {
+    if record.delete_marker {
+        return Ok(Lookup::DeleteMarker);
+    }
+    let header = super::object::get_generation(store, &record.generation).await?;
+    if header.state != GenState::Committed {
+        return Ok(Lookup::Missing);
+    }
+    if header.bucket_id != bucket_id
+        || header.key != key
+        || header.size != record.size
+        || header.etag != record.etag
+        || matches!(header.kind, GenKind::Part { .. })
+    {
+        return Err(MetaError::Codec("inconsistent dataset version".into()));
+    }
+    let bound = Retained {
+        bucket: bucket.into(),
+        bucket_id,
+        record_key,
+        record,
+        header,
+    };
+    Ok(Lookup::Object(Box::new(bound)))
 }
 
 /// One physical chunk and its optional recorded copy. Multipart chunks

@@ -1,6 +1,6 @@
 //! Operator-only dataset estimates. No storage RPCs, credentials or pinning.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -182,6 +182,7 @@ async fn estimate<S: KvStore>(
     };
     let selector = cache::GroupSelector::new(&groups, &args.cache_tier);
     let mut remaining = MAX_CHUNKS;
+    let mut by_key = BTreeMap::new();
     for (index, entry) in manifest.entries.iter().enumerate() {
         if !entries.insert(entry) {
             plan.report.duplicates += 1;
@@ -192,38 +193,58 @@ async fn estimate<S: KvStore>(
             plan.report.unresolved.push(issue("denied"));
             continue;
         }
-        let bound =
-            match dataset::resolve(store, &entry.bucket, &entry.key, &entry.version_id).await {
-                Ok(dataset::Lookup::Object(bound)) => bound,
-                Ok(dataset::Lookup::Missing) | Err(MetaError::NoSuchBucket) => {
-                    plan.report.unresolved.push(issue("missing"));
-                    continue;
-                }
-                Ok(dataset::Lookup::DeleteMarker) => {
-                    plan.report.unresolved.push(issue("delete_marker"));
-                    continue;
+        by_key
+            .entry((&entry.bucket, &entry.key))
+            .or_insert_with(Vec::new)
+            .push((index, entry.version_id.as_str()));
+    }
+    for ((bucket, key), requests) in by_key {
+        for batch in requests.chunks(dataset::VERSION_BATCH) {
+            let ids: Vec<_> = batch.iter().map(|&(_, id)| id).collect();
+            let results = match dataset::resolve_many(store, bucket, key, &ids).await {
+                Ok(results) => results,
+                Err(MetaError::NoSuchBucket) => {
+                    batch.iter().map(|_| dataset::Lookup::Missing).collect()
                 }
                 Err(_) => return Err("cannot resolve dataset version"),
             };
-        let Some(chunks) = bound
-            .chunks(store, remaining)
-            .await
-            .map_err(|_| "cannot read dataset chunks or limit exceeded")?
-        else {
-            plan.report.unresolved.push(issue("removed"));
-            continue;
-        };
-        remaining -= chunks.len();
-        if chunks.iter().any(|c| {
-            c.placement
-                .as_ref()
-                .is_some_and(|p| p.tier != args.cache_tier)
-        }) {
-            plan.report.unresolved.push(issue("other_cache_tier"));
-            continue;
+            for (&(index, _), result) in batch.iter().zip(results) {
+                let issue = |reason| Unresolved { index, reason };
+                let bound = match result {
+                    dataset::Lookup::Object(bound) => bound,
+                    dataset::Lookup::Missing => {
+                        plan.report.unresolved.push(issue("missing"));
+                        continue;
+                    }
+                    dataset::Lookup::DeleteMarker => {
+                        plan.report.unresolved.push(issue("delete_marker"));
+                        continue;
+                    }
+                };
+                let Some(chunks) = bound
+                    .chunks(store, remaining)
+                    .await
+                    .map_err(|_| "cannot read dataset chunks or limit exceeded")?
+                else {
+                    plan.report.unresolved.push(issue("removed"));
+                    continue;
+                };
+                remaining -= chunks.len();
+                if chunks.iter().any(|c| {
+                    c.placement
+                        .as_ref()
+                        .is_some_and(|p| p.tier != args.cache_tier)
+                }) {
+                    plan.report.unresolved.push(issue("other_cache_tier"));
+                    continue;
+                }
+                plan.include(chunks, &selector)?;
+            }
         }
-        plan.include(chunks, &selector)?;
     }
+    plan.report
+        .unresolved
+        .sort_unstable_by_key(|issue| issue.index);
     if let Some(before) = start
         && before != context(store).await?
     {
@@ -408,7 +429,38 @@ mod tests {
         assert_eq!(report.protected_bytes, 20);
         assert_eq!(report.unresolved[0].reason, "delete_marker");
         assert_eq!(report.unresolved[1].reason, "missing");
+        check_batched_issues(&kv, make(), &v).await;
         assert_eq!(kv.dump_prefix(b""), before);
+    }
+
+    async fn check_batched_issues(kv: &MemKv, mut mixed: Manifest, v: &str) {
+        mixed.entries.insert(
+            0,
+            Entry {
+                key: "z".into(),
+                ..entry(v)
+            },
+        );
+        mixed.entries.push(Entry {
+            bucket: "outside".into(),
+            ..entry(v)
+        });
+        for i in 1..=64 {
+            mixed.entries.push(entry(&format!("{i:032x}")));
+        }
+        let report = estimate(kv, &args(), mixed).await.unwrap();
+        assert_eq!(report.protected_bytes, 20);
+        assert_eq!(report.duplicates, 1);
+        assert_eq!(report.unresolved.len(), 68);
+        assert_eq!(report.unresolved[0].index, 0);
+        assert_eq!(report.unresolved[1].reason, "delete_marker");
+        assert_eq!(report.unresolved[3].reason, "denied");
+        assert!(
+            report
+                .unresolved
+                .windows(2)
+                .all(|p| p[0].index < p[1].index)
+        );
     }
 
     #[test]

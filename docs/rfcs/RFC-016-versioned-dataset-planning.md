@@ -144,6 +144,16 @@ records and cache lookups. Deduplication trades memory for avoiding
 duplicate charges. Measure page count, elapsed time and peak memory
 against large and highly shared manifests before raising limits.
 
+After checking bucket scope and removing exact duplicates, the CLI groups
+requests by bucket and key. Up to 64 distinct IDs share one history walk;
+each additional batch starts at the newest record. Each hit still needs
+its own generation header and a binding check after chunk traversal.
+Unresolved indices are reported in input order. In the `MemKv` regression
+test, resolving the oldest 64 of 130 versions took 258 transaction starts
+individually and 68 together (one bucket lookup, three history pages,
+64 headers). This excludes chunk traversal and retries. A missing ID
+still requires scanning the entire history.
+
 ## 10. Open questions
 
 Before acceptance, validate practical memory and transaction bounds,
