@@ -286,11 +286,22 @@ def measurements_for(rows, indices):
     return measurements
 
 
+def equal_measurements(rows):
+    if any(not row.get("equal_setup") for row in rows):
+        raise ValueError("diagnostic requires equal source setup")
+    return measurements_for(rows, REPEATS if rows and rows[0]["index"] in REPEATS else range(len(ORDER)))
+
+
+def order_ratios(rows):
+    """Second / first in scheduled order, without sorting by layout or latency."""
+    measurements = equal_measurements(rows)
+    return [{key: second[key] / first[key] for key in first}
+            for first, second in zip(measurements[::2], measurements[1::2], strict=True)]
+
+
 def control_spread(rows):
     """Pre-GET negative control. Keep trial order, independent of the future read arm."""
-    if any(not row.get("equal_setup") for row in rows):
-        raise ValueError("control spread requires equal source setup")
-    measurements_for(rows, REPEATS if rows and rows[0]["index"] in REPEATS else range(len(ORDER)))
+    equal_measurements(rows)
 
     def control(row):
         phases = row["control_phases"]
@@ -402,6 +413,8 @@ def main():
     sub.add_parser("repeatability").add_argument("files", nargs=len(REPEATS), type=Path)
     sub.add_parser("control-spread", help="offline pre-GET variation for equal-source A/B or A/A").add_argument(
         "files", nargs=len(ORDER), type=Path)
+    sub.add_parser("order-ratios", help="offline second/first ratios for equal-source A/B or A/A").add_argument(
+        "files", nargs=len(ORDER), type=Path)
     sub.add_parser("crossover-plan", help="offline only: show balanced read order and logical byte budgets")
     sub.add_parser("crossover-rehearsal", help="simulate cumulative counters from equal-source A/B deltas").add_argument(
         "files", nargs=len(ORDER), type=Path)
@@ -420,6 +433,12 @@ def main():
             print("Simulated final writer counters only; no crossover timings.")
             for cluster, counts in finals.items():
                 print(f"{cluster}: puts={counts[1]} placements={counts[2]} durable={counts[5]} streamed={counts[6]}")
+        elif args.command == "order-ratios":
+            print("Second / first in scheduled order (diagnostic only)")
+            for left, right, ratios in zip(rows[::2], rows[1::2], order_ratios(rows), strict=True):
+                print(f'{left["index"]}->{right["index"]} '
+                      f'{left["chunk_bytes"] // MIB}->{right["chunk_bytes"] // MIB} MiB: '
+                      + " ".join(f"{k}={v:.4f}" for k, v in ratios.items()))
         elif args.command == "control-spread":
             print("Before any GET: larger / smaller within each pair (diagnostic only)")
             for left, right, ratios in zip(rows[::2], rows[1::2], control_spread(rows), strict=True):
