@@ -158,5 +158,21 @@ versions after overwrite, delete markers, removal during pagination,
 duplicate inputs, shared multipart references, page boundaries, empty
 objects, missing groups, protection padding, overflow and limits.
 Compare estimated protected bytes with actual cache charges on a test
-cluster. Check that metadata and cache state do not change. This draft
-specifies the contract; implementation and verification remain open.
+cluster. Check that metadata and cache state do not change.
+
+### Prototype evidence (2026-12-14)
+
+The [metadata tests](../../crates/metadata/tests/dataset.rs) include a
+65-chunk version removed between two pages in the in-memory store. The
+estimate discards the entry despite the newer version remaining readable.
+The [CLI tests](../../crates/cli/src/dataset.rs) compare metadata before
+and after planning, and check coded estimates against the encoder.
+
+In a short Linux smoke test with private FoundationDB, EC 2+1 durable
+storage, 4 MiB chunks and a two-copy cache, we wrote 4,194,321 bytes,
+overwrote the key, and supplied the original version twice. The planner
+reported one duplicate, two unique chunks and 8,388,642 additional
+bytes. `admin cache-usage` stayed at zero through planning. After a
+version-specific GET returned the original bytes, usage and the second
+plan's recorded charge both reached 8,388,642 bytes, with zero additional
+bytes. This checks a single replicated layout, not large-scale churn.

@@ -1,12 +1,15 @@
 //! Explicit-version planning across history, chunk and multipart pages.
 
-use arca_lake_metadata::MetaError;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use arca_lake_metadata::kv::Limits;
 use arca_lake_metadata::mem::MemKv;
 use arca_lake_metadata::ops::dataset::{Lookup, resolve};
 use arca_lake_metadata::ops::{bucket, cache, multipart, object};
 use arca_lake_metadata::records::{
     CachePlacement, ChunkRecord, DurablePlacement, GenId, Versioning, new_gen_id,
 };
+use arca_lake_metadata::{KvError, KvStore, MetaError};
 use futures::executor::block_on;
 
 async fn append(kv: &MemKv, g: &GenId, count: u32) {
@@ -113,6 +116,61 @@ fn historical_chunks_and_cache_are_read_only_and_bound_to_the_version() {
             .await
             .unwrap();
         assert!(bound.chunks(&kv, 65).await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn version_removed_between_chunk_pages_discards_the_entire_entry() {
+    // Interleave an explicit removal in MemKv before the second page,
+    // leaving both the old chunk records and a newer current key readable.
+    struct Race {
+        kv: MemKv,
+        version: String,
+        reads: AtomicUsize,
+    }
+
+    impl KvStore for Race {
+        type Tx = <MemKv as KvStore>::Tx;
+
+        async fn begin(&self) -> Result<Self::Tx, KvError> {
+            if self.reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                let removed = object::delete_version(&self.kv, "b", "k", &self.version, 7)
+                    .await
+                    .unwrap();
+                assert!(removed.existed);
+            }
+            self.kv.begin().await
+        }
+
+        fn limits(&self) -> Limits {
+            self.kv.limits()
+        }
+    }
+
+    block_on(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let old = put(&kv, 65).await;
+        let current = put(&kv, 1).await;
+        let Lookup::Object(bound) = resolve(&kv, "b", "k", &old.version_id).await.unwrap() else {
+            panic!("historical version missing");
+        };
+        let race = Race {
+            kv,
+            version: old.version_id,
+            reads: AtomicUsize::new(0),
+        };
+        assert!(bound.chunks(&race, 65).await.unwrap().is_none());
+        assert!(race.reads.load(Ordering::Relaxed) >= 3);
+        let Lookup::Object(newer) = resolve(&race.kv, "b", "k", &current.version_id)
+            .await
+            .unwrap()
+        else {
+            panic!("newer version lost");
+        };
+        assert_eq!(newer.version().generation, current.generation);
     });
 }
 
