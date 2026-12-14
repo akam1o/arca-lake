@@ -206,17 +206,25 @@ async fn chunks<S: KvStore>(
         ));
     }
     let mut offset = 0u64;
-    let mut index = 0;
-    while index < header.chunk_count {
+    let mut index = 0u32;
+    loop {
         let end = header.chunk_count.min(index.saturating_add(PAGE));
-        let (rows, copies) = transact(store, (generation, index, end), |tx, env| {
+        // A short last page must also establish that the subspaces end
+        // here. For an exact multiple of PAGE, read one final empty page.
+        let last = end - index < PAGE;
+        let (rows, copies) = transact(store, (generation, index, end, last), |tx, env| {
             Box::pin(async move {
-                let (g, start, end) = *env;
-                let records = keys::gen_chunks_subrange(&g, start..end);
-                let placements = KeyRange::new(
-                    keys::cache_placement(&g, start),
-                    keys::cache_placement(&g, end),
-                );
+                let (g, start, end, last) = *env;
+                let mut records = keys::gen_chunks_range(&g);
+                let mut placements = keys::cache_placements_range(&g);
+                if start > 0 {
+                    records.begin = keys::gen_chunk(&g, start);
+                    placements.begin = keys::cache_placement(&g, start);
+                }
+                if !last {
+                    records.end = keys::gen_chunk(&g, end);
+                    placements.end = keys::cache_placement(&g, end);
+                }
                 Ok((
                     tx.get_range(&records, PAGE as usize, false).await?,
                     tx.get_range(&placements, PAGE as usize, false).await?,
@@ -224,6 +232,9 @@ async fn chunks<S: KvStore>(
             })
         })
         .await?;
+        if rows.len() != (end - index) as usize {
+            return Err(invalid());
+        }
         let mut copies = copies.into_iter().peekable();
         for (k, v) in rows {
             let chunk = decode::<ChunkRecord>(&v)?;
@@ -248,8 +259,11 @@ async fn chunks<S: KvStore>(
                 .ok_or_else(invalid)?;
             index += 1;
         }
-        if index != end || copies.next().is_some() {
+        if copies.next().is_some() {
             return Err(invalid());
+        }
+        if last {
+            break;
         }
     }
     if offset != header.size {
