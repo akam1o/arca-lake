@@ -181,10 +181,13 @@ Unresolved indices are reported in input order. In the `MemKv` regression
 test, resolving the oldest 64 of 130 versions took 258 transaction starts
 individually and 68 with a shared walk but separate header reads.
 Batching the matching headers per page reduced this to six starts.
-Reading the bucket and first page at the same read version now takes
-five starts overall: three history pages and two header batches (62 and
-2). The same change reduces individual lookups from 258 to 194 starts.
-Resolving the newest 64 together takes two starts. Each header still has its own key;
+Combining the bucket and first page reduced this to five starts.
+Fetching matching headers within each history page transaction now takes
+three starts overall, including header batches of 62 and 2. This also
+keeps each match and its header at one read version. The cursor and
+results advance only after a successful transaction. Individual lookups
+now take 130 starts instead of 194. Resolving the newest 64 together
+takes one start. Each header still has its own key;
 the transaction counts exclude chunk traversal and retries and are not
 FoundationDB latency measurements. A missing ID
 still requires scanning the entire history.
@@ -203,9 +206,10 @@ exercised the same limit with 10,000 distinct retained keys in `MemKv`.
 Each had one 4 KiB chunk. With replication two and every other chunk
 cached, the planner matched the cache usage counter (40,960,000 bytes)
 and estimated another 40,960,000 bytes, with no unresolved entries or
-store version change. The 40,003 transaction starts comprise history,
-header, chunk/placement and final binding per key, plus three global
-reads. Three isolated Linux debug runs had median parse and estimate
+store version change. Combining history and header reads reduced the
+transaction count from 40,003 to 30,003: history with header,
+chunk/placement and final binding per key, plus three global reads.
+Before combining reads, three isolated Linux debug runs had median parse and estimate
 time 1.321 s (`--nocapture`); median process time 3.16 s and median
 peak RSS 32,340 KiB include fixture creation and the in-memory store
 (`/usr/bin/time`). This measures metadata only, without storage I/O,
@@ -242,7 +246,7 @@ The [metadata tests](../../crates/metadata/tests/dataset.rs) include a
 estimate discards the entry despite the newer version remaining readable.
 Its 65 observed chunks still consume the plan's one-million-observation
 budget. Repeated binding losses cannot bypass that bound. A separate
-test prepends 64 newer versions before each of nine transactions after
+test prepends 64 newer versions before each of seven transactions after
 the first history page. The scan of 130 original versions still needs
 only three history pages: new ordinals sort before the cursor. Both
 requested generations stay bound and an absent ID remains unresolved.

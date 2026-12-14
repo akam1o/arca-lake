@@ -242,58 +242,82 @@ pub async fn resolve_many<S: KvStore>(
         }
     }
     let mut results: Vec<_> = versions.iter().map(|_| Lookup::Missing).collect();
-    // Bind the bucket name and first history page at one read version.
-    // Keep the cursor local to the retry; later pages use this bucket ID.
-    let (bucket_id, mut range, mut page) = transact(store, (bucket, key), |tx, &(name, key)| {
-        Box::pin(async move {
-            let id = bucket_by_name(tx, name).await?.id;
-            let mut range = keys::versions_range(id, key);
-            let page = tx.get_range(&range, PAGE as usize, false).await?;
-            advance(&mut range, &page);
-            Ok((id, range, page))
-        })
-    })
-    .await?;
+    let mut cursor = None;
     loop {
-        let more = page.len() == PAGE as usize;
-        let mut hits = Vec::new();
-        for (record_key, bytes) in page {
-            let record = decode::<VersionRecord>(&bytes)?;
-            if let Some(index) = pending.remove(record.version_id.as_str()) {
-                if record.delete_marker {
-                    results[index] = Lookup::DeleteMarker;
-                } else {
-                    hits.push((index, record_key, record));
-                }
-                if pending.is_empty() {
-                    break;
-                }
-            }
+        // Publish neither matches nor cursor movement until the retry loop succeeds.
+        let (next, matches) = transact(store, (bucket, key, cursor, &pending), |tx, env| {
+            let (bucket, key, cursor, pending) = env;
+            Box::pin(history_page(tx, bucket, key, cursor.as_ref(), pending))
+        })
+        .await?;
+        for (index, result) in matches {
+            pending.remove(versions[index]);
+            results[index] = result;
         }
-        if !hits.is_empty() {
-            // get_many preserves key order. Only fetch requested data versions,
-            // never unrelated history or a delete marker's generation.
-            let keys: Vec<_> = hits
-                .iter()
-                .map(|(_, _, r)| keys::gen_header(&r.generation))
-                .collect();
-            let headers = transact(store, &keys, |tx, keys| {
-                Box::pin(async move { Ok(tx.get_many(keys).await?) })
-            })
-            .await?;
-            if headers.len() != hits.len() {
-                return Err(MetaError::Codec("incomplete dataset header batch".into()));
-            }
-            for ((index, record_key, record), bytes) in hits.into_iter().zip(headers) {
-                let header = decode(&bytes.ok_or(MetaError::NoSuchGeneration)?)?;
-                results[index] = bind(bucket, bucket_id, key, record_key, record, header)?;
-            }
-        }
-        if pending.is_empty() || !more {
+        if pending.is_empty() || next.is_none() {
             return Ok(results);
         }
-        page = next_page(store, &mut range, &[]).await?;
+        cursor = next;
     }
+}
+
+async fn history_page<X: Txn>(
+    tx: &mut X,
+    bucket: &str,
+    key: &str,
+    cursor: Option<&(u64, KeyRange)>,
+    pending: &std::collections::HashMap<&str, usize>,
+) -> Result<(Option<(u64, KeyRange)>, Vec<(usize, Lookup)>)> {
+    let (bucket_id, mut range) = if let Some(previous) = cursor {
+        previous.clone()
+    } else {
+        let id = bucket_by_name(tx, bucket).await?.id;
+        (id, keys::versions_range(id, key))
+    };
+    let page = tx.get_range(&range, PAGE as usize, false).await?;
+    let next = (page.len() == PAGE as usize).then(|| {
+        advance(&mut range, &page);
+        (bucket_id, range)
+    });
+    let mut seen = [false; VERSION_BATCH];
+    let mut matches = Vec::new();
+    let mut hits = Vec::new();
+    for (record_key, bytes) in page {
+        let record = decode::<VersionRecord>(&bytes)?;
+        if let Some(&index) = pending.get(record.version_id.as_str()) {
+            if seen[index] {
+                continue;
+            }
+            seen[index] = true;
+            if record.delete_marker {
+                matches.push((index, Lookup::DeleteMarker));
+            } else {
+                hits.push((index, record_key, record));
+            }
+            if matches.len() + hits.len() == pending.len() {
+                break;
+            }
+        }
+    }
+    if !hits.is_empty() {
+        // Read only matching data headers at the history page's read version.
+        let keys: Vec<_> = hits
+            .iter()
+            .map(|(_, _, r)| keys::gen_header(&r.generation))
+            .collect();
+        let headers = tx.get_many(&keys).await?;
+        if headers.len() != hits.len() {
+            return Err(MetaError::Codec("incomplete dataset header batch".into()));
+        }
+        for ((index, record_key, record), bytes) in hits.into_iter().zip(headers) {
+            let header = decode(&bytes.ok_or(MetaError::NoSuchGeneration)?)?;
+            matches.push((
+                index,
+                bind(bucket, bucket_id, key, record_key, record, header)?,
+            ));
+        }
+    }
+    Ok((next, matches))
 }
 
 fn bind(
