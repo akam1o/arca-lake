@@ -139,6 +139,17 @@ The model knows the dispatch clock and exact ledger slice. A live
 implementation still needs to establish both, including how to handle
 delayed attempts. This exercise is not a campaign verdict.
 
+`corroborated_drain` joins the same model's full cohort count to a quiet
+poll. In this fixture the final D1 ACK is 199.050 s after the first
+intent. The lower bound reaches all 600 records at 1,385.951 s, but
+the hold ending at 1,500 s is still too early for quiet: the floor is
+1,699.050 s. The test checks a later poll against only the samples then
+available. A busy node or nonzero GC backlog cannot be excused by a
+subsequent zero. As in C1b, the controller count alone can lag the poll
+by two sampling intervals (30 s); another millisecond fails the check.
+GC backlog in this accounting model is a stub, so the test injects the
+nonzero case explicitly.
+
 ## Conditions for a live implementation
 
 1. **Fill before D1.** In a new campaign only, fill until admission
