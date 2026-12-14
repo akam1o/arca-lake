@@ -109,10 +109,9 @@ fn parse(input: &[u8]) -> Result<Manifest, &'static str> {
         return Err("expected format 1 with 1 to 10000 entries");
     }
     for entry in &manifest.entries {
-        if entry.bucket.is_empty()
-            || entry.key.is_empty()
-            || !dataset::valid_version(&entry.version_id)
-        {
+        arca_lake_metadata::ops::object::validate_key(&entry.key)
+            .map_err(|_| "expected an object key of 1 to 1024 UTF-8 bytes")?;
+        if entry.bucket.is_empty() || !dataset::valid_version(&entry.version_id) {
             return Err("expected bucket, key and explicit retained version_id");
         }
     }
@@ -431,6 +430,21 @@ mod tests {
         ] {
             assert!(parse(invalid.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn key_limit_counts_decoded_utf8_bytes_without_path_normalization() {
+        let input = |key: &str| {
+            format!(
+                r#"{{"format":1,"entries":[{{"bucket":"inputs","key":"{key}","version_id":"01940427ab0070008000000000000001"}}]}}"#
+            )
+        };
+        // 4 ASCII bytes plus 340 three-byte characters after JSON decoding.
+        let key = format!("../%{}", r"\u6c34".repeat(340));
+        let manifest = parse(input(&key).as_bytes()).unwrap();
+        assert_eq!(manifest.entries[0].key, format!("../%{}", "水".repeat(340)));
+        assert!(parse(input(&format!("{key}x")).as_bytes()).is_err());
+        assert!(parse(input("").as_bytes()).is_err());
     }
 
     #[test]
