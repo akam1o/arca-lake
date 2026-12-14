@@ -21,6 +21,8 @@ MIB = 1 << 20
 SIZE, SAMPLE = 8 * MIB, 64 << 10
 KEYS, WRITES, READS = 16, 128, 3072
 ORDER = (4, 1, 1, 4, 4, 1)
+# Keep A/A indices disjoint so a control cannot silently replace an A/B arm.
+REPEATS = range(len(ORDER), 2 * len(ORDER))
 FIXED_WRITES, FIXED_READS = 256, 6144
 PHASES = ("shard_write", "append", "commit", "total")
 
@@ -95,10 +97,15 @@ def traces(seed, reads, chunk):
     yield "range", "".join(f"{k} {off} {n}\n" for k, off, n in rows), reads, SAMPLE, assembled(rows, chunk)
 
 
+def layout_and_seed(index):
+    if index in REPEATS:
+        return 4 * MIB, 1 + (index - REPEATS.start) // 2
+    return ORDER[index] * MIB, 1 + index // 2
+
+
 def trial(args):
     args.node, args.controller = [], None
-    chunk = ORDER[args.index] * MIB
-    seed = 1 + args.index // 2
+    chunk, seed = layout_and_seed(args.index)
     fixed = args.source_endpoint is not None
     writes, reads = (FIXED_WRITES, FIXED_READS) if fixed else (WRITES, READS)
     common = [args.arcabench, "--endpoint", args.endpoint]
@@ -209,22 +216,36 @@ def metrics(row):
                 range_p99_ms=r["get"]["ops"]["get"]["lat_ms_p99"])
 
 
-def summarize(rows):
+def measurements_for(rows, indices):
     if len(rows) != len(ORDER):
         raise ValueError("need all six trials in schedule order")
     if len({"paired_phases" in row for row in rows}) != 1:
         raise ValueError("cannot mix fixed and variable writer trials")
     if any(row.get("equal_setup") != rows[0].get("equal_setup") for row in rows):
         raise ValueError("cannot mix different source setups")
-    for i, row in enumerate(rows):
-        seed = 1 + i // 2
-        if (row["index"], row["chunk_bytes"], row["seed"]) != (i, ORDER[i] * MIB, seed):
+    for i, (row, index) in enumerate(zip(rows, indices, strict=True)):
+        if (row["index"], row["chunk_bytes"], row["seed"]) != (index, *layout_and_seed(index)):
             raise ValueError("wrong trial order or settings")
         if i % 2 and any(row[k]["sha256"] != rows[i - 1][k]["sha256"] for k in ("full", "range")):
             raise ValueError("trace mismatch")
     measurements = [metrics(r) for r in rows]
     if any(not 0 < v < math.inf for measurement in measurements for v in measurement.values()):
         raise ValueError("invalid comparison metric")
+    return measurements
+
+
+def repeatability(rows):
+    """Within-pair spread is direction-free: opposite drifts must not cancel."""
+    if any(not row.get("equal_setup") for row in rows):
+        raise ValueError("repeatability requires equal source setup")
+    measurements = measurements_for(rows, REPEATS)
+    return {k: [max(a[k], b[k]) / min(a[k], b[k])
+                for a, b in zip(measurements[::2], measurements[1::2], strict=True)]
+            for k in measurements[0]}
+
+
+def summarize(rows):
+    measurements = measurements_for(rows, range(len(ORDER)))
     ratios = []
     for i in range(0, len(rows), 2):
         a, b = sorted(range(i, i + 2), key=lambda j: -ORDER[j])
@@ -237,7 +258,7 @@ def summarize(rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(required=True)
+    sub = parser.add_subparsers(required=True, dest="command")
     run = sub.add_parser("trial")
     run.add_argument("--arcabench", default="target/release/arcabench")
     run.add_argument("--endpoint", required=True)
@@ -245,12 +266,23 @@ def main():
     run.add_argument("--source-metrics", help="enable equal setup: second gateway metrics (1 MiB uploads)")
     run.add_argument("--metrics", required=True)
     run.add_argument("--prefix", required=True, help="fresh disposable bucket prefix")
-    run.add_argument("--index", type=int, choices=range(len(ORDER)), required=True)
+    run.add_argument("--index", type=int, choices=range(REPEATS.stop), required=True,
+                     help="0–5: A/B; 6–11: identical 4 MiB A/A controls with equal setup")
     sub.add_parser("compare").add_argument("files", nargs=len(ORDER), type=Path)
+    sub.add_parser("repeatability").add_argument("files", nargs=len(REPEATS), type=Path)
     args = parser.parse_args()
     if hasattr(args, "files"):
-        print(json.dumps(summarize([json.loads(p.read_text()) for p in args.files]), indent=2))
+        rows = [json.loads(p.read_text()) for p in args.files]
+        if args.command == "repeatability":
+            spreads = repeatability(rows)
+            print("4 MiB A/A: larger / smaller within each pair (diagnostic only)")
+            for metric, values in spreads.items():
+                print(f"{metric}: {values} median={statistics.median(values):.4f}")
+        else:
+            print(json.dumps(summarize(rows), indent=2))
     else:
+        if args.index in REPEATS and not args.source_metrics:
+            parser.error("A/A controls require equal source setup")
         if args.source_metrics is not None and (not args.source_metrics or not args.source_endpoint
                                                 or args.source_endpoint == args.endpoint
                                                 or args.source_metrics == args.metrics):

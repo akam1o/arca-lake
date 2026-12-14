@@ -111,3 +111,24 @@ the archived hash, byte counts, chunk geometry, client settings, verified
 operations, writer counts and overlap before computing ratios. A matching
 pair of incorrect hashes is rejected. These consistency checks cannot
 establish the origin of a file or detect every change to a summary.
+
+## Repeatability control
+
+Before attributing PUT variation to read layout, repeat the equal-source
+protocol with **indices 6–11**. Each trial prepares both layouts but
+reads only the 4 MiB source. Pairs (6,7), (8,9), (10,11) use seeds
+1, 2, 3 respectively. Use fresh clusters and independent writer keys as
+above. Collect all six trials, including slow ones.
+
+```bash
+python3 -I benchmarks/linux/range_ab.py trial --index "$i" --prefix "repeat-$i" \
+  --endpoint "$S3" --metrics "$METRICS" --source-endpoint "$SOURCE_S3" \
+  --source-metrics "$SOURCE_METRICS" > "repeat-$i.json"
+python3 -I benchmarks/linux/range_ab.py repeatability repeat-{6..11}.json
+```
+
+The diagnostic reports each pair's larger value divided by its smaller
+value, and the median of those three ratios. A ratio of 1 means identical
+measurements. Opposite shifts cannot cancel. This measures variation
+between fresh clusters under one layout; it cannot qualify a candidate.
+`compare` rejects A/A indices and the A/B acceptance limits still apply.
