@@ -49,10 +49,13 @@ class RangeAB(unittest.TestCase):
         root = Path(__file__).parent / "results" / "t3-equal"
         rows = [json.loads((root / f"equal-{i}.json").read_text()) for i in range(6)]
         with (patch.object(ab.replay, "scrape", side_effect=AssertionError),
+              patch.object(ab, "check_requests", wraps=ab.check_requests) as requests,
               patch.object(ab, "check_totals", wraps=ab.check_totals) as check):
             finals = ab.rehearse_crossover(rows)
         self.assertEqual(len(finals), 6)
         self.assertEqual([call.args[1] for call in check.call_args_list], [256, 256, 512, 768, 768, 1024] * 6)
+        self.assertEqual([call.args[:2] for call in requests.call_args_list],
+                         [(272, 0), (272, 128), (528, 6272), (784, 6272), (784, 6400), (1040, 12544)] * 6)
         for seed in (1, 2, 3):
             durable = sum(r[name]["delta"]["durable"] for r in rows if r["seed"] == seed
                           for name in ("full", "range"))

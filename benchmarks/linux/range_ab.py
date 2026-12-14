@@ -80,6 +80,11 @@ def put_delta(before, after):
     return result
 
 
+def check_requests(puts, gets, completed, expected_gets):
+    if puts != completed or gets != expected_gets:
+        raise ValueError("unexpected GET or PUT request counts")
+
+
 def source_counts(url, gets=0):
     names = ["arca_gateway_put_in_flight", 'arca_gateway_put_phase_seconds_count{phase="total"}',
              'arca_gateway_put_phase_seconds_count{phase="shard_write"}',
@@ -93,7 +98,8 @@ def source_counts(url, gets=0):
     put, get = request("Put", 2), request("Get", 2)
     failures = {request(op, status) for op in ("Put", "Get") for status in (3, 4, 5)}
     raw = replay.scrape(url, [*names, put], optional=failures | {get})
-    if raw[put] != raw[names[1]] or raw.get(get, 0) != gets or any(raw.get(k, 0) for k in failures):
+    check_requests(raw[put], raw.get(get, 0), raw[names[1]], gets)
+    if any(raw.get(k, 0) for k in failures):
         raise ValueError("unexpected GET or PUT request counts or status")
     return [raw[name] for name in names]
 
@@ -353,20 +359,27 @@ def rehearse_crossover(rows):
             large, small = row["equal_setup"]["placements"]
             writer = [0, KEYS, large, KEYS, 0, 0, 0, 0]
             uploader = [0, KEYS, small, KEYS, 0, 0, 0, 0]
-            writes = durable = streamed = 0
-        phases = {name: (count * size, expected) for name, _, count, size, expected
+            writes = durable = streamed = gets = 0
+            attempts = {"put": KEYS, "get": 0}
+        phases = {name: (count, count * size, expected) for name, _, count, size, expected
                   in traces(period["seed"], FIXED_READS, period["layout"] * MIB)}
         for step in ("control", "full", "range"):
             if step != "full":
+                client = row["control"] if step == "control" else row["range"]["checkpoint"]["arcabench"]
+                attempts["put"] += client["requests_whole_run"]["http_attempts"]
                 put = row["control_phases" if step == "control" else "paired_phases"]
                 for i, phase in enumerate(("total", "shard_write", "commit"), 1):
                     writer[i] += put[phase]["count"]
                 writes += FIXED_WRITES
             if step != "control":
+                attempts["get"] += row[step]["get"]["requests_whole_run"]["http_attempts"]
                 for i, key in enumerate(("cache", "durable", "streamed", "rejected"), 4):
                     writer[i] += row[step]["delta"][key]
-                streamed += phases[step][0]
-                durable += phases[step][1]
+                count, payload, assembled_bytes = phases[step]
+                gets += count
+                streamed += payload
+                durable += assembled_bytes
+            check_requests(attempts["put"], attempts["get"], writer[1], gets)
             check_totals([writer, uploader], writes, durable, streamed)
         if period["position"] == 2:
             finals[period["cluster"]] = tuple(writer)
