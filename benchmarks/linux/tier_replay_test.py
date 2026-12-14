@@ -83,6 +83,28 @@ class Replay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different batch sizes"):
             list(compare.compare(trials))
 
+    def test_reader_p99_rank_constrains_the_wait_total(self):
+        def check(waits, positive, total, p99):
+            count = waits + 1
+            reader = dict(batch_reads=1, batches=count, waits=waits, positive_waits=positive,
+                          first_batch_us=10, wait_total_us=total, wait_max_us=500, wait_p99_ms=p99)
+            compare.validate_reader(dict(total_ops=count, trace_requests=count, measured_s=1,
+                                         total_errors=0, unverified=0, integrity_violations=0,
+                                         ops_rejected=0, ops_cancelled=0, reader=reader,
+                                         ops={"get": dict(ops=count, missing=0, errors=0, mismatches=0)}))
+
+        check(99, 1, 500, 0.5)
+        check(100, 1, 500, 0)
+        # 97 zero waits, 1 µs, 100 µs, 500 µs; p99 is a bucket edge.
+        edge = 1.02 ** 233 / 1000
+        check(100, 3, 601, edge)
+        check(100, 3, 700, edge)
+        check(200, 3, 1100, edge)
+        for args in ((99, 1, 500, 0.49), (100, 3, 599, edge),
+                     (100, 3, 703, edge), (200, 3, 690, edge), (100, 2, 501, 0.0005)):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "reader p99"):
+                check(*args)
+
     def test_live_replay_rejects_invalid_reader_before_printing_phase(self):
         args = SimpleNamespace(trace="shards", mode="single", objects=2, size=32, seed=1, concurrency=2,
                                batch_reads=1, arcabench="client", endpoint="test", bucket_prefix="bench",
