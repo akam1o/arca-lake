@@ -32,6 +32,7 @@ pub(super) struct Args {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     format: u32,
+    #[serde(deserialize_with = "read_entries")]
     entries: Vec<Entry>,
 }
 
@@ -43,23 +44,68 @@ struct Entry {
     version_id: String,
 }
 
+// Derived structs also accept positional arrays. Restrict both levels
+// to maps while retaining Serde's duplicate and unknown field checks.
+struct Named<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Named<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = Named<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Named)
+            }
+        }
+
+        de.deserialize_map(Object(std::marker::PhantomData))
+    }
+}
+
+fn read_entries<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Entry>, D::Error> {
+    struct Entries;
+
+    impl<'de> serde::de::Visitor<'de> for Entries {
+        type Value = Vec<Entry>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded array of dataset entries")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            while let Some(Named(entry)) = seq.next_element::<Named<Entry>>()? {
+                if entries.len() == MAX_ENTRIES {
+                    return Err(serde::de::Error::custom("dataset entry limit exceeded"));
+                }
+                entries.push(entry);
+            }
+            Ok(entries)
+        }
+    }
+
+    de.deserialize_seq(Entries)
+}
+
 fn parse(input: &[u8]) -> Result<Manifest, &'static str> {
     if input.len() > MAX_BYTES {
         return Err("manifest exceeds 4 MiB");
     }
-    let manifest: Manifest =
-        serde_json::from_slice(input).map_err(|_| "invalid manifest JSON or fields")?;
-    // Serde also accepts positional arrays for structs. Require named
-    // fields on the wire; the typed pass above rejects duplicate fields.
-    let shape: serde_json::Value =
-        serde_json::from_slice(input).map_err(|_| "invalid manifest JSON")?;
-    if !shape["entries"]
-        .as_array()
-        .is_some_and(|items| items.iter().all(serde_json::Value::is_object))
-    {
-        return Err("expected a manifest object with named entry fields");
-    }
-    if manifest.format != 1 || !(1..=MAX_ENTRIES).contains(&manifest.entries.len()) {
+    let Named(manifest): Named<Manifest> = serde_json::from_slice(input)
+        .map_err(|_| "invalid manifest JSON, fields or entry count (maximum 10000)")?;
+    if manifest.format != 1 || manifest.entries.is_empty() {
         return Err("expected format 1 with 1 to 10000 entries");
     }
     for entry in &manifest.entries {
@@ -326,6 +372,31 @@ mod tests {
             bucket: "inputs".into(),
             key: "a/b".into(),
             version_id: version.into(),
+        }
+    }
+
+    #[test]
+    fn named_manifest_stops_at_entry_limit_before_building_a_second_tree() {
+        let item =
+            r#"{"bucket":"inputs","key":"a\/b","version_id":"01940427ab0070008000000000000001"}"#;
+        let list = |count| {
+            format!(
+                r#"{{"format":1,"entries":[{}]}}"#,
+                vec![item; count].join(",")
+            )
+        };
+        let accepted = parse(list(MAX_ENTRIES).as_bytes()).unwrap();
+        assert_eq!(accepted.entries.len(), MAX_ENTRIES);
+        assert_eq!(accepted.entries[0].key, "a/b");
+        let too_many = list(MAX_ENTRIES + 1);
+        assert!(too_many.len() < MAX_BYTES);
+        assert!(parse(too_many.as_bytes()).is_err());
+        for invalid in [
+            format!("[1,[{item}]]"),
+            format!(r#"{{"format":1,"format":1,"entries":[{item}]}}"#),
+            list(1).replace(r#""key":"#, r#""key":"other","key":"#),
+        ] {
+            assert!(parse(invalid.as_bytes()).is_err());
         }
     }
 
