@@ -120,6 +120,72 @@ fn historical_chunks_and_cache_are_read_only_and_bound_to_the_version() {
 }
 
 #[test]
+fn hidden_tail_cannot_yield_a_plausible_partial_estimate() {
+    block_on(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        for advertised in [0, 1, 64, 65] {
+            let g = object::begin_put(&kv, "b", "k", 1, 60_000)
+                .await
+                .unwrap()
+                .generation;
+            append(&kv, &g, advertised + 1).await;
+            // Both the header and version agree with the truncated prefix.
+            let info = object::CommitInfo {
+                size: u64::from(advertised),
+                chunk_count: advertised,
+                ..Default::default()
+            };
+            let version = object::commit_put(&kv, &g, &info, &object::Precondition::default(), 3)
+                .await
+                .unwrap()
+                .version_id;
+            let Lookup::Object(bound) = resolve(&kv, "b", "k", &version).await.unwrap() else {
+                panic!("missing version");
+            };
+            assert!(matches!(
+                bound.chunks(&kv, advertised as usize).await,
+                Err(MetaError::Codec(_))
+            ));
+        }
+    });
+}
+
+#[test]
+fn sparse_cache_tail_after_an_exact_page_is_not_ignored() {
+    block_on(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let version = put(&kv, 64).await;
+        let Lookup::Object(bound) = resolve(&kv, "b", "k", &version.version_id).await.unwrap()
+        else {
+            panic!("missing version");
+        };
+        assert_eq!(bound.chunks(&kv, 64).await.unwrap().unwrap().len(), 64);
+        let placement = CachePlacement {
+            tier: "fast".into(),
+            group_id: 2,
+            epoch: 1,
+            bytes: 2,
+            pinned: false,
+            last_access_ms: 4,
+            created_ms: 4,
+        };
+        cache::insert(&kv, &version.generation, 900, &placement, 0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            bound.chunks(&kv, 64).await,
+            Err(MetaError::Codec(_))
+        ));
+    });
+}
+
+#[test]
 fn version_removed_between_chunk_pages_discards_the_entire_entry() {
     // Interleave an explicit removal in MemKv before the second page,
     // leaving both the old chunk records and a newer current key readable.
