@@ -138,14 +138,28 @@ class Replay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing checkpoint"):
             list(compare.compare(trials))
 
+    def test_archive_requires_independent_get_accounting(self):
+        root = Path(__file__).parent / "results" / "t2-smoke"
+        trials = [[json.loads(line) for line in (root / f"{mode}-ranges.jsonl").read_text().splitlines()]
+                  for mode in ("single", "cache", "migration")]
+        row = trials[1][1]
+        report = row["arcabench"]
+        get = report["ops"]["get"]
+        for target, change in ((row, dict(logical_amplification=0)),
+                               (row["get_bytes"], dict(cache=-1)),
+                               (row["get_bytes"], dict(cache=0, durable=0)),
+                               (get, dict(bytes=get["bytes"] - 1)), (get, dict(mib_per_s=0)),
+                               (get, dict(mismatches=1)), (report, dict(unverified=1))):
+            with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
+                list(compare.compare(trials))
+        with self.assertRaisesRegex(ValueError, "GET client"):
+            compare.validate_bytes(row | dict(trace="shards"))
+
     def test_compare_rejects_partial_or_different_trials(self):
-        report = dict(seed=1, size=32, objects=2, concurrency=1, total_ops=2,
-                      ops={"get": {"lat_ms_p99": 20}})
-        trials = [[dict(trace="shards", phase=phase, mode=mode, trace_sha256="same", idle_s=0,
-                        get_bytes=dict(streamed=64, durable=64, cache=0), arcabench=report,
-                        logical_amplification=1, cache_usage_before_bytes=None, cache_usage_after_bytes=None,
-                        cache_admissions_rejected=0, migration_payload_bytes=0)
-                   for phase in ("first", "repeat")] for mode in ("single", "cache", "migration")]
+        root = Path(__file__).parent / "results" / "t2-smoke"
+        trials = [[json.loads(line) for line in (root / f"{mode}-shards.jsonl").read_text().splitlines()]
+                  for mode in ("single", "cache", "migration")]
+        report = trials[2][1]["arcabench"]
         self.assertEqual(len(list(compare.compare(trials))), 6)
         for change in (dict(trace_sha256="other"), dict(settle_s=5), dict(arcabench=report | {"size": 48}),
                        dict(checkpoint=dict(first=0, arcabench=report))):

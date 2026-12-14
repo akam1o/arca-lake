@@ -7,6 +7,35 @@ import math
 import sys
 
 
+def verified_get(report):
+    count = report["total_ops"]
+    get = report["ops"]["get"]
+    if (type(count) is not int or count <= 0 or report["trace_requests"] != count
+            or get["ops"] != count or get["missing"] or get["errors"] or get["mismatches"]
+            or any(report[k] for k in ("total_errors", "unverified", "integrity_violations",
+                                       "ops_cancelled", "ops_rejected"))):
+        raise ValueError("incomplete reader trace")
+    return get
+
+
+def validate_bytes(row):
+    """Cross-check the client body count against independently scraped GET deltas."""
+    report = row["arcabench"]
+    get = verified_get(report)
+    counters = row["get_bytes"]
+    streamed, cache, durable = (counters[k] for k in ("streamed", "cache", "durable"))
+    if any(type(v) is not int or v < 0 for v in (streamed, cache, durable)) or not streamed:
+        raise ValueError("invalid GET counters")
+    size, remainder = divmod(streamed, report["total_ops"])
+    if (report["workload"] != "get" or get["bytes"] != streamed or remainder
+            or not 0 < size <= report["size"] or (row["trace"] != "ranges" and size != report["size"])
+            or not 0 < report["measured_s"] < math.inf or not 0 <= get["lat_ms_p99"] < math.inf
+            or not math.isclose(get["mib_per_s"], streamed / 1048576 / report["measured_s"])):
+        raise ValueError("inconsistent GET client evidence")
+    if cache + durable < streamed or row["logical_amplification"] != (cache + durable) / streamed:
+        raise ValueError("inconsistent GET amplification")
+
+
 def validate_reader(report):
     """A zero-compute reader cannot finish after its verified GET phase."""
     if "reader" not in report:
@@ -24,12 +53,7 @@ def validate_reader(report):
             or positive > waits or bool(positive) != bool(longest)
             or not longest + max(0, positive - 1) <= total <= positive * longest):
         raise ValueError("inconsistent reader waits")
-    get = report["ops"]["get"]
-    if (report["trace_requests"] != count or get["ops"] != count or get["missing"]
-            or get["errors"] or get["mismatches"]
-            or any(report[k] for k in ("total_errors", "unverified", "integrity_violations",
-                                       "ops_cancelled", "ops_rejected"))):
-        raise ValueError("incomplete reader trace")
+    verified_get(report)
     duration = report["measured_s"]
     if not 0 < duration < math.inf or reader["first_batch_us"] + total > duration * 1e6 + 1:
         raise ValueError("reader readiness exceeds measured interval")
@@ -85,6 +109,8 @@ def compare(trials):
             raise ValueError(f"{mode}: different replay parameters or trace")
         if len({r["arcabench"].get("reader", {}).get("batch_reads") for r in rows}) != 1:
             raise ValueError(f"{mode}: different batch sizes across phases")
+        for row in rows:
+            validate_bytes(row)
         initial = rows[0].get("checkpoint")
         if any(row.get("checkpoint") is not None for row in rows):
             if not initial:

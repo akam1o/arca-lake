@@ -146,7 +146,10 @@ python3 -I benchmarks/linux/tier_compare.py single-ranges.jsonl cache-ranges.jso
 ```
 
 The comparison checks phase completeness, trace hashes, client settings,
-checkpoint ranges and observation intervals. When `reader` is present,
+checkpoint ranges and observation intervals. It reconciles verified GET
+body bytes and throughput with streamed bytes and elapsed time, then
+recomputes amplification from cache and durable deltas. These checks
+also apply to archives without batch timings. When `reader` is present,
 it checks uniform batch size, verified operations, wait counts, p99 bounds
 and that first-batch time plus subsequent waits fits `measured_s`. Use
 the same client build for all trials: the measurement clock now starts
