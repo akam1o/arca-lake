@@ -534,6 +534,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_manifest_of_absent_keys_needs_one_lookup_per_key() {
+        use arca_lake_metadata::KvError;
+        use arca_lake_metadata::kv::Limits;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counting(MemKv, AtomicUsize);
+        impl KvStore for Counting {
+            type Tx = <MemKv as KvStore>::Tx;
+            async fn begin(&self) -> Result<Self::Tx, KvError> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.begin().await
+            }
+            fn limits(&self) -> Limits {
+                self.0.limits()
+            }
+        }
+
+        let store = Counting(MemKv::default(), AtomicUsize::new(0));
+        compat::init(&store.0, &arca_lake_controller::capabilities(), "test", 1)
+            .await
+            .unwrap();
+        bucket::create_bucket(&store.0, "inputs", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let before = store.0.version();
+        let entries = (0..MAX_ENTRIES)
+            .rev()
+            .map(|i| format!(r#"{{"bucket":"inputs","key":"shard-{i}","version_id":"{i:032x}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(r#"{{"format":1,"entries":[{entries}]}}"#);
+        let report = estimate(&store, &args(), parse(json.as_bytes()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(report.unresolved.len(), MAX_ENTRIES);
+        assert!(
+            report
+                .unresolved
+                .iter()
+                .enumerate()
+                .all(|(i, issue)| issue.index == i && issue.reason == "missing")
+        );
+        assert_eq!(report.protected_bytes, 0);
+        assert_eq!(store.0.version(), before);
+        // Two context checks, one group page and no generation header reads.
+        assert_eq!(store.1.load(Ordering::Relaxed), MAX_ENTRIES + 3);
+    }
+
+    #[tokio::test]
     async fn denied_without_even_an_initialized_store() {
         let manifest = parse(br#"{"format":1,"entries":[{"bucket":"other","key":"private","version_id":"01940427ab0070008000000000000001"}]}"#).unwrap();
         let kv = MemKv::default();

@@ -79,11 +79,15 @@ async fn next_page<S: KvStore>(
         })
     })
     .await?;
+    advance(range, &rows);
+    Ok(rows)
+}
+
+fn advance(range: &mut KeyRange, rows: &[(Vec<u8>, Vec<u8>)]) {
     if let Some((key, _)) = rows.last() {
         range.begin.clone_from(key);
         range.begin.push(0);
     }
-    Ok(rows)
 }
 
 /// A non-null version record, not a current-key alias. The record key
@@ -224,13 +228,19 @@ pub async fn resolve_many<S: KvStore>(
         }
     }
     let mut results: Vec<_> = versions.iter().map(|_| Lookup::Missing).collect();
-    let bucket_id = transact(store, bucket, |tx, name| {
-        Box::pin(async move { Ok(bucket_by_name(tx, name).await?.id) })
+    // Bind the bucket name and first history page at one read version.
+    // Keep the cursor local to the retry; later pages use this bucket ID.
+    let (bucket_id, mut range, mut page) = transact(store, (bucket, key), |tx, &(name, key)| {
+        Box::pin(async move {
+            let id = bucket_by_name(tx, name).await?.id;
+            let mut range = keys::versions_range(id, key);
+            let page = tx.get_range(&range, PAGE as usize, false).await?;
+            advance(&mut range, &page);
+            Ok((id, range, page))
+        })
     })
     .await?;
-    let mut range = keys::versions_range(bucket_id, key);
     loop {
-        let page = next_page(store, &mut range, &[]).await?;
         let more = page.len() == PAGE as usize;
         let mut hits = Vec::new();
         for (record_key, bytes) in page {
@@ -268,6 +278,7 @@ pub async fn resolve_many<S: KvStore>(
         if pending.is_empty() || !more {
             return Ok(results);
         }
+        page = next_page(store, &mut range, &[]).await?;
     }
 }
 

@@ -166,12 +166,23 @@ its own generation header and a binding check after chunk traversal.
 Unresolved indices are reported in input order. In the `MemKv` regression
 test, resolving the oldest 64 of 130 versions took 258 transaction starts
 individually and 68 with a shared walk but separate header reads.
-Batching the matching headers per page now takes six starts: one bucket
-lookup, three history pages and two header batches (62 and 2). Resolving
-the newest 64 takes three starts. Each header still has its own key;
+Batching the matching headers per page reduced this to six starts.
+Reading the bucket and first page at the same read version now takes
+five starts overall: three history pages and two header batches (62 and
+2). The same change reduces individual lookups from 258 to 194 starts.
+Resolving the newest 64 together takes two starts. Each header still has its own key;
 the transaction counts exclude chunk traversal and retries and are not
 FoundationDB latency measurements. A missing ID
 still requires scanning the entire history.
+
+The CLI test `full_manifest_of_absent_keys_needs_one_lookup_per_key`
+parses and estimates 10,000 distinct absent keys in one existing bucket.
+It observed 10,003 transaction starts in `MemKv`: one per key, two
+context checks and one group page. Separate bucket lookups would add
+10,000 starts. All missing entries retained input order, with zero charge
+and no store version change. One isolated Linux debug test process took
+0.36 s and peaked at 15,604 KiB RSS (`/usr/bin/time`, including fixture
+generation). This exercises the entry limit without any chunk traversal.
 
 For multipart objects the planner validates each part header in the
 transaction that reads its first chunk and placement page. The `MemKv`
