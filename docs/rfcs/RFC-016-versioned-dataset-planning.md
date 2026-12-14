@@ -49,6 +49,14 @@ it cannot grant access. Do not expose this command as a tenant API.
 Check each entry against the exact, case-sensitive list before any
 lookup of that bucket or key. Denied entries never disclose existence.
 
+For a plan with any allowed entries, read the schema, write schema,
+cluster state and map version together at each boundary. Use only those
+four global keys: the startup gate also probes user-data ranges to
+identify legacy stores, which is inappropriate for a scoped estimate.
+Fail on a malformed map counter, an unreadable cluster or a change in
+either schema, incarnation or map version. These two observations do
+not establish a snapshot across the plan.
+
 Version 1 is one UTF-8 JSON document:
 
 ```json
