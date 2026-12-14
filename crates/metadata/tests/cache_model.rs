@@ -98,6 +98,41 @@ async fn setup(kv: &MemKv) -> Vec<GenId> {
     gens
 }
 
+#[test]
+fn exact_tier_lru_excludes_nul_extended_names() {
+    futures::executor::block_on(async {
+        let kv = MemKv::default();
+        let gens = setup(&kv).await;
+        let names = [TIER, "fast\0", "fast\0\0a"];
+        for (generation, tier) in gens.iter().zip(names) {
+            let copy = CachePlacement {
+                tier: tier.into(),
+                group_id: 7,
+                epoch: 1,
+                bytes: 10,
+                pinned: false,
+                last_access_ms: 10,
+                created_ms: 1,
+            };
+            assert_eq!(
+                cache::insert(&kv, generation, 0, &copy, CAPACITY)
+                    .await
+                    .unwrap(),
+                InsertOutcome::Inserted
+            );
+        }
+        for (generation, tier) in gens.iter().zip(names) {
+            let hits = cache::lru_candidates(&kv, tier, 10, 8).await.unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, *generation);
+            assert_eq!(
+                cache::lru_candidates(&kv, tier, 11, 8).await.unwrap(),
+                vec![]
+            );
+        }
+    });
+}
+
 #[allow(clippy::many_single_char_names)]
 async fn step(kv: &MemKv, gens: &[GenId], m: &mut Model, op: &Op) {
     match *op {

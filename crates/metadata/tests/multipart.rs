@@ -32,6 +32,35 @@ fn run<T>(f: impl Future<Output = T>) -> T {
 const LEASE: u64 = 60_000;
 const MIN_PART: u64 = 5 << 20;
 
+#[test]
+fn exact_key_marker_keeps_nul_extended_uploads() {
+    run(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        for key in ["a", "a", "a\0x", "ab"] {
+            multipart::create_upload(&kv, "b", key, &UploadInfo::default(), 1)
+                .await
+                .unwrap();
+        }
+        let req = multipart::ListUploadsRequest {
+            prefix: "a".into(),
+            key_marker: Some("a".into()),
+            max_uploads: 10,
+            ..Default::default()
+        };
+        let page = multipart::list_uploads(&kv, "b", &req).await.unwrap();
+        assert_eq!(
+            page.uploads
+                .iter()
+                .map(|u| u.key.as_str())
+                .collect::<Vec<_>>(),
+            ["a\0x", "ab"]
+        );
+    });
+}
+
 fn chunk(i: u32, len: u32) -> (u32, ChunkRecord) {
     (
         i,

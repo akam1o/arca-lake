@@ -406,6 +406,14 @@ pub fn mpu_prefix_range(bucket_id: u64, prefix: &str) -> KeyRange {
     KeyRange::new(begin, end)
 }
 
+// A tuple string's terminator 00 also begins the escaped NUL 00 FF.
+// The following integer or byte-string type code sorts below FF. Stop
+// before the continuation, without skipping a longer name containing NUL.
+fn after_exact_string(mut packed: Key) -> Key {
+    packed.push(0xff);
+    packed
+}
+
 /// First key strictly after the upload record `(key, upload_id)`, or after
 /// every upload of `key` when `upload_id` is `None`.
 #[must_use]
@@ -416,7 +424,7 @@ pub fn mpu_after(bucket_id: u64, key: &str, upload_id: Option<&UploadId>) -> Key
             k.push(0);
             k
         }
-        None => KeyRange::prefix(&pack(&(ROOT, "mpu", bucket_id, key))).end,
+        None => after_exact_string(pack(&(ROOT, "mpu", bucket_id, key))),
     }
 }
 
@@ -554,11 +562,8 @@ pub fn version_ordinal_from(key: &[u8]) -> Option<u64> {
 /// All version records of an object key, newest first.
 #[must_use]
 pub fn versions_range(bucket_id: u64, key: &str) -> KeyRange {
-    // The string terminator 00 also begins the escaped NUL 00 FF.
-    // Ordinal type codes sort below FF, so stop before that continuation.
     let begin = pack(&(ROOT, "v", bucket_id, key));
-    let mut end = begin.clone();
-    end.push(0xff);
+    let end = after_exact_string(begin.clone());
     KeyRange::new(begin, end)
 }
 
@@ -650,8 +655,8 @@ pub fn cache_recency(tier: &str, last_access_ms: u64, generation: &GenId, index:
 /// Recency entries of `tier` with `last_access_ms >= from_ms`, oldest first.
 #[must_use]
 pub fn cache_recency_range_from(tier: &str, from_ms: u64) -> KeyRange {
-    let full = KeyRange::prefix(&pack(&(ROOT, "cidx", tier)));
-    KeyRange::new(pack(&(ROOT, "cidx", tier, from_ms)), full.end)
+    let end = after_exact_string(pack(&(ROOT, "cidx", tier)));
+    KeyRange::new(pack(&(ROOT, "cidx", tier, from_ms)), end)
 }
 
 /// `(generation, index)` from a recency key, if it is one.
