@@ -45,7 +45,10 @@ Each trial uploads 16 source objects and measures:
    boundary. The GET client process must overlap at least 95% of the
    writer's measured time. This checks client overlap, not server timing.
 
-Clients use concurrency one. Trials reject retries, client saturation
+Clients use concurrency one with no warmup. Check that peak in-flight
+requests equal one and that both the measured and whole-run request
+and HTTP attempt counts match the scheduled operation count. This also
+applies to the live source uploads. Trials reject retries, client saturation
 flags, incomplete transfers and logical-byte counts inconsistent with
 the expected chunk geometry. Compare only successful original reports.
 Within each pair check identical traces; summarize by median of the three

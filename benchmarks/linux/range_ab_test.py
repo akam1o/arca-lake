@@ -148,6 +148,22 @@ class RangeAB(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "geometry"):
             ab.summarize(rows)
 
+    def test_whole_run_activity_cannot_hide_outside_measurement(self):
+        path = Path(__file__).parent / "results" / "t3-equal" / "equal-0.json"
+        row = json.loads(path.read_text())
+        for report in (row["control"], row["full"]["get"], row["range"]["get"],
+                       row["range"]["checkpoint"]["arcabench"]):
+            count = report["total_ops"]
+            for target, change in ((report, dict(warmup_s=1)), (report, dict(ops_rejected_whole_run=1)),
+                                   (report["requests_whole_run"], dict(http_attempts=count + 1)),
+                                   (report["requests_whole_run"], dict(requests=count + 1)),
+                                   (report["requests_whole_run"], dict(retries=1)),
+                                   (report["requests"], dict(http_attempts=count - 1)),
+                                   (report["client"], dict(max_in_flight=2))):
+                with (self.subTest(count=count, change=change), patch.dict(target, change),
+                      self.assertRaisesRegex(ValueError, "client activity")):
+                    ab.validate_evidence(row)
+
     def test_both_layouts_are_stable_before_control(self):
         good = [[0, 16, 32, 16, 0, 0, 0, 0], [0, 16, 128, 16, 0, 0, 0, 0]]
         with patch.object(ab.time, "sleep"), patch.object(ab, "source_counts", side_effect=good * 3):
