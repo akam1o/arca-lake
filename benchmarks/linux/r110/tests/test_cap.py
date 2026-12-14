@@ -17,6 +17,7 @@ import math
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from r110 import cap, campaign as c3, common, driver, judge, remote
 from r110.tests import test_c3 as t3
@@ -1116,6 +1117,42 @@ class RefusalFirst(td.EngineBase):
         tl = self.rehearse(False)
         self.assertTrue(tl["admission_gap"])
         self.assertNotIn("d1_quiet_ms", tl)
+
+    def test_quiet_requires_post_chain_reads_on_every_target(self):
+        floor = 1_500_000
+        rows = [{"target": target, "status": "partial", "started_wall_ms": floor,
+                 "ended_wall_ms": floor + 1, "values": {key: {"value": 0}}}
+                for target, key in [(cap.CONTROLLER, "arca_controller_gc_backlog"),
+                                    *((n, cap.PENDING) for n in NODES)]]
+        now = floor + 15_001
+        self.assertTrue(driver.rehearsal_quiet(rows, NODES, floor, now, 15_000))
+        self.assertFalse(driver.rehearsal_quiet(rows, NODES, floor, now + 1, 15_000))
+        for row in rows:
+            for change in (dict(started_wall_ms=floor - 1), dict(started_wall_ms=None),
+                           dict(ended_wall_ms=now + 1), dict(started_wall_ms=floor + 2)):
+                with self.subTest(target=row["target"], change=change), patch.dict(row, change):
+                    self.assertFalse(driver.rehearsal_quiet(rows, NODES, floor, now, 15_000))
+            busy = dict(row, ended_wall_ms=now, values={next(iter(row["values"])): {"value": 1}})
+            self.assertFalse(driver.rehearsal_quiet([busy, *rows], NODES, floor, now, 15_000))
+            self.assertFalse(driver.rehearsal_quiet([*rows, row], NODES, floor, now, 15_000))
+
+    def test_quiet_waits_for_a_new_node_read_after_the_chain_floor(self):
+        samples = self.c.samples
+
+        def delayed():
+            rows = samples()
+            done = self.engine.tl["4"].get("d1_done_ms")
+            if done is not None:
+                floor = done + driver.CHAIN_S * 1000
+                for row in rows:
+                    if row["target"] == NODES[0] and floor <= row["ended_wall_ms"] < floor + 15_000:
+                        row["started_wall_ms"] = floor - 1
+            return rows
+
+        self.c.samples = delayed
+        tl = self.rehearse(True)
+        self.assertGreaterEqual(tl["d1_quiet_ms"] - tl["d1_done_ms"], driver.CHAIN_S * 1000 + 15_000)
+        self.assertEqual(self.criteria()[1], judge.PASSED)
 
     def test_no_quiet_point_past_the_deadline(self):
         self.c.chain.retention = 3000

@@ -57,6 +57,14 @@ even if quiet was observed later. These aggregate counts check schedule
 completeness, not the spacing of individual requests or continuous
 admission refusal. The exact dispatch clock is a simulation assumption.
 
+For quiet, the rehearsal now requires a zero GC backlog and zero pending
+records on every node from reads that **started** at or after the chain
+floor (1,500 s from the final D1 ACK). Each read must end by the poll
+and within one sampling interval of it, matching C1b's freshness limit.
+A read straddling the floor cannot establish quiet just because the poll
+occurred later. The driver waits for fresh evidence within the original
+3,000 s deadline.
+
 ## Proposed refusal-first attribution (offline only)
 
 Use the [cohort lower bound](r110-cohort-accounting.md) with all smoke
