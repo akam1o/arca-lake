@@ -222,33 +222,53 @@ pub async fn resolve_many<S: KvStore>(
     loop {
         let page = next_page(store, &mut range).await?;
         let more = page.len() == PAGE as usize;
+        let mut hits = Vec::new();
         for (record_key, bytes) in page {
             let record = decode::<VersionRecord>(&bytes)?;
             if let Some(index) = pending.remove(record.version_id.as_str()) {
-                results[index] = bind(store, bucket, bucket_id, key, record_key, record).await?;
+                if record.delete_marker {
+                    results[index] = Lookup::DeleteMarker;
+                } else {
+                    hits.push((index, record_key, record));
+                }
                 if pending.is_empty() {
-                    return Ok(results);
+                    break;
                 }
             }
         }
-        if !more {
+        if !hits.is_empty() {
+            // get_many preserves key order. Only fetch requested data versions,
+            // never unrelated history or a delete marker's generation.
+            let keys: Vec<_> = hits
+                .iter()
+                .map(|(_, _, r)| keys::gen_header(&r.generation))
+                .collect();
+            let headers = transact(store, &keys, |tx, keys| {
+                Box::pin(async move { Ok(tx.get_many(keys).await?) })
+            })
+            .await?;
+            if headers.len() != hits.len() {
+                return Err(MetaError::Codec("incomplete dataset header batch".into()));
+            }
+            for ((index, record_key, record), bytes) in hits.into_iter().zip(headers) {
+                let header = decode(&bytes.ok_or(MetaError::NoSuchGeneration)?)?;
+                results[index] = bind(bucket, bucket_id, key, record_key, record, header)?;
+            }
+        }
+        if pending.is_empty() || !more {
             return Ok(results);
         }
     }
 }
 
-async fn bind<S: KvStore>(
-    store: &S,
+fn bind(
     bucket: &str,
     bucket_id: u64,
     key: &str,
     record_key: Vec<u8>,
     record: VersionRecord,
+    header: GenerationHeader,
 ) -> Result<Lookup> {
-    if record.delete_marker {
-        return Ok(Lookup::DeleteMarker);
-    }
-    let header = super::object::get_generation(store, &record.generation).await?;
     if header.state != GenState::Committed {
         return Ok(Lookup::Missing);
     }

@@ -75,8 +75,8 @@ fn one_history_walk_serves_an_out_of_order_batch() {
             .await
             .unwrap();
         let mut versions = Vec::new();
-        for _ in 0..130 {
-            versions.push(put(&store.0, 0).await);
+        for i in 0..130 {
+            versions.push(put(&store.0, i % 3).await);
         }
         let ids: Vec<_> = versions[..64]
             .iter()
@@ -100,13 +100,26 @@ fn one_history_walk_serves_an_out_of_order_batch() {
         assert_eq!(store.1.swap(0, Ordering::Relaxed), 258);
         let results = resolve_many(&store, "b", "k", &ids).await.unwrap();
         assert_eq!(results.len(), ids.len());
-        // One bucket, three history pages and one header per hit.
-        assert_eq!(store.1.load(Ordering::Relaxed), 68);
+        // One bucket, three history pages and two header batches (62 + 2).
+        assert_eq!(store.1.swap(0, Ordering::Relaxed), 6);
         for (result, expected) in results.iter().zip(&versions) {
             let Lookup::Object(bound) = result else {
                 panic!("lost version")
             };
             assert_eq!(bound.version().generation, expected.generation);
+        }
+        let recent: Vec<_> = versions[66..]
+            .iter()
+            .map(|v| v.version_id.as_str())
+            .collect();
+        let results = resolve_many(&store, "b", "k", &recent).await.unwrap();
+        assert_eq!(store.1.load(Ordering::Relaxed), 3);
+        for (result, expected) in results.iter().zip(&versions[66..]) {
+            let Lookup::Object(bound) = result else {
+                panic!("lost recent version")
+            };
+            let chunks = bound.chunks(&store.0, 2).await.unwrap().unwrap();
+            assert!(chunks.iter().all(|c| c.generation == expected.generation));
         }
     });
 }
