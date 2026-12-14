@@ -363,12 +363,15 @@ pub(super) async fn run<S: KvStore>(store: &S, args: &Args) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arca_lake_metadata::KvError;
+    use arca_lake_metadata::kv::Limits;
     use arca_lake_metadata::mem::MemKv;
     use arca_lake_metadata::ops::{bucket, cluster, compat, object};
     use arca_lake_metadata::records::{
         CachePlacement, ChunkRecord, DurablePlacement, GroupMember, GroupRecord, GroupRole,
         GroupState, Versioning,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn group(scheme: &str, k: u16, m: u16) -> GroupRecord {
         GroupRecord {
@@ -463,9 +466,8 @@ mod tests {
 
     #[tokio::test]
     async fn planning_boundary_only_reads_global_keys_in_one_transaction() {
-        use arca_lake_metadata::kv::{KeyRange, Limits};
-        use arca_lake_metadata::{KvError, Txn, keys};
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use arca_lake_metadata::kv::KeyRange;
+        use arca_lake_metadata::{Txn, keys};
 
         struct Global(MemKv, AtomicUsize);
         struct Restricted(<MemKv as KvStore>::Tx);
@@ -578,24 +580,19 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn full_manifest_of_absent_keys_needs_one_lookup_per_key() {
-        use arca_lake_metadata::KvError;
-        use arca_lake_metadata::kv::Limits;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct Counting(MemKv, AtomicUsize);
-        impl KvStore for Counting {
-            type Tx = <MemKv as KvStore>::Tx;
-            async fn begin(&self) -> Result<Self::Tx, KvError> {
-                self.1.fetch_add(1, Ordering::Relaxed);
-                self.0.begin().await
-            }
-            fn limits(&self) -> Limits {
-                self.0.limits()
-            }
+    struct Counting(MemKv, AtomicUsize);
+    impl KvStore for Counting {
+        type Tx = <MemKv as KvStore>::Tx;
+        async fn begin(&self) -> Result<Self::Tx, KvError> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.begin().await
         }
+        fn limits(&self) -> Limits {
+            self.0.limits()
+        }
+    }
 
+    async fn manifest_store() -> Counting {
         let store = Counting(MemKv::default(), AtomicUsize::new(0));
         compat::init(&store.0, &arca_lake_controller::capabilities(), "test", 1)
             .await
@@ -603,6 +600,94 @@ mod tests {
         bucket::create_bucket(&store.0, "inputs", Versioning::Enabled, 1)
             .await
             .unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn full_manifest_of_retained_shards_accounts_for_partial_cache() {
+        let store = manifest_store().await;
+        let kv = &store.0;
+        let cache_group = cluster::create_group(kv, group("replication-v1", 1, 1))
+            .await
+            .unwrap();
+        let copy = CachePlacement {
+            tier: "fast".into(),
+            group_id: cache_group.id,
+            epoch: 1,
+            bytes: 8192,
+            pinned: false,
+            last_access_ms: 4,
+            created_ms: 4,
+        };
+        let info = object::CommitInfo {
+            size: 4096,
+            chunk_count: 1,
+            ..Default::default()
+        };
+        let mut entries = Vec::with_capacity(MAX_ENTRIES);
+        for i in (0..MAX_ENTRIES).rev() {
+            let key = format!("shard-{i}");
+            let generation = object::begin_put(kv, "inputs", &key, 1, 60_000)
+                .await
+                .unwrap()
+                .generation;
+            let chunk = ChunkRecord {
+                chunk_id: arca_lake_common::chunk_id(&generation, 0),
+                offset: 0,
+                len: 4096,
+                scheme: "replication-v1".into(),
+                data_shards: 1,
+                parity_shards: 1,
+                crc32c: 0,
+                placement: DurablePlacement {
+                    group_id: 10,
+                    epoch: 1,
+                },
+            };
+            object::append_chunks(kv, &generation, &[(0, chunk)], 2)
+                .await
+                .unwrap();
+            let id =
+                object::commit_put(kv, &generation, &info, &object::Precondition::default(), 3)
+                    .await
+                    .unwrap()
+                    .version_id;
+            if i % 2 == 0 {
+                arca_lake_metadata::ops::cache::insert(kv, &generation, 0, &copy, 0)
+                    .await
+                    .unwrap();
+            }
+            entries.push(format!(
+                r#"{{"bucket":"inputs","key":"{key}","version_id":"{id}"}}"#
+            ));
+        }
+        let json = format!(r#"{{"format":1,"entries":[{}]}}"#, entries.join(","));
+        let usage = arca_lake_metadata::ops::cache::usage(kv, "fast")
+            .await
+            .unwrap();
+        let before = kv.version();
+        let start = std::time::Instant::now();
+        let report = estimate(&store, &args(), parse(json.as_bytes()).unwrap())
+            .await
+            .unwrap();
+        eprintln!(
+            "populated manifest parse and estimate: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(report.unresolved.len(), 0);
+        assert_eq!(report.unique_chunks, MAX_ENTRIES);
+        assert_eq!(report.recorded_chunks, MAX_ENTRIES / 2);
+        assert_eq!(report.recorded_bytes, usage);
+        assert_eq!(report.additional_bytes, usage);
+        assert_eq!(report.protected_bytes, MAX_ENTRIES as u64 * 8192);
+        assert_eq!(kv.version(), before);
+        // Per key: history, header, chunk with placement, final binding.
+        assert_eq!(store.1.load(Ordering::Relaxed), MAX_ENTRIES * 4 + 3);
+    }
+
+    #[tokio::test]
+    async fn full_manifest_of_absent_keys_needs_one_lookup_per_key() {
+        let store = manifest_store().await;
         let before = store.0.version();
         let entries = (0..MAX_ENTRIES)
             .rev()
