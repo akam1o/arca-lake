@@ -100,10 +100,9 @@ def replay(a, path):
                "--concurrency", str(a.concurrency), "--seed", str(a.seed), "--get-trace", str(path)]
     if a.batch_reads:
         command.extend(["--batch-reads", str(a.batch_reads)])
-    if a.batch_reads or a.checkpoint_prefix:
-        # Load the same checks used for archived trials before taking any
-        # snapshots. Isolated Python (-I) does not import sibling modules.
-        checks = runpy.run_path(str(Path(__file__).with_name("tier_compare.py")))
+    # Load the archive checks before any snapshots, even for untimed GETs.
+    # Isolated Python (-I) does not import sibling modules.
+    checks = runpy.run_path(str(Path(__file__).with_name("tier_compare.py")))
     for index, (name, rows) in enumerate(phases(a)):
         trace = "".join(f"{row}\n" for row in rows).encode()
         path.write_bytes(trace)
@@ -113,21 +112,18 @@ def replay(a, path):
         report, checkpoint = run_phase(a, command, index)
         time.sleep(a.settle_secs)
         after, final = snapshot(a)
-        if (report.get("trace_requests") != len(rows) or report["total_ops"] != len(rows)
-                or report["total_errors"] or report["integrity_violations"] or report["ops"]["get"]["missing"]):
-            raise ValueError("incomplete trace or unsupported arcabench")
-        if a.batch_reads:
-            checks["validate_reader"](report)
-            if report.get("reader", {}).get("batch_reads") != a.batch_reads:
-                raise ValueError("missing or inconsistent reader measurements")
+        if (report.get("trace_requests") != len(rows)
+                or any(report.get(k) != getattr(a, k) for k in ("objects", "size", "seed", "concurrency"))):
+            raise ValueError("GET client settings do not match replay")
+        checks["validate_reader"](report)
+        if report.get("reader", {}).get("batch_reads") != a.batch_reads:
+            raise ValueError("missing or inconsistent reader measurements")
         if a.checkpoint_prefix:
             checks["validate_checkpoint"](checkpoint, index, a.checkpoint_objects, a.size, a.seed)
         expected = len(rows) * (a.sample if a.trace == "ranges" else a.size)
-        if report["ops"]["get"]["bytes"] != expected:
-            raise ValueError("GET body size does not match trace")
         change = delta(before, after, expected)
         assembled = change["cache"] + change["durable"]
-        print(json.dumps({
+        row = {
             "mode": a.mode, "trace": a.trace, "phase": name,
             "trace_sha256": hashlib.sha256(trace).hexdigest(),
             "idle_s": a.idle_secs if name == "rollback" else 0,
@@ -138,7 +134,9 @@ def replay(a, path):
             "cache_usage_before_bytes": initial, "cache_usage_after_bytes": final,
             "migration_payload_bytes": sum(change[f"migration_{i}"] for i in range(len(a.node))) if a.node else None,
             "arcabench": report,
-        }, sort_keys=True), flush=True)
+        }
+        checks["validate_bytes"](row)
+        print(json.dumps(row, sort_keys=True), flush=True)
 
 
 def main():

@@ -111,8 +111,10 @@ class Replay(unittest.TestCase):
                                settle_secs=0, node=[], checkpoint_prefix=None)
         reader = dict(batch_reads=1, batches=2, waits=1, positive_waits=1,
                       first_batch_us=100, wait_total_us=50, wait_max_us=50, wait_p99_ms=0.05)
-        get = dict(ops=2, bytes=64, missing=0, errors=0, mismatches=0)
-        report = dict(total_ops=2, trace_requests=2, measured_s=0.0002, total_errors=0, unverified=0,
+        get = dict(ops=2, bytes=64, missing=0, errors=0, mismatches=0, lat_ms_p99=0.1,
+                   mib_per_s=64 / 1048576 / 0.0002)
+        report = dict(workload="get", objects=2, size=32, seed=1, concurrency=2,
+                      total_ops=2, trace_requests=2, measured_s=0.0002, total_errors=0, unverified=0,
                       integrity_violations=0, ops_rejected=0, ops_cancelled=0, ops={"get": get}, reader=reader)
         before = dict(cache=0, durable=0, streamed=0, rejected=0)
         after = before | dict(durable=64, streamed=64)
@@ -131,6 +133,34 @@ class Replay(unittest.TestCase):
                         replay.replay(args, Path(tmp) / "trace")
                         rows = [json.loads(line) for line in out.getvalue().splitlines()]
                         self.assertEqual([r["arcabench"]["reader"] for r in rows], [reader, reader])
+
+    def test_untimed_replay_checks_get_evidence_before_printing(self):
+        path = Path(__file__).parent / "results" / "t2-smoke" / "single-ranges.jsonl"
+        row = json.loads(path.read_text().splitlines()[0])
+        report = row["arcabench"]
+        args = SimpleNamespace(trace="ranges", mode="single", objects=report["objects"], size=report["size"],
+                               sample=row["get_bytes"]["streamed"] // report["total_ops"],
+                               seed=report["seed"], concurrency=report["concurrency"], batch_reads=None,
+                               arcabench="client", endpoint="test", bucket_prefix="bench", settle_secs=0,
+                               node=[], checkpoint_prefix=None)
+        before = dict(cache=0, durable=0, streamed=0, rejected=0)
+        after = before | row["get_bytes"]
+        get = report["ops"]["get"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for target, change in ((report, {}), (report, dict(unverified=1)), (report, dict(seed=999)),
+                                   (report, dict(ops_rejected=1)), (get, dict(mismatches=1)),
+                                   (get, dict(mib_per_s=0)), (get, dict(bytes=1))):
+                with (self.subTest(change=change), patch.dict(target, change),
+                      patch("sys.stdout", new_callable=io.StringIO) as out,
+                      patch.object(replay, "snapshot", side_effect=[(before, None), (after, None)] * 2),
+                      patch.object(replay, "run_phase", return_value=(report, None))):
+                    if change:
+                        with self.assertRaises(ValueError):
+                            replay.replay(args, Path(tmp) / "trace")
+                        self.assertEqual(out.getvalue(), "")
+                    else:
+                        replay.replay(args, Path(tmp) / "trace")
+                        self.assertEqual(len(out.getvalue().splitlines()), 2)
 
     def test_checkpoint_only_replay_checks_writer_before_printing(self):
         path = Path(__file__).parent / "results" / "t2-smoke" / "single-shardsput.jsonl"
