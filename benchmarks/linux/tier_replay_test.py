@@ -28,6 +28,23 @@ def attempts(count):
 
 
 class Replay(unittest.TestCase):
+    def test_uncomparable_trace_stops_before_running_checkpoint_or_get(self):
+        command = ["tier_replay.py", "--endpoint", "test", "--metrics", "test", "--mode", "single",
+                   "--trace", "ranges", "--checkpoint-prefix", "writer"]
+        for objects, seed, valid in ((2, 0, True), (1_000_000, 2**64 - 1, True),
+                                     (1_000_001, 1, False), (2, -1, False), (2, 2**64, False)):
+            argv = command + ["--objects", str(objects), "--seed", str(seed)]
+            with (self.subTest(objects=objects, seed=seed), patch("sys.argv", argv),
+                  patch("sys.stderr", new_callable=io.StringIO), patch.object(replay, "replay") as run):
+                if valid:
+                    replay.main()
+                    run.assert_called_once()
+                else:
+                    with self.assertRaises(SystemExit) as error:
+                        replay.main()
+                    self.assertEqual(error.exception.code, 2)
+                    run.assert_not_called()
+
     def test_pair_batch_size_is_checked_against_the_client(self):
         args = SimpleNamespace(batch_reads=64, arcabench="client", endpoint="test", bucket_prefix="bench")
         reader = dict(batch_reads=64, batches=16, waits=15, positive_waits=15,

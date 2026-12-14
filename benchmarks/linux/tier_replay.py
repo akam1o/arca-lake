@@ -18,6 +18,12 @@ MIGRATION = 'arca_node_written_bytes_total{kind="migration"}'
 OCCUPANCY = "arca_controller_cache_usage_bytes"
 
 
+def valid_trace_settings(objects, seed):
+    """Bound trace allocation and match arcabench's unsigned seed."""
+    return (type(objects) is int and 2 <= objects <= 1_000_000
+            and type(seed) is int and 0 <= seed < 2**64)
+
+
 def phases(a):
     """Reuse the same rows across passes; never infer warmth from pass number."""
     keys = list(range(a.objects))
@@ -181,8 +187,10 @@ def main():
         parser.error("need nonnegative settle time and positive checkpoint count")
     if a.checkpoint_prefix is not None and (not a.checkpoint_prefix or a.checkpoint_prefix == a.bucket_prefix):
         parser.error("checkpoint prefix must be nonempty and distinct from the source")
-    if a.objects < 2 or min(a.size, a.concurrency, a.timeout) < 1:
-        parser.error("need at least two objects and positive size, concurrency and timeout")
+    if not valid_trace_settings(a.objects, a.seed):
+        parser.error("need 2–1,000,000 objects and an unsigned 64-bit seed")
+    if min(a.size, a.concurrency, a.timeout) < 1:
+        parser.error("need positive size, concurrency and timeout")
     if a.trace == "ranges" and not 0 < a.sample <= a.size:
         parser.error("sample must fit the object")
     if a.idle_secs < 0 or (a.trace == "rollback") != (a.idle_secs > 0):

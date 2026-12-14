@@ -93,8 +93,7 @@ One batch has no gaps and a null p99. The p99 is zero when at least
 99% of the gaps are zero. Positive values use the same approximate
 histogram as request latency.
 
-With `--batch-reads` or `--checkpoint-prefix`, keep `tier_compare.py`
-beside `tier_replay.py`.
+Keep `tier_compare.py` beside `tier_replay.py` for every replay.
 Before emitting each JSON line the runner checks verified GET counts,
 wait counters, p99 and the measurement window using the same checks as
 the offline comparison. A failed phase stops the run; discard any earlier
@@ -182,8 +181,9 @@ beside `tier_compare.py`: the comparison regenerates each trace and
 checks its SHA-256 even if all three archives agree. It derives the
 range length from streamed bytes per request and uses the recorded
 seed and object size to reproduce offsets. Use the same Python version
-for replay and comparison. Offline regeneration accepts up to 1,000,000
-objects to bound allocations from archive fields. Shard and range repeats
+for replay and comparison. Both accept 2–1,000,000 objects and unsigned
+64-bit seeds. Replay checks these bounds before allocating the trace or
+launching a checkpoint writer. Shard and range repeats
 must preserve the first pass's trace hash and streamed bytes. The
 rollback phase alone requires a positive idle window. It also checks
 body bytes and throughput with streamed bytes and elapsed time, then
