@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use arca_lake_metadata::ops::{cluster, compat, dataset};
-use arca_lake_metadata::records::{GenId, GroupRecord};
+use arca_lake_metadata::records::GenId;
 use arca_lake_metadata::{KvStore, MetaError};
 use arca_lake_tiering::{cache, durable::Coders};
 use serde::{Deserialize, Serialize};
@@ -104,7 +104,7 @@ impl Estimate {
     fn include(
         &mut self,
         chunks: Vec<dataset::DatasetChunk>,
-        groups: &[GroupRecord],
+        selector: &cache::GroupSelector<'_>,
     ) -> Result<(), &'static str> {
         let report = &mut self.report;
         for chunk in chunks {
@@ -120,8 +120,7 @@ impl Estimate {
                 copy.bytes
             } else {
                 let id = arca_lake_common::chunk_id(&chunk.generation, chunk.index);
-                let group = cache::choose_group(groups.iter(), &report.tier, &id)
-                    .ok_or("no active cache group")?;
+                let group = selector.choose(&id).ok_or("no active cache group")?;
                 let bytes = cache::protected_bytes(&self.coders, group, chunk.len)
                     .map_err(|_| "invalid cache protection")?;
                 report.additional_bytes = report
@@ -171,8 +170,17 @@ async fn estimate<S: KvStore>(
     plan.report.tier.clone_from(&args.cache_tier);
     plan.report.entries = manifest.entries.len();
     let mut entries = HashSet::new();
-    let mut start = None;
-    let mut groups = Vec::new();
+    let allowed: HashSet<_> = args.allowed.iter().collect();
+    let (start, groups) = if manifest.entries.iter().any(|e| allowed.contains(&e.bucket)) {
+        let start = context(store).await?;
+        let groups = dataset::cache_groups(store, &args.cache_tier)
+            .await
+            .map_err(|_| "cannot read cache groups")?;
+        (Some(start), groups)
+    } else {
+        (None, Vec::new())
+    };
+    let selector = cache::GroupSelector::new(&groups, &args.cache_tier);
     let mut remaining = MAX_CHUNKS;
     for (index, entry) in manifest.entries.iter().enumerate() {
         if !entries.insert(entry) {
@@ -180,15 +188,9 @@ async fn estimate<S: KvStore>(
             continue;
         }
         let issue = |reason| Unresolved { index, reason };
-        if !args.allowed.contains(&entry.bucket) {
+        if !allowed.contains(&entry.bucket) {
             plan.report.unresolved.push(issue("denied"));
             continue;
-        }
-        if start.is_none() {
-            start = Some(context(store).await?);
-            groups = dataset::cache_groups(store, &args.cache_tier)
-                .await
-                .map_err(|_| "cannot read cache groups")?;
         }
         let bound =
             match dataset::resolve(store, &entry.bucket, &entry.key, &entry.version_id).await {
@@ -220,7 +222,7 @@ async fn estimate<S: KvStore>(
             plan.report.unresolved.push(issue("other_cache_tier"));
             continue;
         }
-        plan.include(chunks, &groups)?;
+        plan.include(chunks, &selector)?;
     }
     if let Some(before) = start
         && before != context(store).await?
@@ -265,8 +267,8 @@ mod tests {
     use arca_lake_metadata::mem::MemKv;
     use arca_lake_metadata::ops::{bucket, cluster, object};
     use arca_lake_metadata::records::{
-        CachePlacement, ChunkRecord, DurablePlacement, GroupMember, GroupRole, GroupState,
-        Versioning,
+        CachePlacement, ChunkRecord, DurablePlacement, GroupMember, GroupRecord, GroupRole,
+        GroupState, Versioning,
     };
 
     fn group(scheme: &str, k: u16, m: u16) -> GroupRecord {
@@ -410,20 +412,58 @@ mod tests {
     }
 
     #[test]
+    fn mixed_cache_protection_uses_only_active_groups_in_stable_order() {
+        let raw = group(cache::CACHE_SCHEME, 1, 0);
+        let mut repl = group("replication-v1", 1, 1);
+        repl.id = 9;
+        let mut sealed = raw.clone();
+        sealed.id = 2;
+        sealed.state = GroupState::Sealed;
+        let mut other = raw.clone();
+        other.id = 3;
+        other.tier = "other".into();
+        let groups = [repl, other, sealed, raw];
+        let selector = cache::GroupSelector::new(&groups, "fast");
+        let mut plan = Estimate::default();
+        let mut expected = 0;
+        for index in 0..128 {
+            let generation = [5; 16];
+            let id = arca_lake_common::chunk_id(&generation, index);
+            let target =
+                cache::choose_group([&groups[3], &groups[0]].into_iter(), "fast", &id).unwrap();
+            assert_eq!(selector.choose(&id).unwrap().id, target.id);
+            expected += if target.id == 1 { 17 } else { 34 };
+            plan.include(
+                vec![dataset::DatasetChunk {
+                    generation,
+                    index,
+                    len: 17,
+                    placement: None,
+                }],
+                &selector,
+            )
+            .unwrap();
+        }
+        assert!(expected > 128 * 17 && expected < 128 * 34);
+        assert_eq!(plan.report.additional_bytes, expected);
+    }
+
+    #[test]
     fn raw_copy_charges_exact_length_and_total_cannot_wrap() {
         let mut plan = Estimate::default();
         plan.report.tier = "fast".into();
         let groups = [group(cache::CACHE_SCHEME, 1, 0)];
+        let selector = cache::GroupSelector::new(&groups, "fast");
         let raw = |index| dataset::DatasetChunk {
             generation: [1; 16],
             index,
             len: 13,
             placement: None,
         };
-        plan.include(vec![raw(0)], &groups).unwrap();
+        plan.include(vec![raw(0)], &selector).unwrap();
         assert_eq!(plan.report.additional_bytes, 13);
         plan.report.protected_bytes = u64::MAX - 12;
-        assert!(plan.include(vec![raw(1)], &groups).is_err());
+        assert!(plan.include(vec![raw(1)], &selector).is_err());
     }
 
     #[test]
@@ -431,6 +471,7 @@ mod tests {
         let mut plan = Estimate::default();
         plan.report.tier = "fast".into();
         let groups = [group("rs-gf8-v1", 2, 1)];
+        let selector = cache::GroupSelector::new(&groups, "fast");
         let coder = plan.coders.for_group(&groups[0]).unwrap();
         let (_, shards) =
             arca_lake_tiering::durable::encode_chunk(coder.as_ref(), 2, &[0; 129]).unwrap();
@@ -442,7 +483,7 @@ mod tests {
                     len: 129,
                     placement: None,
                 }],
-                &groups,
+                &selector,
             )
             .unwrap();
         }

@@ -128,17 +128,36 @@ pub fn choose_group<'a>(
     tier: &str,
     cid: &[u8; 16],
 ) -> Option<&'a GroupRecord> {
-    let mut candidates: Vec<&GroupRecord> = groups
-        .filter(|g| g.is_cache() && g.tier == tier && g.state == GroupState::Active)
-        .collect();
-    if candidates.is_empty() {
-        return None;
+    GroupSelector::new(groups, tier).choose(cid)
+}
+
+/// Cache candidates for repeated choices against one topology.
+/// Rebuild when the tier or topology changes.
+pub struct GroupSelector<'a> {
+    candidates: Vec<&'a GroupRecord>,
+}
+
+impl<'a> GroupSelector<'a> {
+    /// Filter and order active cache groups once for the entire batch.
+    pub fn new(groups: impl IntoIterator<Item = &'a GroupRecord>, tier: &str) -> Self {
+        let mut candidates: Vec<_> = groups
+            .into_iter()
+            .filter(|g| g.is_cache() && g.tier == tier && g.state == GroupState::Active)
+            .collect();
+        candidates.sort_by_key(|g| g.id);
+        Self { candidates }
     }
-    candidates.sort_by_key(|g| g.id);
-    let mut h = DefaultHasher::new();
-    cid.hash(&mut h);
-    let idx = usize::try_from(h.finish() % candidates.len() as u64).unwrap_or(0);
-    Some(candidates[idx])
+
+    /// Apply the same chunk hash as [`choose_group`] without allocating.
+    pub fn choose(&self, cid: &[u8; 16]) -> Option<&'a GroupRecord> {
+        if self.candidates.is_empty() {
+            return None;
+        }
+        let mut h = DefaultHasher::new();
+        cid.hash(&mut h);
+        let idx = usize::try_from(h.finish() % self.candidates.len() as u64).unwrap_or(0);
+        Some(self.candidates[idx])
+    }
 }
 
 /// Result of a population attempt.
