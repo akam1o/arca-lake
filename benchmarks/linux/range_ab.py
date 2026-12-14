@@ -45,9 +45,16 @@ def digest(rows):
 
 
 def check(report, count, size):
+    # Warmup can alter cache state even when measured operations match.
+    # These single-request workloads must have no extra HTTP attempts.
+    if (report["warmup_s"] or report["ops_rejected_whole_run"]
+            or report["client"]["max_in_flight"] != 1 or report["retries"]
+            or any(r["requests"] != count or r["http_attempts"] != count or r["retries"]
+                   for r in (report["requests"], report["requests_whole_run"]))):
+        raise ValueError("unexpected client activity or warmup")
     if (report["total_ops"] != count or report["total_errors"] or report["integrity_violations"]
             or report["ops_rejected"] or report["ops_cancelled"] or report["client"]["client_saturated"]
-            or report["requests"]["retries"] or report["ops"][report["workload"]]["bytes"] != count * size):
+            or report["unverified"] or report["ops"][report["workload"]]["bytes"] != count * size):
         raise ValueError("incomplete, retried or client-limited run")
 
 
@@ -222,7 +229,7 @@ def validate_evidence(row):
         op = report["ops"][workload]
         if (report["workload"] != workload or report["size"] != SIZE or report["seed"] != row["seed"]
                 or report["objects"] != (KEYS if workload == "get" else writes)
-                or report["concurrency"] != 1 or report["unverified"] or op["missing"]
+                or report["concurrency"] != 1 or op["missing"]
                 or op["ops"] != count or op["errors"] or op["mismatches"]
                 or not 0 < report["measured_s"] < math.inf
                 or not math.isclose(op["mib_per_s"], count * size / MIB / report["measured_s"])):
