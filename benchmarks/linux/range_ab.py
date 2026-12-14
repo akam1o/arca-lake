@@ -84,10 +84,14 @@ def source_counts(url):
 
 def verify_totals(urls, writes=0, durable=0, streamed=0):
     """Absolute counts catch traffic between phase snapshots on either gateway."""
+    return check_totals([source_counts(url) for url in urls], writes, durable, streamed)
+
+
+def check_totals(observed, writes, durable, streamed):
     expected = [[0, KEYS + writes, (KEYS + writes) * (SIZE // (4 * MIB)), KEYS + writes,
                  0, durable, streamed, 0],
                 [0, KEYS, KEYS * (SIZE // MIB), KEYS, 0, 0, 0, 0]]
-    if [source_counts(url) for url in urls] != expected:
+    if observed != expected:
         raise ValueError("expected idle gateways with only scheduled source and trial traffic")
     return [counts[2] for counts in expected]
 
@@ -318,6 +322,39 @@ def crossover_plan():
                            written=(2 * KEYS + position * 2 * FIXED_WRITES) * SIZE)
 
 
+def rehearse_crossover(rows):
+    """Replay saved deltas against planned cumulative counters, never timings."""
+    if any(not row.get("equal_setup") for row in rows):
+        raise ValueError("crossover rehearsal requires equal source setup")
+    measurements_for(rows, range(len(ORDER)))
+    archived = {(r["seed"], r["chunk_bytes"] // MIB): r for r in rows}
+    finals = {}
+    for period in crossover_plan():
+        row = archived[period["seed"], period["layout"]]
+        if period["position"] == 1:
+            large, small = row["equal_setup"]["placements"]
+            writer = [0, KEYS, large, KEYS, 0, 0, 0, 0]
+            uploader = [0, KEYS, small, KEYS, 0, 0, 0, 0]
+            writes = durable = streamed = 0
+        phases = {name: (count * size, expected) for name, _, count, size, expected
+                  in traces(period["seed"], FIXED_READS, period["layout"] * MIB)}
+        for step in ("control", "full", "range"):
+            if step != "full":
+                put = row["control_phases" if step == "control" else "paired_phases"]
+                for i, phase in enumerate(("total", "shard_write", "commit"), 1):
+                    writer[i] += put[phase]["count"]
+                writes += FIXED_WRITES
+            if step != "control":
+                for i, key in enumerate(("cache", "durable", "streamed", "rejected"), 4):
+                    writer[i] += row[step]["delta"][key]
+                streamed += phases[step][0]
+                durable += phases[step][1]
+            check_totals([writer, uploader], writes, durable, streamed)
+        if period["position"] == 2:
+            finals[period["cluster"]] = tuple(writer)
+    return finals
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(required=True, dest="command")
@@ -335,6 +372,8 @@ def main():
     sub.add_parser("control-spread", help="offline pre-GET variation for equal-source A/B or A/A").add_argument(
         "files", nargs=len(ORDER), type=Path)
     sub.add_parser("crossover-plan", help="offline only: show balanced read order and logical byte budgets")
+    sub.add_parser("crossover-rehearsal", help="simulate cumulative counters from equal-source A/B deltas").add_argument(
+        "files", nargs=len(ORDER), type=Path)
     args = parser.parse_args()
     if args.command == "crossover-plan":
         print("Offline plan only. Upload data4 then data1 once per cluster; use a 4 MiB writer.")
@@ -345,7 +384,12 @@ def main():
                   f'full_sha256={p["hashes"][0]} range_sha256={p["hashes"][1]}')
     elif hasattr(args, "files"):
         rows = [json.loads(p.read_text()) for p in args.files]
-        if args.command == "control-spread":
+        if args.command == "crossover-rehearsal":
+            finals = rehearse_crossover(rows)
+            print("Simulated final writer counters only; no crossover timings.")
+            for cluster, counts in finals.items():
+                print(f"{cluster}: puts={counts[1]} placements={counts[2]} durable={counts[5]} streamed={counts[6]}")
+        elif args.command == "control-spread":
             print("Before any GET: larger / smaller within each pair (diagnostic only)")
             for left, right, ratios in zip(rows[::2], rows[1::2], control_spread(rows), strict=True):
                 print(f'{left["index"]}/{right["index"]}: ' + " ".join(f"{k}={v:.4f}" for k, v in ratios.items()))

@@ -163,3 +163,28 @@ cluster and report standalone PUT drift by period. Do not pool periods
 as independent fresh trials. A reversal by order suggests carryover or
 time drift; identical hashes alone do not rule either out. This plan
 does not run the workload or provide evidence for changing defaults.
+
+### Rehearse the counter checks
+
+From `benchmarks/linux/`, replay the six saved equal-source A/B summaries
+in both planned orders, without starting clients or contacting gateways:
+
+```bash
+python3 -I range_ab.py crossover-rehearsal results/t3-equal/equal-{0..5}.json
+```
+
+Start each simulated cluster with the two uploads. Add the archived
+PUT phase counts and GET byte deltas after each control, full and range
+step. Check the cumulative totals against the trace geometry at all 36
+boundaries. Carry counters into period two without repeating the uploads.
+The writer ends with 1,040 PUTs, 2,080 placements and 2,952,790,016
+streamed bytes. The other gateway stays at 16 PUTs and 128 placements.
+
+| Seed | Final durable bytes, 4 then 1 MiB | Final durable bytes, 1 then 4 MiB |
+| ---: | ---: | ---: |
+| 1 | 42,826,989,568 | 42,826,989,568 |
+| 2 | 42,833,281,024 | 42,833,281,024 |
+| 3 | 42,766,172,160 | 42,766,172,160 |
+
+The same deltas are reused in reverse order. Matching final totals check
+the accounting only; they say nothing about latency or carryover.

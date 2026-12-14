@@ -45,6 +45,24 @@ class RangeAB(unittest.TestCase):
                     self.assertEqual(p["hashes"], (row["full"]["sha256"], row["range"]["sha256"]))
                     self.assertEqual(p["assembled"], sum(row[k]["delta"]["durable"] for k in ("full", "range")))
 
+    def test_crossover_carries_counters_across_periods_but_not_clusters(self):
+        root = Path(__file__).parent / "results" / "t3-equal"
+        rows = [json.loads((root / f"equal-{i}.json").read_text()) for i in range(6)]
+        with (patch.object(ab.replay, "scrape", side_effect=AssertionError),
+              patch.object(ab, "check_totals", wraps=ab.check_totals) as check):
+            finals = ab.rehearse_crossover(rows)
+        self.assertEqual(len(finals), 6)
+        self.assertEqual([call.args[1] for call in check.call_args_list], [256, 256, 512, 768, 768, 1024] * 6)
+        for seed in (1, 2, 3):
+            durable = sum(r[name]["delta"]["durable"] for r in rows if r["seed"] == seed
+                          for name in ("full", "range"))
+            for first in (1, 4):
+                self.assertEqual(finals[f"cross-{seed}-{first}first"],
+                                 (0, 1040, 2080, 1040, 0, durable, 2816 * ab.MIB, 0))
+        rows[0].pop("equal_setup")
+        with self.assertRaisesRegex(ValueError, "equal source"):
+            ab.rehearse_crossover(rows)
+
     def test_repeated_trial_reads_only_the_baseline_after_both_uploads(self):
         args = SimpleNamespace(index=8, endpoint="writer", source_endpoint="small", metrics="a",
                                source_metrics="b", arcabench="bench", prefix="aa")
