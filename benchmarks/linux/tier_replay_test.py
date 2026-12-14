@@ -123,7 +123,8 @@ class Replay(unittest.TestCase):
                            dict(ops={"get": get | dict(mismatches=1)}), dict(ops={"get": get | dict(ops=1)}),
                            dict(reader=None), dict(ops_cancelled=1)):
                 with (self.subTest(change=change), patch("sys.stdout", new_callable=io.StringIO) as out,
-                      patch.object(replay, "snapshot", side_effect=[(before, None), (after, None)] * 2),
+                      patch.object(replay, "snapshot", side_effect=[(before, None), (after, None),
+                                   (after, None), ({k: 2 * v for k, v in after.items()}, None)]),
                       patch.object(replay, "run_phase", return_value=(report | change, None))):
                     if change:
                         with self.assertRaises(ValueError):
@@ -152,7 +153,8 @@ class Replay(unittest.TestCase):
                                    (get, dict(mib_per_s=0)), (get, dict(bytes=1))):
                 with (self.subTest(change=change), patch.dict(target, change),
                       patch("sys.stdout", new_callable=io.StringIO) as out,
-                      patch.object(replay, "snapshot", side_effect=[(before, None), (after, None)] * 2),
+                      patch.object(replay, "snapshot", side_effect=[(before, None), (after, None),
+                                   (after, None), ({k: 2 * v for k, v in after.items()}, None)]),
                       patch.object(replay, "run_phase", return_value=(report, None))):
                     if change:
                         with self.assertRaises(ValueError):
@@ -161,6 +163,37 @@ class Replay(unittest.TestCase):
                     else:
                         replay.replay(args, Path(tmp) / "trace")
                         self.assertEqual(len(out.getvalue().splitlines()), 2)
+
+    def test_gap_traffic_stops_the_next_client_but_background_work_can_continue(self):
+        path = Path(__file__).parent / "results" / "t2-smoke" / "single-shards.jsonl"
+        row = json.loads(path.read_text().splitlines()[0])
+        get = row["arcabench"]
+        args = SimpleNamespace(trace="shards", objects=get["objects"], size=get["size"],
+                               seed=get["seed"], concurrency=get["concurrency"], batch_reads=None,
+                               arcabench="client", endpoint="test", bucket_prefix="bench", settle_secs=0,
+                               node=["node"], checkpoint_prefix=None)
+        start = dict(cache=0, durable=0, streamed=0, rejected=1, migration_0=0)
+        end = start | row["get_bytes"]
+        for mode, key, diff, allowed in (("single", "streamed", 1, False), ("cache", "cache", 1, False),
+                                         ("migration", "durable", 1, False), ("single", "durable", -1, False),
+                                         ("single", "migration_0", 1, False), ("migration", "migration_0", 1, True),
+                                         ("cache", "rejected", 1, True), ("cache", "rejected", -1, False)):
+            args.mode = mode
+            second = end | {key: end[key] + diff}
+            final = {k: second[k] + end[k] - start[k] for k in end}
+            with (self.subTest(mode=mode, key=key, diff=diff), tempfile.TemporaryDirectory() as tmp,
+                  patch("sys.stdout", new_callable=io.StringIO) as out,
+                  patch.object(replay, "snapshot", side_effect=[(s, None) for s in (start, end, second, final)]),
+                  patch.object(replay, "run_phase", return_value=(get, None)) as run):
+                if allowed:
+                    replay.replay(args, Path(tmp) / "trace")
+                    repeat = json.loads(out.getvalue().splitlines()[1])
+                    self.assertEqual(repeat["migration_payload_bytes"], 0)
+                    self.assertEqual(repeat["cache_admissions_rejected"], 0)
+                else:
+                    with self.assertRaisesRegex(ValueError, "between phases"):
+                        replay.replay(args, Path(tmp) / "trace")
+                    self.assertEqual(run.call_count, 1)
 
     def test_single_replay_stops_before_emitting_cache_hits(self):
         path = Path(__file__).parent / "results" / "t2-smoke" / "cache-shards.jsonl"

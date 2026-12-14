@@ -37,6 +37,13 @@ measurements are null. Keep the gateway free of other reads, including
 between phases. Discard trials with restarts, resets, errors or incomplete
 output. A decrease detects some, but not all, counter resets.
 
+Before launching the next client, replay compares its opening counters
+with the previous phase's closing counters. Any change in GET byte
+counters or decrease in a sampled cumulative counter invalidates the run.
+Background migration in `migration` and delayed cache admission rejections
+in `cache` may advance in the gap; neither is charged to a phase. This
+live check cannot be reconstructed from archived phase deltas alone.
+
 Both replay and comparison reject cache reads, admission rejections or
 nonzero sampled cache occupancy outside `cache`, and migration writes
 outside `migration`. Migration requires a measured payload delta, which
