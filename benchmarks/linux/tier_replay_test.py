@@ -306,7 +306,9 @@ class Replay(unittest.TestCase):
         root = Path(__file__).parent / "results" / "t2-smoke"
         for field, value in (("first", 0), ("client_overlap_s", 0), ("client_overlap_s", float("nan")),
                              ("ops_cancelled", 1), ("bytes", 1), ("ops", 3), ("concurrency", 2),
-                             ("seed", 99), ("lat_ms_p99", float("inf"))):
+                              ("seed", 99), ("lat_ms_p99", float("inf")), ("lat_ms_p99", 1),
+                              ("lat_ms_mean", 0), ("lat_ms_max", 1), ("mib_per_s", 1),
+                              ("measured_s", 0), ("size_max", 1), ("layout", "hashed"), ("unverified", 1)):
             trials = [[json.loads(line) for line in (root / f"{mode}-rangesput.jsonl").read_text().splitlines()]
                       for mode in ("single", "cache", "migration")]
             for rows in trials:
@@ -320,6 +322,28 @@ class Replay(unittest.TestCase):
             rows[1]["checkpoint"] = None
         with self.assertRaisesRegex(ValueError, "missing checkpoint"):
             list(compare.compare(trials))
+
+    def test_checkpoint_single_writer_clock_and_nearest_rank_boundary(self):
+        path = Path(__file__).parent / "results" / "t2-smoke" / "single-shardsput.jsonl"
+        cp = json.loads(path.read_text().splitlines()[0])["checkpoint"]
+        writer = cp["arcabench"]
+        put = writer["ops"]["put"]
+        # Process overlap includes startup and may exceed measured time.
+        cp["client_overlap_s"] = 2
+        for n in (99, 100):
+            writer.update(objects=n, total_ops=n, measured_s=1, **attempts(n))
+            put.update(ops=n, bytes=n * writer["size"], mib_per_s=n * writer["size"] / 1048576,
+                       lat_ms_mean=10, lat_ms_p99=20, lat_ms_max=20)
+            check = (cp, 0, n, writer["size"], writer["seed"])
+            compare.validate_checkpoint(*check)
+            with patch.dict(put, lat_ms_mean=11), self.assertRaisesRegex(ValueError, "latency"):
+                compare.validate_checkpoint(*check)
+            with patch.dict(put, lat_ms_p99=15):
+                if n == 99:
+                    with self.assertRaisesRegex(ValueError, "latency"):
+                        compare.validate_checkpoint(*check)
+                else:
+                    compare.validate_checkpoint(*check)
 
     def test_phase_counts_and_idle_windows_follow_all_five_workloads(self):
         for objects in (2, 17, 64):

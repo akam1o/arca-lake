@@ -131,7 +131,12 @@ runner checks PUT completion and byte counts, not subsequent readback.
 Both the runner and offline comparison check the writer's seed and
 size, concurrency, operation counts, errors, index range and positive
 client overlap. The comparison rejects skipped bursts or repeated key
-ranges even if all three modes contain the same mistake.
+ranges even if all three modes contain the same mistake. Both checks
+recompute PUT throughput from the writer's measured duration and require
+the sum of its serial PUT latencies to fit that duration. For fewer
+than 100 PUTs the nearest-rank p99 must equal the maximum. In particular,
+the default four-PUT burst reports its slowest write, not a stable
+estimate of a sustained workload's tail.
 `checkpoint` contains its arcabench report, first index and overlap of
 the two client processes in seconds, including startup. This is a finite
 burst, not a constant write rate or proof of simultaneous server I/O.
