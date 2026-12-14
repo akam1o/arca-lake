@@ -62,6 +62,24 @@ def validate_reader(report):
             or (waits and (type(p99) not in (int, float) or not 0 <= p99 <= longest / 1000
                            or (p99 == 0) != (positive <= waits // 100)))):
         raise ValueError("invalid reader p99")
+    if p99:
+        # arcabench Hist reports the upper edge of a 2% bucket, capped
+        # at the observed maximum. Allow roundoff at integer µs boundaries.
+        tail = waits // 100
+        if not tail:
+            if p99 != longest / 1000:
+                raise ValueError("reader p99 must equal the maximum")
+            return
+        edge = p99 * 1000
+        low = max(1, math.ceil(edge / 1.02 - 1e-6))
+        high = math.floor(edge + 1e-6)
+        # Of the positive waits, one is the maximum. The rank and all
+        # later waits are >= low; those through the rank are <= high.
+        through_rank = positive - tail
+        minimum = through_rank - 1 + tail * low + longest
+        maximum = through_rank * high + tail * longest
+        if low > high or not minimum <= total <= maximum:
+            raise ValueError("reader p99 inconsistent with wait total")
 
 
 def validate_checkpoint(cp, index, count, size, seed):
