@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 validate_reader = runpy.run_path(str(Path(__file__).with_name("tier_compare.py")))["validate_reader"]
+READS = 33 * 31
 
 
 def run(args, path, timed):
@@ -18,10 +19,10 @@ def run(args, path, timed):
                "--workload", "get", "--objects", "33", "--size", "262144", "--seed", "1",
                "--concurrency", "4", "--get-trace", str(path)]
     if timed:
-        command += ["--batch-reads", "4"]
+        command += ["--batch-reads", str(args.batch_reads)]
     report = json.loads(subprocess.check_output(command, timeout=30))
     validate_reader(report)
-    if ((timed and report.get("reader", {}).get("batch_reads") != 4)
+    if ((timed and report.get("reader", {}).get("batch_reads") != args.batch_reads)
             or (not timed and "reader" in report)):
         raise ValueError("unexpected reader configuration")
     return report
@@ -41,7 +42,7 @@ def pairs(args, path, size):
     # Cycle through all keys, including a short final batch. Each phase
     # starts a new client. Reverse the order in alternate pairs.
     suffix = "" if size == 262144 else f" 4113 {size}"
-    count = 33 * 31
+    count = READS
     trace = "".join(f"{i * 17 % 33}{suffix}\n" for i in range(count)).encode()
     path.write_bytes(trace)
     results = []
@@ -65,10 +66,16 @@ def main():
     parser.add_argument("--arcabench", default="target/release/arcabench")
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--bucket-prefix", required=True)
+    parser.add_argument("--batch-reads", type=int, default=4,
+                        help="GETs per timed batch (default 4; require at least two batches)")
     args = parser.parse_args()
+    if not 1 <= args.batch_reads < READS:
+        parser.error(f"--batch-reads must be between 1 and {READS - 1} for a wait p99")
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "reads"
         lines = [line for size in (262144, 65536) for line in pairs(args, path, size)]
+    if args.batch_reads != 4:
+        print(f"batch_reads={args.batch_reads} waits_per_client={(READS - 1) // args.batch_reads}")
     print("\n".join(lines))
 
 

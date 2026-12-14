@@ -21,6 +21,20 @@ spec.loader.exec_module(pairs)
 
 
 class Replay(unittest.TestCase):
+    def test_pair_batch_size_is_checked_against_the_client(self):
+        args = SimpleNamespace(batch_reads=64, arcabench="client", endpoint="test", bucket_prefix="bench")
+        reader = dict(batch_reads=64, batches=16, waits=15, positive_waits=15,
+                      first_batch_us=200, wait_total_us=150, wait_max_us=10, wait_p99_ms=0.01)
+        report = dict(total_ops=1023, trace_requests=1023, measured_s=1, total_errors=0, unverified=0,
+                      integrity_violations=0, ops_rejected=0, ops_cancelled=0,
+                      ops={"get": dict(ops=1023, missing=0, errors=0, mismatches=0)}, reader=reader)
+        with patch.object(pairs.subprocess, "check_output", return_value=json.dumps(report)) as run:
+            pairs.run(args, "trace", True)
+            self.assertEqual(run.call_args.args[0][-2:], ["--batch-reads", "64"])
+            args.batch_reads = 4
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                pairs.run(args, "trace", True)
+
     def test_reader_pairs_preserve_ratio_direction_and_reject_retried_controls(self):
         order = []
         get = dict(ops=1023, bytes=1023 * 65536, missing=0, errors=0, mismatches=0)
