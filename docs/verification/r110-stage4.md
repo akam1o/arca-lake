@@ -74,9 +74,12 @@ The fake-clock hold starts a tick at dispatch and then once per second
 strictly before the driver's stop signal. Its result must account for
 every scheduled attempt with an ACK or refusal. A missing result, a short
 schedule, a live-limit skip or an unknown or unsent PUT prevents credit
-even if quiet was observed later. These aggregate counts check schedule
-completeness, not the spacing of individual requests or continuous
-admission refusal. The exact dispatch clock is a simulation assumption.
+even if quiet was observed later. The driver snapshots the ledger after
+D1 and checks that the hold only appends new operations, one per slot,
+with no reuse of fill or D1 operation IDs. The final response can arrive
+after the stop signal but must be observed by result collection. This
+checks dispatch spacing, not continuous admission refusal. The exact
+dispatch clock is a simulation assumption.
 
 For quiet, the rehearsal now requires a zero GC backlog and zero pending
 records on every node from reads that **started** at or after the chain
@@ -142,7 +145,7 @@ credit for that ambiguity, flat GC, a closed fence or missing coverage
 even when the D1 lower bound is sufficient.
 
 The same model now includes 1,300 admission-refused hold PUTs, one per
-second after D1. `complete_hold` checks the driver's aggregate against
+second after D1. The shared `rehearsal_hold_complete` check compares the driver's aggregate against
 the synthetic hold ledger: each scheduled key needs a distinct operation,
 one intent in its slot and a matching outcome before the next dispatch.
 Repeated keys, early dispatch, retries, mismatched outcomes and an omitted
