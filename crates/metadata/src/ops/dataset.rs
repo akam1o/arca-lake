@@ -351,9 +351,7 @@ async fn chunks<S: KvStore>(
     let mut index = 0u32;
     loop {
         let end = count.min(index.saturating_add(PAGE));
-        // A short last page must also establish that the subspaces end
-        // here. For an exact multiple of PAGE, read one final empty page.
-        let last = end - index < PAGE;
+        let last = end == count;
         let (rows, copies) = transact(
             store,
             (generation, index, end, last, part, root),
@@ -374,9 +372,23 @@ async fn chunks<S: KvStore>(
                         records.begin = keys::gen_chunk(&g, start);
                         placements.begin = keys::cache_placement(&g, start);
                     }
-                    if !last {
-                        records.end = keys::gen_chunk(&g, end);
-                        placements.end = keys::cache_placement(&g, end);
+                    // A short final page has room to expose an extra row.
+                    // For a full final page probe both tails at this same
+                    // read version, rather than starting an empty page.
+                    if end - start == PAGE {
+                        let chunk_end = keys::gen_chunk(&g, end);
+                        let copy_end = keys::cache_placement(&g, end);
+                        if last {
+                            let tails = [
+                                KeyRange::new(chunk_end.clone(), records.end),
+                                KeyRange::new(copy_end.clone(), placements.end),
+                            ];
+                            if tx.get_first_many(&tails).await?.iter().any(Option::is_some) {
+                                return Err(invalid());
+                            }
+                        }
+                        records.end = chunk_end;
+                        placements.end = copy_end;
                     }
                     Ok((
                         tx.get_range(&records, PAGE as usize, false).await?,
