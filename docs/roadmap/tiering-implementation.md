@@ -6,7 +6,9 @@ The IDs below are work items, not releases or issued RFC numbers.
 [T1 counters](../architecture/object-lifecycle.md#measuring-get-amplification)
 are implemented. T2 has a [verified GET replay harness](../../benchmarks/tier-replay.md)
 and a [three-mode smoke comparison with checkpoint PUTs](../../benchmarks/reports/2026-12-14-tier-smoke.md).
-Reader waits, sustained interference and heterogeneous media remain open.
+[Ordered batch waits](../../benchmarks/tier-replay.md#ordered-reader-timing)
+are measured on verified traces. Real training stalls, sustained
+interference and heterogeneous media remain open.
 T3 has an [operator guide](../guide/tiering.md). The first
 [range experiment](../../benchmarks/reports/2026-12-14-range-ab.md)
 reduced amplification but missed the concurrent PUT latency limit.
@@ -68,8 +70,9 @@ single durable tier, with read-through cache, and with durable migration.
 Record topology, protection, cache budget, initial state and policy
 timings. Separate cold and warm trials. Report p99 latency, T1 byte
 counts, occupancy, migration bytes, admission refusals and impact on
-unrelated GET/PUT traffic. Add a reader benchmark for batch wait and
-time to first batch; an S3 replay alone cannot measure GPU stalls.
+unrelated GET/PUT traffic. Use `--batch-reads` to measure time to first
+batch and subsequent waits for a zero-compute consumer. Compare against
+a training reader with real decode and compute before inferring GPU stalls.
 
 **T3 · Ship an operator guide first.** Use T2 to document when to enable
 the cache, adjust `--cache-admit-after-misses`, or use durable migration.
