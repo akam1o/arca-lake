@@ -101,7 +101,11 @@ python3 -I benchmarks/linux/range_ab.py compare equal-{0..5}.json  # after all s
 Upload the same 16 objects first at 4 MiB via gateway 0 and then at
 1 MiB via gateway 1. Total per trial: 544 × 8 MiB. Require three
 gateway samples a second apart with 16 completed PUTs each, respectively
-32 and 128 chunk placements, no PUT in flight and no streamed GET bytes.
+32 and 128 chunk placements, 16 commits, no PUT in flight, no assembled
+or streamed GET bytes and no cache admission rejections. Recheck both
+gateways' cumulative counts after the standalone PUTs and each GET phase.
+Only gateway 0 should see further activity. These live checks can detect
+traffic outside the phase windows; archived deltas alone cannot.
 This checks gateway activity, not device or controller quiescence.
 Only the source bucket selected for GETs varies within each pair.
 Keep the fixed-writer traffic, order and acceptance limits above.

@@ -23,6 +23,7 @@ class RangeAB(unittest.TestCase):
         with (patch.object(ab.subprocess, "run"),
               patch.object(ab.replay, "run_client", return_value=(0, 1, baseline["control"])) as puts,
               patch.object(ab, "verify_setup", return_value=baseline["equal_setup"]),
+              patch.object(ab, "verify_totals") as totals,
               patch.object(ab, "put_snapshot"), patch.object(ab, "put_delta"),
               patch.object(ab.replay, "snapshot", return_value=({}, None)),
               patch.object(ab.replay, "delta", side_effect=[p["delta"] for p in phases]),
@@ -30,6 +31,9 @@ class RangeAB(unittest.TestCase):
               patch.object(ab, "check")):
             result = ab.trial(args)
         self.assertEqual((result["chunk_bytes"], result["seed"]), (4 * ab.MIB, 2))
+        self.assertEqual([c.args[1] for c in totals.call_args_list], [256, 256, 512])
+        self.assertEqual(totals.call_args.args[2:], tuple(sum(p["delta"][k] for p in phases)
+                                                        for k in ("durable", "streamed")))
         self.assertEqual([call.args[0][2] for call in puts.call_args_list], ["writer", "small", "writer"])
         for call in gets.call_args_list:
             self.assertIn("aa-data", call.args[1])
@@ -63,6 +67,7 @@ class RangeAB(unittest.TestCase):
             self.assertFalse(all(ab.summarize(rows)["limits_met"].values()))
         for target, key, value in (
             (rows[0]["range"]["delta"], "durable", 1),
+            (rows[0]["range"]["delta"], "rejected", 1),
             (rows[1]["control"], "unverified", 1),
             (rows[2]["paired_phases"]["shard_write"], "count", 1),
             (rows[3]["range"]["checkpoint"], "client_overlap_s", 0),
@@ -77,15 +82,38 @@ class RangeAB(unittest.TestCase):
             ab.summarize(rows)
 
     def test_both_layouts_are_stable_before_control(self):
-        good = [[0, 16, 32, 0], [0, 16, 128, 0]]
+        good = [[0, 16, 32, 16, 0, 0, 0, 0], [0, 16, 128, 16, 0, 0, 0, 0]]
         with patch.object(ab.time, "sleep"), patch.object(ab, "source_counts", side_effect=good * 3):
             self.assertEqual(ab.verify_setup(("a", "b"))["placements"], [32, 128])
-        for bad in ([0, 16, 32, 0], [1, 16, 128, 0], [0, 16, 128, 1], [0, 0, 0, 0]):
+        for i in range(len(good[1])):
+            bad = good[1].copy()
+            bad[i] += 1
             with patch.object(ab.time, "sleep"), patch.object(ab, "source_counts", side_effect=good * 2 + [good[0], bad]):
                 with self.assertRaisesRegex(ValueError, "idle gateways"):
                     ab.verify_setup(("a", "b"))
+        control = [0, 272, 544, 272, 0, 0, 0, 0]
+        with patch.object(ab, "source_counts", side_effect=[control, good[1]]):
+            ab.verify_totals(("a", "b"), 256)
+        control[5] = 1  # assembled a byte but never streamed it
+        with patch.object(ab, "source_counts", side_effect=[control, good[1]]):
+            with self.assertRaisesRegex(ValueError, "idle gateways"):
+                ab.verify_totals(("a", "b"), 256)
         with self.assertRaisesRegex(ValueError, "source setups"):
             ab.summarize([{"equal_setup": {}}] + [{}] * 5)
+
+    def test_full_read_totals_distinguish_assembled_and_streamed_bytes(self):
+        def scrape():
+            text = ('arca_gateway_put_in_flight 0\n'
+                    'arca_gateway_put_phase_seconds_count{phase="total"} 528\n'
+                    'arca_gateway_put_phase_seconds_count{phase="commit"} 528\n'
+                    'arca_gateway_put_phase_seconds_count{phase="shard_write"} 1056\n'
+                    'arca_gateway_get_streamed_bytes_total 65536\n'
+                    'arca_gateway_get_durable_bytes_total 4194304\n'
+                    'arca_gateway_get_cache_bytes_total 0\n'
+                    'arca_gateway_cache_admissions_rejected_total 0\n')
+            return io.BytesIO(text.encode())
+        with patch.object(ab.replay.urllib.request, "urlopen", return_value=scrape()):
+            self.assertEqual(ab.source_counts("fixture"), [0, 528, 1056, 528, 0, 4194304, 65536, 0])
 
     def test_fixed_writer_histograms(self):
         def scrape(n):
