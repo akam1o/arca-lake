@@ -155,7 +155,10 @@ must preserve the first pass's trace hash and streamed bytes. The
 rollback phase alone requires a positive idle window. It also checks
 body bytes and throughput with streamed bytes and elapsed time, then
 recomputes amplification from cache and durable deltas. These checks
-also apply to archives without batch timings. When `reader` is present,
+also apply to archives without batch timings. Before writing each JSONL
+row, replay checks the GET evidence against gateway bytes and compares
+the client's object count, size, seed, concurrency and batch setting
+with the requested configuration. When `reader` is present,
 it checks uniform batch size, verified operations, wait counts, p99 bounds
 and that first-batch time plus subsequent waits fits `measured_s`.
 With 1–99 waits, nearest-rank p99 is the observed maximum. For longer
