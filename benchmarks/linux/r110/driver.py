@@ -1203,6 +1203,8 @@ class Run:
         if not observing(self.c.samples()) or self.clock.monotonic() >= deadline:
             return False
         tl["d1_start_ms"] = self.host_ms()
+        if start >= tl["d1_start_ms"]:
+            return False
         if not self.run_step(dict(d1, stage="4"), deadline) or self._stopped("4"):
             return False
         records = self.c.ledger_records()
@@ -1210,13 +1212,14 @@ class Run:
         if sorted(acked) != sorted(d1["keys"]):
             return False
         _, first, _, done = cap._deletes(records, ("4",))
-        if done is None or not tl["d1_start_ms"] <= first <= done <= self.host_ms():
+        if done is None or first is None or not tl["d1_start_ms"] <= first <= done <= self.host_ms():
             return False
         tl["d1_done_ms"] = done
         # C1b counts from the last ACK. A delete old enough to be
-        # reclaimed during D1 requires a different attribution rule.
-        floor = cap.GC_GRACE_S + self.cfg["settings"]["reclaim_retention_secs"]
-        if done - first >= floor * 1000:
+        # reclaimed during D1 requires a different attribution rule. Use
+        # Bound.at's earliest possible count, including skew and clock slew.
+        floor = cap.GC_GRACE_S + accounting.earliest_reclaim_s(self.cfg)
+        if done - first >= floor * 1000 - accounting.DELTA_MS:
             tl["early_reclaim_possible"] = True
             return False
         due = done + judge.VALUES["c1b_deadline_s"] * 1000
