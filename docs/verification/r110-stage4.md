@@ -32,6 +32,13 @@ It reserves a baseline probe slot and the load's live headroom before
 the fill. It checks D1 against the acknowledged key set and anchors the
 deadline to the ledger's last ACK, not when the driver retrieves it.
 
+The rehearsal requires a rejecting sample strictly before the first D1
+intent. For the last-ACK baseline, it stops if the delete span reaches
+the earliest plausible count: 600 s GC grace + 600 s retention − 60 s
+skew − 1 s clock margin = 1,139 s with these settings. This matches the
+[cohort accounting](r110-cohort-accounting.md) time allowance. It is a
+guard against premature credit, not a shorter quiet-point deadline.
+
 The tests exercise C1a and C1b on synthetic, uncontaminated counters.
 An observed recovery during D1 prevents starting a hold on a later
 refusal. The driver can still observe quiet for C1b. A gap beyond the

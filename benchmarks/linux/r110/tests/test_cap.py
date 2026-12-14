@@ -1046,6 +1046,15 @@ class RefusalFirst(td.EngineBase):
         self.rehearse(False)
         self.assertFalse(self.c.steps)
 
+    def test_same_tick_refusal_is_not_a_pre_delete_baseline(self):
+        self.c.fill_s = 5460  # align the end of the fill with a sample
+        samples = self.c.samples
+        self.c.samples = lambda: [s for s in samples() if s["target"] != "gateway0"
+                                  or s["ended_wall_ms"] >= self.engine.tl["4"]["start_ms"] + 5_490_000]
+        tl = self.rehearse(False)
+        self.assertEqual(tl["refusal_start_ms"], tl["d1_start_ms"])
+        self.assertEqual([s["kind"] for s in self.c.steps], ["put-until-refused"])
+
     def test_missing_delete_ack_cannot_start_a_hold(self):
         self.c.ledger_records = lambda: self.c.led.records[:-1]
         self.assertNotIn("d1_done_ms", self.rehearse(False))
@@ -1055,6 +1064,33 @@ class RefusalFirst(td.EngineBase):
         deletes = self.c._deletes
         self.c._deletes = lambda keys, stage: deletes(keys, stage, rate=0.1)
         self.assertTrue(self.rehearse(False)["early_reclaim_possible"])
+
+    def delay_final_ack(self, elapsed_ms):
+        deletes = self.c._deletes
+
+        def delayed(keys, stage):
+            first = self.clock.wall_ms()
+            result = deletes(keys, stage)
+            last = self.c.led.records[-1]
+            last["wall_ms"] = first + elapsed_ms
+            last["seconds"] = (last["wall_ms"] - self.c.led.records[-2]["wall_ms"]) / 1000
+            self.c._advance((last["wall_ms"] - self.clock.wall_ms()) / 1000 + 1)
+            return result
+
+        self.c._deletes = delayed
+
+    def test_clock_margin_and_skew_can_put_first_reclaim_at_last_ack(self):
+        # GC grace + retention - skew - clock margin = 600 + 600 - 60 - 1.
+        self.delay_final_ack(1_139_000)
+        tl = self.rehearse(False)
+        self.assertTrue(tl["early_reclaim_possible"])
+        self.assertNotIn("hold", [s["kind"] for s in self.c.steps])
+
+    def test_last_ack_just_before_earliest_reclaim_can_start_hold(self):
+        self.delay_final_ack(1_138_999)
+        tl = self.rehearse(True)
+        self.assertNotIn("early_reclaim_possible", tl)
+        self.assertIn("hold", [s["kind"] for s in self.c.steps])
 
 
 class StagePaths(td.EngineBase):
