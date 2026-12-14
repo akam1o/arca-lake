@@ -450,6 +450,29 @@ def live_limit(result, kind):
     return result.get("counts", {}).get(f"{kind}-live-limit", 0)
 
 
+def rehearsal_hold_limit(result, elapsed_ms, interval_s):
+    """Fake-clock hold: every scheduled tick needs a known PUT outcome."""
+    if not isinstance(result, dict) or result.get("error") or not isinstance(result.get("counts"), dict):
+        return None
+    counts = result["counts"]
+    skipped = counts.get("hold-live-limit", 0)
+    if type(skipped) is not int or skipped < 0:
+        return None
+    if skipped:
+        return skipped
+    # A tick at dispatch, then one per interval strictly before step_done.
+    # Use the driver's clock, not a truncated step's self-reported duration.
+    attempts = result.get("attempts")
+    if (elapsed_ms <= 0 or type(attempts) is not int
+            or attempts != math.ceil(elapsed_ms / (interval_s * 1000))):
+        return None
+    outcomes = {k: v for k, v in counts.items() if k.startswith("op-PUT-")}
+    if (any(k not in ("op-PUT-ack", "op-PUT-refused") or type(v) is not int or v < 0
+            for k, v in outcomes.items()) or sum(outcomes.values()) != attempts):
+        return None
+    return 0
+
+
 def churn_end(result, planned_seconds, rate):
     """The churn step's end as the load reported it: its reason, iterations
     and seconds, and ``done`` only when it ran its planned schedule
@@ -1231,12 +1254,16 @@ class Run:
             return False
         pending = None
         if active:
+            hold_start = self.host_ms()
             pending = self.c.send_step(dict(hold, stage="4", max_seconds=limit - self.clock.monotonic()))
 
+        hold_end = None
+
         def quiet(samples):
-            nonlocal active
+            nonlocal active, hold_end
             if active and not observing(samples):
                 active = False
+                hold_end = self.host_ms()
                 self.c.step_done(pending)
             if tl.get("admission_gap"):
                 return True  # stop the wait, never record a quiet point
@@ -1250,13 +1277,13 @@ class Run:
             self.wait("4", limit, quiet)
         finally:
             if active:
-                tl.update(refusal_end_ms=self.host_ms(),
+                hold_end = self.host_ms()
+                tl.update(refusal_end_ms=hold_end,
                           refusal_ended_by="D1's chain over" if "d1_quiet_ms" in tl else "stage end")
                 self.c.step_done(pending)
             if pending is not None:
                 result = self.c.wait_step(pending, deadline)
-                if result and result.get("attempts", 0) > 0 and not result.get("error"):
-                    tl["hold_live_limit"] = live_limit(result, "hold")
+                tl["hold_live_limit"] = rehearsal_hold_limit(result, hold_end - hold_start, hold["interval"])
         return "d1_quiet_ms" in tl and tl["hold_live_limit"] == 0
 
     def s4(self, st, deadline):

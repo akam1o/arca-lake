@@ -45,6 +45,14 @@ refusal. The driver can still observe quiet for C1b. A gap beyond the
 sampling tolerance stops the rehearsal. A completed stage alone says
 nothing about whether 10% of D1 was reclaimed under refusal.
 
+The fake-clock hold starts a tick at dispatch and then once per second
+strictly before the driver's stop signal. Its result must account for
+every scheduled attempt with an ACK or refusal. A missing result, a short
+schedule, a live-limit skip or an unknown or unsent PUT prevents credit
+even if quiet was observed later. These aggregate counts check schedule
+completeness, not the spacing of individual requests or continuous
+admission refusal. The exact dispatch clock is a simulation assumption.
+
 ## Proposed refusal-first attribution (offline only)
 
 Use the [cohort lower bound](r110-cohort-accounting.md) with all smoke
