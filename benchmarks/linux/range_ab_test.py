@@ -14,6 +14,37 @@ spec.loader.exec_module(ab)
 
 
 class RangeAB(unittest.TestCase):
+    def test_offline_crossover_balances_periods_and_preserves_trace_identity(self):
+        with patch.object(ab.subprocess, "run", side_effect=AssertionError), \
+                patch.object(ab.replay, "scrape", side_effect=AssertionError):
+            plan = list(ab.crossover_plan())
+        self.assertEqual(len(plan), 12)
+        self.assertEqual(len({p["cluster"] for p in plan}), 6)
+        self.assertEqual(len({p[k] for p in plan for k in ("source", "control", "paired")}), 36)
+        for seed in (1, 2, 3):
+            group = [p for p in plan if p["seed"] == seed]
+            self.assertEqual(len({p["hashes"] for p in group}), 1)
+            self.assertEqual({p["streamed"] for p in group}, {1408 * ab.MIB})
+            for position in (1, 2):
+                period = [p for p in group if p["position"] == position]
+                self.assertEqual(sorted(p["layout"] for p in period), [1, 4])
+                self.assertEqual({p["written"] for p in period}, {(256 + 4096 * position) * ab.MIB})
+            for first, second in zip(group[::2], group[1::2], strict=True):
+                self.assertEqual(first["cluster"], second["cluster"])
+                self.assertNotEqual(first["layout"], second["layout"])
+                for p in (first, second):
+                    self.assertTrue(p["source"].endswith(f'data{p["layout"]}'))
+                    self.assertEqual(p["assembled"], next(q["assembled"] for q in group
+                                     if q["position"] != p["position"] and q["layout"] == p["layout"]))
+            self.assertLess(group[1]["assembled"], group[0]["assembled"])
+        root = Path(__file__).parent / "results" / "t3-equal"
+        for i in range(6):
+            row = json.loads((root / f"equal-{i}.json").read_text())
+            for p in plan:
+                if (p["seed"], p["layout"] * ab.MIB) == (row["seed"], row["chunk_bytes"]):
+                    self.assertEqual(p["hashes"], (row["full"]["sha256"], row["range"]["sha256"]))
+                    self.assertEqual(p["assembled"], sum(row[k]["delta"]["durable"] for k in ("full", "range")))
+
     def test_repeated_trial_reads_only_the_baseline_after_both_uploads(self):
         args = SimpleNamespace(index=8, endpoint="writer", source_endpoint="small", metrics="a",
                                source_metrics="b", arcabench="bench", prefix="aa")
