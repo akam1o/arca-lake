@@ -71,7 +71,9 @@ Version 1 is one UTF-8 JSON document:
 Require at least one entry. Reject unknown fields, unsupported formats,
 empty strings, missing or `null` IDs (JSON null or the literal S3 `null`)
 and noncanonical IDs before metadata access. For this format use the
-server's 32 lowercase hexadecimal characters. Do not trim, normalize,
+server's 32 lowercase hexadecimal characters. Apply the PUT key limit
+before any lookup: 1–1,024 UTF-8 bytes after JSON escape decoding,
+not the number of characters or JSON source bytes. Do not trim, normalize,
 URL-decode or interpret keys as paths. Reject oversized input before
 unbounded allocation. Bound bytes, entries, metadata rows per transaction
 and total retained identities; publish limits with the implementation.

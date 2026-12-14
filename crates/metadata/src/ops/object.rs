@@ -1215,7 +1215,12 @@ pub async fn get_generation<S: KvStore>(store: &S, generation: &GenId) -> Result
 
 // ---- helpers -------------------------------------------------------------
 
-fn validate_key(key: &str) -> Result<()> {
+/// Check an object key without normalizing its UTF-8 bytes or accessing storage.
+///
+/// # Errors
+///
+/// [`MetaError::InvalidArgument`] for an empty key or more than 1,024 bytes.
+pub fn validate_key(key: &str) -> Result<()> {
     if key.is_empty() {
         return Err(MetaError::InvalidArgument("empty object key".into()));
     }

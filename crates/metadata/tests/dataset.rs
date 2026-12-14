@@ -91,6 +91,13 @@ fn one_history_walk_serves_an_out_of_order_batch() {
             assert!(resolve_many(&store, "b", "k", &invalid).await.is_err());
         }
         assert_eq!(store.1.load(Ordering::Relaxed), 0);
+        for key in ["", &"é".repeat(513)] {
+            assert!(matches!(
+                resolve(&store, "b", key, ids[0]).await,
+                Err(MetaError::InvalidArgument(_))
+            ));
+        }
+        assert_eq!(store.1.load(Ordering::Relaxed), 0);
         for id in &ids {
             assert!(matches!(
                 resolve(&store, "b", "k", id).await.unwrap(),

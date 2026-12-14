@@ -202,13 +202,14 @@ pub const VERSION_BATCH: usize = PAGE as usize;
 ///
 /// # Errors
 ///
-/// As for [`resolve`], plus empty, oversized or duplicate requests.
+/// As for [`resolve`], plus invalid object keys and empty, oversized or duplicate requests.
 pub async fn resolve_many<S: KvStore>(
     store: &S,
     bucket: &str,
     key: &str,
     versions: &[&str],
 ) -> Result<Vec<Lookup>> {
+    super::object::validate_key(key)?;
     if !(1..=VERSION_BATCH).contains(&versions.len()) {
         return Err(MetaError::InvalidArgument(
             "invalid version batch size".into(),
