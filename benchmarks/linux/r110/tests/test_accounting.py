@@ -11,6 +11,8 @@ failures). Synthetic runs only; never a host measurement."""
 
 import random
 import unittest
+from contextlib import ExitStack
+from unittest.mock import patch
 
 from r110 import accounting, cap, judge
 from r110.tests import acct_model as am
@@ -83,7 +85,78 @@ def refusal_first_witnesses(m, b, start, end):
     return progress, drain
 
 
+def guarded_progress(samples, window, progress):
+    """Test-only corroboration of an attributed sample, not a live verdict."""
+    if not window or progress is None:
+        return False
+    start, end = window
+    ix = cap.Index(samples)
+    if not start <= progress <= end or cap.window_problems(ix, am.NODES, start, end, IV, GAP):
+        return False
+    for target, keys in [(cap.CONTROLLER, cap.REQUIRED_CONTROLLER),
+                         *((node, cap.REQUIRED_NODE) for node in am.NODES)]:
+        for key in keys:
+            if not judge.covered(ix.series(target, key, start, end), start, end, IV, GAP):
+                return False
+    ctl = accounting.Rows(samples, cap.CONTROLLER)
+    if not any(start <= began <= t == progress and cap.RECLAIMED in v for began, t, v in ctl.rows):
+        return False
+    gc = "arca_controller_gc_collected_total"
+    # Evidence of an increase must be wholly inside the rejection bracket.
+    points = [(t, v[gc]["value"]) for began, t, v in ctl.rows if start <= began <= t <= end and gc in v]
+    if not judge.covered(points, start, end, IV, GAP) or points[-1][1] <= points[0][1]:
+        return False
+    # Conversely, unchanged error counters must cover both edges from outside.
+    for key in ("arca_controller_reclaim_refused_total", "arca_controller_reclaim_errors_total"):
+        left = ctl.last_ended_by(start, key)
+        right = ctl.first_started_after(end, key, strict=False)
+        if not left or not right or start - left[1] > IV * GAP or right[1] - end > IV * GAP:
+            return False
+        values = ctl.series(key, left[1], right[1])
+        if not judge.covered(values, left[1], right[1], IV, GAP) or len({v for _, v in values}) != 1:
+            return False
+    return True
+
+
 class Oracle(unittest.TestCase):
+    def test_refusal_progress_needs_covered_gc_clean_edges_and_open_fences(self):
+        m = scenario(rate=1)
+        start, stop = am.ms(T_S - 30), am.ms(T_S + 1500)
+        gc = "arca_controller_gc_collected_total"
+        for sample in m.samples:
+            t = sample["ended_wall_ms"]
+            if sample["target"] == "gateway0" and start <= t <= stop:
+                sample["values"][cap.ADMISSION]["value"] = 3
+            if sample["target"] == cap.CONTROLLER:
+                # The generic accounting fixture otherwise stubs GC at zero.
+                sample["values"][gc]["value"] = sum(
+                    g.collected is not None and am.ms(g.collected) <= sample["started_wall_ms"]
+                    for g in m.gens.values())
+        first = min(s["ended_wall_ms"] for s in m.samples if s["target"] == "gateway0"
+                    and s["ended_wall_ms"] >= start)
+        window = cap.refusal_first_window(m.samples, first, stop, am.ms(T_S), judge.VALUES)
+        self.assertIsNotNone(window)
+        progress, _ = refusal_first_witnesses(m, bound(m), *window)
+        self.assertTrue(guarded_progress(m.samples, window, progress))
+        ctl = accounting.Rows(m.samples, cap.CONTROLLER)
+        with ExitStack() as patches:
+            for _, _, values in ctl.rows:
+                patches.enter_context(patch.dict(values[gc], value=100))
+            self.assertFalse(guarded_progress(m.samples, window, progress))
+        for key in ("arca_controller_reclaim_refused_total", "arca_controller_reclaim_errors_total"):
+            after = ctl.first_started_after(window[1], key, strict=False)
+            with patch.dict(after[2][key], value=1):
+                self.assertFalse(guarded_progress(m.samples, window, progress))
+        for target, key in ((cap.CONTROLLER, gc), (am.NODES[0], "arca_node_delete_fence_open")):
+            rows = cap.Index(m.samples).rows(target, *window)
+            with patch.dict(rows[5][1][key], value=0):
+                self.assertFalse(guarded_progress(m.samples, window, progress))
+            with patch.dict(rows[5][1]), patch.dict(rows[6][1]):
+                for _, values in rows[5:7]:
+                    values.pop(key)
+                self.assertFalse(guarded_progress(m.samples, window, progress))
+        self.assertTrue(guarded_progress(m.samples, window, progress))
+
     def check(self, m, evaluable=True, n=200, late_s=60):
         b = bound(m)
         self.assertEqual(b.problems, [])

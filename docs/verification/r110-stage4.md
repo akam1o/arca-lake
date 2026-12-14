@@ -86,6 +86,17 @@ invalidates coverage; a later refusal cannot extend the first one. The
 show, not unobserved transitions between them. The offline helper does
 not issue a verdict or certify GC, hold ticks or fences.
 
+The test-only `guarded_progress` exercise combines this bracket with
+the cohort bound and the existing CAP window checks. It requires coverage
+of each required controller and node metric, including fence state.
+GC growth must be visible between scrapes wholly inside the bracket.
+For reclaim errors and refusals, unchanged counters must instead span
+the bracket from **outside**: a rise on the first read after the end
+cannot be ruled out as occurring during refusal. The exercise withholds
+credit for that ambiguity, flat GC, a closed fence or missing coverage
+even when the D1 lower bound is sufficient. It does not check hold ticks
+or turn the accounting witness into a campaign verdict.
+
 ## Conditions for a live implementation
 
 1. **Fill before D1.** In a new campaign only, fill until admission
