@@ -118,6 +118,19 @@ def guarded_progress(samples, window, progress):
     return True
 
 
+def corroborated_drain(samples, last_ack, quiet, drain):
+    """Model only: join the full cohort witness to the recorded quiet poll."""
+    floor = last_ack + driver.CHAIN_S * 1000
+    deadline = last_ack + judge.VALUES["c1b_deadline_s"] * 1000
+    if (quiet is None or not floor <= quiet <= deadline or drain is None
+            or not last_ack <= drain <= quiet + 2 * IV):
+        return False
+    # The controller may publish its count after the nodes read zero.
+    # Never use those later samples to backfill the driver's quiet poll.
+    prefix = [s for s in samples if s["ended_wall_ms"] <= quiet]
+    return driver.rehearsal_quiet(prefix, am.NODES, floor, quiet, IV)
+
+
 def complete_hold(records, result, start, stop):
     """Model only: match the one-second hold schedule to its own ledger slice."""
     if driver.rehearsal_hold_limit(result, stop - start, 1) != 0:
@@ -167,7 +180,7 @@ class Oracle(unittest.TestCase):
                     and s["ended_wall_ms"] >= start)
         window = cap.refusal_first_window(m.samples, first, stop, am.ms(T_S), judge.VALUES)
         self.assertIsNotNone(window)
-        progress, _ = refusal_first_witnesses(m, bound(m), *window)
+        progress, drain = refusal_first_witnesses(m, bound(m), *window)
         self.assertTrue(guarded_progress(m.samples, window, progress))
         _, _, _, last_ack = cap._deletes(m.ledgers[0], {"4"})
         records = [r for r in m.ledgers[0] if r["wall_ms"] > last_ack]
@@ -176,6 +189,27 @@ class Oracle(unittest.TestCase):
         self.assertLess(last_ack, dispatch)
         self.assertLess(dispatch, progress)
         self.assertTrue(complete_hold(records, result, dispatch, stop))
+        # Same ledger and observations for progress, hold, drain and quiet.
+        # The quiet window starts at the final ACK plus chain time, not
+        # the first delete plus chain time (the end of this hold).
+        floor = last_ack + driver.CHAIN_S * 1000
+        self.assertLess(stop, floor)
+        self.assertIsNotNone(drain)
+        self.assertLess(progress, drain)
+        self.assertLess(drain, stop)
+        self.assertFalse(corroborated_drain(m.samples, last_ack, stop, drain))
+        quiet = min(s["ended_wall_ms"] for s in m.samples if s["target"] == cap.CONTROLLER
+                    and s["started_wall_ms"] >= floor + IV)
+        self.assertTrue(corroborated_drain(m.samples, last_ack, quiet, drain))
+        self.assertFalse(corroborated_drain(m.samples, last_ack, quiet, None))
+        self.assertTrue(corroborated_drain(m.samples, last_ack, quiet, quiet + 2 * IV))
+        self.assertFalse(corroborated_drain(m.samples, last_ack, quiet, quiet + 2 * IV + 1))
+        for target, key in [(cap.CONTROLLER, "arca_controller_gc_backlog"),
+                            *((n, cap.PENDING) for n in am.NODES)]:
+            latest = max((s for s in m.samples if s["target"] == target and s["ended_wall_ms"] <= quiet),
+                         key=lambda s: s["ended_wall_ms"])
+            with self.subTest(target=target), patch.dict(latest["values"][key], value=1):
+                self.assertFalse(corroborated_drain(m.samples, last_ack, quiet, drain))
         # The same summary and controller evidence cannot distinguish these
         # cases. Only a per-tick ledger check detects the substitutions.
         for index, change in ((2, dict(key="h000000")), (2, dict(wall_ms=dispatch + 999)),
