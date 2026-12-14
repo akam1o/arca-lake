@@ -98,6 +98,9 @@ and total retained identities; publish limits with the implementation.
    or content hash. A zero-byte object contributes no payload. Do not
    use whole-manifest helpers that fetch unbounded part or placement
    ranges. Read cache metadata only for the page being processed.
+   Issue the chunk and cache placement scans concurrently on FoundationDB
+   in one transaction. Each range has its own 64-row limit and cursor:
+   sparse cache entries cannot truncate the chunk page.
    When the final page contains exactly 64 chunks, probe the remaining
    chunk and cache ranges for one row each in that transaction. Reject
    any hit before emitting the page. For a 64-chunk object this reduces

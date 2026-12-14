@@ -185,6 +185,22 @@ pub trait Txn: Send {
         reverse: bool,
     ) -> impl Future<Output = Result<Vec<(Key, Value)>, KvError>> + Send;
 
+    /// Two ordered forward scans at the same read version. Each has its
+    /// own `limit`; backends may issue the two reads concurrently.
+    fn get_range_pair(
+        &mut self,
+        left: &KeyRange,
+        right: &KeyRange,
+        limit: usize,
+    ) -> impl Future<Output = Result<[Vec<(Key, Value)>; 2], KvError>> + Send {
+        async move {
+            Ok([
+                self.get_range(left, limit, false).await?,
+                self.get_range(right, limit, false).await?,
+            ])
+        }
+    }
+
     /// Buffer a write. Size violations surface at commit, as in FoundationDB.
     fn set(&mut self, key: &[u8], value: &[u8]);
 

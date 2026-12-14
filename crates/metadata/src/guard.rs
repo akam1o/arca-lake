@@ -169,6 +169,15 @@ impl<T: Txn> Txn for GuardedTx<T> {
         self.inner.get_first_many(ranges).await
     }
 
+    async fn get_range_pair(
+        &mut self,
+        left: &KeyRange,
+        right: &KeyRange,
+        limit: usize,
+    ) -> Result<[Vec<(Key, Value)>; 2], KvError> {
+        self.inner.get_range_pair(left, right, limit).await
+    }
+
     async fn atomic_add(&mut self, key: &[u8], delta: i64) -> Result<(), KvError> {
         self.dirty = true;
         self.inner.atomic_add(key, delta).await

@@ -58,6 +58,36 @@ fn open() -> Option<FdbKv> {
     Some(kv)
 }
 
+#[test]
+fn paired_dataset_ranges_keep_independent_limits_and_sparse_order() {
+    use arca_lake_metadata::{KvStore, keys};
+    if std::env::var_os("ARCA_FDB_TESTS").is_none() {
+        return;
+    }
+    let path = std::env::var("ARCA_FDB_CLUSTER_FILE").ok();
+    let kv = FdbKv::open(path.as_deref()).unwrap();
+    run(async {
+        // Read our own buffered rows; never commit the synthetic values.
+        let mut tx = kv.begin().await.unwrap();
+        let g = new_gen_id();
+        let chunks = keys::gen_chunks_range(&g);
+        let copies = keys::cache_placements_range(&g);
+        for i in 0..130 {
+            tx.set(&keys::gen_chunk(&g, i), &[1; 1024]);
+            if i % 3 == 0 {
+                tx.set(&keys::cache_placement(&g, i), &i.to_le_bytes());
+            }
+        }
+        for limit in [0, 1, 64, 130] {
+            let [left, right] = tx.get_range_pair(&chunks, &copies, limit).await.unwrap();
+            assert_eq!(left.len(), limit);
+            assert_eq!(right.len(), limit.min(44));
+            assert_eq!(left, tx.get_range(&chunks, limit, false).await.unwrap());
+            assert_eq!(right, tx.get_range(&copies, limit, false).await.unwrap());
+        }
+    });
+}
+
 fn chunk(i: u32) -> (u32, ChunkRecord) {
     (
         i,

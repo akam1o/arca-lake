@@ -258,32 +258,9 @@ pub struct FdbTx {
     trx: Transaction,
 }
 
-impl Txn for FdbTx {
-    async fn get(&mut self, key: &[u8]) -> Result<Option<Value>, KvError> {
-        let v = self.trx.get(key, false).await.map_err(map_err)?;
-        Ok(v.map(|s| s.to_vec()))
-    }
-
-    async fn get_snapshot(&mut self, key: &[u8]) -> Result<Option<Value>, KvError> {
-        let v = self.trx.get(key, true).await.map_err(map_err)?;
-        Ok(v.map(|s| s.to_vec()))
-    }
-
-    fn atomic_add(
-        &mut self,
-        key: &[u8],
-        delta: i64,
-    ) -> impl std::future::Future<Output = Result<(), KvError>> + Send {
-        self.trx.atomic_op(
-            key,
-            &delta.to_le_bytes(),
-            foundationdb::options::MutationType::Add,
-        );
-        std::future::ready(Ok(()))
-    }
-
-    async fn get_range(
-        &mut self,
+impl FdbTx {
+    async fn read_range(
+        &self,
         range: &KeyRange,
         limit: usize,
         reverse: bool,
@@ -324,6 +301,54 @@ impl Txn for FdbTx {
             }
             iteration += 1;
         }
+    }
+}
+
+impl Txn for FdbTx {
+    async fn get(&mut self, key: &[u8]) -> Result<Option<Value>, KvError> {
+        let v = self.trx.get(key, false).await.map_err(map_err)?;
+        Ok(v.map(|s| s.to_vec()))
+    }
+
+    async fn get_snapshot(&mut self, key: &[u8]) -> Result<Option<Value>, KvError> {
+        let v = self.trx.get(key, true).await.map_err(map_err)?;
+        Ok(v.map(|s| s.to_vec()))
+    }
+
+    fn atomic_add(
+        &mut self,
+        key: &[u8],
+        delta: i64,
+    ) -> impl std::future::Future<Output = Result<(), KvError>> + Send {
+        self.trx.atomic_op(
+            key,
+            &delta.to_le_bytes(),
+            foundationdb::options::MutationType::Add,
+        );
+        std::future::ready(Ok(()))
+    }
+
+    async fn get_range(
+        &mut self,
+        range: &KeyRange,
+        limit: usize,
+        reverse: bool,
+    ) -> Result<Vec<(Key, Value)>, KvError> {
+        self.read_range(range, limit, reverse).await
+    }
+
+    async fn get_range_pair(
+        &mut self,
+        left: &KeyRange,
+        right: &KeyRange,
+        limit: usize,
+    ) -> Result<[Vec<(Key, Value)>; 2], KvError> {
+        let (a, b) = futures::future::try_join(
+            self.read_range(left, limit, false),
+            self.read_range(right, limit, false),
+        )
+        .await?;
+        Ok([a, b])
     }
 
     async fn get_many(&mut self, keys: &[Key]) -> Result<Vec<Option<Value>>, KvError> {
