@@ -198,6 +198,19 @@ and no store version change. One isolated Linux debug test process took
 0.36 s and peaked at 15,604 KiB RSS (`/usr/bin/time`, including fixture
 generation). This exercises the entry limit without any chunk traversal.
 
+On 2026-12-15, `full_manifest_of_retained_shards_accounts_for_partial_cache`
+exercised the same limit with 10,000 distinct retained keys in `MemKv`.
+Each had one 4 KiB chunk. With replication two and every other chunk
+cached, the planner matched the cache usage counter (40,960,000 bytes)
+and estimated another 40,960,000 bytes, with no unresolved entries or
+store version change. The 40,003 transaction starts comprise history,
+header, chunk/placement and final binding per key, plus three global
+reads. Three isolated Linux debug runs had median parse and estimate
+time 1.321 s (`--nocapture`); median process time 3.16 s and median
+peak RSS 32,340 KiB include fixture creation and the in-memory store
+(`/usr/bin/time`). This measures metadata only, without storage I/O,
+FoundationDB network latency or concurrent writes.
+
 For multipart objects the planner validates each part header in the
 transaction that reads its first chunk and placement page. The `MemKv`
 test for 65 single-chunk parts counts 68 transactions after version
