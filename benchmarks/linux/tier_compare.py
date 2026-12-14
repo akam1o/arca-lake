@@ -22,9 +22,23 @@ def verified_get(report):
     return get
 
 
+def validate_attempts(report, count):
+    """One HTTP attempt per scheduled GET or checkpoint PUT, including drain."""
+    for field in ("warmup_s", "ops_rejected_whole_run", "retries"):
+        if type(report.get(field)) is not int or report[field] != 0:
+            raise ValueError(f"unexpected replay activity: {field}")
+    expected = {"requests": count, "http_attempts": count, "retries": 0}
+    for period in ("requests", "requests_whole_run"):
+        counters = report.get(period)
+        if not isinstance(counters, dict) or any(
+                type(counters.get(k)) is not int or counters[k] != v for k, v in expected.items()):
+            raise ValueError(f"unexpected HTTP attempts: {period}")
+
+
 def validate_get_payload(report, streamed, ranged):
     """Check the GET summary against an independent expected payload."""
     get = verified_get(report)
+    validate_attempts(report, report["total_ops"])
     size, remainder = divmod(streamed, report["total_ops"])
     if (report["workload"] != "get" or get["bytes"] != streamed or remainder
             or not 0 < size <= report["size"] or (not ranged and size != report["size"])
@@ -116,6 +130,7 @@ def validate_checkpoint(cp, index, count, size, seed):
             or cp["first"] != index * count or not 0 < cp["client_overlap_s"] < math.inf):
         raise ValueError("invalid checkpoint schedule or overlap")
     put = writes["ops"]["put"]
+    validate_attempts(writes, count)
     if (put["ops"] != count or put["bytes"] != count * size or put["missing"] or put["errors"]
             or put["mismatches"] or not 0 <= put["lat_ms_p99"] < math.inf
             or any(writes[k] for k in ("total_errors", "ops_rejected", "ops_cancelled", "integrity_violations"))):

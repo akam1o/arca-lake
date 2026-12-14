@@ -37,6 +37,11 @@ measurements are null. Keep the gateway free of other reads, including
 between phases. Discard trials with restarts, resets, errors or incomplete
 output. A decrease detects some, but not all, counter resets.
 
+Replay, archive comparison and reader timing pairs require exactly one
+HTTP attempt per scheduled GET or checkpoint PUT in both the measured
+and whole-run client counters. Warmup, retries and whole-run rejections
+invalidate the comparison even when the final payload size is correct.
+
 Before launching the next client, replay compares its opening counters
 with the previous phase's closing counters. Any change in GET byte
 counters or decrease in a sampled cumulative counter invalidates the run.
