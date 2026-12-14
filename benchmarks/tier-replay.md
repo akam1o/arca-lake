@@ -196,9 +196,10 @@ it checks uniform batch size, verified operations, wait counts, p99 bounds
 and that first-batch time plus subsequent waits fits `measured_s`.
 With 1–99 waits, nearest-rank p99 is the observed maximum. For longer
 traces the comparison checks that the wait total is possible given the
-p99 rank, allowing for arcabench's 2% histogram buckets and maximum cap.
-Use
-the same client build for all trials: the measurement clock now starts
+p99 rank. An uncapped positive p99 must be an upper edge of arcabench's
+2% histogram. If capped at the maximum, the ranked wait must fall in
+the same bucket as that maximum. Use the same client build for all
+trials: the measurement clock now starts
 before worker launch, so very short runs can differ from older builds.
 The CSV retains its existing columns; read batch timings from the JSONL.
 Empty CSV cells mean omitted

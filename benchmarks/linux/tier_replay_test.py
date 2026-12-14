@@ -120,7 +120,11 @@ class Replay(unittest.TestCase):
         check(100, 3, 601, edge)
         check(100, 3, 700, edge)
         check(200, 3, 1100, edge)
+        # 492 and 500 us share a bucket capped at 500; 491 does not.
+        check(100, 2, 992, 0.5)
+        check(100, 2, 501, 0.00102)
         for args in ((99, 1, 500, 0.49), (100, 3, 599, edge),
+                     (100, 2, 991, 0.5), (100, 2, 600, 0.1),
                      (100, 3, 703, edge), (200, 3, 690, edge), (100, 2, 501, 0.0005)):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, "reader p99"):
                 check(*args)
