@@ -162,6 +162,22 @@ class Replay(unittest.TestCase):
                         replay.replay(args, Path(tmp) / "trace")
                         self.assertEqual(len(out.getvalue().splitlines()), 2)
 
+    def test_single_replay_stops_before_emitting_cache_hits(self):
+        path = Path(__file__).parent / "results" / "t2-smoke" / "cache-shards.jsonl"
+        row = json.loads(path.read_text().splitlines()[1])
+        get = row["arcabench"]
+        args = SimpleNamespace(trace="shards", mode="single", objects=get["objects"], size=get["size"],
+                               seed=get["seed"], concurrency=get["concurrency"], batch_reads=None,
+                               arcabench="client", endpoint="test", bucket_prefix="bench", settle_secs=0,
+                               node=[], checkpoint_prefix=None)
+        before = dict(cache=0, durable=0, streamed=0, rejected=0)
+        with (tempfile.TemporaryDirectory() as tmp, patch("sys.stdout", new_callable=io.StringIO) as out,
+              patch.object(replay, "snapshot", side_effect=[(before, None), (before | row["get_bytes"], None)]),
+              patch.object(replay, "run_phase", return_value=(get, None))):
+            with self.assertRaisesRegex(ValueError, "unexpected cache"):
+                replay.replay(args, Path(tmp) / "trace")
+            self.assertEqual(out.getvalue(), "")
+
     def test_checkpoint_only_replay_checks_writer_before_printing(self):
         path = Path(__file__).parent / "results" / "t2-smoke" / "single-shardsput.jsonl"
         row = json.loads(path.read_text().splitlines()[0])
@@ -184,6 +200,36 @@ class Replay(unittest.TestCase):
             trials = [[json.loads(line) for line in (root / f"{mode}-{suffix}.jsonl").read_text().splitlines()]
                       for mode in ("single", "cache", "migration")]
             self.assertEqual(len(list(compare.compare(trials))), 6)
+
+    def test_mode_isolation_preserves_optional_metrics_and_detects_mislabeled_runs(self):
+        root = Path(__file__).parent / "results" / "t2-smoke"
+        trials = [[json.loads(line) for line in (root / f"{mode}-ranges.jsonl").read_text().splitlines()]
+                  for mode in ("single", "cache", "migration")]
+        single, cache, migration = (rows[1] for rows in trials)
+        # Omitted instruments differ from a sampled zero; background
+        # eviction can reduce occupancy even while serving cache hits.
+        for row in (single, cache):
+            with patch.dict(row, cache_usage_before_bytes=None, cache_usage_after_bytes=None,
+                            migration_payload_bytes=None):
+                self.assertEqual(len(list(compare.compare(trials))), 6)
+        with patch.dict(cache, cache_usage_after_bytes=0), patch.dict(migration, migration_payload_bytes=0):
+            self.assertEqual(len(list(compare.compare(trials))), 6)
+        for row, change in ((single, dict(cache_usage_before_bytes=1)),
+                            (single, dict(migration_payload_bytes=1)),
+                            (migration, dict(cache_admissions_rejected=1)),
+                            (migration, dict(migration_payload_bytes=None)),
+                            (cache, dict(migration_payload_bytes=1)),
+                            (cache, dict(cache_usage_after_bytes=None)),
+                            (cache, dict(cache_admissions_rejected=-1)),
+                            (migration, dict(migration_payload_bytes=True))):
+            with self.subTest(change=change), patch.dict(row, change), self.assertRaises(ValueError):
+                list(compare.compare(trials))
+        # Preserve total assembled bytes so byte accounting alone passes.
+        for row in (single, migration):
+            counters = row["get_bytes"]
+            with patch.dict(counters, cache=1, durable=counters["durable"] - 1):
+                with self.assertRaisesRegex(ValueError, "unexpected cache"):
+                    list(compare.compare(trials))
 
     def test_matching_checkpoint_errors_across_all_modes_are_not_evidence(self):
         root = Path(__file__).parent / "results" / "t2-smoke"
