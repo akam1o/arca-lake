@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import random
+import runpy
 import subprocess
 import tempfile
 import time
@@ -99,6 +100,9 @@ def replay(a, path):
                "--concurrency", str(a.concurrency), "--seed", str(a.seed), "--get-trace", str(path)]
     if a.batch_reads:
         command.extend(["--batch-reads", str(a.batch_reads)])
+        # Load the same checks used for archived trials before taking any
+        # snapshots. Isolated Python (-I) does not import sibling modules.
+        validate_reader = runpy.run_path(str(Path(__file__).with_name("tier_compare.py")))["validate_reader"]
     for index, (name, rows) in enumerate(phases(a)):
         trace = "".join(f"{row}\n" for row in rows).encode()
         path.write_bytes(trace)
@@ -112,9 +116,8 @@ def replay(a, path):
                 or report["total_errors"] or report["integrity_violations"] or report["ops"]["get"]["missing"]):
             raise ValueError("incomplete trace or unsupported arcabench")
         if a.batch_reads:
-            reader = report.get("reader", {})
-            if (reader.get("batch_reads") != a.batch_reads
-                    or reader.get("batches") != (len(rows) + a.batch_reads - 1) // a.batch_reads):
+            validate_reader(report)
+            if report.get("reader", {}).get("batch_reads") != a.batch_reads:
                 raise ValueError("missing or inconsistent reader measurements")
         expected = len(rows) * (a.sample if a.trace == "ranges" else a.size)
         if report["ops"]["get"]["bytes"] != expected:

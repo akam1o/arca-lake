@@ -3,6 +3,7 @@
 import importlib.util
 import io
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +23,7 @@ class Replay(unittest.TestCase):
                       first_batch_us=130, wait_total_us=70, wait_max_us=70, wait_p99_ms=0.07)
         report = dict(total_ops=5, trace_requests=5, measured_s=0.0002, total_errors=0, unverified=0,
                       integrity_violations=0, ops_rejected=0, ops_cancelled=0,
-                      ops={"get": {"missing": 0}}, reader=reader)
+                      ops={"get": dict(ops=5, missing=0, errors=0, mismatches=0)}, reader=reader)
         compare.validate_reader(report)
         for change in (dict(first_batch_us=140), dict(batches=2), dict(positive_waits=2),
                        dict(wait_max_us=69), dict(wait_p99_ms=None), dict(wait_p99_ms=float("nan")),
@@ -42,6 +43,33 @@ class Replay(unittest.TestCase):
                    for phase in ("first", "repeat")] for mode in ("single", "cache", "migration")]
         with self.assertRaisesRegex(ValueError, "different batch sizes"):
             list(compare.compare(trials))
+
+    def test_live_replay_rejects_invalid_reader_before_printing_phase(self):
+        args = SimpleNamespace(trace="shards", mode="single", objects=2, size=32, seed=1, concurrency=2,
+                               batch_reads=1, arcabench="client", endpoint="test", bucket_prefix="bench",
+                               settle_secs=0, node=[])
+        reader = dict(batch_reads=1, batches=2, waits=1, positive_waits=1,
+                      first_batch_us=100, wait_total_us=50, wait_max_us=50, wait_p99_ms=0.05)
+        get = dict(ops=2, bytes=64, missing=0, errors=0, mismatches=0)
+        report = dict(total_ops=2, trace_requests=2, measured_s=0.0002, total_errors=0, unverified=0,
+                      integrity_violations=0, ops_rejected=0, ops_cancelled=0, ops={"get": get}, reader=reader)
+        before = dict(cache=0, durable=0, streamed=0, rejected=0)
+        after = before | dict(durable=64, streamed=64)
+        with tempfile.TemporaryDirectory() as tmp:
+            for change in ({}, dict(reader=reader | dict(first_batch_us=190)), dict(unverified=1),
+                           dict(ops={"get": get | dict(mismatches=1)}), dict(ops={"get": get | dict(ops=1)}),
+                           dict(reader=None), dict(ops_cancelled=1)):
+                with (self.subTest(change=change), patch("sys.stdout", new_callable=io.StringIO) as out,
+                      patch.object(replay, "snapshot", side_effect=[(before, None), (after, None)] * 2),
+                      patch.object(replay, "run_phase", return_value=(report | change, None))):
+                    if change:
+                        with self.assertRaises(ValueError):
+                            replay.replay(args, Path(tmp) / "trace")
+                        self.assertEqual(out.getvalue(), "")
+                    else:
+                        replay.replay(args, Path(tmp) / "trace")
+                        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+                        self.assertEqual([r["arcabench"]["reader"] for r in rows], [reader, reader])
 
     def test_archives_without_reader_measurements_are_still_comparable(self):
         root = Path(__file__).parent / "results" / "t2-smoke"

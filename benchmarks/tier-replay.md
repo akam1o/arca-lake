@@ -74,6 +74,12 @@ One batch has no gaps and a null p99. The p99 is zero when at least
 99% of the gaps are zero. Positive values use the same approximate
 histogram as request latency.
 
+With `--batch-reads`, keep `tier_compare.py` beside `tier_replay.py`.
+Before emitting each JSON line the runner checks verified GET counts,
+wait counters, p99 and the measurement window using the same checks as
+the offline comparison. A failed phase stops the run; discard any earlier
+lines from that incomplete trial.
+
 These are waits for an ordered consumer that takes no time to process a
 batch. They include client verification, not data decoding, model compute
 or GPU stalls. Compare the same trace, batch size and concurrency.

@@ -24,7 +24,9 @@ def validate_reader(report):
             or positive > waits or bool(positive) != bool(longest)
             or not longest + max(0, positive - 1) <= total <= positive * longest):
         raise ValueError("inconsistent reader waits")
-    if (report["trace_requests"] != count or report["ops"]["get"]["missing"]
+    get = report["ops"]["get"]
+    if (report["trace_requests"] != count or get["ops"] != count or get["missing"]
+            or get["errors"] or get["mismatches"]
             or any(report[k] for k in ("total_errors", "unverified", "integrity_violations",
                                        "ops_cancelled", "ops_rejected"))):
         raise ValueError("incomplete reader trace")
