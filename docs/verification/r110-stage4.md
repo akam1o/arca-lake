@@ -42,7 +42,11 @@ guard against premature credit, not a shorter quiet-point deadline.
 The tests exercise C1a and C1b on synthetic, uncontaminated counters.
 An observed recovery during D1 prevents starting a hold on a later
 refusal. The driver can still observe quiet for C1b. A gap beyond the
-sampling tolerance stops the rehearsal. A completed stage alone says
+sampling tolerance stops the rehearsal. Before returning success the
+fake-clock driver also checks the conservative refusal bracket. With
+recovery detected at 615 s, a last rejecting read ending at 600 s
+qualifies if instantaneous but falls short if it took 1 ms. Both cases
+can have a complete hold and timely quiet. A completed stage alone says
 nothing about whether 10% of D1 was reclaimed under refusal.
 
 The fake-clock hold starts a tick at dispatch and then once per second
