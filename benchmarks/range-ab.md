@@ -130,8 +130,15 @@ to isolate variation **before the first GET**. This also accepts the six
 A/A files below. It checks the full schedule, then uses only standalone
 PUTs. Each number is the larger divided by the smaller within the pair.
 Phase means use the gateway's sum divided by that phase's own count,
-not the client operation count. Read the original files for direction.
+not the client operation count.
 See the [archived comparison](reports/2026-12-14-equal-setup.md#pre-get-variation).
+
+Use `python3 -I benchmarks/linux/range_ab.py order-ratios equal-{0..5}.json`
+to retain direction across the standalone control, GETs and paired PUTs.
+For each scheduled pair the denominator is the first trial, even when
+the 1 MiB layout ran first. The same command accepts `repeat-{6..11}.json`
+to show signed direction of drift under identical layouts. Inspect pairs
+separately; these ratios do not replace the candidate/baseline limits.
 
 ## Repeatability control
 

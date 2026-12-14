@@ -88,6 +88,23 @@ misses this broader shift. The phase timers can overlap, so these ratios
 cannot apportion the slowdown or identify a device. The pre-read
 controls do not measure repeatability of the later GET workload.
 
+## Scheduled order
+
+`python3 -I range_ab.py order-ratios results/t3-equal/equal-{0..5}.json`
+reports the **second trial divided by the first** rather than sorting by
+layout or by magnitude. These are the same archived fresh-cluster trials.
+
+| Trials | Layout MiB | PUT alone p99 | Full MiB/s | PUT with reads p99 | Range p99 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0 → 1 | 4 → 1 | 1.0039 | 1.0464 | 0.9238 | 0.6730 |
+| 2 → 3 | 1 → 4 | 0.6864 | 0.9493 | 0.6217 | 1.3459 |
+| 4 → 5 | 4 → 1 | 1.9607 | 1.0661 | 1.0000 | 0.6342 |
+
+The two 4 → 1 pairs show very different standalone PUT drift before any
+GET, despite both showing lower range p99 in the second trial. The only
+reversed pair also uses a different seed. These observations cannot
+separate order from seed or cluster effects.
+
 ## Interpretation
 
 The smaller layout reduced assembled bytes by 74.3% and range p99 by

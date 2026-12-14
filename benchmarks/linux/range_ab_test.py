@@ -108,11 +108,27 @@ class RangeAB(unittest.TestCase):
         self.assertEqual(spreads["control_p99_ms"], [2, 2, 1])
         self.assertEqual(spreads["amplification"], [1, 1, 1])
         self.assertEqual([r["p99_ms"] for r in ab.control_spread(rows)], [2, 2, 1])
+        self.assertEqual([r["control_p99_ms"] for r in ab.order_ratios(rows)], [2, 0.5, 1])
         with self.assertRaisesRegex(ValueError, "order"):
             ab.summarize(rows)
         rows[0].pop("equal_setup")
         with self.assertRaisesRegex(ValueError, "equal source"):
             ab.repeatability(rows)
+
+    def test_order_ratios_preserve_reversed_layout_and_pre_read_drift(self):
+        root = Path(__file__).parent / "results" / "t3-equal"
+        rows = [json.loads((root / f"equal-{i}.json").read_text()) for i in range(6)]
+        ratios = ab.order_ratios(rows)
+        self.assertLess(ratios[1]["control_p99_ms"], 0.7)
+        self.assertGreater(ratios[2]["control_p99_ms"], 1.9)
+        for i, pair in enumerate(ab.summarize(rows)["candidate_over_baseline"]):
+            for key, value in pair.items():
+                self.assertAlmostEqual(ratios[i][key], 1 / value if i == 1 else value)
+        with self.assertRaisesRegex(ValueError, "order"):
+            ab.order_ratios(rows[::-1])
+        rows[0].pop("equal_setup")
+        with self.assertRaisesRegex(ValueError, "equal source"):
+            ab.order_ratios(rows)
 
     def test_pre_read_spread_does_not_follow_the_later_read_arm(self):
         root = Path(__file__).parent / "results" / "t3-equal"
