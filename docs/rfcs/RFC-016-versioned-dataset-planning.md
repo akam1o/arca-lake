@@ -242,7 +242,16 @@ objects, missing groups, protection padding, overflow and limits.
 Compare estimated protected bytes with actual cache charges on a test
 cluster. Check that metadata and cache state do not change.
 
-### Prototype evidence (2026-12-14)
+### Prototype evidence (2026-12-14–15)
+
+The [FoundationDB integration tests](../../crates/metadata/tests/fdb.rs)
+exercise committed metadata as well as buffered range reads. On a private
+single-process Linux database, a lookup across 65 versions returned the
+oldest version, an absent ID and the latest empty version in request order.
+The oldest version consumed exactly 128 observations across two full pages,
+with cache placements only at indices 0, 63, 64 and 127. The empty version
+still resolved with zero budget left. Recorded cache usage was 32,768 bytes
+after planning. This checks page boundaries, not production latency.
 
 The [metadata tests](../../crates/metadata/tests/dataset.rs) include a
 65-chunk version removed between two pages in the in-memory store. The

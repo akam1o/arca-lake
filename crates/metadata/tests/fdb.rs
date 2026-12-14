@@ -46,13 +46,17 @@ fn run<T>(f: impl Future<Output = T>) -> T {
 
 const LEASE: u64 = 60_000;
 
-fn open() -> Option<FdbKv> {
+fn connect() -> Option<FdbKv> {
     if std::env::var_os("ARCA_FDB_TESTS").is_none() {
         eprintln!("ARCA_FDB_TESTS not set; skipping FoundationDB tests");
         return None;
     }
     let path = std::env::var("ARCA_FDB_CLUSTER_FILE").ok();
-    let kv = FdbKv::open(path.as_deref()).expect("open FoundationDB");
+    Some(FdbKv::open(path.as_deref()).expect("open FoundationDB"))
+}
+
+fn open() -> Option<FdbKv> {
+    let kv = connect()?;
     // Each test starts from an empty arca-lake keyspace.
     run(kv.clear_range_blocking(&KeyRange::prefix(&foundationdb_tuple::pack(&("al",))))).unwrap();
     Some(kv)
@@ -61,11 +65,7 @@ fn open() -> Option<FdbKv> {
 #[test]
 fn paired_dataset_ranges_keep_independent_limits_and_sparse_order() {
     use arca_lake_metadata::{KvStore, keys};
-    if std::env::var_os("ARCA_FDB_TESTS").is_none() {
-        return;
-    }
-    let path = std::env::var("ARCA_FDB_CLUSTER_FILE").ok();
-    let kv = FdbKv::open(path.as_deref()).unwrap();
+    let Some(kv) = connect() else { return };
     run(async {
         // Read our own buffered rows; never commit the synthetic values.
         let mut tx = kv.begin().await.unwrap();
@@ -85,6 +85,89 @@ fn paired_dataset_ranges_keep_independent_limits_and_sparse_order() {
             assert_eq!(left, tx.get_range(&chunks, limit, false).await.unwrap());
             assert_eq!(right, tx.get_range(&copies, limit, false).await.unwrap());
         }
+    });
+}
+
+#[test]
+fn retained_dataset_crosses_history_and_sparse_cache_pages_on_foundationdb() {
+    use arca_lake_metadata::ops::cache;
+    use arca_lake_metadata::ops::dataset::{Lookup, resolve_many};
+    use arca_lake_metadata::records::{CachePlacement, new_version_id};
+
+    let Some(kv) = connect() else { return };
+    run(async {
+        let name = new_version_id();
+        bucket::create_bucket(&kv, &name, Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let pre = Precondition::default();
+        let g = begin_put(&kv, &name, "k", 2, LEASE)
+            .await
+            .unwrap()
+            .generation;
+        let records: Vec<_> = (0..128)
+            .map(|i| {
+                let (_, mut record) = chunk(i);
+                record.chunk_id = arca_lake_common::chunk_id(&g, i);
+                (i, record)
+            })
+            .collect();
+        append_chunks(&kv, &g, &records, 2).await.unwrap();
+        let old = commit_put(&kv, &g, &info("old", 128), &pre, 3)
+            .await
+            .unwrap();
+        let placement = CachePlacement {
+            tier: name.clone(),
+            group_id: 2,
+            epoch: 1,
+            bytes: 8192,
+            pinned: false,
+            last_access_ms: 4,
+            created_ms: 4,
+        };
+        let cached = [0, 63, 64, 127];
+        for index in cached {
+            cache::insert(&kv, &g, index, &placement, 0).await.unwrap();
+        }
+        // Push the original onto the second history page, then resolve
+        // both ends in request order, with a missing ID between them.
+        let mut latest = String::new();
+        for now in 5..69 {
+            let p = begin_put(&kv, &name, "k", now, LEASE).await.unwrap();
+            latest = commit_put(&kv, &p.generation, &info("empty", 0), &pre, now)
+                .await
+                .unwrap()
+                .version_id;
+        }
+        let ids = [old.version_id.as_str(), &new_version_id(), &latest];
+        let hits = resolve_many(&kv, &name, "k", &ids).await.unwrap();
+        let [Lookup::Object(first), Lookup::Missing, Lookup::Object(last)] = hits.as_slice() else {
+            panic!("unexpected retained version bindings");
+        };
+        let mut budget = 128;
+        let rows = first
+            .chunks_with_budget(&kv, &mut budget)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 128);
+        for (index, row) in (0..128).zip(rows) {
+            assert_eq!((row.generation, row.index, row.len), (g, index, 4096));
+            assert_eq!(
+                row.placement.as_ref(),
+                cached.contains(&index).then_some(&placement)
+            );
+        }
+        assert_eq!(budget, 0);
+        assert_eq!(
+            last.chunks_with_budget(&kv, &mut budget)
+                .await
+                .unwrap()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(cache::usage(&kv, &name).await.unwrap(), 4 * placement.bytes);
     });
 }
 
