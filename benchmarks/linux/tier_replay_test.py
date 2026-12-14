@@ -21,6 +21,12 @@ pairs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pairs)
 
 
+def attempts(count):
+    counters = dict(requests=count, http_attempts=count, retries=0)
+    return dict(warmup_s=0, retries=0, ops_rejected_whole_run=0,
+                requests=counters, requests_whole_run=counters.copy())
+
+
 class Replay(unittest.TestCase):
     def test_pair_batch_size_is_checked_against_the_client(self):
         args = SimpleNamespace(batch_reads=64, arcabench="client", endpoint="test", bucket_prefix="bench")
@@ -43,7 +49,7 @@ class Replay(unittest.TestCase):
         plain = dict(trace_requests=1023, total_ops=1023, measured_s=1, ops={"get": get},
                      workload="get", objects=33, size=262144, concurrency=4, seed=1,
                      total_errors=0, integrity_violations=0, unverified=0, ops_cancelled=0,
-                     ops_rejected=0, retries=0)
+                     ops_rejected=0, **attempts(1023))
 
         def client(args, path, timed):
             order.append(timed)
@@ -65,6 +71,8 @@ class Replay(unittest.TestCase):
             for change in (dict(mib_per_s=1023 / 32), dict(lat_ms_p99=float("nan")), dict(bytes=1023)):
                 with self.subTest(change=change), patch.dict(get, change), self.assertRaises(ValueError):
                     pairs.pairs(None, trace, 65536)
+            with patch.dict(plain["requests_whole_run"], http_attempts=1024), self.assertRaises(ValueError):
+                pairs.pairs(None, trace, 65536)
             plain["retries"] = 1
             with self.assertRaisesRegex(ValueError, "retried"):
                 pairs.pairs(None, trace, 65536)
@@ -125,7 +133,7 @@ class Replay(unittest.TestCase):
                       first_batch_us=100, wait_total_us=50, wait_max_us=50, wait_p99_ms=0.05)
         get = dict(ops=2, bytes=64, missing=0, errors=0, mismatches=0, lat_ms_p99=0.1,
                    mib_per_s=64 / 1048576 / 0.0002)
-        report = dict(workload="get", objects=2, size=32, seed=1, concurrency=2,
+        report = dict(workload="get", objects=2, size=32, seed=1, concurrency=2, **attempts(2),
                       total_ops=2, trace_requests=2, measured_s=0.0002, total_errors=0, unverified=0,
                       integrity_violations=0, ops_rejected=0, ops_cancelled=0, ops={"get": get}, reader=reader)
         before = dict(cache=0, durable=0, streamed=0, rejected=0)
@@ -133,7 +141,8 @@ class Replay(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             for change in ({}, dict(reader=reader | dict(first_batch_us=190)), dict(unverified=1),
                            dict(ops={"get": get | dict(mismatches=1)}), dict(ops={"get": get | dict(ops=1)}),
-                           dict(reader=None), dict(ops_cancelled=1)):
+                           dict(reader=None), dict(ops_cancelled=1), dict(warmup_s=1),
+                           dict(requests_whole_run=dict(requests=2, http_attempts=3, retries=1))):
                 with (self.subTest(change=change), patch("sys.stdout", new_callable=io.StringIO) as out,
                       patch.object(replay, "snapshot", side_effect=[(before, None), (after, None),
                                    (after, None), ({k: 2 * v for k, v in after.items()}, None)]),
@@ -275,6 +284,23 @@ class Replay(unittest.TestCase):
             with patch.dict(counters, cache=1, durable=counters["durable"] - 1):
                 with self.assertRaisesRegex(ValueError, "unexpected cache"):
                     list(compare.compare(trials))
+
+    def test_extra_http_attempts_in_reader_or_writer_invalidate_comparison(self):
+        root = Path(__file__).parent / "results" / "t2-smoke"
+        trials = [[json.loads(line) for line in (root / f"{mode}-rangesput.jsonl").read_text().splitlines()]
+                  for mode in ("single", "cache", "migration")]
+        row = trials[1][1]
+        for report in (row["arcabench"], row["checkpoint"]["arcabench"]):
+            for change in (dict(warmup_s=1), dict(ops_rejected_whole_run=1), dict(retries=1),
+                           dict(requests_whole_run=None)):
+                with self.subTest(change=change), patch.dict(report, change), self.assertRaises(ValueError):
+                    list(compare.compare(trials))
+            for period in ("requests", "requests_whole_run"):
+                count = report["total_ops"]
+                for change in (dict(requests=count - 1), dict(http_attempts=count + 1), dict(retries=1)):
+                    with (self.subTest(period=period, change=change), patch.dict(report[period], change),
+                          self.assertRaisesRegex(ValueError, "HTTP attempts")):
+                        list(compare.compare(trials))
 
     def test_matching_checkpoint_errors_across_all_modes_are_not_evidence(self):
         root = Path(__file__).parent / "results" / "t2-smoke"
