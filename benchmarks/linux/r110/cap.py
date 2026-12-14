@@ -727,6 +727,42 @@ def judge_cap(samples, records, tl, stop, cfg, nodes=("node0", "node1", "node2",
 DIAGNOSTIC = "diagnostic / non-admissible: a replay under rules the run did not run under"
 
 
+def refusal_first_window(samples, start, stop, first_intent, values):
+    """Offline rehearsal only: bracket progress by two rejecting scrapes.
+
+    A state can be read anywhere during a scrape. Use the end of the
+    first rejecting read and the start of the last, never the timestamp
+    at which recovery was detected. Missing coverage gives no window.
+    This is neither a CAP gate nor a change to historical verdicts.
+    """
+    if None in (start, stop, first_intent) or not start < first_intent <= stop:
+        return None
+    if any(s.get("target", "").startswith("gateway") and s["target"] != "gateway0" for s in samples):
+        return None
+    rows = accounting.Rows(samples, "gateway0")
+    points = []
+    last = None
+    for began, ended, metrics in rows.rows:
+        if not start <= ended <= stop or ADMISSION not in metrics:
+            continue
+        state = metrics[ADMISSION]["value"]
+        if began > ended or state not in (0, 1, 2, 3, 4):
+            return None
+        if state < 3:
+            break
+        if not points and ended != start:
+            return None
+        if points and began < points[-1][0]:
+            return None
+        points.append((ended, state))
+        last = began
+    if last is None or last < first_intent or last - start < values["c1a_min_refusal_s"] * 1000:
+        return None
+    if not judge.covered(points, start, points[-1][0], values["interval_s"] * 1000, values["max_gap_factor"]):
+        return None
+    return start, last
+
+
 def c1_timing(tl, p1, values):
     """Offline stage-4 timing screen, not a CAP gate or an S verdict.
 

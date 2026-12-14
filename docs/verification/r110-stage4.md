@@ -74,9 +74,17 @@ the first qualifying progress sample can precede the full drain. Ending
 the supplied interval one millisecond before that sample ends removes
 the progress evidence but leaves the later drain unchanged. Conversely,
 ending observation before full drain can leave only the progress
-evidence. Missing smoke accounting supplies neither. These are candidate
-timestamps for review, not verdicts: the model supplies the refusal
-interval and does not certify admission coverage, GC, hold ticks or fences.
+evidence. Missing smoke accounting supplies neither.
+
+`cap.refusal_first_window` brackets the synthetic single-gateway interval
+from the **end** of the first rejecting scrape through the **start** of
+the last rejecting scrape. A gateway may read its state anywhere inside
+a scrape. Neither the remainder of the last scrape nor the time until
+the first recovery sample earns credit. A gap over two sampling intervals
+invalidates coverage; a later refusal cannot extend the first one. The
+600 s minimum applies to the bracket itself. This bounds what the samples
+show, not unobserved transitions between them. The offline helper does
+not issue a verdict or certify GC, hold ticks or fences.
 
 ## Conditions for a live implementation
 

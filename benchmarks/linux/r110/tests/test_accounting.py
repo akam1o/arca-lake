@@ -12,7 +12,7 @@ failures). Synthetic runs only; never a host measurement."""
 import random
 import unittest
 
-from r110 import accounting, judge
+from r110 import accounting, cap, judge
 from r110.tests import acct_model as am
 
 CFG = {"settings": {"reclaim_retention_secs": 600, "reclaim_skew_secs": 60}}
@@ -154,10 +154,17 @@ class Oracle(unittest.TestCase):
         self.assertGreaterEqual(truth[progress], 60)
         self.assertLess(truth[progress], 600)
         self.assertEqual(truth[drain], 600)
-        # Moving the independently established end by one millisecond
-        # excludes the crossing sample. Never interpolate across it.
-        self.assertEqual(refusal_first_witnesses(m, b, start, progress - 1), (None, drain))
-        self.assertEqual(refusal_first_witnesses(m, b, start, progress), (progress, drain))
+        # Both final rejecting scrapes end *after* the crossing. The
+        # earliest instant they may have read the state differs by 1 ms.
+        for last, expected in ((progress - 1, None), (progress, progress)):
+            reads = [(t, t, 3) for t in range(start, last, IV)]
+            reads.extend([(last, progress + 1000, 4), (progress + IV, progress + IV, 0)])
+            admission = [{"target": "gateway0", "status": "ok", "started_wall_ms": began,
+                          "ended_wall_ms": ended, "values": {cap.ADMISSION: {"value": state}}}
+                         for began, ended, state in reads]
+            window = cap.refusal_first_window(admission, start, progress + IV, am.ms(T_S), judge.VALUES)
+            self.assertEqual(window, (start, last))
+            self.assertEqual(refusal_first_witnesses(m, b, *window), (expected, drain))
         with self.assertRaises(ValueError):
             refusal_first_witnesses(m, b, am.ms(T_S + 1), drain)
 
