@@ -238,4 +238,12 @@ overhead in peak RSS. The baseline is `703c4774`.
 
 Memory savings depend on repeated ownership. A million distinct owners
 still require a million entries. This measures accounting alone, excluding
-metadata I/O and the potentially larger vector for a single large object.
+metadata I/O and per-entry staging.
+
+The CLI now consumes observations as each metadata page arrives, outside
+transaction retry closures. Instead of buffering every chunk and cache
+placement of a large object, it stages counters and owner prefixes for
+one entry (at most 10,000 multipart owners). A late tier conflict or
+lost binding discards that entry's contributions, including the prefixes.
+An invalid page aborts the plan. The metadata collection API remains
+available for callers that need the entire vector.

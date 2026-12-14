@@ -303,6 +303,36 @@ fn overwrites_ahead_of_the_cursor_do_not_extend_a_history_walk() {
 }
 
 #[test]
+fn observations_arrive_before_the_next_page_and_remain_provisional() {
+    block_on(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let version = put(&kv, 129).await;
+        let Lookup::Object(bound) = resolve(&kv, "b", "k", &version.version_id).await.unwrap()
+        else {
+            panic!("missing version");
+        };
+        let store = Counting(kv, AtomicUsize::new(0));
+        let mut budget = 129;
+        let mut seen = 0;
+        let present = bound
+            .visit_chunks(&store, &mut budget, |chunk| {
+                assert_eq!(chunk.index, seen);
+                assert_eq!(store.1.load(Ordering::Relaxed), 1 + seen as usize / 64);
+                seen += 1;
+            })
+            .await
+            .unwrap();
+        assert!(present);
+        assert_eq!(seen, 129);
+        assert_eq!(budget, 0);
+        assert_eq!(store.1.load(Ordering::Relaxed), 4); // final binding check
+    });
+}
+
+#[test]
 fn version_removed_between_chunk_pages_discards_the_entire_entry() {
     // Interleave an explicit removal in MemKv before the second page,
     // leaving both the old chunk records and a newer current key readable.

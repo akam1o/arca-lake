@@ -145,13 +145,13 @@ struct Estimate {
     // Metadata validates contiguous indices from zero for every owner.
     // Store the exclusive end of each charged prefix, including shared parts.
     charged: HashMap<GenId, u32>,
-    coders: Coders,
+    coders: std::sync::Arc<Coders>,
 }
 
 impl Estimate {
     fn include(
         &mut self,
-        chunks: Vec<dataset::DatasetChunk>,
+        chunks: impl IntoIterator<Item = dataset::DatasetChunk>,
         selector: &cache::GroupSelector<'_>,
     ) -> Result<(), &'static str> {
         let report = &mut self.report;
@@ -189,6 +189,54 @@ impl Estimate {
                 .ok_or("cache charge overflow")?;
         }
         Ok(())
+    }
+
+    async fn include_version<S: KvStore>(
+        &mut self,
+        store: &S,
+        bound: &dataset::Retained,
+        remaining: &mut usize,
+        selector: &cache::GroupSelector<'_>,
+    ) -> Result<Option<&'static str>, &'static str> {
+        // Stage only this entry's new owners and counters until the final
+        // binding check. Never clone the plan-wide deduplication table.
+        let mut pending = Self {
+            coders: self.coders.clone(),
+            ..Self::default()
+        };
+        let mut conflict = false;
+        let mut charge = Ok(());
+        let present = bound
+            .visit_chunks(store, remaining, |chunk| {
+                conflict |= chunk
+                    .placement
+                    .as_ref()
+                    .is_some_and(|p| p.tier != self.report.tier);
+                if !conflict && charge.is_ok() && !self.charged.contains_key(&chunk.generation) {
+                    charge = pending.include([chunk], selector);
+                }
+            })
+            .await
+            .map_err(|_| "cannot read dataset chunks or limit exceeded")?;
+        if !present {
+            return Ok(Some("removed"));
+        }
+        if conflict {
+            return Ok(Some("other_cache_tier"));
+        }
+        charge?;
+        let report = &mut self.report;
+        report.protected_bytes = report
+            .protected_bytes
+            .checked_add(pending.report.protected_bytes)
+            .ok_or("cache charge overflow")?;
+        // Both subtotals are nonnegative and bounded by the checked total.
+        report.recorded_bytes += pending.report.recorded_bytes;
+        report.additional_bytes += pending.report.additional_bytes;
+        report.unique_chunks += pending.report.unique_chunks;
+        report.recorded_chunks += pending.report.recorded_chunks;
+        self.charged.extend(pending.charged);
+        Ok(None)
     }
 }
 
@@ -274,23 +322,12 @@ async fn estimate<S: KvStore>(
                         continue;
                     }
                 };
-                let Some(chunks) = bound
-                    .chunks_with_budget(store, &mut remaining)
-                    .await
-                    .map_err(|_| "cannot read dataset chunks or limit exceeded")?
-                else {
-                    plan.report.unresolved.push(issue("removed"));
-                    continue;
-                };
-                if chunks.iter().any(|c| {
-                    c.placement
-                        .as_ref()
-                        .is_some_and(|p| p.tier != args.cache_tier)
-                }) {
-                    plan.report.unresolved.push(issue("other_cache_tier"));
-                    continue;
+                if let Some(reason) = plan
+                    .include_version(store, &bound, &mut remaining, &selector)
+                    .await?
+                {
+                    plan.report.unresolved.push(issue(reason));
                 }
-                plan.include(chunks, &selector)?;
             }
         }
     }
@@ -507,7 +544,50 @@ mod tests {
         assert_eq!(report.unresolved[0].reason, "delete_marker");
         assert_eq!(report.unresolved[1].reason, "missing");
         check_batched_issues(&kv, make(), &v).await;
+        check_provisional_charges(&kv, &v, group).await;
         assert_eq!(kv.dump_prefix(b""), before);
+    }
+
+    async fn check_provisional_charges(kv: &MemKv, version: &str, group: GroupRecord) {
+        let dataset::Lookup::Object(bound) = dataset::resolve(kv, "inputs", "a/b", version)
+            .await
+            .unwrap()
+        else {
+            panic!("missing retained version");
+        };
+        let mut plan = Estimate::default();
+        let mut remaining = 6;
+        // The first chunk can be charged, but the second already has a
+        // placement on another tier. No prefix may leak into a later entry.
+        let mut other = group.clone();
+        other.tier = "other".into();
+        plan.report.tier = other.tier.clone();
+        let groups = [other];
+        let selector = cache::GroupSelector::new(&groups, "other");
+        assert_eq!(
+            plan.include_version(kv, &bound, &mut remaining, &selector)
+                .await
+                .unwrap(),
+            Some("other_cache_tier")
+        );
+        assert!(plan.charged.is_empty());
+        assert_eq!(plan.report.protected_bytes, 0);
+        assert_eq!(plan.report.unique_chunks, 0);
+        plan.report.tier = group.tier.clone();
+        let groups = [group];
+        let selector = cache::GroupSelector::new(&groups, "fast");
+        for _ in 0..2 {
+            assert_eq!(
+                plan.include_version(kv, &bound, &mut remaining, &selector)
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(remaining, 0);
+        assert_eq!(plan.report.unique_chunks, 2);
+        assert_eq!(plan.report.recorded_bytes, 10);
+        assert_eq!(plan.report.additional_bytes, 10);
     }
 
     async fn check_batched_issues(kv: &MemKv, mut mixed: Manifest, v: &str) {

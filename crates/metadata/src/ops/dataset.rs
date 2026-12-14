@@ -242,11 +242,11 @@ async fn chunks<S: KvStore>(
     generation: GenId,
     root: &GenerationHeader,
     part: Option<&PartRef>,
-    limit: usize,
-    out: &mut Vec<DatasetChunk>,
+    remaining: &mut usize,
+    visit: &mut impl FnMut(DatasetChunk),
 ) -> Result<()> {
     let (count, size) = part.map_or((root.chunk_count, root.size), |p| (p.chunk_count, p.size));
-    if count as usize > limit.saturating_sub(out.len()) {
+    if count as usize > *remaining {
         return Err(MetaError::InvalidArgument(
             "dataset chunk limit exceeded".into(),
         ));
@@ -306,7 +306,7 @@ async fn chunks<S: KvStore>(
                 .next_if(|(k, _)| keys::cache_index_from(k) == Some(index))
                 .map(|(_, value)| decode::<CachePlacement>(&value))
                 .transpose()?;
-            out.push(DatasetChunk {
+            visit(DatasetChunk {
                 generation,
                 index,
                 len: chunk.len,
@@ -327,6 +327,7 @@ async fn chunks<S: KvStore>(
     if offset != size {
         return Err(invalid());
     }
+    *remaining -= count as usize;
     Ok(())
 }
 
@@ -377,8 +378,26 @@ impl Retained {
         store: &S,
         remaining: &mut usize,
     ) -> Result<Option<Vec<DatasetChunk>>> {
-        let limit = *remaining;
         let mut out = Vec::new();
+        let present = self
+            .visit_chunks(store, remaining, |chunk| out.push(chunk))
+            .await?;
+        Ok(present.then_some(out))
+    }
+
+    /// Visit observations as pages arrive, outside retryable transactions.
+    /// Keep all effects provisional: discard them on error or `false` (lost
+    /// version binding). The observation budget is shared across entries.
+    ///
+    /// # Errors
+    ///
+    /// Any traversal error aborts the plan; do not reuse its budget.
+    pub async fn visit_chunks<S: KvStore>(
+        &self,
+        store: &S,
+        remaining: &mut usize,
+        mut visit: impl FnMut(DatasetChunk),
+    ) -> Result<bool> {
         match self.header.kind {
             GenKind::Object => {
                 chunks(
@@ -386,8 +405,8 @@ impl Retained {
                     self.record.generation,
                     &self.header,
                     None,
-                    limit,
-                    &mut out,
+                    remaining,
+                    &mut visit,
                 )
                 .await?;
             }
@@ -415,8 +434,8 @@ impl Retained {
                             part.generation,
                             &self.header,
                             Some(&part),
-                            limit,
-                            &mut out,
+                            remaining,
+                            &mut visit,
                         )
                         .await?;
                         offset = offset.checked_add(part.size).ok_or_else(invalid)?;
@@ -433,7 +452,6 @@ impl Retained {
             }
             GenKind::Part { .. } => return Err(invalid()),
         }
-        *remaining -= out.len();
-        Ok(self.still_present(store).await?.then_some(out))
+        self.still_present(store).await
     }
 }
