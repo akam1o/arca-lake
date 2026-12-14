@@ -236,7 +236,23 @@ retries or writes. These separate runs are not a paired benchmark.
 The test rejects commits with buffered writes during planning. It does
 not measure contention, remote network costs or data transfer.
 
-To reproduce, point `ARCA_DATASET_TEST_CLUSTER_FILE` at a **dedicated,
+The current test compares windows of one and eight in the same debug
+binary on the same 1,024-key fixture. Only the lookup window varies.
+The first arm alternates; no warmup or pair is discarded.
+
+| Lookup order | Window 1 (s) | Window 8 (s) | Elapsed ratio (8 / 1) |
+| --- | ---: | ---: | ---: |
+| 1 → 8 | 1.836 | 1.216 | 0.6625 |
+| 8 → 1 | 1.951 | 1.171 | 0.6001 |
+| 1 → 8 | 1.996 | 1.245 | 0.6240 |
+| 8 → 1 | 1.866 | 1.164 | 0.6238 |
+
+On Linux loopback the median paired ratio was 0.6239. All eight plans
+resolved the full manifest with the same byte counts and 3,075 attempts
+each. The test checks accounting, not a timing threshold. The single
+lookup control uses the same join code, not an earlier binary.
+
+To reproduce the paired run, point `ARCA_DATASET_TEST_CLUSTER_FILE` at a **dedicated,
 empty** FoundationDB database. The ignored test initializes metadata
 and leaves the fixture in place. It checks for existing user keys first.
 
