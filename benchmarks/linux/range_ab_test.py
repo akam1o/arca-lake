@@ -66,13 +66,28 @@ class RangeAB(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "equal source"):
             ab.rehearse_crossover(rows)
 
+    def test_serial_latency_bounds_include_histogram_rounding_and_maximum(self):
+        # 98 zeros, one 100 us request and one 500 us request.
+        op = dict(lat_ms_mean=0.006, lat_ms_max=0.5, lat_ms_p50=0.00102, lat_ms_p95=0.00102,
+                  lat_ms_p99=1.02 ** 233 / 1000, lat_ms_p999=0.5)
+        ab.check_latency(op, 100, 0.0006)
+        for change in (dict(lat_ms_mean=0.005), dict(lat_ms_mean=0.02), dict(lat_ms_p99=0.6),
+                       dict(lat_ms_p999=0.4), dict(lat_ms_p95=float("nan"))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ab.check_latency(op | change, 100, 1)
+        with self.assertRaisesRegex(ValueError, "serial latency"):
+            ab.check_latency(op, 100, 0.00059)
+        with self.assertRaisesRegex(ValueError, "ranks"):
+            ab.check_latency(op, 99, 1)
+
     def test_unused_upload_settings_must_match_before_idle_sampling(self):
         args = SimpleNamespace(index=0, endpoint="writer", source_endpoint="small", metrics="a",
                                source_metrics="b", arcabench="bench", prefix="ab")
         root = Path(__file__).parent / "results" / "t3-equal"
         upload = json.loads((root / "equal-0.json").read_text())["control"]
         upload.update(objects=16, total_ops=16, measured_s=1)
-        upload["ops"]["put"].update(ops=16, bytes=128 * ab.MIB, mib_per_s=128)
+        put = upload["ops"]["put"]
+        put.update(ops=16, bytes=128 * ab.MIB, mib_per_s=128, lat_ms_p95=put["lat_ms_max"])
         for field in ("requests", "requests_whole_run"):
             upload[field].update(requests=16, http_attempts=16)
         for change in (dict(seed=2), dict(seed=True), dict(objects=32), dict(layout="hashed"),
@@ -121,7 +136,8 @@ class RangeAB(unittest.TestCase):
             row["index"] = index
             rows.append(row)
         for row, latency in zip(rows, (10, 20, 20, 10, 10, 10), strict=True):
-            row["control"]["ops"]["put"]["lat_ms_p99"] = latency
+            for field in ("mean", "p50", "p95", "p99", "p999", "max"):
+                row["control"]["ops"]["put"][f"lat_ms_{field}"] = latency
         spreads = ab.repeatability(rows)
         self.assertEqual(spreads["control_p99_ms"], [2, 2, 1])
         self.assertEqual(spreads["amplification"], [1, 1, 1])
@@ -176,6 +192,8 @@ class RangeAB(unittest.TestCase):
             (rows[2]["paired_phases"]["shard_write"], "count", 1),
             (rows[3]["range"]["checkpoint"], "client_overlap_s", 0),
             (rows[4]["full"]["get"]["ops"]["get"], "mib_per_s", float("inf")),
+            (rows[4]["control"]["ops"]["put"], "lat_ms_p99", 0.001),
+            (rows[5]["range"]["checkpoint"]["arcabench"]["ops"]["put"], "lat_ms_mean", 0),
         ):
             with self.subTest(key=key), patch.dict(target, {key: value}), self.assertRaises(ValueError):
                 ab.summarize(rows)

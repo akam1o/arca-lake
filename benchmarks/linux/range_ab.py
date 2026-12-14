@@ -44,6 +44,36 @@ def digest(rows):
     return hashlib.sha256(rows.encode()).hexdigest()
 
 
+def check_latency(op, count, elapsed):
+    """Bound serial request time using arcabench's nearest-rank histogram."""
+    mean, longest = op["lat_ms_mean"], op["lat_ms_max"]
+    quantiles = [(math.ceil(count * p), op[f"lat_ms_p{label}"])
+                 for p, label in ((0.5, 50), (0.95, 95), (0.99, 99), (0.999, 999))]
+    if any(type(v) not in (int, float) or not 0 <= v < math.inf
+           for v in (mean, longest, *(edge for _, edge in quantiles))):
+        raise ValueError("invalid latency summary")
+    # Every rank through a quantile is bounded above by its reported
+    # bucket edge. From that rank onward use the bucket's lower edge,
+    # allowing for the maximum cap and the shared 0/1 us bucket.
+    previous, upper = 0, 0.0
+    last_edge = 0.0
+    for rank, edge in quantiles:
+        if (not last_edge <= edge <= longest or (rank == previous and edge != last_edge)
+                or (rank == count and edge != longest)):
+            raise ValueError("inconsistent latency ranks")
+        upper += (rank - previous) * edge
+        previous, last_edge = rank, edge
+    upper += (count - previous) * longest
+    previous = count
+    lower = longest
+    for rank, edge in reversed(quantiles):
+        lower += (previous - rank) * (edge / 1.02 if edge > 0.00102 else 0)
+        previous = rank
+    total = mean * count
+    if not lower - 1e-8 <= total <= min(upper, elapsed * 1000) + 1e-8:
+        raise ValueError("inconsistent serial latency total")
+
+
 def check(report, workload, count, size, seed):
     # Warmup can alter cache state even when measured operations match.
     # These single-request workloads must have no extra HTTP attempts.
@@ -68,6 +98,7 @@ def check(report, workload, count, size, seed):
             or not 0 < report["measured_s"] < math.inf
             or not math.isclose(op["mib_per_s"], count * size / MIB / report["measured_s"])):
         raise ValueError("client settings or verification mismatch")
+    check_latency(op, count, report["measured_s"])
 
 
 def put_snapshot(url):
