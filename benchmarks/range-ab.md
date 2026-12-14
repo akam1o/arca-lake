@@ -136,3 +136,22 @@ value, and the median of those three ratios. A ratio of 1 means identical
 measurements. Opposite shifts cannot cancel. This measures variation
 between fresh clusters under one layout; it cannot qualify a candidate.
 `compare` rejects A/A indices and the A/B acceptance limits still apply.
+
+## Within-cluster crossover design (offline only)
+
+`python3 -I benchmarks/linux/range_ab.py crossover-plan` prints a schedule
+and byte budgets without contacting a cluster. For each seed, plan two
+fresh clusters: one reads 4 then 1 MiB, the other 1 then 4 MiB. Prepare
+both sources once in the same order on each cluster. Each period uses a
+distinct standalone and concurrent writer prefix at 4 MiB, with the same
+control → full GET → range GET + PUT sequence. Both trace hashes must
+match across all four periods for a seed. Byte budgets are logical:
+1,408 MiB streamed per period, 4,352 then 8,448 MiB cumulative PUTs
+per cluster, before protection and storage overhead.
+
+The second period inherits the first period's writes and cache state.
+Keep the two orders visible: compare the 1/4 MiB ratio within each
+cluster and report standalone PUT drift by period. Do not pool periods
+as independent fresh trials. A reversal by order suggests carryover or
+time drift; identical hashes alone do not rule either out. This plan
+does not run the workload or provide evidence for changing defaults.

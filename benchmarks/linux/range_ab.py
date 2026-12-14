@@ -275,6 +275,23 @@ def summarize(rows):
     return dict(trials=measurements, candidate_over_baseline=ratios, median_ratio=median, limits_met=limits)
 
 
+def crossover_plan():
+    """Offline only: each seed gets both orders on separate fresh clusters."""
+    for seed in (1, 2, 3):
+        for order in ((4, 1), (1, 4)):
+            prefix = f"cross-{seed}-{order[0]}first"
+            sources = {n: f"{prefix}-data{n}" for n in (4, 1)}
+            for position, layout in enumerate(order, 1):
+                writes = f"{prefix}-p{position}"
+                phases = list(traces(seed, FIXED_READS, layout * MIB))
+                yield dict(cluster=prefix, seed=seed, position=position, layout=layout,
+                           source=sources[layout], control=f"{writes}-control", paired=f"{writes}-paired",
+                           hashes=tuple(digest(text) for _, text, *_ in phases),
+                           assembled=sum(p[-1] for p in phases),
+                           streamed=sum(count * size for _, _, count, size, _ in phases),
+                           written=(2 * KEYS + position * 2 * FIXED_WRITES) * SIZE)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(required=True, dest="command")
@@ -289,8 +306,16 @@ def main():
                      help="0–5: A/B; 6–11: identical 4 MiB A/A controls with equal setup")
     sub.add_parser("compare").add_argument("files", nargs=len(ORDER), type=Path)
     sub.add_parser("repeatability").add_argument("files", nargs=len(REPEATS), type=Path)
+    sub.add_parser("crossover-plan", help="offline only: show balanced read order and logical byte budgets")
     args = parser.parse_args()
-    if hasattr(args, "files"):
+    if args.command == "crossover-plan":
+        print("Offline plan only. Upload data4 then data1 once per cluster; use a 4 MiB writer.")
+        for p in crossover_plan():
+            print(f'{p["cluster"]} period {p["position"]} seed={p["seed"]} source={p["source"]} '
+                  f'control={p["control"]} paired={p["paired"]} cumulative_put_bytes={p["written"]} '
+                  f'get_bytes={p["streamed"]} assembled_bytes={p["assembled"]} '
+                  f'full_sha256={p["hashes"][0]} range_sha256={p["hashes"][1]}')
+    elif hasattr(args, "files"):
         rows = [json.loads(p.read_text()) for p in args.files]
         if args.command == "repeatability":
             spreads = repeatability(rows)
