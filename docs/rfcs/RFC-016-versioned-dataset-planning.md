@@ -154,6 +154,14 @@ individually and 68 together (one bucket lookup, three history pages,
 64 headers). This excludes chunk traversal and retries. A missing ID
 still requires scanning the entire history.
 
+For multipart objects the planner validates each part header in the
+transaction that reads its first chunk and placement page. The `MemKv`
+test for 65 single-chunk parts counts 68 transactions after version
+resolution: two part-reference pages, 65 part reads and one binding
+check. Reading each header separately would require 65 more transactions.
+The saving is in transaction starts, not the number of metadata records
+read or a measured FoundationDB latency improvement.
+
 ## 10. Open questions
 
 Before acceptance, validate practical memory and transaction bounds,

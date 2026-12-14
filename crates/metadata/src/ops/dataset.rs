@@ -240,11 +240,13 @@ fn invalid() -> MetaError {
 async fn chunks<S: KvStore>(
     store: &S,
     generation: GenId,
-    header: &GenerationHeader,
+    root: &GenerationHeader,
+    part: Option<&PartRef>,
     limit: usize,
     out: &mut Vec<DatasetChunk>,
 ) -> Result<()> {
-    if header.chunk_count as usize > limit.saturating_sub(out.len()) {
+    let (count, size) = part.map_or((root.chunk_count, root.size), |p| (p.chunk_count, p.size));
+    if count as usize > limit.saturating_sub(out.len()) {
         return Err(MetaError::InvalidArgument(
             "dataset chunk limit exceeded".into(),
         ));
@@ -252,29 +254,41 @@ async fn chunks<S: KvStore>(
     let mut offset = 0u64;
     let mut index = 0u32;
     loop {
-        let end = header.chunk_count.min(index.saturating_add(PAGE));
+        let end = count.min(index.saturating_add(PAGE));
         // A short last page must also establish that the subspaces end
         // here. For an exact multiple of PAGE, read one final empty page.
         let last = end - index < PAGE;
-        let (rows, copies) = transact(store, (generation, index, end, last), |tx, env| {
-            Box::pin(async move {
-                let (g, start, end, last) = *env;
-                let mut records = keys::gen_chunks_range(&g);
-                let mut placements = keys::cache_placements_range(&g);
-                if start > 0 {
-                    records.begin = keys::gen_chunk(&g, start);
-                    placements.begin = keys::cache_placement(&g, start);
-                }
-                if !last {
-                    records.end = keys::gen_chunk(&g, end);
-                    placements.end = keys::cache_placement(&g, end);
-                }
-                Ok((
-                    tx.get_range(&records, PAGE as usize, false).await?,
-                    tx.get_range(&placements, PAGE as usize, false).await?,
-                ))
-            })
-        })
+        let (rows, copies) = transact(
+            store,
+            (generation, index, end, last, part, root),
+            |tx, env| {
+                Box::pin(async move {
+                    let (g, start, end, last, part, root) = *env;
+                    // Check the part header in the same transaction as its first
+                    // chunk page, including the empty page of a zero-chunk part.
+                    if start == 0
+                        && let Some(part) = part
+                    {
+                        let header = super::generation_header(tx, &g).await?;
+                        validate_part(root, part, &header)?;
+                    }
+                    let mut records = keys::gen_chunks_range(&g);
+                    let mut placements = keys::cache_placements_range(&g);
+                    if start > 0 {
+                        records.begin = keys::gen_chunk(&g, start);
+                        placements.begin = keys::cache_placement(&g, start);
+                    }
+                    if !last {
+                        records.end = keys::gen_chunk(&g, end);
+                        placements.end = keys::cache_placement(&g, end);
+                    }
+                    Ok((
+                        tx.get_range(&records, PAGE as usize, false).await?,
+                        tx.get_range(&placements, PAGE as usize, false).await?,
+                    ))
+                })
+            },
+        )
         .await?;
         if rows.len() != (end - index) as usize {
             return Err(invalid());
@@ -310,7 +324,28 @@ async fn chunks<S: KvStore>(
             break;
         }
     }
-    if offset != header.size {
+    if offset != size {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn validate_part(root: &GenerationHeader, part: &PartRef, h: &GenerationHeader) -> Result<()> {
+    let GenKind::MultipartRoot { upload_id, .. } = root.kind else {
+        return Err(invalid());
+    };
+    let kind = GenKind::Part {
+        upload_id,
+        part_number: part.part_number,
+    };
+    if h.kind != kind
+        || h.state != GenState::Committed
+        || h.bucket_id != root.bucket_id
+        || h.key != root.key
+        || h.size != part.size
+        || h.chunk_count != part.chunk_count
+        || h.etag != part.etag
+    {
         return Err(invalid());
     }
     Ok(())
@@ -331,12 +366,17 @@ impl Retained {
         let mut out = Vec::new();
         match self.header.kind {
             GenKind::Object => {
-                chunks(store, self.record.generation, &self.header, limit, &mut out).await?;
+                chunks(
+                    store,
+                    self.record.generation,
+                    &self.header,
+                    None,
+                    limit,
+                    &mut out,
+                )
+                .await?;
             }
-            GenKind::MultipartRoot {
-                upload_id,
-                part_count,
-            } => {
+            GenKind::MultipartRoot { part_count, .. } => {
                 if !(1..=10_000).contains(&part_count) || self.header.chunk_count != 0 {
                     return Err(invalid());
                 }
@@ -355,22 +395,15 @@ impl Retained {
                         {
                             return Err(invalid());
                         }
-                        let h = super::object::get_generation(store, &part.generation).await?;
-                        let kind = GenKind::Part {
-                            upload_id,
-                            part_number: part.part_number,
-                        };
-                        if h.kind != kind
-                            || h.state != GenState::Committed
-                            || h.bucket_id != self.bucket_id
-                            || h.key != self.header.key
-                            || h.size != part.size
-                            || h.chunk_count != part.chunk_count
-                            || h.etag != part.etag
-                        {
-                            return Err(invalid());
-                        }
-                        chunks(store, part.generation, &h, limit, &mut out).await?;
+                        chunks(
+                            store,
+                            part.generation,
+                            &self.header,
+                            Some(&part),
+                            limit,
+                            &mut out,
+                        )
+                        .await?;
                         offset = offset.checked_add(part.size).ok_or_else(invalid)?;
                         count += 1;
                         previous = part.part_number;

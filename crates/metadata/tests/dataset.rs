@@ -7,9 +7,9 @@ use arca_lake_metadata::mem::MemKv;
 use arca_lake_metadata::ops::dataset::{Lookup, resolve, resolve_many};
 use arca_lake_metadata::ops::{bucket, cache, multipart, object};
 use arca_lake_metadata::records::{
-    CachePlacement, ChunkRecord, DurablePlacement, GenId, Versioning, new_gen_id,
+    CachePlacement, ChunkRecord, DurablePlacement, GenId, Versioning, encode, new_gen_id,
 };
-use arca_lake_metadata::{KvError, KvStore, MetaError};
+use arca_lake_metadata::{KvError, KvStore, MetaError, Txn, keys};
 use futures::executor::block_on;
 
 async fn append(kv: &MemKv, g: &GenId, count: u32) {
@@ -54,21 +54,21 @@ async fn put(kv: &MemKv, count: u32) -> object::Committed {
         .unwrap()
 }
 
+struct Counting(MemKv, AtomicUsize);
+impl KvStore for Counting {
+    type Tx = <MemKv as KvStore>::Tx;
+
+    async fn begin(&self) -> Result<Self::Tx, KvError> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.begin().await
+    }
+
+    fn limits(&self) -> Limits {
+        self.0.limits()
+    }
+}
 #[test]
 fn one_history_walk_serves_an_out_of_order_batch() {
-    struct Counting(MemKv, AtomicUsize);
-    impl KvStore for Counting {
-        type Tx = <MemKv as KvStore>::Tx;
-
-        async fn begin(&self) -> Result<Self::Tx, KvError> {
-            self.1.fetch_add(1, Ordering::Relaxed);
-            self.0.begin().await
-        }
-
-        fn limits(&self) -> Limits {
-            self.0.limits()
-        }
-    }
     block_on(async {
         let store = Counting(MemKv::default(), AtomicUsize::new(0));
         bucket::create_bucket(&store.0, "b", Versioning::Enabled, 1)
@@ -345,11 +345,26 @@ fn multipart_chunks_belong_to_the_parts_across_page_boundaries() {
         let Lookup::Object(bound) = resolve(&kv, "b", "k", &done.version_id).await.unwrap() else {
             panic!("multipart version missing");
         };
-        let chunks = bound.chunks(&kv, 65).await.unwrap().unwrap();
+        let store = Counting(kv, AtomicUsize::new(0));
+        let chunks = bound.chunks(&store, 65).await.unwrap().unwrap();
+        // Two reference pages, 65 part reads and one final binding check.
+        assert_eq!(store.1.load(Ordering::Relaxed), 68);
         assert_eq!(
             chunks.iter().map(|c| c.generation).collect::<Vec<_>>(),
             owners
         );
         assert!(chunks.iter().all(|c| c.index == 0));
+        // The part on the second reference page has valid chunk records
+        // and size, but a header belonging to a different object.
+        let last = owners.last().unwrap();
+        let mut header = object::get_generation(&store.0, last).await.unwrap();
+        header.key = "other".into();
+        let mut tx = store.0.begin().await.unwrap();
+        tx.set(&keys::gen_header(last), &encode(&header).unwrap());
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            bound.chunks(&store, 65).await,
+            Err(MetaError::Codec(_))
+        ));
     });
 }
