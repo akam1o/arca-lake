@@ -106,8 +106,17 @@ For reclaim errors and refusals, unchanged counters must instead span
 the bracket from **outside**: a rise on the first read after the end
 cannot be ruled out as occurring during refusal. The exercise withholds
 credit for that ambiguity, flat GC, a closed fence or missing coverage
-even when the D1 lower bound is sufficient. It does not check hold ticks
-or turn the accounting witness into a campaign verdict.
+even when the D1 lower bound is sufficient.
+
+The same model now includes 1,300 admission-refused hold PUTs, one per
+second after D1. `complete_hold` checks the driver's aggregate against
+the synthetic hold ledger: each scheduled key needs a distinct operation,
+one intent in its slot and a matching outcome before the next dispatch.
+Repeated keys, early dispatch, retries, mismatched outcomes and an omitted
+last tick can invalidate this evidence despite unchanged aggregate counts.
+The model knows the dispatch clock and exact ledger slice. A live
+implementation still needs to establish both, including how to handle
+delayed attempts. This exercise is not a campaign verdict.
 
 ## Conditions for a live implementation
 
