@@ -252,7 +252,24 @@ resolved the full manifest with the same byte counts and 3,075 attempts
 each. The test checks accounting, not a timing threshold. The single
 lookup control uses the same join code, not an earlier binary.
 
-To reproduce the paired run, point `ARCA_DATASET_TEST_CLUSTER_FILE` at a **dedicated,
+### Concurrent current-key updates
+
+After the four pairs, the test runs an eight-lookup plan alongside a
+writer that commits empty versions for 128 of the 1,024 keys, half of
+them cached. Only the writer bypasses the planner's write guard and
+attempt counter. The test repeats the plan after all commits so that
+even keys read before their overwrite must resolve from history.
+
+In a separate Linux loopback run on 2026-12-15, all 128 commits completed
+during the 1.159 s plan. The post-update plan took 1.028 s. Both resolved
+1,024 original chunks, including 512 recorded placements, with 4 MiB
+recorded and another 4 MiB required. Each used 3,075 planner transaction
+attempts without retries or writes. Peak RSS was 36,444 KiB for the entire
+debug test process, including setup, the four pairs, writer and client
+library, excluding the database server. This short burst does not
+establish sustained update throughput or a per-key conflict rate.
+
+To reproduce the pairs and update test, point `ARCA_DATASET_TEST_CLUSTER_FILE` at a **dedicated,
 empty** FoundationDB database. The ignored test initializes metadata
 and leaves the fixture in place. It checks for existing user keys first.
 
@@ -260,6 +277,8 @@ and leaves the fixture in place. It checks for existing user keys first.
 cargo test --locked -p arca-lake --features fdb --bin arca-lake \
   retained_shards_on_private_fdb -- --ignored --nocapture
 ```
+
+### Multipart lookup cost
 
 For multipart objects the planner validates each part header in the
 transaction that reads its first chunk and placement page. The `MemKv`
