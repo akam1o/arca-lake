@@ -72,7 +72,7 @@ class Replay(unittest.TestCase):
     def test_live_replay_rejects_invalid_reader_before_printing_phase(self):
         args = SimpleNamespace(trace="shards", mode="single", objects=2, size=32, seed=1, concurrency=2,
                                batch_reads=1, arcabench="client", endpoint="test", bucket_prefix="bench",
-                               settle_secs=0, node=[])
+                               settle_secs=0, node=[], checkpoint_prefix=None)
         reader = dict(batch_reads=1, batches=2, waits=1, positive_waits=1,
                       first_batch_us=100, wait_total_us=50, wait_max_us=50, wait_p99_ms=0.05)
         get = dict(ops=2, bytes=64, missing=0, errors=0, mismatches=0)
@@ -96,12 +96,47 @@ class Replay(unittest.TestCase):
                         rows = [json.loads(line) for line in out.getvalue().splitlines()]
                         self.assertEqual([r["arcabench"]["reader"] for r in rows], [reader, reader])
 
+    def test_checkpoint_only_replay_checks_writer_before_printing(self):
+        path = Path(__file__).parent / "results" / "t2-smoke" / "single-shardsput.jsonl"
+        row = json.loads(path.read_text().splitlines()[0])
+        get, cp = row["arcabench"], row["checkpoint"]
+        args = SimpleNamespace(trace="shards", mode="single", objects=get["objects"], size=get["size"],
+                               seed=get["seed"], concurrency=get["concurrency"], batch_reads=None,
+                               arcabench="client", endpoint="test", bucket_prefix="bench", settle_secs=0,
+                               node=[], checkpoint_prefix="writer", checkpoint_objects=cp["arcabench"]["objects"])
+        cp["arcabench"]["ops_cancelled"] = 1
+        with (tempfile.TemporaryDirectory() as tmp, patch("sys.stdout", new_callable=io.StringIO) as out,
+              patch.object(replay, "snapshot", return_value=({}, None)),
+              patch.object(replay, "run_phase", return_value=(get, cp))):
+            with self.assertRaisesRegex(ValueError, "incomplete checkpoint"):
+                replay.replay(args, Path(tmp) / "trace")
+            self.assertEqual(out.getvalue(), "")
+
     def test_archives_without_reader_measurements_are_still_comparable(self):
         root = Path(__file__).parent / "results" / "t2-smoke"
         for suffix in ("ranges", "rangesput", "shards", "shardsput"):
             trials = [[json.loads(line) for line in (root / f"{mode}-{suffix}.jsonl").read_text().splitlines()]
                       for mode in ("single", "cache", "migration")]
             self.assertEqual(len(list(compare.compare(trials))), 6)
+
+    def test_matching_checkpoint_errors_across_all_modes_are_not_evidence(self):
+        root = Path(__file__).parent / "results" / "t2-smoke"
+        for field, value in (("first", 0), ("client_overlap_s", 0), ("client_overlap_s", float("nan")),
+                             ("ops_cancelled", 1), ("bytes", 1), ("ops", 3), ("concurrency", 2),
+                             ("seed", 99), ("lat_ms_p99", float("inf"))):
+            trials = [[json.loads(line) for line in (root / f"{mode}-rangesput.jsonl").read_text().splitlines()]
+                      for mode in ("single", "cache", "migration")]
+            for rows in trials:
+                cp = rows[1]["checkpoint"]
+                writer = cp["arcabench"]
+                target = cp if field in cp else writer["ops"]["put"] if field in writer["ops"]["put"] else writer
+                target[field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "checkpoint"):
+                list(compare.compare(trials))
+        for rows in trials:
+            rows[1]["checkpoint"] = None
+        with self.assertRaisesRegex(ValueError, "missing checkpoint"):
+            list(compare.compare(trials))
 
     def test_compare_rejects_partial_or_different_trials(self):
         report = dict(seed=1, size=32, objects=2, concurrency=1, total_ops=2,

@@ -100,9 +100,10 @@ def replay(a, path):
                "--concurrency", str(a.concurrency), "--seed", str(a.seed), "--get-trace", str(path)]
     if a.batch_reads:
         command.extend(["--batch-reads", str(a.batch_reads)])
+    if a.batch_reads or a.checkpoint_prefix:
         # Load the same checks used for archived trials before taking any
         # snapshots. Isolated Python (-I) does not import sibling modules.
-        validate_reader = runpy.run_path(str(Path(__file__).with_name("tier_compare.py")))["validate_reader"]
+        checks = runpy.run_path(str(Path(__file__).with_name("tier_compare.py")))
     for index, (name, rows) in enumerate(phases(a)):
         trace = "".join(f"{row}\n" for row in rows).encode()
         path.write_bytes(trace)
@@ -116,9 +117,11 @@ def replay(a, path):
                 or report["total_errors"] or report["integrity_violations"] or report["ops"]["get"]["missing"]):
             raise ValueError("incomplete trace or unsupported arcabench")
         if a.batch_reads:
-            validate_reader(report)
+            checks["validate_reader"](report)
             if report.get("reader", {}).get("batch_reads") != a.batch_reads:
                 raise ValueError("missing or inconsistent reader measurements")
+        if a.checkpoint_prefix:
+            checks["validate_checkpoint"](checkpoint, index, a.checkpoint_objects, a.size, a.seed)
         expected = len(rows) * (a.sample if a.trace == "ranges" else a.size)
         if report["ops"]["get"]["bytes"] != expected:
             raise ValueError("GET body size does not match trace")

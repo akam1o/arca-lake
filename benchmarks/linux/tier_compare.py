@@ -40,6 +40,22 @@ def validate_reader(report):
         raise ValueError("invalid reader p99")
 
 
+def validate_checkpoint(cp, index, count, size, seed):
+    """Check the write burst independently of agreement between modes."""
+    if not isinstance(cp, dict) or type(count) is not int or count <= 0:
+        raise ValueError("missing checkpoint burst")
+    writes = cp["arcabench"]
+    if (writes["workload"] != "put" or writes["objects"] != count or writes["total_ops"] != count
+            or writes["size"] != size or writes["seed"] != seed or writes["concurrency"] != 1
+            or cp["first"] != index * count or not 0 < cp["client_overlap_s"] < math.inf):
+        raise ValueError("invalid checkpoint schedule or overlap")
+    put = writes["ops"]["put"]
+    if (put["ops"] != count or put["bytes"] != count * size or put["missing"] or put["errors"]
+            or put["mismatches"] or not 0 <= put["lat_ms_p99"] < math.inf
+            or any(writes[k] for k in ("total_errors", "ops_rejected", "ops_cancelled", "integrity_violations"))):
+        raise ValueError("incomplete checkpoint PUTs")
+
+
 def signature(row):
     def client(report):
         return tuple(report[k] for k in ("seed", "size", "objects", "concurrency", "total_ops"))
@@ -69,6 +85,14 @@ def compare(trials):
             raise ValueError(f"{mode}: different replay parameters or trace")
         if len({r["arcabench"].get("reader", {}).get("batch_reads") for r in rows}) != 1:
             raise ValueError(f"{mode}: different batch sizes across phases")
+        initial = rows[0].get("checkpoint")
+        if any(row.get("checkpoint") is not None for row in rows):
+            if not initial:
+                raise ValueError(f"{mode}: missing initial checkpoint")
+            count = initial["arcabench"]["objects"]
+            for index, row in enumerate(rows):
+                get = row["arcabench"]
+                validate_checkpoint(row.get("checkpoint"), index, count, get["size"], get["seed"])
         reference = current
     for group in zip(*trials, strict=True):
         for row in group:

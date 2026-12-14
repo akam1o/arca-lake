@@ -74,7 +74,8 @@ One batch has no gaps and a null p99. The p99 is zero when at least
 99% of the gaps are zero. Positive values use the same approximate
 histogram as request latency.
 
-With `--batch-reads`, keep `tier_compare.py` beside `tier_replay.py`.
+With `--batch-reads` or `--checkpoint-prefix`, keep `tier_compare.py`
+beside `tier_replay.py`.
 Before emitting each JSON line the runner checks verified GET counts,
 wait counters, p99 and the measurement window using the same checks as
 the offline comparison. A failed phase stops the run; discard any earlier
@@ -103,6 +104,10 @@ python3 -I benchmarks/linux/tier_replay.py --endpoint "$S3" --metrics "$METRICS"
 Each phase starts a second client with one writer, the same object size
 and seed, and a fresh contiguous key range (0–3, then 4–7 above). The
 runner checks PUT completion and byte counts, not subsequent readback.
+Both the runner and offline comparison check the writer's seed and
+size, concurrency, operation counts, errors, index range and positive
+client overlap. The comparison rejects skipped bursts or repeated key
+ranges even if all three modes contain the same mistake.
 `checkpoint` contains its arcabench report, first index and overlap of
 the two client processes in seconds, including startup. This is a finite
 burst, not a constant write rate or proof of simultaneous server I/O.
