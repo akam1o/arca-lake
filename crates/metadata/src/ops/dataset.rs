@@ -385,7 +385,7 @@ async fn chunks<S: KvStore>(
     loop {
         let end = count.min(index.saturating_add(PAGE));
         let last = end == count;
-        let (rows, copies) = transact(
+        let [rows, copies] = transact(
             store,
             (generation, index, end, last, part, root),
             |tx, env| {
@@ -423,10 +423,9 @@ async fn chunks<S: KvStore>(
                         records.end = chunk_end;
                         placements.end = copy_end;
                     }
-                    Ok((
-                        tx.get_range(&records, PAGE as usize, false).await?,
-                        tx.get_range(&placements, PAGE as usize, false).await?,
-                    ))
+                    Ok(tx
+                        .get_range_pair(&records, &placements, PAGE as usize)
+                        .await?)
                 })
             },
         )
