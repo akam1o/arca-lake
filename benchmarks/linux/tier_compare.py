@@ -2,9 +2,13 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import math
+import runpy
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 
 def verified_get(report):
@@ -135,7 +139,9 @@ def validate_schedule(rows):
     client = rows[0]["arcabench"]
     objects = client["objects"]
     settle = rows[0].get("settle_s", 0)
-    if (type(objects) is not int or objects < 2 or client["concurrency"] < 1
+    if (type(objects) is not int or not 2 <= objects <= 1_000_000
+            or any(type(client[k]) is not int or client[k] < 1 for k in ("concurrency", "size"))
+            or type(client["seed"]) is not int or not 0 <= client["seed"] < 2**64
             or type(settle) is not int or settle < 0):
         raise ValueError("invalid replay settings")
     hot = max(1, objects // 8)
@@ -154,6 +160,23 @@ def validate_schedule(rows):
         if (first["trace_sha256"] != repeat["trace_sha256"]
                 or first["get_bytes"]["streamed"] != repeat["get_bytes"]["streamed"]):
             raise ValueError("repeat differs from the first pass")
+
+    # A matching hash across all modes can still describe the wrong
+    # trace. Recover the fixed range length from independent stream bytes.
+    sample = client["size"]
+    if trace == "ranges":
+        streamed = rows[0]["get_bytes"]["streamed"]
+        if type(streamed) is not int or streamed % objects or not 0 < streamed // objects <= sample:
+            raise ValueError("invalid range payload")
+        sample = streamed // objects
+    args = SimpleNamespace(trace=trace, seed=client["seed"], objects=objects, size=client["size"], sample=sample)
+    phases = runpy.run_path(str(Path(__file__).with_name("tier_replay.py")))["phases"]
+    for row, (name, requests) in zip(rows, phases(args), strict=True):
+        digest = hashlib.sha256()
+        for request in requests:
+            digest.update(f"{request}\n".encode("ascii"))
+        if row["phase"] != name or row["trace_sha256"] != digest.hexdigest():
+            raise ValueError("trace hash does not match scheduled reads")
 
 
 def compare(trials):
