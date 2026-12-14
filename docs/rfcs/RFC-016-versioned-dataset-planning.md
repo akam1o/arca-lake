@@ -180,6 +180,11 @@ After checking bucket scope and removing exact duplicates, the CLI groups
 requests by bucket and key. Up to 64 distinct IDs share one history walk;
 each additional batch starts at the newest record. Each hit still needs
 its own generation header and a binding check after chunk traversal.
+The planner resolves up to eight consecutive single-ID batches for
+distinct keys concurrently. A multi-ID batch runs alone, keeping the
+window at or below 64 matching headers. Each walk retains its own page
+and read version. The planner joins results in key order before visiting
+chunks serially, sharing one observation budget and deduplication table.
 Unresolved indices are reported in input order. In the `MemKv` regression
 test, resolving the oldest 64 of 130 versions took 258 transaction starts
 individually and 68 with a shared walk but separate header reads.
@@ -224,6 +229,10 @@ plans on that fixture took 2.029, 2.019 and 2.178 seconds for JSON parsing
 and estimation (median 2.029 s, excluding setup). Each used 3,075
 transaction attempts, with no retries or attempted writes. All entries
 resolved; recorded and additional protected bytes were each 4,194,304.
+With the eight-lookup window, three plans on a fresh instance using the
+same fixture recipe took 1.004, 1.052 and 0.961 seconds (median 1.004 s).
+Each again used 3,075 attempts with identical capacity results and no
+retries or writes. These separate runs are not a paired benchmark.
 The test rejects commits with buffered writes during planning. It does
 not measure contention, remote network costs or data transfer.
 
