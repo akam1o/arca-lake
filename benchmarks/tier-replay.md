@@ -149,6 +149,10 @@ python3 -I benchmarks/linux/tier_compare.py single-ranges.jsonl cache-ranges.jso
 
 The comparison checks phase completeness, trace hashes, client settings,
 checkpoint ranges and observation intervals. It reconciles verified GET
+counts with the expected hot set, scan or full pass for each phase,
+even when every mode reports the same counts. Shard and range repeats
+must preserve the first pass's trace hash and streamed bytes. The
+rollback phase alone requires a positive idle window. It also checks
 body bytes and throughput with streamed bytes and elapsed time, then
 recomputes amplification from cache and durable deltas. These checks
 also apply to archives without batch timings. When `reader` is present,

@@ -91,6 +91,33 @@ def signature(row):
             (cp["first"], client(cp["arcabench"])) if cp else None)
 
 
+def validate_schedule(rows):
+    """Check each mode independently, including plans shared by all three modes."""
+    trace = rows[0]["trace"]
+    client = rows[0]["arcabench"]
+    objects = client["objects"]
+    settle = rows[0].get("settle_s", 0)
+    if (type(objects) is not int or objects < 2 or client["concurrency"] < 1
+            or type(settle) is not int or settle < 0):
+        raise ValueError("invalid replay settings")
+    hot = max(1, objects // 8)
+    counts = {"release": (hot, 4 * hot, hot), "rollback": (4 * hot, hot),
+              "scan": (2 * hot, objects - hot, hot), "shards": (objects, objects),
+              "ranges": (objects, objects)}
+    for row, expected in zip(rows, counts[trace], strict=True):
+        report = row["arcabench"]
+        if (any(report[k] != client[k] for k in ("objects", "concurrency", "size", "seed"))
+                or report["total_ops"] != expected or row.get("settle_s", 0) != settle
+                or type(row["idle_s"]) is not int or row["idle_s"] < 0
+                or (row["idle_s"] > 0) != (row["phase"] == "rollback")):
+            raise ValueError("inconsistent replay schedule")
+    if trace in ("ranges", "shards"):
+        first, repeat = rows
+        if (first["trace_sha256"] != repeat["trace_sha256"]
+                or first["get_bytes"]["streamed"] != repeat["get_bytes"]["streamed"]):
+            raise ValueError("repeat differs from the first pass")
+
+
 def compare(trials):
     phases = {
         "release": ["launch", "repeat", "next"], "rollback": ["recent", "rollback"],
@@ -109,6 +136,7 @@ def compare(trials):
             raise ValueError(f"{mode}: different replay parameters or trace")
         if len({r["arcabench"].get("reader", {}).get("batch_reads") for r in rows}) != 1:
             raise ValueError(f"{mode}: different batch sizes across phases")
+        validate_schedule(rows)
         for row in rows:
             validate_bytes(row)
         initial = rows[0].get("checkpoint")
