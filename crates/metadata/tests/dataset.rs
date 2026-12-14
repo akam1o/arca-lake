@@ -469,6 +469,27 @@ fn multipart_chunks_belong_to_the_parts_across_page_boundaries() {
             owners
         );
         assert!(chunks.iter().all(|c| c.index == 0));
+        // A root with a valid part list but a sparse record in either
+        // owner-only subspace must fail before any provisional charge.
+        let root = bound.version().generation;
+        for key in [
+            keys::gen_chunk(&root, 900),
+            keys::cache_placement(&root, 900),
+        ] {
+            let copy = MemKv::default();
+            let mut tx = copy.begin().await.unwrap();
+            for (k, v) in store.0.dump_prefix(b"") {
+                tx.set(&k, &v);
+            }
+            tx.set(&key, b"unexpected");
+            tx.commit().await.unwrap();
+            let mut budget = 65;
+            let result = bound
+                .visit_chunks(&copy, &mut budget, |_| panic!("charged a part"))
+                .await;
+            assert!(matches!(result, Err(MetaError::Codec(_))));
+            assert_eq!(budget, 65);
+        }
         // The part on the second reference page has valid chunk records
         // and size, but a header belonging to a different object.
         let last = owners.last().unwrap();
