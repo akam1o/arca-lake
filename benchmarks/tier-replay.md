@@ -167,7 +167,13 @@ python3 -I benchmarks/linux/tier_compare.py single-ranges.jsonl cache-ranges.jso
 The comparison checks phase completeness, trace hashes, client settings,
 checkpoint ranges and observation intervals. It reconciles verified GET
 counts with the expected hot set, scan or full pass for each phase,
-even when every mode reports the same counts. Shard and range repeats
+even when every mode reports the same counts. Keep `tier_replay.py`
+beside `tier_compare.py`: the comparison regenerates each trace and
+checks its SHA-256 even if all three archives agree. It derives the
+range length from streamed bytes per request and uses the recorded
+seed and object size to reproduce offsets. Use the same Python version
+for replay and comparison. Offline regeneration accepts up to 1,000,000
+objects to bound allocations from archive fields. Shard and range repeats
 must preserve the first pass's trace hash and streamed bytes. The
 rollback phase alone requires a positive idle window. It also checks
 body bytes and throughput with streamed bytes and elapsed time, then

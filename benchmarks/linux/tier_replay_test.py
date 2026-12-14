@@ -1,5 +1,6 @@
 """Offline tests for trace generation and counter isolation."""
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -300,17 +301,38 @@ class Replay(unittest.TestCase):
                 args = SimpleNamespace(objects=objects, trace=trace, size=128, sample=32, seed=1)
                 phases = replay.phases(args)
                 rows = [dict(trace=trace, phase=name, idle_s=30 if name == "rollback" else 0,
-                             trace_sha256="same", get_bytes=dict(streamed=len(keys) * 32),
+                             trace_sha256=hashlib.sha256("".join(f"{k}\n" for k in keys).encode()).hexdigest(),
+                             get_bytes=dict(streamed=len(keys) * (32 if trace == "ranges" else 128)),
                              arcabench=dict(objects=objects, size=128, seed=1, concurrency=4, total_ops=len(keys)))
                         for name, keys in phases]
                 with self.subTest(objects=objects, trace=trace):
                     compare.validate_schedule(rows)
+                    with patch.dict(rows[0], trace_sha256="0" * 64), self.assertRaises(ValueError):
+                        compare.validate_schedule(rows)
                     for target, change in ((rows[-1], dict(idle_s=0 if trace == "rollback" else 1)),
                                            (rows[-1], dict(settle_s=5)),
                                            (rows[-1]["arcabench"], dict(seed=2)),
                                            (rows[-1]["arcabench"], dict(total_ops=0))):
                         with patch.dict(target, change), self.assertRaises(ValueError):
                             compare.validate_schedule(rows)
+
+    def test_matching_modes_cannot_substitute_another_range_schedule(self):
+        root = Path(__file__).parent / "results" / "t2-smoke"
+        for change in ("hash", "seed", "length", "oversized"):
+            trials = [[json.loads(line) for line in (root / f"{mode}-ranges.jsonl").read_text().splitlines()]
+                      for mode in ("single", "cache", "migration")]
+            for rows in trials:
+                for row in rows:
+                    if change == "hash":
+                        row["trace_sha256"] = "0" * 64
+                    elif change == "seed":
+                        row["arcabench"]["seed"] += 1
+                    elif change == "length":
+                        row["get_bytes"]["streamed"] //= 2
+                    else:
+                        row["arcabench"]["objects"] = 2**63
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "trace hash|replay settings"):
+                list(compare.compare(trials))
 
     def test_matching_modes_cannot_hide_a_changed_repeat_pass(self):
         root = Path(__file__).parent / "results" / "t2-smoke"
