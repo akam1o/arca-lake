@@ -1,6 +1,6 @@
 //! Operator-only dataset estimates. No storage RPCs, credentials or pinning.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -142,7 +142,9 @@ struct Report {
 #[derive(Default)]
 struct Estimate {
     report: Report,
-    seen: HashSet<(GenId, u32)>,
+    // Metadata validates contiguous indices from zero for every owner.
+    // Store the exclusive end of each charged prefix, including shared parts.
+    charged: HashMap<GenId, u32>,
     coders: Coders,
 }
 
@@ -154,9 +156,15 @@ impl Estimate {
     ) -> Result<(), &'static str> {
         let report = &mut self.report;
         for chunk in chunks {
-            if !self.seen.insert((chunk.generation, chunk.index)) {
+            let next = self.charged.entry(chunk.generation).or_default();
+            if chunk.index < *next {
                 continue;
             }
+            if chunk.index != *next {
+                return Err("noncontiguous dataset chunks");
+            }
+            *next = next.checked_add(1).ok_or("dataset chunk index overflow")?;
+            report.unique_chunks += 1;
             let bytes = if let Some(copy) = chunk.placement {
                 report.recorded_chunks += 1;
                 report.recorded_bytes = report
@@ -180,7 +188,6 @@ impl Estimate {
                 .checked_add(bytes)
                 .ok_or("cache charge overflow")?;
         }
-        report.unique_chunks = self.seen.len();
         Ok(())
     }
 }
@@ -589,6 +596,29 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_prefixes_charge_only_new_chunks_and_reject_gaps() {
+        let groups = [group(cache::CACHE_SCHEME, 1, 0)];
+        let selector = cache::GroupSelector::new(&groups, "fast");
+        let mut plan = Estimate::default();
+        let chunk = |owner, index| dataset::DatasetChunk {
+            generation: [owner; 16],
+            index,
+            len: index + 1,
+            placement: None,
+        };
+        plan.include(vec![chunk(1, 0), chunk(1, 1), chunk(2, 0)], &selector)
+            .unwrap();
+        plan.include(
+            vec![chunk(2, 0), chunk(1, 0), chunk(1, 1), chunk(1, 2)],
+            &selector,
+        )
+        .unwrap();
+        assert_eq!(plan.report.unique_chunks, 4);
+        assert_eq!(plan.report.protected_bytes, 7);
+        assert!(plan.include(vec![chunk(2, 2)], &selector).is_err());
+    }
+
+    #[test]
     fn shared_part_is_charged_once_and_coded_charge_matches_encoding() {
         let mut plan = Estimate::default();
         plan.report.tier = "fast".into();
@@ -601,7 +631,7 @@ mod tests {
             plan.include(
                 vec![dataset::DatasetChunk {
                     generation: [1; 16],
-                    index: 7,
+                    index: 0,
                     len: 129,
                     placement: None,
                 }],

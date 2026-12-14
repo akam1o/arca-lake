@@ -216,3 +216,26 @@ over three processes, including the input buffer in RSS:
 The harness checked the returned entry count on every iteration. This
 measures parsing and validation before deduplication, metadata lookups
 and chunk accounting. It does not bound the memory of a complete plan.
+
+### Chunk accounting at the observation limit
+
+The metadata walk validates each owner's contiguous chunk indices from
+zero. The CLI therefore stores the end of the charged prefix per owner:
+indices below it have already been counted, the next extends it, and a
+gap aborts planning. This still identifies a chunk by generation and
+index. A future sparse range planner would need a different representation.
+
+An optimized Linux harness exercised `Estimate::include` with one raw
+cache group and 1,000 vectors of 1,000 uncached chunks. Each run checked
+1,000,000 unique chunks and 4,096,000,000 additional bytes. Medians of
+three processes include vector generation in elapsed time and process
+overhead in peak RSS. The baseline is `703c4774`.
+
+| Chunks per owner | Per-chunk set: time / RSS | Per-owner prefix: time / RSS |
+| --- | ---: | ---: |
+| 1,000 | 257.85 ms / 67,184 KiB | 55.61 ms / 2,696 KiB |
+| 1 | 258.02 ms / 67,192 KiB | 224.98 ms / 67,180 KiB |
+
+Memory savings depend on repeated ownership. A million distinct owners
+still require a million entries. This measures accounting alone, excluding
+metadata I/O and the potentially larger vector for a single large object.
