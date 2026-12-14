@@ -158,8 +158,12 @@ each additional batch starts at the newest record. Each hit still needs
 its own generation header and a binding check after chunk traversal.
 Unresolved indices are reported in input order. In the `MemKv` regression
 test, resolving the oldest 64 of 130 versions took 258 transaction starts
-individually and 68 together (one bucket lookup, three history pages,
-64 headers). This excludes chunk traversal and retries. A missing ID
+individually and 68 with a shared walk but separate header reads.
+Batching the matching headers per page now takes six starts: one bucket
+lookup, three history pages and two header batches (62 and 2). Resolving
+the newest 64 takes three starts. Each header still has its own key;
+the transaction counts exclude chunk traversal and retries and are not
+FoundationDB latency measurements. A missing ID
 still requires scanning the entire history.
 
 For multipart objects the planner validates each part header in the
