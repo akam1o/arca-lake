@@ -65,9 +65,18 @@ pub async fn context<S: KvStore>(store: &S) -> Result<Context> {
 
 /// Advance by the last returned key, not by a numeric part or version
 /// ordinal: both ranges may contain gaps.
-async fn next_page<S: KvStore>(store: &S, range: &mut KeyRange) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let rows = transact(store, &*range, |tx, range| {
-        Box::pin(async move { Ok(tx.get_range(range, PAGE as usize, false).await?) })
+async fn next_page<S: KvStore>(
+    store: &S,
+    range: &mut KeyRange,
+    must_be_empty: &[KeyRange],
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let rows = transact(store, (&*range, must_be_empty), |tx, &(range, empty)| {
+        Box::pin(async move {
+            if !empty.is_empty() && tx.get_first_many(empty).await?.iter().any(Option::is_some) {
+                return Err(invalid());
+            }
+            Ok(tx.get_range(range, PAGE as usize, false).await?)
+        })
     })
     .await?;
     if let Some((key, _)) = rows.last() {
@@ -148,7 +157,7 @@ pub async fn cache_groups<S: KvStore>(
     let mut range = KeyRange::prefix(&keys::groups_prefix());
     let mut groups = Vec::new();
     loop {
-        let page = next_page(store, &mut range).await?;
+        let page = next_page(store, &mut range, &[]).await?;
         let more = page.len() == PAGE as usize;
         for (_, value) in page {
             let group = decode::<crate::records::GroupRecord>(&value)?;
@@ -220,7 +229,7 @@ pub async fn resolve_many<S: KvStore>(
     .await?;
     let mut range = keys::versions_range(bucket_id, key);
     loop {
-        let page = next_page(store, &mut range).await?;
+        let page = next_page(store, &mut range, &[]).await?;
         let more = page.len() == PAGE as usize;
         let mut hits = Vec::new();
         for (record_key, bytes) in page {
@@ -486,9 +495,16 @@ impl Retained {
                     return Err(invalid());
                 }
                 let mut range = keys::part_refs_range(&self.record.generation);
+                // A multipart root owns references only. Probe both entire
+                // subspaces once, even when a stray index is far above zero.
+                let forbidden = [
+                    keys::gen_chunks_range(&self.record.generation),
+                    keys::cache_placements_range(&self.record.generation),
+                ];
                 let (mut offset, mut count, mut previous) = (0u64, 0, 0);
                 loop {
-                    let refs = next_page(store, &mut range).await?;
+                    let empty = if count == 0 { &forbidden[..] } else { &[] };
+                    let refs = next_page(store, &mut range, empty).await?;
                     let more = refs.len() == PAGE as usize;
                     for (k, v) in refs {
                         let part = decode::<PartRef>(&v)?;

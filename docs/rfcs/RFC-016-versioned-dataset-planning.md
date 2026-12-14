@@ -86,6 +86,9 @@ and total retained identities; publish limits with the implementation.
    a newer version, including after bucket recreation.
 2. Read committed chunk metadata in bounded pages. For multipart roots,
    page the ordered part references, then page the referenced parts.
+   A multipart root cannot own chunks or cache placements. In the first
+   reference transaction probe each of those root ranges for at most one
+   row and reject any hit, including a sparse high index.
    Validate identity, offsets, counts and sizes. Count a shared physical
    chunk once by `(owning generation, chunk index)`, not by root, ETag
    or content hash. A zero-byte object contributes no payload. Do not
