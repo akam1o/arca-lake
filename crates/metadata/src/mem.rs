@@ -214,6 +214,19 @@ impl Txn for MemTx {
         if range.is_empty() {
             return Ok(Vec::new());
         }
+        // A paged scan with no buffered mutations needs only the requested
+        // rows. Keep the full read conflict range registered above.
+        if self.writes.is_empty() && self.range_clears.is_empty() && self.adds.is_empty() {
+            let rows = self
+                .snapshot
+                .range(range.begin.clone()..range.end.clone())
+                .map(|(k, v)| (k.clone(), v.clone()));
+            return Ok(if reverse {
+                rows.rev().take(limit).collect()
+            } else {
+                rows.take(limit).collect()
+            });
+        }
         // Merge snapshot and own writes within the range.
         let mut merged: BTreeMap<Key, Value> = self
             .snapshot
@@ -417,6 +430,40 @@ mod tests {
             t2.set(b"p/x", b"1");
             t2.commit().await.unwrap();
             assert_eq!(t1.commit().await.unwrap_err(), KvError::Conflict);
+        });
+    }
+
+    #[test]
+    fn limited_snapshot_pages_keep_order_and_full_range_conflicts() {
+        let kv = MemKv::default();
+        run(async {
+            let mut seed = kv.begin().await.unwrap();
+            for i in 0..=130u8 {
+                seed.set(&[i], &[i]);
+            }
+            seed.commit().await.unwrap();
+            let range = KeyRange::new(vec![1], vec![130]);
+            let mut empty = kv.begin().await.unwrap();
+            let mut tx = kv.begin().await.unwrap();
+            for reverse in [false, true] {
+                assert_eq!(
+                    empty.get_range(&range, 0, reverse).await.unwrap(),
+                    Vec::new()
+                );
+                let page = tx.get_range(&range, 64, reverse).await.unwrap();
+                let expected: Vec<_> = (1..=64u8)
+                    .map(|i| if reverse { 130 - i } else { i })
+                    .map(|i| (vec![i], vec![i]))
+                    .collect();
+                assert_eq!(page, expected);
+            }
+            // Neither page returned the middle key. It is still in the
+            // conflict range if this transaction subsequently writes.
+            let mut other = kv.begin().await.unwrap();
+            other.set(&[65], b"changed");
+            other.commit().await.unwrap();
+            tx.set(b"summary", b"done");
+            assert_eq!(tx.commit().await.unwrap_err(), KvError::Conflict);
         });
     }
 
