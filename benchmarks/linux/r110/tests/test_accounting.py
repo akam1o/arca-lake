@@ -106,7 +106,11 @@ def guarded_progress(samples, window, progress):
     points = [(t, v[gc]["value"]) for began, t, v in ctl.rows if start <= began <= t <= end and gc in v]
     if not judge.covered(points, start, end, IV, GAP) or points[-1][1] <= points[0][1]:
         return False
-    # Conversely, unchanged error counters must cover both edges from outside.
+    return clean_reclaim(ctl, start, end)
+
+
+def clean_reclaim(ctl, start, end):
+    """Unchanged error counters must cover both edges from outside."""
     for key in ("arca_controller_reclaim_refused_total", "arca_controller_reclaim_errors_total"):
         left = ctl.last_ended_by(start, key)
         right = ctl.first_started_after(end, key, strict=False)
@@ -128,7 +132,8 @@ def corroborated_drain(samples, last_ack, quiet, drain):
     # The controller may publish its count after the nodes read zero.
     # Never use those later samples to backfill the driver's quiet poll.
     prefix = [s for s in samples if s["ended_wall_ms"] <= quiet]
-    return driver.rehearsal_quiet(prefix, am.NODES, floor, quiet, IV)
+    return (driver.rehearsal_quiet(prefix, am.NODES, floor, quiet, IV)
+            and clean_reclaim(accounting.Rows(samples, cap.CONTROLLER), last_ack, quiet))
 
 
 def complete_hold(records, result, start, stop):
@@ -228,6 +233,26 @@ class Oracle(unittest.TestCase):
             after = ctl.first_started_after(window[1], key, strict=False)
             with patch.dict(after[2][key], value=1):
                 self.assertFalse(guarded_progress(m.samples, window, progress))
+            # Admission has recovered. Even the first counter read wholly
+            # after quiet can reflect an error that happened before quiet.
+            edge = ctl.first_started_after(quiet, key, strict=False)
+            for rise, accepted in ((after[1] + IV, False), (edge[1], False), (edge[1] + 1, True)):
+                with self.subTest(key=key, rise=rise), ExitStack() as changes:
+                    for _, t, values in ctl.rows:
+                        if t >= rise:
+                            changes.enter_context(patch.dict(values[key], value=1))
+                    self.assertTrue(guarded_progress(m.samples, window, progress))
+                    self.assertEqual(corroborated_drain(m.samples, last_ack, quiet, drain), accepted)
+            with self.subTest(gap=key), ExitStack() as changes:
+                for _, t, values in ctl.rows:
+                    if after[1] + IV <= t <= quiet - IV:
+                        changes.enter_context(patch.dict(values))
+                        values.pop(key)
+                self.assertTrue(guarded_progress(m.samples, window, progress))
+                self.assertFalse(corroborated_drain(m.samples, last_ack, quiet, drain))
+        # Zero backlog at the poll alone does not bracket the counters.
+        prefix = [s for s in m.samples if s["ended_wall_ms"] <= quiet]
+        self.assertFalse(corroborated_drain(prefix, last_ack, quiet, drain))
         for target, key in ((cap.CONTROLLER, gc), (am.NODES[0], "arca_node_delete_fence_open")):
             rows = cap.Index(m.samples).rows(target, *window)
             with patch.dict(rows[5][1][key], value=0):
