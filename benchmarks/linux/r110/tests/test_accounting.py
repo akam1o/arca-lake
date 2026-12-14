@@ -14,7 +14,7 @@ import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
 
-from r110 import accounting, cap, judge
+from r110 import accounting, cap, driver, judge
 from r110.tests import acct_model as am
 
 CFG = {"settings": {"reclaim_retention_secs": 600, "reclaim_skew_secs": 60}}
@@ -118,9 +118,40 @@ def guarded_progress(samples, window, progress):
     return True
 
 
+def complete_hold(records, result, start, stop):
+    """Model only: match the one-second hold schedule to its own ledger slice."""
+    if driver.rehearsal_hold_limit(result, stop - start, 1) != 0:
+        return False
+    if len(records) != 2 * result["attempts"]:
+        return False
+    seen = set()
+    counts = {"ack": 0, "refused": 0}
+    previous = start
+    for tick, (intent, outcome) in enumerate(zip(records[::2], records[1::2], strict=True)):
+        op = intent.get("op_id")
+        if (intent.get("type") != "intent" or intent.get("stage") != "4" or intent.get("kind") != "op"
+                or intent.get("op") != "PUT" or intent.get("key") != f"h{tick:06d}" or op is None or op in seen
+                or outcome.get("type") != "outcome" or outcome.get("op_id") != op
+                or not intent.get("attempt") == outcome.get("attempt") == 1 or outcome.get("result") not in counts
+                or any(type(r.get("wall_ms")) is not int for r in (intent, outcome))):
+            return False
+        due = start + tick * 1000
+        if not (max(previous, due) <= intent["wall_ms"] < min(stop, due + 1000)
+                and intent["wall_ms"] <= outcome["wall_ms"]):
+            return False
+        previous = outcome["wall_ms"]
+        seen.add(op)
+        counts[outcome["result"]] += 1
+    return all(result["counts"].get(f"op-PUT-{k}", 0) == v for k, v in counts.items())
+
+
 class Oracle(unittest.TestCase):
     def test_refusal_progress_needs_covered_gc_clean_edges_and_open_fences(self):
-        m = scenario(rate=1)
+        def hold(model):
+            for tick in range(1300):
+                model.put(T_S + 200 + tick, f"h{tick:06d}", how="admission", stage="4")
+
+        m = scenario(rate=1, extra=hold)
         start, stop = am.ms(T_S - 30), am.ms(T_S + 1500)
         gc = "arca_controller_gc_collected_total"
         for sample in m.samples:
@@ -138,6 +169,22 @@ class Oracle(unittest.TestCase):
         self.assertIsNotNone(window)
         progress, _ = refusal_first_witnesses(m, bound(m), *window)
         self.assertTrue(guarded_progress(m.samples, window, progress))
+        _, _, _, last_ack = cap._deletes(m.ledgers[0], {"4"})
+        records = [r for r in m.ledgers[0] if r["wall_ms"] > last_ack]
+        result = {"attempts": 1300, "counts": {"op-PUT-refused": 1300}}
+        dispatch = am.ms(T_S + 200)
+        self.assertLess(last_ack, dispatch)
+        self.assertLess(dispatch, progress)
+        self.assertTrue(complete_hold(records, result, dispatch, stop))
+        # The same summary and controller evidence cannot distinguish these
+        # cases. Only a per-tick ledger check detects the substitutions.
+        for index, change in ((2, dict(key="h000000")), (2, dict(wall_ms=dispatch + 999)),
+                              (3, dict(op_id=records[0]["op_id"])), (3, dict(result="ack")),
+                              (3, dict(attempt=2)), (3, dict(wall_ms=dispatch + 999))):
+            with self.subTest(change=change), patch.dict(records[index], change):
+                self.assertFalse(complete_hold(records, result, dispatch, stop))
+        self.assertFalse(complete_hold(records[:-2], result, dispatch, stop))
+        self.assertFalse(complete_hold(records[:3] + records[4:] + records[-1:], result, dispatch, stop))
         ctl = accounting.Rows(m.samples, cap.CONTROLLER)
         with ExitStack() as patches:
             for _, _, values in ctl.rows:
