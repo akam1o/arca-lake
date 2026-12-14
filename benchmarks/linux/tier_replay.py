@@ -103,15 +103,28 @@ def replay(a, path):
     # Load the archive checks before any snapshots, even for untimed GETs.
     # Isolated Python (-I) does not import sibling modules.
     checks = runpy.run_path(str(Path(__file__).with_name("tier_compare.py")))
+    previous = None
     for index, (name, rows) in enumerate(phases(a)):
         trace = "".join(f"{row}\n" for row in rows).encode()
         path.write_bytes(trace)
         before, initial = snapshot(a)
+        if previous is not None:
+            # Printing the last row and preparing this trace are outside
+            # both measurement windows. Only background work may advance.
+            for key, value in previous.items():
+                if before[key] < value:
+                    raise ValueError(f"{key} counter reset between phases")
+                if before[key] != value and not (
+                    (key.startswith("migration_") and a.mode == "migration")
+                    or (key == "rejected" and a.mode == "cache")
+                ):
+                    raise ValueError(f"unexpected {key} activity between phases")
         if name == "rollback":
             time.sleep(a.idle_secs)  # include migration during the idle window
         report, checkpoint = run_phase(a, command, index)
         time.sleep(a.settle_secs)
         after, final = snapshot(a)
+        previous = after
         if (report.get("trace_requests") != len(rows)
                 or any(report.get(k) != getattr(a, k) for k in ("objects", "size", "seed", "concurrency"))):
             raise ValueError("GET client settings do not match replay")
