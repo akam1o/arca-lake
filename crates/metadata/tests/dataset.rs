@@ -180,6 +180,38 @@ fn a_nul_extended_key_has_an_independent_version_history() {
 }
 
 #[test]
+fn final_binding_rejects_bucket_name_reuse_even_with_the_old_version_intact() {
+    block_on(async {
+        let kv = MemKv::default();
+        let mut bucket = bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let old = put(&kv, 1).await;
+        let Lookup::Object(bound) = resolve(&kv, "b", "k", &old.version_id).await.unwrap() else {
+            panic!("missing version");
+        };
+        assert!(bound.still_present(&kv).await.unwrap());
+        // Simulate a new binding without clearing any old version or chunk.
+        bucket.id += 1;
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&keys::bucket_by_name("b"), &encode(&bucket).unwrap());
+        tx.commit().await.unwrap();
+        let before = kv.version();
+        assert!(!bound.still_present(&kv).await.unwrap());
+        let mut remaining = 1;
+        assert!(
+            bound
+                .chunks_with_budget(&kv, &mut remaining)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(remaining, 0);
+        assert_eq!(kv.version(), before);
+    });
+}
+
+#[test]
 fn historical_chunks_and_cache_are_read_only_and_bound_to_the_version() {
     block_on(async {
         let kv = MemKv::default();
