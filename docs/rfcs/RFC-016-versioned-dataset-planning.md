@@ -85,7 +85,9 @@ and total retained identities; publish limits with the implementation.
    for an exact ID or scan version records in bounded pages. Bind the
    bucket ID, version record and generation; a delete marker is not data.
    Revalidate the binding before including the entry. Never substitute
-   a newer version, including after bucket recreation.
+   a newer version, including after bucket recreation. Scope the history
+   range to the exact key: an escaped NUL following the key in a longer
+   name must not extend its version history.
 2. Read committed chunk metadata in bounded pages. For multipart roots,
    page the ordered part references, then page the referenced parts.
    A multipart root cannot own chunks or cache placements. In the first

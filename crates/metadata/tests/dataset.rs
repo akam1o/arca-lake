@@ -132,6 +132,54 @@ fn one_history_walk_serves_an_out_of_order_batch() {
 }
 
 #[test]
+fn a_nul_extended_key_has_an_independent_version_history() {
+    block_on(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let original = put(&kv, 1).await;
+        let key = "k\0other";
+        let g = object::begin_put(&kv, "b", key, 1, 60_000)
+            .await
+            .unwrap()
+            .generation;
+        let other = object::commit_put(
+            &kv,
+            &g,
+            &object::CommitInfo::default(),
+            &object::Precondition::default(),
+            3,
+        )
+        .await
+        .unwrap();
+        let ids = [other.version_id.as_str(), original.version_id.as_str()];
+        assert!(matches!(
+            object::head_version(&kv, "b", "k", Some(ids[0]))
+                .await
+                .unwrap(),
+            object::Found::Missing
+        ));
+        assert!(matches!(
+            object::head_version(&kv, "b", key, Some(ids[0]))
+                .await
+                .unwrap(),
+            object::Found::Object(_)
+        ));
+        let results = resolve_many(&kv, "b", "k", &ids).await.unwrap();
+        assert!(matches!(
+            results.as_slice(),
+            [Lookup::Missing, Lookup::Object(_)]
+        ));
+        let results = resolve_many(&kv, "b", key, &ids).await.unwrap();
+        assert!(matches!(
+            results.as_slice(),
+            [Lookup::Object(_), Lookup::Missing]
+        ));
+    });
+}
+
+#[test]
 fn historical_chunks_and_cache_are_read_only_and_bound_to_the_version() {
     block_on(async {
         let kv = MemKv::default();

@@ -554,7 +554,12 @@ pub fn version_ordinal_from(key: &[u8]) -> Option<u64> {
 /// All version records of an object key, newest first.
 #[must_use]
 pub fn versions_range(bucket_id: u64, key: &str) -> KeyRange {
-    KeyRange::prefix(&pack(&(ROOT, "v", bucket_id, key)))
+    // The string terminator 00 also begins the escaped NUL 00 FF.
+    // Ordinal type codes sort below FF, so stop before that continuation.
+    let begin = pack(&(ROOT, "v", bucket_id, key));
+    let mut end = begin.clone();
+    end.push(0xff);
+    KeyRange::new(begin, end)
 }
 
 /// Generation header.
@@ -923,6 +928,20 @@ mod tests {
         assert!(!all.contains(&object_current(b + 1, "a")));
         assert!(object_after(b, "a") > a && object_after(b, "a") < ab);
         assert_eq!(object_key_from(&ab), Some("ab".to_string()));
+    }
+
+    #[test]
+    fn version_ranges_stop_before_escaped_nul_extensions() {
+        for key in ["k", "k\0", "水\0x"] {
+            let range = versions_range(7, key);
+            for ordinal in [0, 1, u64::MAX] {
+                assert!(range.contains(&version(7, key, ordinal)));
+                assert!(!range.contains(&version(8, key, ordinal)));
+                for suffix in ["\0", "\0suffix", "x"] {
+                    assert!(!range.contains(&version(7, &format!("{key}{suffix}"), ordinal)));
+                }
+            }
+        }
     }
 
     #[test]
