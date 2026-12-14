@@ -966,6 +966,27 @@ class SimCluster(td.FakeCluster):
         return {"sha256": self.cfg["binary"]["sha256"], "ok": True}
 
 
+class RefusalWindow(unittest.TestCase):
+    def window(self, states, duration=1000):
+        samples = [{"target": "gateway0", "status": "ok", "started_wall_ms": t - duration,
+                    "ended_wall_ms": t, "values": {cap.ADMISSION: {"value": state}}}
+                   for t, state in states]
+        return cap.refusal_first_window(samples, 15000, 690000, 16000, judge.VALUES)
+
+    def test_no_credit_for_recovery_scrape_or_rejected_scrape_tail(self):
+        states = [(t, 3) for t in range(15000, 630001, 15000)]
+        self.assertIsNone(self.window(states[:-1]))  # only 599 s bracketed
+        self.assertEqual(self.window(states[:-1], duration=0), (15000, 615000))
+        states += [(645000, 2), (660000, 3), (675000, 4)]
+        self.assertEqual(self.window(states), (15000, 629000))
+
+    def test_gaps_and_disjoint_refusals_cannot_extend_the_window(self):
+        states = [(t, 4) for t in range(15000, 690001, 15000)]
+        self.assertIsNone(self.window(states[1:]))
+        self.assertIsNone(self.window(states[:10] + states[12:]))
+        self.assertIsNone(self.window(states[:10] + [(165000, 0)] + states[11:]))
+
+
 class RefusalFirst(td.EngineBase):
     """D13 candidate order, never a campaign configuration."""
 
@@ -996,6 +1017,10 @@ class RefusalFirst(td.EngineBase):
         self.assertEqual([s["kind"] for s in self.c.steps], ["put-until-refused", "delete", "hold"])
         self.assertEqual(self.c.steps[0]["max_new"], 595)
         self.assertLess(tl["refusal_start_ms"], tl["d1_start_ms"])
+        window = cap.refusal_first_window(self.c.samples(), tl["refusal_start_ms"], tl["refusal_end_ms"],
+                                         tl["d1_start_ms"], judge.VALUES)
+        self.assertIsNotNone(window)
+        self.assertLessEqual(window[1], tl["refusal_end_ms"])
         self.assertEqual(tl["d1_done_ms"], self.c.led.records[-1]["wall_ms"])
         self.assertLessEqual(tl["d1_quiet_ms"] - tl["d1_done_ms"], 3_000_000)
         self.assertEqual(self.criteria(), [judge.PASSED, judge.PASSED])
@@ -1013,6 +1038,8 @@ class RefusalFirst(td.EngineBase):
         self.c._deletes = recover
         tl = self.rehearse(False)
         self.assertLess(tl["refusal_end_ms"], tl["d1_done_ms"])
+        self.assertIsNone(cap.refusal_first_window(self.c.samples(), tl["refusal_start_ms"], tl["refusal_end_ms"],
+                                                    tl["d1_start_ms"], judge.VALUES))
         self.assertNotIn("hold", [s["kind"] for s in self.c.steps])
         self.assertEqual(self.criteria(), [judge.INCONCLUSIVE, judge.PASSED])
 
