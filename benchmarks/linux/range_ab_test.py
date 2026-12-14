@@ -85,11 +85,28 @@ class RangeAB(unittest.TestCase):
         spreads = ab.repeatability(rows)
         self.assertEqual(spreads["control_p99_ms"], [2, 2, 1])
         self.assertEqual(spreads["amplification"], [1, 1, 1])
+        self.assertEqual([r["p99_ms"] for r in ab.control_spread(rows)], [2, 2, 1])
         with self.assertRaisesRegex(ValueError, "order"):
             ab.summarize(rows)
         rows[0].pop("equal_setup")
         with self.assertRaisesRegex(ValueError, "equal source"):
             ab.repeatability(rows)
+
+    def test_pre_read_spread_does_not_follow_the_later_read_arm(self):
+        root = Path(__file__).parent / "results" / "t3-equal"
+        rows = [json.loads((root / f"equal-{i}.json").read_text()) for i in range(6)]
+        ratios = ab.control_spread(rows)
+        self.assertTrue(all(r["elapsed_s"] >= 1 for r in ratios))
+        self.assertLess(ratios[0]["append_mean_ms"], 1.05)
+        for pair in ratios[1:]:
+            self.assertGreater(pair["append_mean_ms"], 2)
+            self.assertGreater(pair["elapsed_s"], 1.5)
+        with patch.dict(rows[1]["control_phases"]["shard_write"], seconds=0.01):
+            with self.assertRaisesRegex(ValueError, "phase evidence"):
+                ab.control_spread(rows)
+        with patch.dict(rows[1]["control"], measured_s=1):
+            with self.assertRaisesRegex(ValueError, "verification"):
+                ab.control_spread(rows)
 
     def test_archived_trials_are_checked_against_the_schedule(self):
         root = Path(__file__).parent / "results"
