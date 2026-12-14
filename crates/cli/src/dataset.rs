@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 const MAX_BYTES: usize = 4 << 20;
 const MAX_ENTRIES: usize = 10_000;
 const MAX_CHUNKS: usize = 1_000_000;
+const LOOKUP_WINDOW: usize = 8;
 
 #[derive(Debug, clap::Args)]
 pub(super) struct Args {
@@ -288,8 +289,27 @@ async fn estimate<S: KvStore>(
             .or_insert_with(Vec::new)
             .push((index, entry.version_id.as_str()));
     }
-    for ((bucket, key), requests) in by_key {
-        for batch in requests.chunks(dataset::VERSION_BATCH) {
+    // Overlap independent shard lookups, but keep multi-version walks
+    // alone so a window never retains more than VERSION_BATCH headers.
+    let mut batches = by_key
+        .iter()
+        .flat_map(|(&(bucket, key), requests)| {
+            requests
+                .chunks(dataset::VERSION_BATCH)
+                .map(move |batch| (bucket, key, batch))
+        })
+        .peekable();
+    while let Some(first) = batches.next() {
+        let mut window = vec![first];
+        if first.2.len() == 1 {
+            while window.len() < LOOKUP_WINDOW {
+                let Some(next) = batches.next_if(|(_, _, batch)| batch.len() == 1) else {
+                    break;
+                };
+                window.push(next);
+            }
+        }
+        let lookups = window.into_iter().map(|(bucket, key, batch)| async move {
             let ids: Vec<_> = batch.iter().map(|&(_, id)| id).collect();
             let results = match dataset::resolve_many(store, bucket, key, &ids).await {
                 Ok(results) => results,
@@ -298,6 +318,11 @@ async fn estimate<S: KvStore>(
                 }
                 Err(_) => return Err("cannot resolve dataset version"),
             };
+            Ok((batch, results))
+        });
+        // Join in key order. Traversal, the observation budget and the
+        // final binding check remain serial and outside the lookup window.
+        for (batch, results) in futures::future::try_join_all(lookups).await? {
             for (&(index, _), result) in batch.iter().zip(results) {
                 let issue = |reason| Unresolved { index, reason };
                 let bound = match result {
@@ -731,6 +756,55 @@ mod tests {
             assert!(attempts >= COUNT * 3 + 3);
         }
         assert_eq!(store.0.fired().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn lookup_window_bounds_outstanding_reads_and_isolates_version_batches() {
+        struct Yielding {
+            kv: MemKv,
+            active: AtomicUsize,
+            peak: AtomicUsize,
+        }
+        impl KvStore for Yielding {
+            type Tx = <MemKv as KvStore>::Tx;
+            async fn begin(&self) -> Result<Self::Tx, KvError> {
+                let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;
+                self.peak.fetch_max(active, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                self.active.fetch_sub(1, Ordering::Relaxed);
+                self.kv.begin().await
+            }
+            fn limits(&self) -> Limits {
+                self.kv.limits()
+            }
+        }
+        let store = Yielding {
+            kv: manifest_store().await.0,
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        };
+        for (keys, expected) in [(LOOKUP_WINDOW * 2 + 1, LOOKUP_WINDOW), (1, 1)] {
+            let mut entries: Vec<_> = (0..keys)
+                .map(|i| {
+                    let mut e = entry(&format!("{i:032x}"));
+                    e.key = format!("shard-{i}");
+                    e
+                })
+                .collect();
+            entries.extend((0..dataset::VERSION_BATCH).map(|i| entry(&format!("{i:032x}"))));
+            let report = estimate(&store, &args(), Manifest { format: 1, entries })
+                .await
+                .unwrap();
+            assert_eq!(store.peak.swap(0, Ordering::Relaxed), expected);
+            assert_eq!(report.unresolved.len(), keys + dataset::VERSION_BATCH);
+            assert!(
+                report
+                    .unresolved
+                    .iter()
+                    .enumerate()
+                    .all(|(i, issue)| issue.index == i)
+            );
+        }
     }
 
     #[tokio::test]
