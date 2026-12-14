@@ -256,6 +256,15 @@ async fn estimate<S: KvStore>(
     args: &Args,
     manifest: Manifest,
 ) -> Result<Report, &'static str> {
+    estimate_window::<LOOKUP_WINDOW, _>(store, args, manifest).await
+}
+
+async fn estimate_window<const WINDOW: usize, S: KvStore>(
+    store: &S,
+    args: &Args,
+    manifest: Manifest,
+) -> Result<Report, &'static str> {
+    const { assert!(WINDOW > 0 && WINDOW <= dataset::VERSION_BATCH) };
     let mut plan = Estimate::default();
     plan.report.format = 1;
     plan.report.tier.clone_from(&args.cache_tier);
@@ -302,7 +311,7 @@ async fn estimate<S: KvStore>(
     while let Some(first) = batches.next() {
         let mut window = vec![first];
         if first.2.len() == 1 {
-            while window.len() < LOOKUP_WINDOW {
+            while window.len() < WINDOW {
                 let Some(next) = batches.next_if(|(_, _, batch)| batch.len() == 1) else {
                     break;
                 };
@@ -694,21 +703,27 @@ mod tests {
         (json, usage)
     }
 
-    async fn check_shards<S: KvStore>(store: &S, json: &str, usage: u64, count: usize) {
+    async fn check_shards<const WINDOW: usize, S: KvStore>(
+        store: &S,
+        json: &str,
+        usage: u64,
+        count: usize,
+    ) -> std::time::Duration {
         let start = std::time::Instant::now();
-        let report = estimate(store, &args(), parse(json.as_bytes()).unwrap())
+        let report = estimate_window::<WINDOW, _>(store, &args(), parse(json.as_bytes()).unwrap())
             .await
             .unwrap();
-        eprintln!(
-            "populated manifest parse and estimate: {:?}",
-            start.elapsed()
-        );
+        let elapsed = start.elapsed();
+        eprintln!("populated manifest parse and estimate (window {WINDOW}): {elapsed:?}");
+        assert_eq!(report.entries, count);
+        assert_eq!(report.duplicates, 0);
         assert_eq!(report.unresolved.len(), 0);
         assert_eq!(report.unique_chunks, count);
         assert_eq!(report.recorded_chunks, count / 2);
         assert_eq!(report.recorded_bytes, usage);
         assert_eq!(report.additional_bytes, usage);
         assert_eq!(report.protected_bytes, count as u64 * 8192);
+        elapsed
     }
 
     #[tokio::test]
@@ -716,7 +731,7 @@ mod tests {
         let store = manifest_store().await;
         let (json, usage) = retained_shards(&store.0, MAX_ENTRIES).await;
         let before = store.0.version();
-        check_shards(&store, &json, usage, MAX_ENTRIES).await;
+        check_shards::<LOOKUP_WINDOW, _>(&store, &json, usage, MAX_ENTRIES).await;
         assert_eq!(store.0.version(), before);
         // Per key: history with header, chunk with placement, final binding.
         assert_eq!(store.1.load(Ordering::Relaxed), MAX_ENTRIES * 3 + 3);
@@ -749,11 +764,25 @@ mod tests {
         let guard = FaultKv::new(kv);
         guard.inject(|writes| !writes.is_empty(), CommitFault::Unavailable, 1);
         let store = Counting(guard, AtomicUsize::new(0));
-        for _ in 0..3 {
-            check_shards(&store, &json, usage, COUNT).await;
-            let attempts = store.1.swap(0, Ordering::Relaxed);
-            eprintln!("transaction attempts: {attempts}");
-            assert!(attempts >= COUNT * 3 + 3);
+        // Alternate the first arm; both use the same fixture, guard and
+        // join machinery. Time only parsing and planning, never assert speed.
+        for order in [[1, LOOKUP_WINDOW], [LOOKUP_WINDOW, 1]].repeat(2) {
+            let mut times = [0.0; 2];
+            for window in order {
+                let elapsed = if window == LOOKUP_WINDOW {
+                    check_shards::<LOOKUP_WINDOW, _>(&store, &json, usage, COUNT).await
+                } else {
+                    check_shards::<1, _>(&store, &json, usage, COUNT).await
+                };
+                times[usize::from(window != 1)] = elapsed.as_secs_f64();
+                let attempts = store.1.swap(0, Ordering::Relaxed);
+                eprintln!("transaction attempts: {attempts}");
+                assert!(attempts >= COUNT * 3 + 3);
+            }
+            eprintln!(
+                "order={order:?}, window {LOOKUP_WINDOW}/1: {:.6}",
+                times[1] / times[0]
+            );
         }
         assert_eq!(store.0.fired().len(), 0);
     }
