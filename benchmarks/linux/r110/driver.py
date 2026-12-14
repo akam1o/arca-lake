@@ -1284,7 +1284,12 @@ class Run:
             if pending is not None:
                 result = self.c.wait_step(pending, deadline)
                 tl["hold_live_limit"] = rehearsal_hold_limit(result, hold_end - hold_start, hold["interval"])
-        return "d1_quiet_ms" in tl and tl["hold_live_limit"] == 0
+        if "d1_quiet_ms" not in tl or tl["hold_live_limit"] != 0:
+            return False
+        # Polling uses scrape ends to stop the hold. Recheck the bounded
+        # read interval separately: recovery and scrape tails earn no time.
+        return cap.refusal_first_window(self.c.samples(), start, tl["refusal_end_ms"],
+                                        first, judge.VALUES) is not None
 
     def s4(self, st, deadline):
         d1, fill, hold = st["steps"]

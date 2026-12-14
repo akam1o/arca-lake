@@ -1076,6 +1076,39 @@ class RefusalFirst(td.EngineBase):
         self.assertNotIn("hold", [s["kind"] for s in self.c.steps])
         self.assertEqual(self.criteria(), [judge.INCONCLUSIVE, judge.PASSED])
 
+    def recover_after_minimum(self, tail_ms):
+        samples = self.c.samples
+
+        def bounded():
+            rows = samples()
+            start = self.engine.tl["4"].get("refusal_start_ms")
+            if start is not None:
+                last = start + judge.VALUES["c1a_min_refusal_s"] * 1000
+                for row in rows:
+                    if row["target"] != "gateway0":
+                        continue
+                    if row["ended_wall_ms"] == last:
+                        row["started_wall_ms"] = last - tail_ms
+                    elif row["ended_wall_ms"] > last:
+                        row["values"][cap.ADMISSION]["value"] = 2
+            return rows
+
+        self.c.samples = bounded
+
+    def test_complete_hold_at_minimum_bracket_still_needs_attribution(self):
+        self.recover_after_minimum(0)
+        tl = self.rehearse(True)
+        self.assertEqual(tl["refusal_end_ms"] - tl["refusal_start_ms"], 615_000)
+        self.assertEqual(self.criteria(), [judge.INCONCLUSIVE, judge.PASSED])
+
+    def test_complete_hold_and_quiet_cannot_credit_a_scrape_tail(self):
+        self.recover_after_minimum(1)
+        tl = self.rehearse(False)
+        self.assertEqual(tl["refusal_end_ms"] - tl["refusal_start_ms"], 615_000)
+        self.assertEqual(tl["hold_live_limit"], 0)
+        self.assertIn("d1_quiet_ms", tl)
+        self.assertEqual(self.criteria(), [judge.INCONCLUSIVE, judge.PASSED])
+
     def test_gap_is_not_continuous_refusal(self):
         samples = self.c.samples
         self.c.samples = lambda: [s for s in samples() if s["target"] != "gateway0"
