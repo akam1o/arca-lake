@@ -150,6 +150,14 @@ by two sampling intervals (30 s); another millisecond fails the check.
 GC backlog in this accounting model is a stub, so the test injects the
 nonzero case explicitly.
 
+The full-drain check independently brackets reclaim errors and refusals
+from the final D1 ACK through the quiet poll. A counter increase after
+admission recovers can invalidate drain evidence without invalidating
+the earlier progress witness. The first read starting at or after quiet
+must still show the same count; a later increase is outside this check.
+The post-poll read closes the counter interval only. It cannot supply
+missing zero-backlog or pending-record observations at the poll.
+
 ## Conditions for a live implementation
 
 1. **Fill before D1.** In a new campaign only, fill until admission
