@@ -176,3 +176,18 @@ bytes. `admin cache-usage` stayed at zero through planning. After a
 version-specific GET returned the original bytes, usage and the second
 plan's recorded charge both reached 8,388,642 bytes, with zero additional
 bytes. This checks a single replicated layout, not large-scale churn.
+
+For input parsing alone, a release-mode Linux harness ran the CLI parser
+ten times per process on the same compact JSON document (10,000 entries,
+each with bucket `input`, a 300-byte ASCII key and a 32-character version
+ID). The input was read before timing. Median elapsed time and peak RSS
+over three processes, including the input buffer in RSS:
+
+| Parser | Ten parses | Peak RSS |
+| --- | ---: | ---: |
+| Typed decode plus JSON tree (`a88fbae7`) | 139.47 ms | 22,624 KiB |
+| Single named-object decode with entry cap | 50.70 ms | 10,608 KiB |
+
+The harness checked the returned entry count on every iteration. This
+measures parsing and validation before deduplication, metadata lookups
+and chunk accounting. It does not bound the memory of a complete plan.
