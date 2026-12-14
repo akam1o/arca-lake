@@ -18,20 +18,24 @@ def verified_get(report):
     return get
 
 
+def validate_get_payload(report, streamed, ranged):
+    """Check the GET summary against an independent expected payload."""
+    get = verified_get(report)
+    size, remainder = divmod(streamed, report["total_ops"])
+    if (report["workload"] != "get" or get["bytes"] != streamed or remainder
+            or not 0 < size <= report["size"] or (not ranged and size != report["size"])
+            or not 0 < report["measured_s"] < math.inf or not 0 <= get["lat_ms_p99"] < math.inf
+            or not math.isclose(get["mib_per_s"], streamed / 1048576 / report["measured_s"])):
+        raise ValueError("inconsistent GET client evidence")
+
+
 def validate_bytes(row):
     """Cross-check the client body count against independently scraped GET deltas."""
-    report = row["arcabench"]
-    get = verified_get(report)
     counters = row["get_bytes"]
     streamed, cache, durable = (counters[k] for k in ("streamed", "cache", "durable"))
     if any(type(v) is not int or v < 0 for v in (streamed, cache, durable)) or not streamed:
         raise ValueError("invalid GET counters")
-    size, remainder = divmod(streamed, report["total_ops"])
-    if (report["workload"] != "get" or get["bytes"] != streamed or remainder
-            or not 0 < size <= report["size"] or (row["trace"] != "ranges" and size != report["size"])
-            or not 0 < report["measured_s"] < math.inf or not 0 <= get["lat_ms_p99"] < math.inf
-            or not math.isclose(get["mib_per_s"], streamed / 1048576 / report["measured_s"])):
-        raise ValueError("inconsistent GET client evidence")
+    validate_get_payload(row["arcabench"], streamed, row["trace"] == "ranges")
     if cache + durable < streamed or row["logical_amplification"] != (cache + durable) / streamed:
         raise ValueError("inconsistent GET amplification")
 
