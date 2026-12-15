@@ -1,6 +1,7 @@
 # Changelog
 
-0.3.0 is an experimental pre-release for evaluation and development.
+[0.3.0](https://github.com/akam1o/arca-lake/releases/tag/v0.3.0) was
+published on 2026-12-15 as an experimental pre-release for evaluation and development.
 0.2.1, a maintenance release of the experimental 0.2 line, was
 published as a pre-release on 2026-11-30 (2026-11-29 23:15 UTC): fixes
 on 0.2.0 with no format, protocol or schema change. 0.2.0, the second
