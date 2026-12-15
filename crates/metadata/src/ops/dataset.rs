@@ -107,6 +107,14 @@ impl Retained {
         &self.record
     }
 
+    /// Chunk budget for an ordinary object, before validation. Multipart
+    /// counts live on individual parts and require traversal. This hint
+    /// never substitutes for checking the records and final binding.
+    #[must_use]
+    pub fn declared_chunks(&self) -> Option<usize> {
+        matches!(self.header.kind, GenKind::Object).then_some(self.header.chunk_count as usize)
+    }
+
     /// Check that the named bucket still owns this exact version, even
     /// if a newer version has since become current.
     ///
@@ -372,7 +380,7 @@ async fn chunks<S: KvStore>(
     root: &GenerationHeader,
     part: Option<&PartRef>,
     remaining: &mut usize,
-    visit: &mut impl FnMut(DatasetChunk),
+    visit: &mut impl FnMut(DatasetChunk, ChunkRecord),
 ) -> Result<()> {
     let (count, size) = part.map_or((root.chunk_count, root.size), |p| (p.chunk_count, p.size));
     if count as usize > *remaining {
@@ -446,15 +454,18 @@ async fn chunks<S: KvStore>(
                 .next_if(|(k, _)| keys::cache_index_from(k) == Some(index))
                 .map(|(_, value)| decode::<CachePlacement>(&value))
                 .transpose()?;
-            visit(DatasetChunk {
-                generation,
-                index,
-                len: chunk.len,
-                placement,
-            });
             offset = offset
                 .checked_add(u64::from(chunk.len))
                 .ok_or_else(invalid)?;
+            visit(
+                DatasetChunk {
+                    generation,
+                    index,
+                    len: chunk.len,
+                    placement,
+                },
+                chunk,
+            );
             index += 1;
         }
         if copies.next().is_some() {
@@ -537,6 +548,23 @@ impl Retained {
         store: &S,
         remaining: &mut usize,
         mut visit: impl FnMut(DatasetChunk),
+    ) -> Result<bool> {
+        self.visit_records(store, remaining, |chunk, _| visit(chunk))
+            .await
+    }
+
+    /// As [`Self::visit_chunks`], retaining the validated read descriptor
+    /// from the same page. Do not start I/O in the visitor: a later part
+    /// may exceed the budget or the source binding may disappear.
+    ///
+    /// # Errors
+    ///
+    /// Discard all observations on error or `false`, as for [`Self::visit_chunks`].
+    pub async fn visit_records<S: KvStore>(
+        &self,
+        store: &S,
+        remaining: &mut usize,
+        mut visit: impl FnMut(DatasetChunk, ChunkRecord),
     ) -> Result<bool> {
         match self.header.kind {
             GenKind::Object => {

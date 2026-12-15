@@ -811,6 +811,21 @@ impl<S: KvStore + 'static> TestCluster<S> {
         ClusterBackend::new(Arc::clone(&self.meta), self.cluster_cfg.clone()).await
     }
 
+    /// Independent foreground gateway sharing durable nodes and metadata
+    /// without competing for the reader's cache capacity.
+    ///
+    /// # Errors
+    ///
+    /// The startup gate's refusal.
+    pub async fn uncached_backend(
+        &self,
+    ) -> Result<ClusterBackend<S>, arca_lake_metadata::MetaError> {
+        let mut cfg = self.cluster_cfg.clone();
+        cfg.cache = None;
+        cfg.process_id = format!("foreground-test-{}", uuid::Uuid::new_v4().simple());
+        ClusterBackend::new(Arc::clone(&self.meta), cfg).await
+    }
+
     /// Stop node `i` (its process is gone until [`TestCluster::start_node`]).
     pub async fn stop_node(&mut self, i: usize) {
         if let Some(h) = self.nodes[i].handle.take() {

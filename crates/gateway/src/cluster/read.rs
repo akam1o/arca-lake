@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use arca_lake_metadata::KvStore;
 use arca_lake_metadata::ops::integrity::Finding;
 use arca_lake_metadata::ops::object::{self, Manifest, ManifestFound};
+use arca_lake_metadata::ops::{cache as meta_cache, dataset};
 use arca_lake_metadata::records::{
     CachePlacement, Checksum, ChecksumAlgorithm, ChunkRecord, GenId, GenKind, GroupRecord, PartRef,
 };
@@ -30,6 +31,15 @@ use crate::checksum;
 
 /// An in-flight chunk read.
 type ChunkTask = tokio::task::JoinHandle<Result<Vec<Bytes>, S3Error>>;
+type PrefetchChunk = (GenId, u32, ChunkRecord, Option<CachePlacement>);
+
+/// Shared only by live pool handles for one generation. The sequence
+/// identifies a completed fill pass, not a promise of continued residency.
+#[derive(Default)]
+pub(super) struct FillGate {
+    writer: tokio::sync::Mutex<()>,
+    completed: std::sync::atomic::AtomicU64,
+}
 
 /// Server-side copies share this pipeline but do not emit a GET response.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1127,13 +1137,7 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
         &self,
         bucket: &str,
         key: &str,
-    ) -> Result<
-        (
-            Manifest,
-            Vec<(GenId, u32, ChunkRecord, Option<CachePlacement>)>,
-        ),
-        S3Error,
-    > {
+    ) -> Result<(Manifest, Vec<PrefetchChunk>), S3Error> {
         let manifest = object::read_manifest(self.meta.as_ref(), bucket, key, None)
             .await
             .map_err(meta_err)?
@@ -1168,17 +1172,183 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
     ///
     /// Missing object, no cache tier, or read errors.
     pub async fn prefetch(&self, bucket: &str, key: &str) -> Result<usize, S3Error> {
+        let (_, chunks) = self.all_chunks(bucket, key).await?;
+        self.fill_chunks(&chunks).await.map(|_| chunks.len())
+    }
+
+    /// Populate and read back one retained version without pinning it.
+    /// Each chunk is verified separately; this is not a reservation or snapshot.
+    /// Both limits cover the entire input, including existing copies. Bytes
+    /// are logical object bytes, not physical cache usage or wire traffic.
+    ///
+    /// # Errors
+    ///
+    /// Missing or mutable version, exceeded limit, failed admission, unreadable or degraded
+    /// cache copy, changed placement during read-back, or metadata failure.
+    pub async fn prefetch_version(
+        &self,
+        bucket: &str,
+        key: &str,
+        version: &str,
+        max_chunks: usize,
+        max_bytes: u64,
+    ) -> Result<usize, S3Error> {
+        if !dataset::valid_version(version) {
+            return Err(s3_error!(InvalidArgument, "expected a retained version ID"));
+        }
+        let store = self.meta.as_ref();
+        let dataset::Lookup::Object(bound) = dataset::resolve(store, bucket, key, version)
+            .await
+            .map_err(meta_err)?
+        else {
+            return Err(s3_error!(NoSuchVersion));
+        };
+        self.prefetch_retained(&bound, max_chunks, max_bytes).await
+    }
+
+    /// Fill a previously resolved planner entry without scanning its version
+    /// history again. The caller must use the same metadata store. The paged
+    /// traversal rechecks the binding before the first storage request.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::prefetch_version`], including loss of the original binding.
+    pub async fn prefetch_retained(
+        &self,
+        bound: &dataset::Retained,
+        max_chunks: usize,
+        max_bytes: u64,
+    ) -> Result<usize, S3Error> {
+        self.check_retained(bound, max_chunks, max_bytes, true, None)
+            .await
+            .map(|(chunks, _, _)| chunks)
+    }
+
+    async fn retained_chunks(
+        &self,
+        bound: &dataset::Retained,
+        max_chunks: usize,
+    ) -> Result<Vec<PrefetchChunk>, S3Error> {
+        let store = self.meta.as_ref();
+        let mut chunks = Vec::new();
+        let mut remaining = max_chunks;
+        if !bound
+            .visit_records(store, &mut remaining, |c, record| {
+                chunks.push((c.generation, c.index, record, c.placement));
+            })
+            .await
+            .map_err(meta_err)?
+        {
+            return Err(s3_error!(NoSuchVersion));
+        }
+        Ok(chunks)
+    }
+
+    pub(super) async fn check_retained(
+        &self,
+        bound: &dataset::Retained,
+        max_chunks: usize,
+        max_bytes: u64,
+        populate: bool,
+        gate: Option<&FillGate>,
+    ) -> Result<(usize, u64, std::time::Duration), S3Error> {
+        let store = self.meta.as_ref();
+        if bound.version().size > max_bytes {
+            return Err(s3_error!(InvalidArgument, "dataset byte limit exceeded"));
+        }
+        let observed = gate.map(|g| g.completed.load(Ordering::Acquire));
+        let mut chunks = self.retained_chunks(bound, max_chunks).await?;
+        let mut waited = std::time::Duration::ZERO;
+        let inserted = if populate && chunks.iter().any(|c| c.3.is_none()) {
+            if let Some(gate) = gate {
+                let _guard = if let Ok(guard) = gate.writer.try_lock() {
+                    guard
+                } else {
+                    let start = std::time::Instant::now();
+                    let guard = gate.writer.lock().await;
+                    waited = start.elapsed();
+                    guard
+                };
+                if observed == Some(gate.completed.load(Ordering::Acquire)) {
+                    // Refresh under the lock, including after a partial or
+                    // cancelled writer. Only successful passes wake peers
+                    // into verification without another manifest traversal.
+                    drop(chunks);
+                    chunks = self.retained_chunks(bound, max_chunks).await?;
+                    let inserted = self.fill_chunks(&chunks).await?;
+                    gate.completed.fetch_add(1, Ordering::Release);
+                    inserted
+                } else {
+                    // Use our own immutable chunk records. A lost placement
+                    // or binding still fails the checks below.
+                    0
+                }
+            } else {
+                self.fill_chunks(&chunks).await?
+            }
+        } else {
+            0
+        };
+        let cfg = self
+            .cfg
+            .cache
+            .as_ref()
+            .ok_or_else(|| s3_error!(InternalError, "no cache tier configured"))?;
+        let map = self.map_up_to_date().await.map_err(meta_err)?;
+        let addresses = addr_of(&map);
+        for (generation, index, chunk, _) in &chunks {
+            let copy = meta_cache::get(store, generation, *index)
+                .await
+                .map_err(meta_err)?
+                .filter(|p| p.tier == cfg.tier)
+                .ok_or_else(|| s3_error!(InternalError, "missing target cache copy"))?;
+            let group = map
+                .groups
+                .get(&copy.group_id)
+                .filter(|g| g.epoch == copy.epoch && g.tier == cfg.tier && g.is_cache())
+                .ok_or_else(|| s3_error!(InternalError, "cache group changed"))?;
+            tcache::verify_cached(
+                &self.clients,
+                &self.coders,
+                group,
+                &addresses,
+                generation,
+                *index,
+                chunk,
+            )
+            .await
+            .map_err(|e| s3_error!(InternalError, "cache verification failed: {e}"))?;
+            // Match the eviction identity, ignoring touches and manual pins.
+            let identity = |p: CachePlacement| (p.group_id, p.epoch, p.created_ms);
+            if meta_cache::get(store, generation, *index)
+                .await
+                .map_err(meta_err)?
+                .map(identity)
+                != Some(identity(copy))
+            {
+                return Err(s3_error!(
+                    InternalError,
+                    "cache copy changed during verification"
+                ));
+            }
+        }
+        if !bound.still_present(store).await.map_err(meta_err)? {
+            return Err(s3_error!(NoSuchVersion));
+        }
+        Ok((chunks.len(), inserted, waited))
+    }
+
+    // Logical bytes inserted by this call. Do not credit a concurrent winner.
+    async fn fill_chunks(&self, chunks: &[PrefetchChunk]) -> Result<u64, S3Error> {
         let cfg = self
             .cfg
             .cache
             .clone()
             .ok_or_else(|| s3_error!(InternalError, "no cache tier configured"))?;
-        let (_, chunks) = self.all_chunks(bucket, key).await?;
         let map = self.map_up_to_date().await.map_err(meta_err)?;
-        let mut cached = 0;
-        for (generation, index, chunk, placement) in &chunks {
+        let mut inserted = 0;
+        for (generation, index, chunk, placement) in chunks {
             if placement.is_some() {
-                cached += 1;
                 continue;
             }
             let bytes = concat_frames(
@@ -1207,16 +1377,26 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
             )
             .await
             {
-                Ok(tcache::PopulateOutcome::Inserted | tcache::PopulateOutcome::AlreadyPresent) => {
-                    cached += 1;
+                Ok(tcache::PopulateOutcome::Inserted) => {
+                    let bytes = u64::from(chunk.len);
+                    self.cache_stats
+                        .sync_inserted_bytes
+                        .fetch_add(bytes, Ordering::Relaxed);
+                    inserted += bytes;
                 }
+                Ok(tcache::PopulateOutcome::AlreadyPresent) => {}
                 Ok(tcache::PopulateOutcome::Rejected(why)) => {
+                    if why == "over capacity" {
+                        self.cache_stats
+                            .sync_rejected_capacity
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     return Err(s3_error!(InternalError, "cache admission rejected: {why}"));
                 }
                 Err(e) => return Err(s3_error!(InternalError, "cache population failed: {e}")),
             }
         }
-        Ok(cached)
+        Ok(inserted)
     }
 
     /// Prefetch and pin the current version of `bucket/key`.
@@ -1225,9 +1405,10 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
     ///
     /// As [`Self::prefetch`].
     pub async fn pin(&self, bucket: &str, key: &str) -> Result<usize, S3Error> {
-        let n = self.prefetch(bucket, key).await?;
-        self.set_pinned(bucket, key, true).await?;
-        Ok(n)
+        let (manifest, chunks) = self.all_chunks(bucket, key).await?;
+        self.fill_chunks(&chunks).await?;
+        self.set_pinned(&manifest, true).await?;
+        Ok(chunks.len())
     }
 
     /// Unpin the current version of `bucket/key` (entries become evictable).
@@ -1236,14 +1417,14 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
     ///
     /// Missing object or metadata errors.
     pub async fn unpin(&self, bucket: &str, key: &str) -> Result<usize, S3Error> {
-        self.set_pinned(bucket, key, false).await
-    }
-
-    async fn set_pinned(&self, bucket: &str, key: &str, pinned: bool) -> Result<usize, S3Error> {
         let manifest = object::read_manifest(self.meta.as_ref(), bucket, key, None)
             .await
             .map_err(meta_err)?
             .ok_or_else(|| s3_error!(NoSuchKey))?;
+        self.set_pinned(&manifest, false).await
+    }
+
+    async fn set_pinned(&self, manifest: &Manifest, pinned: bool) -> Result<usize, S3Error> {
         let mut gens = vec![manifest.pointer.generation];
         gens.extend(manifest.parts.iter().map(|p| p.generation));
         let mut n = 0;

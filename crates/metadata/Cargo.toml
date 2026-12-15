@@ -10,11 +10,13 @@ publish = false
 
 [features]
 default = []
+request-stats = ["dep:tokio"]
 # FoundationDB backend. Requires the FoundationDB client library
 # (libfdb_c) at build and run time; see deploy/dev/README.md.
 fdb = ["dep:foundationdb", "dep:futures"]
 
 [dependencies]
+tokio = { workspace = true, features = ["rt"], optional = true }
 arca-lake-common.workspace = true
 thiserror.workspace = true
 foundationdb-tuple.workspace = true

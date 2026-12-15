@@ -89,7 +89,7 @@ where
 /// which the audit log and the per-operation request metrics read (without
 /// it every request was counted as `op="unknown"`, Phase 3.4 soak). Without
 /// any credentials configured s3s skips access checks, and the operation
-/// stays unnamed.
+/// is named at backend dispatch instead (earlier failures remain unknown).
 #[derive(Debug, Clone, Copy)]
 pub struct AllowAll;
 

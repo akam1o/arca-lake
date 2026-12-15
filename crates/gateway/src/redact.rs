@@ -91,6 +91,19 @@ macro_rules! delegate {
         impl<B: S3 + Send + Sync + 'static> S3 for Redacted<B> {
             $(
                 async fn $m(&self, req: S3Request<$i>) -> S3Result<S3Response<$o>> {
+                    // Anonymous gateways skip the s3s access hook. At this
+                    // boundary dispatch has resolved the operation; derive
+                    // its bounded label from the DTO, never from the URI.
+                    if req.credentials.is_none()
+                        && let Some(record) = req.extensions.get::<crate::auth::AuditRecord>()
+                        && let Some(op) = stringify!($i).strip_suffix("Input")
+                    {
+                        record.with(|fields| {
+                            if fields.operation.is_empty() {
+                                fields.operation.push_str(op);
+                            }
+                        });
+                    }
                     self.0.$m(req).await.map_err(|e| redact(stringify!($m), e))
                 }
             )*

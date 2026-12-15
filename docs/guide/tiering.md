@@ -49,6 +49,15 @@ Miss history is per gateway and chunk: traffic split over many gateways
 can make a higher threshold counterproductive. Check the hot set again
 after the scan, not just the scan's own hit rate.
 
+For synchronous prefetch, pin and staging, compare the increase in
+`arca_gateway_cache_sync_inserted_bytes_total` with
+`arca_gateway_cache_sync_rejected_capacity_total` on the gateway performing
+the work. The first counts logical bytes inserted even when a later chunk
+fails. The second counts rejected chunk attempts, including retries.
+Neither measures current occupancy or completed jobs. After freeing space,
+retry against the same version: existing copies are checked and only
+missing chunks need filling.
+
 ## Estimate cache space for a retained dataset
 
 The experimental `admin dataset-plan` command reads cluster metadata

@@ -10,6 +10,7 @@ mod fault_control;
 mod map;
 mod popqueue;
 mod read;
+mod staging;
 mod write;
 
 pub use backend::{
@@ -18,4 +19,8 @@ pub use backend::{
 };
 pub use map::ClusterMap;
 pub use popqueue::{PopQueueStats, PopQueueStatsSnapshot, PopulationQueue};
+pub use staging::{
+    ReaderReport, ReaderStats, ReaderWindow, StagingBatch, StagingMode, StagingPool,
+    StagingProgress, StagingUsage,
+};
 pub use write::{Committed, FAILED_WRITE_SETTLE};

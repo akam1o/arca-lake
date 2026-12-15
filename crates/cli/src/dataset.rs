@@ -398,6 +398,7 @@ pub(super) async fn run<S: KvStore>(store: &S, args: &Args) -> ExitCode {
 mod tests {
     use super::*;
     use arca_lake_metadata::KvError;
+    use arca_lake_metadata::fault::{CommitFault, FaultKv};
     use arca_lake_metadata::kv::Limits;
     use arca_lake_metadata::mem::MemKv;
     use arca_lake_metadata::ops::{bucket, cluster, compat, object};
@@ -641,11 +642,11 @@ mod tests {
         store
     }
 
-    async fn retained_shards<S: KvStore>(kv: &S, count: usize) -> (String, u64) {
+    async fn fixture_copy<S: KvStore>(kv: &S) -> CachePlacement {
         let cache_group = cluster::create_group(kv, group("replication-v1", 1, 1))
             .await
             .unwrap();
-        let copy = CachePlacement {
+        CachePlacement {
             tier: "fast".into(),
             group_id: cache_group.id,
             epoch: 1,
@@ -653,7 +654,39 @@ mod tests {
             pinned: false,
             last_access_ms: 4,
             created_ms: 4,
-        };
+        }
+    }
+
+    async fn append_fixture<S: KvStore>(kv: &S, generation: &GenId, count: u32) {
+        for start in (0..count).step_by(64) {
+            let rows: Vec<_> = (start..count.min(start + 64))
+                .map(|i| {
+                    (
+                        i,
+                        ChunkRecord {
+                            chunk_id: arca_lake_common::chunk_id(generation, i),
+                            offset: u64::from(i) * 4096,
+                            len: 4096,
+                            scheme: "replication-v1".into(),
+                            data_shards: 1,
+                            parity_shards: 1,
+                            crc32c: 0,
+                            placement: DurablePlacement {
+                                group_id: 10,
+                                epoch: 1,
+                            },
+                        },
+                    )
+                })
+                .collect();
+            object::append_chunks(kv, generation, &rows, 2)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn retained_shards<S: KvStore>(kv: &S, count: usize) -> (String, u64) {
+        let copy = fixture_copy(kv).await;
         let info = object::CommitInfo {
             size: 4096,
             chunk_count: 1,
@@ -666,22 +699,7 @@ mod tests {
                 .await
                 .unwrap()
                 .generation;
-            let chunk = ChunkRecord {
-                chunk_id: arca_lake_common::chunk_id(&generation, 0),
-                offset: 0,
-                len: 4096,
-                scheme: "replication-v1".into(),
-                data_shards: 1,
-                parity_shards: 1,
-                crc32c: 0,
-                placement: DurablePlacement {
-                    group_id: 10,
-                    epoch: 1,
-                },
-            };
-            object::append_chunks(kv, &generation, &[(0, chunk)], 2)
-                .await
-                .unwrap();
+            append_fixture(kv, &generation, 1).await;
             let id =
                 object::commit_put(kv, &generation, &info, &object::Precondition::default(), 3)
                     .await
@@ -737,16 +755,136 @@ mod tests {
         assert_eq!(store.1.load(Ordering::Relaxed), MAX_ENTRIES * 3 + 3);
     }
 
-    #[cfg(feature = "fdb")]
+    async fn overwrite_shard<S: KvStore>(kv: &S, index: usize) {
+        let key = format!("shard-{index}");
+        let pending = object::begin_put(kv, "inputs", &key, 5, 60_000)
+            .await
+            .unwrap();
+        object::commit_put(
+            kv,
+            &pending.generation,
+            &object::CommitInfo::default(),
+            &object::Precondition::default(),
+            6,
+        )
+        .await
+        .unwrap();
+    }
+
+    // The first eight keys have no prior overwrites. Push each original
+    // past the first history page, then keep writing through four plans.
+    async fn sustained_history<S: KvStore<Tx: 'static>>(
+        store: &Counting<FaultKv<S>>,
+        json: &str,
+        usage: u64,
+        count: usize,
+        paced: bool,
+    ) {
+        use tokio::time::{Duration, Instant, sleep_until};
+
+        const HOT: usize = 8;
+        const PAGE: usize = dataset::VERSION_BATCH;
+        const LIMIT: usize = 2048;
+        const PERIOD: Duration = Duration::from_millis(100);
+        let kv = store.0.inner();
+        for i in 0..HOT * PAGE {
+            overwrite_shard(kv, i % HOT).await;
+        }
+        // Round-robin overwrites: each complete page before an original
+        // adds a transaction. Include commits finishing just after a plan.
+        let minimum = |commits: usize| {
+            let pages: usize = (0..HOT)
+                .map(|i| ((commits + HOT - 1 - i) / HOT) / PAGE)
+                .sum();
+            count * 3 + 3 + HOT + pages
+        };
+        let mut commits = 0;
+        for pass in 1..=4 {
+            let completed = AtomicUsize::new(0);
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let origin = Instant::now();
+            let writer = async {
+                let mut next = origin;
+                let mut skipped = 0;
+                let mut max_lag = Duration::ZERO;
+                for i in 0..LIMIT {
+                    if paced && next > Instant::now() {
+                        sleep_until(next).await;
+                    }
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if paced {
+                        // No catch-up burst: at most one dispatch per slot.
+                        let now = Instant::now();
+                        while next + PERIOD <= now {
+                            next += PERIOD;
+                            skipped += 1;
+                        }
+                        max_lag = max_lag.max(now.duration_since(next));
+                        next += PERIOD;
+                    }
+                    overwrite_shard(kv, (commits + i) % HOT).await;
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+                (skipped, max_lag)
+            };
+            let reader = async {
+                let elapsed = check_shards::<LOOKUP_WINDOW, _>(store, json, usage, count).await;
+                done.store(true, Ordering::Relaxed);
+                (elapsed, completed.load(Ordering::Relaxed), origin.elapsed())
+            };
+            // Finish a pending commit instead of dropping the writer.
+            let ((elapsed, overlap, span), (skipped, max_lag)) =
+                tokio::join!(biased; reader, writer);
+            let attempts = store.1.swap(0, Ordering::Relaxed);
+            let written = completed.load(Ordering::Relaxed);
+            eprintln!(
+                "history pass={pass} seconds={:.6} attempts={attempts} overlap={overlap} written={written}",
+                elapsed.as_secs_f64()
+            );
+            assert!((1..LIMIT).contains(&overlap), "writer did not span plan");
+            if paced {
+                // Count trailing missed slots too, including a writer still
+                // waiting for a commit at the instant the reader finishes.
+                let slots = span.as_nanos().div_ceil(PERIOD.as_nanos());
+                let missed = slots - written as u128;
+                assert!(missed >= skipped);
+                eprintln!(
+                    "paced pass={pass} slots={slots} missed={missed} max_lag_us={}",
+                    max_lag.as_micros()
+                );
+            }
+            assert!(attempts >= minimum(commits));
+            commits += written;
+        }
+        check_shards::<LOOKUP_WINDOW, _>(store, json, usage, count).await;
+        let attempts = store.1.swap(0, Ordering::Relaxed);
+        eprintln!(
+            "history settled commits={commits} attempts={attempts} minimum={}",
+            minimum(commits)
+        );
+        assert!(attempts >= minimum(commits));
+        assert_eq!(store.0.fired().len(), 0);
+    }
+
     #[tokio::test]
-    #[ignore = "requires a dedicated empty FoundationDB database for fixture creation"]
-    async fn retained_shards_on_private_fdb() {
+    async fn retained_shards_during_sustained_history_growth() {
+        const COUNT: usize = 32;
+        let kv = manifest_store().await.0;
+        let (json, usage) = retained_shards(&kv, COUNT).await;
+        let guard = FaultKv::new(kv);
+        guard.inject(|writes| !writes.is_empty(), CommitFault::Unavailable, 1);
+        let store = Counting(guard, AtomicUsize::new(0));
+        sustained_history(&store, &json, usage, COUNT, false).await;
+    }
+
+    #[cfg(feature = "fdb")]
+    async fn empty_private_store() -> arca_lake_metadata::fdb::FdbKv {
         use arca_lake_metadata::Txn;
-        use arca_lake_metadata::fault::{CommitFault, FaultKv};
         use arca_lake_metadata::fdb::FdbKv;
         use arca_lake_metadata::kv::KeyRange;
 
-        const COUNT: usize = 1024;
         let path = std::env::var("ARCA_DATASET_TEST_CLUSTER_FILE").unwrap();
         assert_ne!(path.trim(), "");
         let kv = FdbKv::open(Some(&path)).unwrap();
@@ -760,10 +898,257 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 0, "fixture requires an empty database");
         init_manifest_store(&kv).await;
-        let (json, usage) = retained_shards(&kv, COUNT).await;
+        kv
+    }
+
+    #[cfg(feature = "fdb")]
+    async fn private_fixture(
+        count: usize,
+    ) -> (
+        Counting<FaultKv<arca_lake_metadata::fdb::FdbKv>>,
+        String,
+        u64,
+    ) {
+        let kv = empty_private_store().await;
+        let (json, usage) = retained_shards(&kv, count).await;
         let guard = FaultKv::new(kv);
         guard.inject(|writes| !writes.is_empty(), CommitFault::Unavailable, 1);
         let store = Counting(guard, AtomicUsize::new(0));
+        (store, json, usage)
+    }
+
+    // Both the part-reference list and each part spill onto a second page.
+    const SIDE: u32 = 65;
+    const CHUNKS: u32 = SIDE * SIDE;
+
+    async fn multipart_fixture<S: KvStore>(kv: &S, copy: &CachePlacement) -> String {
+        use arca_lake_metadata::ops::{cache, multipart};
+        let upload =
+            multipart::create_upload(kv, "inputs", "parts", &multipart::UploadInfo::default(), 1)
+                .await
+                .unwrap()
+                .upload_id;
+        let mut parts = Vec::new();
+        let mut owners = Vec::new();
+        for n in 1..=SIDE {
+            let g = multipart::begin_part(kv, "inputs", "parts", &upload, n, 1, 60_000)
+                .await
+                .unwrap()
+                .generation;
+            append_fixture(kv, &g, SIDE).await;
+            let info = multipart::PartInfo {
+                size: u64::from(SIDE) * 4096,
+                chunk_count: SIDE,
+                etag: n.to_string(),
+                checksum: None,
+            };
+            multipart::seal_part(kv, &g, &info, 3).await.unwrap();
+            owners.push(g);
+            parts.push(multipart::CompletePart {
+                part_number: n,
+                etag: info.etag,
+                checksum: None,
+            });
+        }
+        let request = multipart::CompleteRequest {
+            parts: &parts,
+            root: arca_lake_metadata::records::new_gen_id(),
+            pre: &object::Precondition::default(),
+            min_part_size: 1,
+            etag: "root",
+            expected_checksum: None,
+            derive_checksum: &|_, _, _| None,
+        };
+        let done = multipart::complete(kv, "inputs", "parts", &upload, &request, 4)
+            .await
+            .unwrap();
+        for owner in owners {
+            cache::insert(kv, &owner, SIDE - 1, copy, 0).await.unwrap();
+        }
+        done.version_id
+    }
+
+    async fn compare_layouts<S: KvStore<Tx: 'static>>(kv: S) {
+        let copy = fixture_copy(&kv).await;
+        let g = object::begin_put(&kv, "inputs", "flat", 1, 60_000)
+            .await
+            .unwrap()
+            .generation;
+        append_fixture(&kv, &g, CHUNKS).await;
+        let info = object::CommitInfo {
+            size: u64::from(CHUNKS) * 4096,
+            chunk_count: CHUNKS,
+            ..Default::default()
+        };
+        let flat = object::commit_put(&kv, &g, &info, &object::Precondition::default(), 3)
+            .await
+            .unwrap();
+        for i in 1..=SIDE {
+            arca_lake_metadata::ops::cache::insert(&kv, &g, i * SIDE - 1, &copy, 0)
+                .await
+                .unwrap();
+        }
+        let parts = multipart_fixture(&kv, &copy).await;
+        let guard = FaultKv::new(kv);
+        guard.inject(|writes| !writes.is_empty(), CommitFault::Unavailable, 1);
+        let store = Counting(guard, AtomicUsize::new(0));
+        // Three global reads, one history lookup and one final binding check,
+        // then 67 flat pages or 2 reference pages and 130 part pages.
+        let layouts = [("flat", flat.version_id, 72), ("parts", parts, 137)];
+        for i in [0, 1, 1, 0] {
+            let (key, version, minimum) = &layouts[i];
+            let json = format!(
+                r#"{{"format":1,"entries":[{{"bucket":"inputs","key":"{key}","version_id":"{version}"}}]}}"#
+            );
+            let start = std::time::Instant::now();
+            let report = estimate(&store, &args(), parse(json.as_bytes()).unwrap())
+                .await
+                .unwrap();
+            let elapsed = start.elapsed();
+            let attempts = store.1.swap(0, Ordering::Relaxed);
+            eprintln!(
+                "layout={key} seconds={:.6} attempts={attempts} chunks={} recorded={} additional={}",
+                elapsed.as_secs_f64(),
+                report.unique_chunks,
+                report.recorded_bytes,
+                report.additional_bytes
+            );
+            assert!(attempts >= *minimum);
+            assert_eq!(report.unresolved.len(), 0);
+            assert_eq!(report.unique_chunks, CHUNKS as usize);
+            assert_eq!(report.recorded_chunks, SIDE as usize);
+            assert_eq!(report.recorded_bytes, u64::from(SIDE) * 8192);
+            assert_eq!(report.additional_bytes, u64::from(CHUNKS - SIDE) * 8192);
+            assert_eq!(report.protected_bytes, u64::from(CHUNKS) * 8192);
+        }
+        assert_eq!(store.0.fired().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn equal_layout_charges_across_chunk_and_part_pages() {
+        compare_layouts(manifest_store().await.0).await;
+    }
+
+    #[tokio::test]
+    async fn estimated_additional_bytes_match_version_bound_cache_fills() {
+        use arca_lake_controller::groups::CacheProtection;
+        for protection in [
+            CacheProtection::None,
+            CacheProtection::Replication { replicas: 2 },
+            CacheProtection::ErasureCoding {
+                scheme: "rs-gf8-v1".into(),
+                data_shards: 2,
+                parity_shards: 1,
+            },
+        ] {
+            check_cache_charges(protection).await;
+        }
+    }
+
+    async fn check_cache_charges(cache_protection: arca_lake_controller::groups::CacheProtection) {
+        use arca_lake_metadata::ops::cache;
+        use arca_lake_testkit::{CACHE_TIER, ClusterOptions, TestCluster, s3};
+        use std::sync::Arc;
+
+        const CHUNK: u64 = 256 << 10;
+        let kv = Arc::new(MemKv::default());
+        init_manifest_store(kv.as_ref()).await;
+        let cluster = TestCluster::start_with(
+            kv.clone(),
+            ClusterOptions {
+                groups: 1,
+                cache_nodes: 3,
+                cache_protection,
+                ..ClusterOptions::rs(3, 2, 1, CHUNK, 0)
+            },
+        )
+        .await;
+        let backend = &cluster.backend;
+        let mut versions = Vec::new();
+        for size in [CHUNK + 3, 2 * CHUNK + 5] {
+            s3::put(
+                backend,
+                "inputs",
+                "a/b",
+                vec![7; usize::try_from(size).unwrap()].into(),
+                &s3::PutOptions::default(),
+            )
+            .await
+            .unwrap();
+            versions.push(cluster.manifest("inputs", "a/b").await.pointer.version_id);
+        }
+        let plan = || Manifest {
+            format: 1,
+            entries: vec![
+                entry(&versions[0]),
+                entry(&versions[1]),
+                entry(&versions[0]),
+            ],
+        };
+        let mut estimates = Vec::new();
+        for i in 0..=versions.len() {
+            let before = cache::usage(kv.as_ref(), CACHE_TIER).await.unwrap();
+            let report = estimate(kv.as_ref(), &args(), plan()).await.unwrap();
+            assert_eq!(report.unresolved.len(), 0);
+            assert_eq!(report.duplicates, 1);
+            assert_eq!(report.unique_chunks, 5);
+            assert_eq!(report.recorded_bytes, before);
+            assert_eq!(report.recorded_chunks, [0, 2, 5][i]);
+            estimates.push(report);
+            assert_eq!(cache::usage(kv.as_ref(), CACHE_TIER).await.unwrap(), before);
+            if let Some(version) = versions.get(i) {
+                backend
+                    .prefetch_version("inputs", "a/b", version, 3, 3 * CHUNK)
+                    .await
+                    .unwrap();
+            }
+        }
+        let total = cache::usage(kv.as_ref(), CACHE_TIER).await.unwrap();
+        assert!(total >= 3 * CHUNK + 8);
+        for report in estimates {
+            assert_eq!(report.additional_bytes, total - report.recorded_bytes);
+            assert_eq!(report.protected_bytes, total);
+        }
+        cluster.shutdown().await;
+    }
+
+    #[cfg(feature = "fdb")]
+    #[tokio::test]
+    #[ignore = "requires a dedicated empty FoundationDB database for fixture creation"]
+    async fn equal_layouts_on_private_fdb() {
+        compare_layouts(empty_private_store().await).await;
+    }
+
+    #[cfg(feature = "fdb")]
+    #[tokio::test]
+    #[ignore = "requires a dedicated empty FoundationDB database for fixture creation"]
+    async fn paced_history_on_private_fdb() {
+        paced_fixture(4096).await;
+    }
+
+    #[cfg(feature = "fdb")]
+    #[tokio::test]
+    #[ignore = "requires a dedicated empty FoundationDB database for fixture creation"]
+    async fn full_manifest_paced_on_private_fdb() {
+        paced_fixture(MAX_ENTRIES).await;
+    }
+
+    #[cfg(feature = "fdb")]
+    async fn paced_fixture(count: usize) {
+        let (store, json, usage) = private_fixture(count).await;
+        check_shards::<LOOKUP_WINDOW, _>(&store, &json, usage, count).await;
+        let attempts = store.1.swap(0, Ordering::Relaxed);
+        eprintln!("baseline entries={count} attempts={attempts} recorded_bytes={usage}");
+        assert!(attempts >= count * 3 + 3);
+        sustained_history(&store, &json, usage, count, true).await;
+    }
+
+    #[cfg(feature = "fdb")]
+    #[tokio::test]
+    #[ignore = "requires a dedicated empty FoundationDB database for fixture creation"]
+    async fn retained_shards_on_private_fdb() {
+        const COUNT: usize = 1024;
+        let (store, json, usage) = private_fixture(COUNT).await;
         // Alternate the first arm; both use the same fixture, guard and
         // join machinery. Time only parsing and planning, never assert speed.
         for order in [[1, LOOKUP_WINDOW], [LOOKUP_WINDOW, 1]].repeat(2) {
@@ -791,19 +1176,7 @@ mod tests {
         let writer = async {
             let kv = store.0.inner();
             for i in 0..128 {
-                let key = format!("shard-{}", COUNT - 1 - i);
-                let pending = object::begin_put(kv, "inputs", &key, 5, 60_000)
-                    .await
-                    .unwrap();
-                object::commit_put(
-                    kv,
-                    &pending.generation,
-                    &object::CommitInfo::default(),
-                    &object::Precondition::default(),
-                    6,
-                )
-                .await
-                .unwrap();
+                overwrite_shard(kv, COUNT - 1 - i).await;
                 completed.fetch_add(1, Ordering::Relaxed);
             }
         };
@@ -821,9 +1194,10 @@ mod tests {
         check_shards::<LOOKUP_WINDOW, _>(&store, &json, usage, COUNT).await;
         eprintln!(
             "post-overwrite transaction attempts: {}",
-            store.1.load(Ordering::Relaxed)
+            store.1.swap(0, Ordering::Relaxed)
         );
         assert_eq!(store.0.fired().len(), 0);
+        sustained_history(&store, &json, usage, COUNT, false).await;
     }
 
     #[tokio::test]

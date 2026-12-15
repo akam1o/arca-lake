@@ -5611,6 +5611,14 @@ fn render_cache_stats(
         ("arca_gateway_cache_invalidations_total", s.invalidations),
         ("arca_gateway_cache_populated_total", s.populated),
         (
+            "arca_gateway_cache_sync_inserted_bytes_total",
+            s.sync_inserted_bytes,
+        ),
+        (
+            "arca_gateway_cache_sync_rejected_capacity_total",
+            s.sync_rejected_capacity,
+        ),
+        (
             "arca_gateway_cache_population_failures_total",
             s.population_failures,
         ),
@@ -5745,6 +5753,7 @@ fn render_put_stats(out: &mut String, p: &arca_lake_gateway::cluster::PutStatsSn
         p.settle_timeouts
     );
     let phases = [
+        ("begin_put", &p.begin_put),
         ("body_read", &p.body_read),
         ("encode", &p.encode),
         ("shard_write", &p.shard_write),
@@ -6323,6 +6332,8 @@ mod metrics_registry {
                 get_cache_bytes: 1024,
                 get_durable_bytes: 2048,
                 get_streamed_bytes: 42,
+                sync_inserted_bytes: 262_155,
+                sync_rejected_capacity: 2,
                 ..Default::default()
             };
             arca_lake_common::metrics::annotate(&render_cache_stats(&stats, &Default::default()))
@@ -6336,6 +6347,8 @@ mod metrics_registry {
         socket.read_to_string(&mut text).await.unwrap();
         server.abort();
         assert!(text.starts_with("HTTP/1.1 200"));
+        assert!(text.contains("\narca_gateway_cache_sync_inserted_bytes_total 262155\n"));
+        assert!(text.contains("\narca_gateway_cache_sync_rejected_capacity_total 2\n"));
         for (source, bytes) in [("cache", 1024), ("durable", 2048), ("streamed", 42)] {
             let name = format!("arca_gateway_get_{source}_bytes_total");
             assert!(text.contains(&format!("# TYPE {name} counter\n")));

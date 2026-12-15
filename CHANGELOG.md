@@ -1,5 +1,6 @@
 # Changelog
 
+0.3.0 is an experimental pre-release for evaluation and development.
 0.2.1, a maintenance release of the experimental 0.2 line, was
 published as a pre-release on 2026-11-30 (2026-11-29 23:15 UTC): fixes
 on 0.2.0 with no format, protocol or schema change. 0.2.0, the second
@@ -14,8 +15,33 @@ break compatibility).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
+Experimental pre-release. See the [release notes](docs/release/0.3.0-release-notes.md)
+for evaluation instructions and limits. Long-duration operation and space
+recovery under sustained admission refusal (R-110) remain unverified.
+
+### Added
+
+- `admin dataset-plan` estimates cache space for explicit retained object
+  versions, including multipart inputs. Planning is read-only and does
+  not reserve capacity or start a job.
+- Experimental gateway library APIs for version-bound cache fills, full
+  stripe verification, shared in-process staging budgets and bounded
+  reader hints. No automatic lookahead on the ordinary GET path.
+- GET byte counters by source, PUT `begin_put` timing and synchronous cache
+  fill byte and capacity refusal counters. The controller exposes GC
+  queue observations for space recovery diagnostics.
+
 ### Fixed
 
+- Anonymous gateways now report the S3 operation in request metrics and
+  audit records for requests dispatched to the backend. Previously these
+  appeared as `unknown` because anonymous mode skips the access hook.
+  Failures before dispatch can still lack an operation name.
+- A pin request uses the same resolved generation for filling and pinning,
+  even when the key is overwritten. Metadata range scans distinguish
+  keys containing escaped NULs from shorter keys sharing their prefix.
 - Cache eviction waits for the delete fence (ADR-0023): a new controller
   leader's first eviction passes, before its first round of node reports
   opened its fence, removed the placements of a cache tier above its

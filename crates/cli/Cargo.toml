@@ -47,5 +47,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[dev-dependencies]
+arca-lake-testkit.workspace = true
+
 [lints]
 workspace = true

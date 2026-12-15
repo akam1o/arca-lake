@@ -519,6 +519,8 @@ impl IntegrityState {
 /// phases are observed per chunk, `commit` and `total` per object.
 #[derive(Debug, Default)]
 pub struct PutStats {
+    /// Metadata transaction opening a generation, including returned errors.
+    pub begin_put: Histogram,
     /// Waiting for the client's body bytes of one chunk.
     pub body_read: Histogram,
     /// Erasure coding and checksum of one chunk.
@@ -543,6 +545,8 @@ pub struct PutStats {
 /// A copy of [`PutStats`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PutStatsSnapshot {
+    /// See [`PutStats::begin_put`].
+    pub begin_put: HistogramSnapshot,
     /// See [`PutStats::body_read`].
     pub body_read: HistogramSnapshot,
     /// See [`PutStats::encode`].
@@ -568,6 +572,7 @@ impl PutStats {
     #[must_use]
     pub fn snapshot(&self) -> PutStatsSnapshot {
         PutStatsSnapshot {
+            begin_put: self.begin_put.snapshot(),
             body_read: self.body_read.snapshot(),
             encode: self.encode.snapshot(),
             shard_write: self.shard_write.snapshot(),
@@ -602,6 +607,10 @@ pub struct CacheStats {
     pub invalidations: std::sync::atomic::AtomicU64,
     /// Successful asynchronous populations.
     pub populated: std::sync::atomic::AtomicU64,
+    /// Logical bytes inserted by synchronous fills, including partial passes.
+    pub sync_inserted_bytes: std::sync::atomic::AtomicU64,
+    /// Synchronous chunk fills refused by the cache capacity check.
+    pub sync_rejected_capacity: std::sync::atomic::AtomicU64,
     /// Populations that failed (node or metadata error).
     pub population_failures: std::sync::atomic::AtomicU64,
     /// Populations skipped because one was already in flight here.
@@ -657,6 +666,8 @@ impl CacheStats {
             fallbacks: self.fallbacks.load(Relaxed),
             invalidations: self.invalidations.load(Relaxed),
             populated: self.populated.load(Relaxed),
+            sync_inserted_bytes: self.sync_inserted_bytes.load(Relaxed),
+            sync_rejected_capacity: self.sync_rejected_capacity.load(Relaxed),
             population_failures: self.population_failures.load(Relaxed),
             populations_deduplicated: self.populations_deduplicated.load(Relaxed),
             admissions_rejected: self.admissions_rejected.load(Relaxed),
@@ -700,6 +711,10 @@ pub struct CacheStatsSnapshot {
     pub invalidations: u64,
     /// See [`CacheStats::populated`].
     pub populated: u64,
+    /// See [`CacheStats::sync_inserted_bytes`].
+    pub sync_inserted_bytes: u64,
+    /// See [`CacheStats::sync_rejected_capacity`].
+    pub sync_rejected_capacity: u64,
     /// See [`CacheStats::population_failures`].
     pub population_failures: u64,
     /// See [`CacheStats::populations_deduplicated`].

@@ -13,6 +13,116 @@ use aws_sdk_s3::primitives::ByteStream;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 #[tokio::test]
+async fn transaction_scope_counts_retries_without_sibling_activity() {
+    use arca_lake_metadata::{
+        fault::{CommitFault, FaultKv},
+        kv::measure_transactions,
+        mem::MemKv,
+        ops::object,
+    };
+    use arca_lake_testkit::{ClusterOptions, TestCluster, s3};
+
+    let store = Arc::new(FaultKv::new(MemKv::default()));
+    let c = TestCluster::start_with(
+        Arc::clone(&store),
+        ClusterOptions::rs(3, 2, 1, 256 << 10, 0),
+    )
+    .await;
+    s3::create_bucket(&c.backend, "scope").await.unwrap();
+    store.inject(|keys| !keys.is_empty(), CommitFault::Conflict, 2);
+    store.inject(|keys| !keys.is_empty(), CommitFault::UnknownAfterApply, 1);
+    let ((result, stats), (other, sibling)) = tokio::join!(
+        biased;
+        measure_transactions(async {
+            tokio::task::yield_now().await;
+            object::begin_put(store.as_ref(), "scope", "k", 1, 1000).await
+        }),
+        measure_transactions(object::begin_put(store.as_ref(), "missing", "k", 1, 1000))
+    );
+    result.unwrap();
+    assert!(other.is_err());
+    assert_eq!(sibling.attempts, 1);
+    assert_eq!(sibling.conflicts + sibling.unknown_retries, 0);
+    assert_eq!(stats.attempts, 4);
+    assert_eq!(stats.conflicts, 2);
+    assert_eq!(stats.unknown_retries, 1);
+    assert_eq!(stats.exhausted, 0);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn begin_put_counts_metadata_errors_before_streaming() {
+    use arca_lake_testkit::{ClusterOptions, mem_starter, s3};
+
+    let c = mem_starter()(ClusterOptions::rs(3, 2, 1, 256 << 10, 0)).await;
+    let opts = s3::PutOptions::default();
+    let data = bytes::Bytes::from_static(b"payload");
+    let err = s3::put(&c.backend, "missing", "k", data.clone(), &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code().as_str(), "NoSuchBucket");
+    let failed = c.backend.put_stats();
+    assert_eq!(failed.begin_put.count, 1);
+    assert_eq!(failed.shard_write.count, 0);
+    assert_eq!(failed.in_flight, 0);
+    s3::create_bucket(&c.backend, "missing").await.unwrap();
+    s3::put(&c.backend, "missing", "k", data, &opts)
+        .await
+        .unwrap();
+    let completed = c.backend.put_stats();
+    assert_eq!(completed.begin_put.count, 2);
+    assert_eq!(completed.commit.count, 1);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn anonymous_dispatch_names_operations_without_an_access_hook() {
+    let stats = Arc::new(S3Stats::default());
+    let gw = serve(
+        GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            credentials: None,
+            store: None,
+            audit: false,
+            stats: Some(Arc::clone(&stats)),
+        },
+        MemoryBackend::new(),
+    )
+    .await
+    .unwrap();
+    for (method, path, status) in [
+        ("PUT", "/metrics-bkt", "200"),
+        ("PUT", "/metrics-bkt/k", "200"),
+        ("GET", "/metrics-bkt/k", "200"),
+        ("GET", "/metrics-bkt/missing", "404"),
+    ] {
+        let mut s = tokio::net::TcpStream::connect(gw.local_addr).await.unwrap();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        s.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+    }
+    let mut text = String::new();
+    stats.render(&mut text);
+    for (op, class) in [
+        ("CreateBucket", "2xx"),
+        ("PutObject", "2xx"),
+        ("GetObject", "2xx"),
+        ("GetObject", "4xx"),
+    ] {
+        let series = format!("arca_gateway_s3_requests_total{{op=\"{op}\",status=\"{class}\"}} 1");
+        assert!(text.lines().any(|line| line == series), "{text}");
+    }
+    gw.shutdown().await;
+}
+
+#[tokio::test]
 async fn requests_are_counted_by_operation_and_unsigned_ones_refused() {
     let stats = Arc::new(S3Stats::default());
     let cfg = GatewayConfig {

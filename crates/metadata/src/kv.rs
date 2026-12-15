@@ -427,6 +427,32 @@ pub fn transact_stats() -> TransactStatsSnapshot {
     }
 }
 
+#[cfg(feature = "request-stats")]
+tokio::task_local! {
+    static REQUEST: std::cell::Cell<TransactStatsSnapshot>;
+}
+
+/// Count transaction loop events while polling `request`. Concurrent
+/// siblings, nested scopes and separately spawned tasks are excluded.
+#[cfg(feature = "request-stats")]
+pub async fn measure_transactions<F: Future>(request: F) -> (F::Output, TransactStatsSnapshot) {
+    REQUEST
+        .scope(std::cell::Cell::default(), async {
+            let output = request.await;
+            (output, REQUEST.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+#[cfg(feature = "request-stats")]
+fn record_request(update: impl FnOnce(&mut TransactStatsSnapshot)) {
+    let _ = REQUEST.try_with(|cell| {
+        let mut stats = cell.get();
+        update(&mut stats);
+        cell.set(stats);
+    });
+}
+
 async fn transact_inner<S, D, T, F>(
     store: &S,
     env: D,
@@ -444,6 +470,8 @@ where
     let mut conflicts = 0u32;
     for attempt in 1..=MAX_ATTEMPTS {
         TRANSACT_STATS.attempts.fetch_add(1, Relaxed);
+        #[cfg(feature = "request-stats")]
+        record_request(|s| s.attempts += 1);
         let mut tx = store.begin().await?;
         let conflicted = match body(&mut tx, &env).await {
             Ok(value) => match tx.commit().await {
@@ -454,6 +482,8 @@ where
                 {
                     unknown += 1;
                     TRANSACT_STATS.unknown_retries.fetch_add(1, Relaxed);
+                    #[cfg(feature = "request-stats")]
+                    record_request(|s| s.unknown_retries += 1);
                     false
                 }
                 Err(e) => return Err(e.into()),
@@ -463,6 +493,8 @@ where
         };
         if conflicted {
             TRANSACT_STATS.conflicts.fetch_add(1, Relaxed);
+            #[cfg(feature = "request-stats")]
+            record_request(|s| s.conflicts += 1);
             conflicts += 1;
             if let Some(b) = backoff
                 && attempt < MAX_ATTEMPTS
@@ -472,6 +504,8 @@ where
         }
     }
     TRANSACT_STATS.exhausted.fetch_add(1, Relaxed);
+    #[cfg(feature = "request-stats")]
+    record_request(|s| s.exhausted += 1);
     Err(MetaError::TooManyRetries)
 }
 

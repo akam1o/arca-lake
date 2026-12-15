@@ -20,11 +20,11 @@ disclosure timeline, and credit you if you wish.
 
 ## Supported versions
 
-0.2.1 is a maintenance release of the experimental 0.2 line (0.1.0 was
-the first experimental release).
+All 0.x releases are experimental.
 
 | Version | Status |
 | --- | --- |
+| 0.3.x | Experimental: security fixes on a best-effort basis, no guaranteed timeline |
 | 0.2.x | Experimental: security fixes on a best-effort basis, no guaranteed timeline |
 | 0.1.x | Experimental: security fixes on a best-effort basis, no guaranteed timeline |
 | `main` | Development; fixes land here first |

@@ -3,7 +3,8 @@
 Start with the guides for current behavior and requirements. Detailed
 design rationale, verification evidence, and historical development plans
 are linked separately below. arca-lake is experimental and not
-production-ready; 0.2.1, a maintenance release of the experimental 0.2
+production-ready; see the [0.3.0 release notes](release/0.3.0-release-notes.md).
+0.2.1, a maintenance release of the experimental 0.2
 line, was published on 2026-11-30 (0.2.0, the second experimental
 release, on 2026-11-29); 0.1.0, the
 first, was published on 2026-11-23. Read the [known limitations](guide/known-limitations.md)

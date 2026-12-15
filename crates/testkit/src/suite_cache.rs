@@ -583,6 +583,1193 @@ pub async fn admission_rejects_over_capacity_and_large_chunks<S: KvStore + 'stat
     c.shutdown().await;
 }
 
+/// Retained prefetch verifies the old bytes, never the replacement key.
+pub async fn prefetch_retained_version<S: KvStore + 'static>(start: impl Starter<S>) {
+    use arca_lake_metadata::{
+        ops::{bucket, dataset},
+        records::Versioning,
+    };
+    use s3s::{S3, dto::GetObjectInput};
+
+    let mut c = cluster(&start).await;
+    bucket::set_versioning(c.meta.as_ref(), BUCKET, Versioning::Enabled)
+        .await
+        .unwrap();
+    let key = "train";
+    let old = payload(2, 131);
+    s3::put(&c.backend, BUCKET, key, old.clone(), &PutOptions::default())
+        .await
+        .unwrap();
+    let pointer = c.manifest(BUCKET, key).await.pointer;
+    let version = pointer.version_id;
+    let size = old.len() as u64;
+    let dataset::Lookup::Object(plan) = dataset::resolve(c.meta.as_ref(), BUCKET, key, &version)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a retained version");
+    };
+    s3::put(
+        &c.backend,
+        BUCKET,
+        key,
+        payload(1, 132),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    for invalid in ["null", "00000000000000000000000000000000"] {
+        assert!(
+            c.backend
+                .prefetch_version(BUCKET, key, invalid, 2, size)
+                .await
+                .is_err()
+        );
+    }
+    for (chunks, bytes) in [(1, size), (2, size - 1)] {
+        assert!(
+            c.backend
+                .prefetch_version(BUCKET, key, &version, chunks, bytes)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            meta_cache::placements_of(c.meta.as_ref(), &pointer.generation)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+    // Submit the plan made before the overwrite, then repeat by version ID.
+    assert_eq!(
+        c.backend.prefetch_retained(&plan, 2, size).await.unwrap(),
+        2
+    );
+    assert_eq!(
+        c.backend
+            .prefetch_version(BUCKET, key, &version, 2, size)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(c.cache_placements(BUCKET, key).await.len(), 0);
+    let out = c
+        .backend
+        .get_object(s3::request(GetObjectInput {
+            bucket: BUCKET.into(),
+            key: key.into(),
+            version_id: Some(version.clone()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(s3::collect(out.body).await.unwrap(), old);
+    assert_eq!(c.backend.cache_stats().hits, 2);
+    // Recorded placements alone cannot establish readiness. A regular
+    // GET could fall back to durable storage, but verification must fail.
+    for i in c.cache_node_indexes() {
+        c.stop_node(i).await;
+    }
+    assert!(
+        c.backend
+            .prefetch_version(BUCKET, key, &version, 2, size)
+            .await
+            .is_err()
+    );
+    c.shutdown().await;
+}
+
+/// A lost binding cannot redirect old staging work to the new current version.
+pub async fn prefetch_deleted_plan<S: KvStore + 'static>(start: impl Starter<S>) {
+    use arca_lake_metadata::{
+        ops::{bucket, dataset},
+        records::Versioning,
+    };
+    use s3s::{S3, dto::DeleteObjectInput};
+
+    let c = cluster(&start).await;
+    bucket::set_versioning(c.meta.as_ref(), BUCKET, Versioning::Enabled)
+        .await
+        .unwrap();
+    let key = "expired";
+    s3::put(
+        &c.backend,
+        BUCKET,
+        key,
+        payload(1, 52),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    let version = c.manifest(BUCKET, key).await.pointer.version_id;
+    let dataset::Lookup::Object(plan) = dataset::resolve(c.meta.as_ref(), BUCKET, key, &version)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a retained version");
+    };
+    s3::put(
+        &c.backend,
+        BUCKET,
+        key,
+        payload(1, 53),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    c.backend
+        .delete_object(s3::request(DeleteObjectInput {
+            bucket: BUCKET.into(),
+            key: key.into(),
+            version_id: Some(version.clone()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert!(c.backend.prefetch_retained(&plan, 1, CHUNK).await.is_err());
+    assert!(
+        c.backend
+            .prefetch_version(BUCKET, key, &version, 1, CHUNK)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        meta_cache::usage(c.meta.as_ref(), CACHE_TIER)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(c.backend.prefetch(BUCKET, key).await.unwrap(), 1);
+    c.shutdown().await;
+}
+
+/// A staging cursor earns progress only on complete, verified inputs.
+pub async fn staging_recheck_and_retry<S: KvStore + 'static>(start: impl Starter<S>) {
+    use arca_lake_gateway::cluster::{StagingBatch, StagingMode};
+    use arca_lake_metadata::{
+        ops::{bucket, dataset},
+        records::Versioning,
+    };
+
+    let c = cluster(&start).await;
+    let store = c.meta.as_ref();
+    bucket::set_versioning(store, BUCKET, Versioning::Enabled)
+        .await
+        .unwrap();
+    let mut bindings = Vec::new();
+    for (key, count) in [("first", 1), ("second", 2)] {
+        s3::put(
+            &c.backend,
+            BUCKET,
+            key,
+            payload(count, count),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+        let version = c.manifest(BUCKET, key).await.pointer.version_id;
+        let dataset::Lookup::Object(binding) = dataset::resolve(store, BUCKET, key, &version)
+            .await
+            .unwrap()
+        else {
+            panic!("missing retained input");
+        };
+        bindings.push(binding);
+    }
+    let inputs = [bindings[0].as_ref(), bindings[1].as_ref()];
+    let size = 3 * CHUNK - 14;
+    for (chunks, bytes) in [(2, size), (3, size - 1)] {
+        assert!(
+            StagingBatch::new(&c.backend, &inputs, chunks, bytes, StagingMode::Fill)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        StagingBatch::new(&c.backend, &[inputs[0]; 2], 3, size, StagingMode::Fill)
+            .await
+            .is_err()
+    );
+    assert_eq!(meta_cache::usage(store, CACHE_TIER).await.unwrap(), 0);
+    c.backend.pin(BUCKET, "first").await.unwrap();
+    let mut batch = StagingBatch::new(&c.backend, &inputs, 3, size, StagingMode::Fill)
+        .await
+        .unwrap();
+    assert!(batch.advance().await.unwrap());
+    assert_eq!(batch.progress().checked, 1);
+    assert_eq!(batch.progress().bytes, CHUNK - 7);
+    assert!(batch.advance().await.unwrap());
+    let completed = batch.progress();
+    assert_eq!(
+        (completed.checked, completed.chunks, completed.bytes),
+        (2, 3, size)
+    );
+    assert!(completed.last_checked_ms.is_some());
+    assert_eq!(completed.inserted_bytes, 2 * CHUNK - 7);
+    assert!(!batch.advance().await.unwrap());
+    assert_eq!(batch.progress(), completed);
+
+    let owner = inputs[1].version().generation;
+    let (placement, tokens) = meta_cache::remove_with_tokens(store, &owner, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    batch.restart(StagingMode::Verify);
+    assert_eq!(batch.progress().last_checked_ms, None);
+    assert!(batch.advance().await.unwrap());
+    let prefix = batch.progress();
+    assert!(batch.advance().await.is_err());
+    assert_eq!(batch.progress(), prefix);
+    assert!(meta_cache::get(store, &owner, 1).await.unwrap().is_none());
+    // Restore only the hidden placement. Verification itself must not refill.
+    meta_cache::insert_with_tokens(store, &owner, 1, &placement, &tokens, u64::MAX)
+        .await
+        .unwrap();
+    assert!(batch.advance().await.unwrap());
+    assert_eq!(batch.progress().bytes, size);
+    assert!(!batch.advance().await.unwrap());
+    drop(batch);
+    assert!(
+        meta_cache::get(store, &inputs[0].version().generation, 0)
+            .await
+            .unwrap()
+            .unwrap()
+            .pinned
+    );
+    assert!(
+        !meta_cache::get(store, &owner, 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .pinned
+    );
+    c.shutdown().await;
+}
+
+async fn retained_inputs<S: KvStore + 'static>(
+    c: &TestCluster<S>,
+) -> Vec<arca_lake_metadata::ops::dataset::Retained> {
+    use arca_lake_metadata::{
+        ops::{bucket, dataset},
+        records::Versioning,
+    };
+
+    let store = c.meta.as_ref();
+    bucket::set_versioning(store, BUCKET, Versioning::Enabled)
+        .await
+        .unwrap();
+    let mut versions = Vec::new();
+    // Same key, three generations: only an exact version match may share.
+    for seed in 1..=3 {
+        s3::put(
+            &c.backend,
+            BUCKET,
+            "input",
+            payload(1, seed),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+        let version = c.manifest(BUCKET, "input").await.pointer.version_id;
+        let dataset::Lookup::Object(binding) = dataset::resolve(store, BUCKET, "input", &version)
+            .await
+            .unwrap()
+        else {
+            panic!("missing retained input");
+        };
+        versions.push(*binding);
+    }
+    versions
+}
+
+/// A full physical cache must not truncate an admitted logical scan.
+pub async fn staging_reader_capacity_fallback<S: KvStore + 'static>(start: impl Starter<S>) {
+    use arca_lake_gateway::cluster::{StagingMode, StagingPool, StagingUsage};
+    use s3s::{S3, dto::GetObjectInput};
+
+    let bytes = CHUNK - 7;
+    let c = start(ClusterOptions {
+        cache: Some(CacheTierConfig {
+            capacity_bytes: 2 * bytes,
+            ..ClusterOptions::default_cache()
+        }),
+        ..options()
+    })
+    .await;
+    s3::create_bucket(&c.backend, BUCKET).await.unwrap();
+    let versions = retained_inputs(&c).await;
+    let inputs: Vec<_> = versions.iter().collect();
+    let pool = StagingPool::new(&c.backend, 1, 3, 3 * bytes);
+    let batch = pool.admit(&inputs, StagingMode::Fill).await.unwrap();
+    let mut reader = batch.reader(0, 2, 2 * bytes);
+    // Version 2 is the last read, but has original batch index 1.
+    assert!(reader.reshuffle(1, &[0, 2, 1]).unwrap());
+    let get = async |index: usize| {
+        let response = c
+            .backend
+            .get_object(s3::request(GetObjectInput {
+                bucket: BUCKET.into(),
+                key: "input".into(),
+                version_id: Some(inputs[index].version().version_id.clone()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(
+            s3::collect(response.body).await.unwrap(),
+            payload(1, index as u64 + 1)
+        );
+    };
+    let (tx, rx) = tokio::sync::watch::channel(0);
+    let foreground = async {
+        get(0).await;
+        wait_until("first read-through", Duration::from_secs(10), async || {
+            c.backend.cache_stats().populated == 1
+        })
+        .await;
+        tx.send(1).unwrap();
+        // Force a deterministic interleaving: fill one slot and reject the next.
+        tokio::time::timeout(Duration::from_secs(10), tx.closed())
+            .await
+            .unwrap();
+        assert_eq!(pool.usage(), StagingUsage::default());
+        assert_eq!(
+            meta_cache::usage(c.meta.as_ref(), CACHE_TIER)
+                .await
+                .unwrap(),
+            2 * bytes
+        );
+        let before = c.backend.cache_stats();
+        get(2).await;
+        assert!(tx.send(2).is_err());
+        get(1).await;
+        let after = c.backend.cache_stats();
+        assert_eq!(after.hits - before.hits, 1);
+        assert_eq!(after.misses - before.misses, 1);
+    };
+    let ((), report) = tokio::join!(foreground, reader.follow_after_first_report(rx, 3));
+    assert_eq!(
+        report.error.unwrap().message(),
+        Some("cache admission rejected: over capacity")
+    );
+    assert_eq!(report.failed_index, Some(1));
+    assert_eq!(report.consumed, 1);
+    assert_eq!(report.stats.abandoned_bytes, u128::from(bytes));
+    assert_eq!(report.stats.pending_bytes, 0);
+    assert_eq!(report.stats.acknowledged_bytes, 0);
+    assert_eq!(
+        meta_cache::usage(c.meta.as_ref(), CACHE_TIER)
+            .await
+            .unwrap(),
+        2 * bytes
+    );
+    c.shutdown().await;
+}
+
+/// Two readers retry the same missing generation after a shared capacity refusal.
+pub async fn staging_shared_reader_recovery<S: KvStore + 'static>(start: impl Starter<S>) {
+    use arca_lake_gateway::cluster::{StagingMode, StagingPool, StagingUsage};
+    use s3s::{S3, dto::GetObjectInput};
+
+    let bytes = CHUNK - 7;
+    let cfg = CacheTierConfig {
+        capacity_bytes: 2 * bytes,
+        high_watermark: 0.8,
+        low_watermark: 0.5,
+        ..ClusterOptions::default_cache()
+    };
+    let c = start(ClusterOptions {
+        cache: Some(cfg.clone()),
+        ..options()
+    })
+    .await;
+    s3::create_bucket(&c.backend, BUCKET).await.unwrap();
+    let versions = retained_inputs(&c).await;
+    let inputs: Vec<_> = versions.iter().collect();
+    let store = c.meta.as_ref();
+    let groups = c.groups().await;
+    c.backend.pin(BUCKET, "input").await.unwrap();
+    c.backend
+        .prefetch_retained(inputs[0], 1, bytes)
+        .await
+        .unwrap();
+    let pool = StagingPool::new(&c.backend, 2, 3, 3 * bytes);
+    let admit = async || {
+        pool.admit(&inputs, StagingMode::Fill)
+            .await
+            .unwrap()
+            .reader(1, 1, bytes)
+    };
+    let (mut first, mut second) = tokio::join!(admit(), admit());
+    let shared = StagingUsage {
+        jobs: 2,
+        generations: 3,
+        chunks: 3,
+        bytes: 3 * bytes,
+    };
+    assert_eq!(pool.usage(), shared);
+    let (a, b) = tokio::join!(first.advance(1, 1), second.advance(1, 1));
+    for result in [a, b] {
+        assert_eq!(
+            result.unwrap_err().message(),
+            Some("cache admission rejected: over capacity")
+        );
+    }
+    drop(first);
+    assert_eq!(pool.usage(), StagingUsage { jobs: 1, ..shared });
+    let mut replacement = admit().await;
+    assert_eq!(pool.usage(), shared);
+    let map = c.backend.map();
+    let addr = |id| map.node_addr(id).map(str::to_string);
+    let evict = async || {
+        evict_tier(store, &c.clients, &cfg, &map.groups, &addr)
+            .await
+            .unwrap()
+    };
+    let report = evict().await;
+    assert_eq!(report.evicted, 1);
+    assert_eq!(report.usage_after, bytes);
+    assert_eq!(cache_copies(&c, &groups), 1);
+    let (a, b) = tokio::join!(second.advance(1, 1), replacement.advance(1, 1));
+    assert_eq!(a.unwrap(), Some(1));
+    assert_eq!(b.unwrap(), Some(1));
+    assert_eq!(
+        second.stats().pending_bytes + replacement.stats().pending_bytes,
+        bytes
+    );
+    assert_eq!(
+        meta_cache::usage(store, CACHE_TIER).await.unwrap(),
+        2 * bytes
+    );
+    let hits = c.backend.cache_stats().hits;
+    for reader in [&mut second, &mut replacement] {
+        let response = c
+            .backend
+            .get_object(s3::request(GetObjectInput {
+                bucket: BUCKET.into(),
+                key: "input".into(),
+                version_id: Some(inputs[1].version().version_id.clone()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(s3::collect(response.body).await.unwrap(), payload(1, 2));
+        assert!(reader.acknowledge(1, 2).unwrap());
+    }
+    assert_eq!(c.backend.cache_stats().hits - hits, 2);
+    // A completed pass is not a residency flag. Keep both handles and
+    // the same generation gate alive across eviction and a new epoch.
+    assert_eq!(evict().await.evicted, 1);
+    for reader in [&mut second, &mut replacement] {
+        assert!(reader.reshuffle(2, &[1, 0, 2]).unwrap());
+    }
+    let (a, b) = tokio::join!(second.advance(2, 0), replacement.advance(2, 0));
+    assert_eq!(a.unwrap(), Some(1));
+    assert_eq!(b.unwrap(), Some(1));
+    assert_eq!(
+        second.stats().pending_bytes + replacement.stats().pending_bytes,
+        bytes
+    );
+    assert!(second.acknowledge(2, 1).unwrap());
+    assert!(replacement.acknowledge(2, 1).unwrap());
+    let left = second.finish();
+    assert_eq!(pool.usage(), StagingUsage { jobs: 1, ..shared });
+    let right = replacement.finish();
+    assert_eq!(
+        left.acknowledged_bytes + right.acknowledged_bytes,
+        2 * u128::from(bytes)
+    );
+    assert_eq!(pool.usage(), StagingUsage::default());
+    let report = evict().await;
+    assert_eq!(report.delete_failures, 0);
+    assert_eq!(report.evicted, 1);
+    assert_eq!(cache_copies(&c, &groups), 1);
+    assert!(
+        meta_cache::get(store, &inputs[2].version().generation, 0)
+            .await
+            .unwrap()
+            .unwrap()
+            .pinned
+    );
+    c.shutdown().await;
+}
+
+/// Lookahead must not expand on duplicate or stale consumption notices.
+pub async fn staging_reader_window<S: KvStore + 'static>(start: impl Starter<S>) {
+    use arca_lake_gateway::cluster::{StagingMode, StagingPool, StagingUsage};
+    use s3s::{S3, dto::GetObjectInput};
+
+    let c = cluster(&start).await;
+    let versions = retained_inputs(&c).await;
+    let inputs: Vec<_> = versions.iter().collect();
+    let bytes = CHUNK - 7;
+    let pool = StagingPool::new(&c.backend, 1, 3, 3 * bytes);
+    // A one-input scan needs no speculative I/O. Poll once before and
+    // after the first notification while keeping the channel open.
+    let batch = pool.admit(&inputs, StagingMode::Fill).await.unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(0);
+    let mut scan = Box::pin(batch.reader(0, 2, 2 * bytes).follow_after_first(rx, 1));
+    assert!(futures::poll!(&mut scan).is_pending());
+    tx.send(1).unwrap();
+    assert!(futures::poll!(&mut scan).is_pending());
+    drop(tx);
+    assert_eq!(
+        scan.await.unwrap(),
+        arca_lake_gateway::cluster::ReaderStats::default()
+    );
+    assert_eq!(pool.usage(), StagingUsage::default());
+    for (prefix, end) in [(0, 4), (3, 2)] {
+        let batch = pool.admit(&inputs, StagingMode::Fill).await.unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(prefix);
+        let report = batch
+            .reader(0, 2, 2 * bytes)
+            .follow_after_first_report(rx, end)
+            .await;
+        assert!(report.error.is_some());
+        assert_eq!(report.failed_index, None);
+        assert_eq!(report.consumed, 0);
+        assert_eq!(
+            report.stats,
+            arca_lake_gateway::cluster::ReaderStats::default()
+        );
+        assert_eq!(pool.usage(), StagingUsage::default());
+    }
+    let verify = pool.admit(&inputs, StagingMode::Verify).await.unwrap();
+    let mut cold = verify.reader(0, 2, 2 * bytes);
+    assert!(cold.advance(0, 0).await.is_err());
+    assert_eq!(cold.ahead_bytes(), 0);
+    assert_eq!(
+        meta_cache::usage(c.meta.as_ref(), CACHE_TIER)
+            .await
+            .unwrap(),
+        0
+    );
+    c.backend
+        .prefetch_retained(inputs[0], 1, bytes)
+        .await
+        .unwrap();
+    assert_eq!(cold.advance(0, 0).await.unwrap(), Some(0));
+    assert_eq!(cold.stats().pending_bytes, 0);
+    drop(cold);
+    let batch = pool.admit(&inputs, StagingMode::Fill).await.unwrap();
+    let mut reader = batch.reader(1, 2, bytes);
+    assert_eq!(reader.advance(1, 0).await.unwrap(), Some(0));
+    assert_eq!(reader.advance(1, 0).await.unwrap(), None);
+    assert_eq!(reader.stats().pending_bytes, 0);
+    assert_eq!(reader.ahead_bytes(), bytes);
+    assert!(reader.reshuffle(2, &[1, 1, 0]).is_err());
+    assert_eq!(reader.ahead_bytes(), bytes);
+    assert!(reader.reshuffle(2, &[2, 1, 0]).unwrap());
+    assert_eq!(reader.ahead_bytes(), 0);
+    assert!(!reader.reshuffle(1, &[0, 1, 2]).unwrap());
+    assert_eq!(reader.advance(1, 1).await.unwrap(), None);
+    assert_eq!(reader.advance(2, 0).await.unwrap(), Some(2));
+    assert_eq!(reader.stats().pending_bytes, bytes);
+    assert!(!reader.acknowledge(1, 1).unwrap());
+    assert!(reader.acknowledge(2, 4).is_err());
+    assert_eq!(reader.stats().pending_bytes, bytes);
+    assert!(reader.advance(2, 4).await.is_err());
+    assert!(reader.reshuffle(3, &[2, 1, 0]).unwrap());
+    assert_eq!(reader.stats().abandoned_bytes, u128::from(bytes));
+    assert_eq!(reader.stats().pending_bytes, 0);
+    assert_eq!(reader.advance(3, 0).await.unwrap(), Some(2));
+    assert_eq!(reader.stats().pending_bytes, 0);
+    assert_eq!(reader.advance(3, 2).await.unwrap(), Some(0));
+    assert_eq!(reader.advance(3, 1).await.unwrap(), None);
+    assert_eq!(reader.advance(3, 3).await.unwrap(), None);
+    assert_eq!(reader.stats().acknowledged_bytes, 0);
+    assert_eq!(reader.stats().abandoned_bytes, u128::from(bytes));
+    assert_eq!(reader.ahead_bytes(), 0);
+    drop(reader);
+    assert_eq!(pool.usage(), StagingUsage::default());
+
+    let batch = pool.admit(&inputs, StagingMode::Fill).await.unwrap();
+    let mut reader = batch.reader(3, 1, 3 * bytes);
+    assert_eq!(reader.advance(3, 0).await.unwrap(), Some(0));
+    assert_eq!(reader.advance(3, 0).await.unwrap(), None);
+    assert!(reader.acknowledge(3, 1).unwrap());
+    assert_eq!(reader.ahead_bytes(), 0);
+    assert_eq!(reader.finish().pending_bytes, 0);
+    // Closed before the first poll: coalesce notices and account the
+    // final prefix without fetching another version.
+    let batch = pool.admit(&inputs, StagingMode::Fill).await.unwrap();
+    let mut reader = batch.reader(4, 3, 3 * bytes);
+    assert!(reader.reshuffle(5, &[2, 0, 1]).unwrap());
+    assert_eq!(reader.advance(5, 0).await.unwrap(), Some(2));
+    let (tx, rx) = tokio::sync::watch::channel(0);
+    tx.send(1).unwrap();
+    tx.send(2).unwrap();
+    drop(tx);
+    assert_eq!(reader.follow(rx).await.unwrap().pending_bytes, 0);
+    assert_eq!(pool.usage(), StagingUsage::default());
+    let batch = pool.admit(&inputs, StagingMode::Fill).await.unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(4);
+    assert!(batch.reader(6, 1, bytes).follow(rx).await.is_err());
+    assert!(tx.is_closed());
+    assert_eq!(pool.usage(), StagingUsage::default());
+    // A valid consumption hint reaches an uncached version. Verification
+    // fails and closes the channel, but the pinned foreground GET continues.
+    let batch = pool.admit(&inputs, StagingMode::Verify).await.unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(0);
+    let foreground = async {
+        tx.send(1).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tx.closed())
+            .await
+            .unwrap();
+        assert_eq!(pool.usage(), StagingUsage::default());
+    };
+    let ((), result) = tokio::join!(
+        foreground,
+        batch.reader(7, 1, bytes).follow_after_first(rx, 3)
+    );
+    assert!(result.is_err());
+    // The skipped version was never populated. GET still reads that version.
+    let skipped = inputs[1].version();
+    assert!(
+        meta_cache::get(c.meta.as_ref(), &skipped.generation, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let out = c
+        .backend
+        .get_object(s3::request(GetObjectInput {
+            bucket: BUCKET.into(),
+            key: "input".into(),
+            version_id: Some(skipped.version_id.clone()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(s3::collect(out.body).await.unwrap(), payload(1, 2));
+    assert!(tx.send(2).is_err());
+    let batch = pool.admit(&inputs, StagingMode::Fill).await.unwrap();
+    let mut reader = batch.reader(4, 2, 2 * bytes);
+    assert_eq!(reader.advance(4, 0).await.unwrap(), Some(0));
+    assert_eq!(reader.advance(4, 0).await.unwrap(), Some(1));
+    assert_eq!(reader.ahead_bytes(), 2 * bytes);
+    assert_eq!(reader.advance(4, 1).await.unwrap(), Some(2));
+    assert_eq!(reader.ahead_bytes(), 2 * bytes);
+    assert_eq!(reader.advance(4, 2).await.unwrap(), None);
+    assert_eq!(reader.ahead_bytes(), bytes);
+    drop(reader);
+    c.shutdown().await;
+}
+
+/// A shared generation remains charged until its last owner leaves.
+pub async fn staging_pool_overlapping_jobs<S: KvStore + 'static>(start: impl Starter<S>) {
+    use arca_lake_gateway::cluster::{StagingMode, StagingPool, StagingUsage};
+    let c = cluster(&start).await;
+    let versions = retained_inputs(&c).await;
+    let (a, b, d) = (&versions[0], &versions[1], &versions[2]);
+    let bytes = CHUNK - 7;
+    let pool = StagingPool::new(&c.backend, 3, 2, 2 * bytes);
+    let first = pool.admit(&[a, b], StagingMode::Fill).await.unwrap();
+    let mut second = pool.admit(&[b], StagingMode::Fill).await.unwrap();
+    let shared = StagingUsage {
+        jobs: 2,
+        generations: 2,
+        chunks: 2,
+        bytes: 2 * bytes,
+    };
+    assert_eq!(pool.usage(), shared);
+    // Failed admission must not leak an extra reference to b.
+    assert!(pool.admit(&[b, d], StagingMode::Fill).await.is_err());
+    assert_eq!(pool.usage(), shared);
+    drop(first);
+    assert_eq!(
+        pool.usage(),
+        StagingUsage {
+            jobs: 1,
+            generations: 1,
+            chunks: 1,
+            bytes
+        }
+    );
+    assert!(second.advance().await.unwrap());
+    let left = [a];
+    let right = [d];
+    let (one, two) = tokio::join!(
+        pool.admit(&left, StagingMode::Fill),
+        pool.admit(&right, StagingMode::Fill)
+    );
+    assert_ne!(one.is_ok(), two.is_ok());
+    assert_eq!(pool.usage(), shared);
+    drop((one, two));
+    drop(second);
+    assert_eq!(pool.usage(), StagingUsage::default());
+    // Logical release must not remove a copy needed by a later job.
+    let mut again = pool.admit(&[b], StagingMode::Verify).await.unwrap();
+    assert!(again.advance().await.unwrap());
+    drop(again);
+    let capped = StagingPool::new(&c.backend, 1, 2, 2 * bytes);
+    let only = capped.admit(&[b], StagingMode::Verify).await.unwrap();
+    assert!(capped.admit(&[b], StagingMode::Verify).await.is_err());
+    drop(only);
+    assert_eq!(capped.usage(), StagingUsage::default());
+    // A cold version and a shared warm version occupy two window slots
+    // but only one insert belongs to this reader.
+    let batch = capped.admit(&[a, b], StagingMode::Fill).await.unwrap();
+    let mut reader = batch.reader(1, 2, 2 * bytes);
+    assert_eq!(reader.advance(1, 0).await.unwrap(), Some(0));
+    assert_eq!(reader.advance(1, 0).await.unwrap(), Some(1));
+    assert_eq!(reader.ahead_bytes(), 2 * bytes);
+    assert_eq!(reader.stats().pending_bytes, bytes);
+    assert_eq!(reader.advance(1, 1).await.unwrap(), None);
+    assert_eq!(reader.stats().acknowledged_bytes, u128::from(bytes));
+    assert_eq!(reader.stats().pending_bytes, 0);
+    assert!(reader.reshuffle(2, &[1, 0]).unwrap());
+    assert_eq!(reader.stats().abandoned_bytes, 0);
+    drop(reader);
+    assert_eq!(capped.usage(), StagingUsage::default());
+    c.shutdown().await;
+}
+
+/// A readable copy is not fully protected if a redundant member is down.
+async fn check_lost_redundancy<S: KvStore + 'static>(
+    start: impl Starter<S>,
+    cache_protection: arca_lake_controller::groups::CacheProtection,
+) {
+    use arca_lake_gateway::cluster::{StagingBatch, StagingMode};
+    use arca_lake_metadata::{
+        ops::{bucket, dataset},
+        records::Versioning,
+    };
+
+    let mut c = start(ClusterOptions {
+        cache_nodes: 3,
+        cache_protection,
+        ..options()
+    })
+    .await;
+    s3::create_bucket(&c.backend, BUCKET).await.unwrap();
+    bucket::set_versioning(c.meta.as_ref(), BUCKET, Versioning::Enabled)
+        .await
+        .unwrap();
+    let data = payload(1, 73);
+    s3::put(
+        &c.backend,
+        BUCKET,
+        "protected",
+        data.clone(),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    let pointer = c.manifest(BUCKET, "protected").await.pointer;
+    let dataset::Lookup::Object(binding) =
+        dataset::resolve(c.meta.as_ref(), BUCKET, "protected", &pointer.version_id)
+            .await
+            .unwrap()
+    else {
+        panic!("missing retained input")
+    };
+    c.backend
+        .prefetch_retained(&binding, 1, CHUNK)
+        .await
+        .unwrap();
+    let placement = meta_cache::get(c.meta.as_ref(), &pointer.generation, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let group = c
+        .groups()
+        .await
+        .into_iter()
+        .find(|g| g.id == placement.group_id)
+        .unwrap();
+    let redundant = c
+        .node_index(&group.members[usize::from(group.data_shards)])
+        .unwrap();
+    c.stop_node(redundant).await;
+
+    let mut pass = StagingBatch::new(&c.backend, &[&binding], 1, CHUNK, StagingMode::Verify)
+        .await
+        .unwrap();
+    assert!(
+        pass.advance().await.is_err(),
+        "verification missed the unavailable redundant shard"
+    );
+    assert_eq!(pass.progress().checked, 0);
+    drop(pass);
+    assert!(
+        c.backend
+            .prefetch_retained(&binding, 1, CHUNK)
+            .await
+            .is_err()
+    );
+    let hits = c.backend.cache_stats().hits;
+    assert_eq!(
+        s3::get(&c.backend, BUCKET, "protected").await.unwrap().0,
+        data
+    );
+    assert_eq!(c.backend.cache_stats().hits, hits + 1);
+    c.shutdown().await;
+}
+
+/// A second replica is required for staging even when the first is healthy.
+pub async fn staging_requires_second_replica<S: KvStore + 'static>(start: impl Starter<S>) {
+    check_lost_redundancy(
+        start,
+        arca_lake_controller::groups::CacheProtection::Replication { replicas: 2 },
+    )
+    .await;
+}
+
+/// Parity is required for staging even when all data shards are healthy.
+pub async fn staging_requires_parity<S: KvStore + 'static>(start: impl Starter<S>) {
+    check_lost_redundancy(
+        start,
+        arca_lake_controller::groups::CacheProtection::ErasureCoding {
+            scheme: "rs-gf8-v1".into(),
+            data_shards: 2,
+            parity_shards: 1,
+        },
+    )
+    .await;
+}
+
+/// Budget failure on a later multipart owner must leave earlier parts cold.
+pub async fn prefetch_retained_multipart<S: KvStore + 'static>(start: impl Starter<S>) {
+    use arca_lake_metadata::{ops::bucket, records::Versioning};
+
+    let c = cluster(&start).await;
+    bucket::set_versioning(c.meta.as_ref(), BUCKET, Versioning::Enabled)
+        .await
+        .unwrap();
+    let key = "shards";
+    let (version, expected) =
+        two_part_input(&c, BUCKET, key, [payload(2, 31), payload(1, 32)]).await;
+    check_multipart(&c, key, version, expected).await;
+    c.shutdown().await;
+}
+
+/// Upload two parts to a versioned bucket, returning the version and complete body.
+pub async fn two_part_input<S: KvStore + 'static>(
+    c: &TestCluster<S>,
+    bucket: &str,
+    key: &str,
+    bodies: [Bytes; 2],
+) -> (String, Bytes) {
+    use s3s::{
+        S3,
+        dto::{
+            CompleteMultipartUploadInput, CompletedMultipartUpload, CompletedPart,
+            CreateMultipartUploadInput, StreamingBlob, UploadPartInput,
+        },
+    };
+    let upload_id = c
+        .backend
+        .create_multipart_upload(s3::request(CreateMultipartUploadInput {
+            bucket: bucket.into(),
+            key: key.into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .output
+        .upload_id
+        .unwrap();
+    let mut expected = Vec::new();
+    let mut parts = Vec::new();
+    for (number, data) in [1, 2].into_iter().zip(bodies) {
+        expected.extend_from_slice(&data);
+        let response = c
+            .backend
+            .upload_part(s3::request(UploadPartInput {
+                bucket: bucket.into(),
+                key: key.into(),
+                upload_id: upload_id.clone(),
+                part_number: number,
+                body: Some(StreamingBlob::from_bytes(data)),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .output;
+        parts.push(CompletedPart {
+            part_number: Some(number),
+            e_tag: response.e_tag,
+            ..Default::default()
+        });
+    }
+    let version = c
+        .backend
+        .complete_multipart_upload(s3::request(CompleteMultipartUploadInput {
+            bucket: bucket.into(),
+            key: key.into(),
+            upload_id,
+            multipart_upload: Some(CompletedMultipartUpload { parts: Some(parts) }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .output
+        .version_id
+        .unwrap();
+    (version, expected.into())
+}
+
+/// Reject the tail by one byte, then recover without rewriting the prefix.
+pub async fn staging_multipart_tail_retry<S: KvStore + 'static>(start: impl Starter<S>) {
+    use arca_lake_gateway::cluster::{StagingMode, StagingPool, StagingUsage};
+    use arca_lake_metadata::{
+        ops::{bucket, dataset},
+        records::Versioning,
+    };
+    use s3s::{S3, dto::GetObjectInput};
+
+    let cfg = CacheTierConfig {
+        capacity_bytes: 4 * CHUNK + 10,
+        high_watermark: 0.95,
+        low_watermark: 0.75,
+        ..ClusterOptions::default_cache()
+    };
+    let c = start(ClusterOptions {
+        cache: Some(cfg.clone()),
+        ..options()
+    })
+    .await;
+    let store = c.meta.as_ref();
+    s3::create_bucket(&c.backend, BUCKET).await.unwrap();
+    bucket::set_versioning(store, BUCKET, Versioning::Enabled)
+        .await
+        .unwrap();
+    s3::put(
+        &c.backend,
+        BUCKET,
+        "temporary",
+        random_bytes(CHUNK_USIZE, 41).into(),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    c.backend.prefetch(BUCKET, "temporary").await.unwrap();
+    let key = "tail";
+    let (version, body) = two_part_input(
+        &c,
+        BUCKET,
+        key,
+        [
+            random_bytes(2 * CHUNK_USIZE, 43).into(),
+            random_bytes(CHUNK_USIZE + 11, 45).into(),
+        ],
+    )
+    .await;
+    let manifest = c.manifest(BUCKET, key).await;
+    let split = 2 * CHUNK;
+    let range = s3::get_range(&c.backend, BUCKET, key, split - 1, split)
+        .await
+        .unwrap();
+    assert_eq!(range, body.slice(2 * CHUNK_USIZE - 1..=2 * CHUNK_USIZE));
+    wait_until("middle chunks", Duration::from_secs(10), async || {
+        c.backend.cache_stats().populated == 2
+    })
+    .await;
+    s3::put(
+        &c.backend,
+        BUCKET,
+        key,
+        Bytes::from_static(b"new"),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    let dataset::Lookup::Object(binding) = dataset::resolve(store, BUCKET, key, &version)
+        .await
+        .unwrap()
+    else {
+        panic!("missing old version")
+    };
+    let size = body.len() as u64;
+    let pool = StagingPool::new(&c.backend, 2, 4, size);
+    let mut batch = pool.admit(&[&binding], StagingMode::Fill).await.unwrap();
+    let mut reader = pool
+        .admit(&[&binding], StagingMode::Fill)
+        .await
+        .unwrap()
+        .reader(1, 1, size);
+    let initial = batch.progress();
+    let before = c.backend.cache_stats();
+    let (a, b) = tokio::join!(batch.advance(), reader.advance(1, 0));
+    for error in [a.unwrap_err(), b.unwrap_err()] {
+        assert_eq!(
+            error.message(),
+            Some("cache admission rejected: over capacity")
+        );
+    }
+    assert_eq!(batch.progress(), initial);
+    assert_eq!(reader.stats().pending_bytes, 0);
+    assert_eq!(pool.usage().bytes, size);
+    let failed = c.backend.cache_stats();
+    assert_eq!(
+        failed.sync_inserted_bytes - before.sync_inserted_bytes,
+        CHUNK
+    );
+    assert_eq!(
+        failed.sync_rejected_capacity - before.sync_rejected_capacity,
+        2
+    );
+    assert_eq!(
+        meta_cache::usage(store, CACHE_TIER).await.unwrap(),
+        4 * CHUNK
+    );
+    let groups = c.groups().await;
+    assert_eq!(cache_copies(&c, &groups), 4);
+    let tail = manifest.parts[1].generation;
+    assert!(meta_cache::get(store, &tail, 1).await.unwrap().is_none());
+    // Make the unrelated copy oldest even if the initial timestamps tied.
+    let touched = now_ms() + 1;
+    for part in &manifest.parts {
+        for (index, _) in meta_cache::placements_of(store, &part.generation)
+            .await
+            .unwrap()
+        {
+            meta_cache::touch(store, &part.generation, index, touched)
+                .await
+                .unwrap();
+        }
+    }
+    let map = c.backend.map();
+    let addr = |id| map.node_addr(id).map(str::to_string);
+    let report = evict_tier(store, &c.clients, &cfg, &map.groups, &addr)
+        .await
+        .unwrap();
+    assert_eq!(report.evicted, 1);
+    assert_eq!(report.delete_failures, 0);
+    assert_eq!(c.cache_placements(BUCKET, "temporary").await.len(), 0);
+    let (a, b) = tokio::join!(batch.advance(), reader.advance(1, 0));
+    assert!(a.unwrap());
+    assert_eq!(b.unwrap(), Some(0));
+    assert_eq!(
+        batch.progress().inserted_bytes + reader.stats().pending_bytes,
+        11
+    );
+    let recovered = c.backend.cache_stats();
+    assert_eq!(
+        recovered.sync_inserted_bytes - failed.sync_inserted_bytes,
+        11
+    );
+    assert_eq!(
+        recovered.sync_rejected_capacity,
+        failed.sync_rejected_capacity
+    );
+    assert_eq!(meta_cache::usage(store, CACHE_TIER).await.unwrap(), size);
+    let response = c
+        .backend
+        .get_object(s3::request(GetObjectInput {
+            bucket: BUCKET.into(),
+            key: key.into(),
+            version_id: Some(version),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(s3::collect(response.body).await.unwrap(), body);
+    assert_eq!(c.backend.cache_stats().hits - recovered.hits, 4);
+    drop((reader, batch));
+    assert_eq!(pool.usage(), StagingUsage::default());
+    c.shutdown().await;
+}
+
+async fn check_multipart<S: KvStore + 'static>(
+    c: &TestCluster<S>,
+    key: &str,
+    version: String,
+    expected: Bytes,
+) {
+    use s3s::{S3, dto::GetObjectInput};
+    let manifest = c.manifest(BUCKET, key).await;
+    assert_eq!(manifest.parts.len(), 2);
+    s3::put(
+        &c.backend,
+        BUCKET,
+        key,
+        payload(1, 33),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    let size = expected.len() as u64;
+    // Exercise both orders across the eight-input preflight boundary.
+    // The multipart root has no count of its own; its three chunks still
+    // consume the same global budget as the nine ordinary versions.
+    {
+        use arca_lake_gateway::cluster::{StagingMode, StagingPool, StagingUsage};
+        use arca_lake_metadata::ops::dataset;
+        let dataset::Lookup::Object(parts) =
+            dataset::resolve(c.meta.as_ref(), BUCKET, key, &version)
+                .await
+                .unwrap()
+        else {
+            panic!("missing multipart input")
+        };
+        assert_eq!(parts.declared_chunks(), None);
+        let mut ordinary = Vec::new();
+        for _ in 0..3 {
+            ordinary.extend(retained_inputs(c).await);
+        }
+        let total = size + 9 * (CHUNK - 7);
+        for position in [0, 8] {
+            let mut inputs: Vec<_> = ordinary.iter().collect();
+            inputs.insert(position, &parts);
+            let short = StagingPool::new(&c.backend, 1, 11, total);
+            assert!(short.admit(&inputs, StagingMode::Fill).await.is_err());
+            assert_eq!(short.usage(), StagingUsage::default());
+            let exact = StagingPool::new(&c.backend, 1, 12, total);
+            let batch = exact.admit(&inputs, StagingMode::Fill).await.unwrap();
+            assert_eq!(exact.usage().chunks, 12);
+            assert_eq!(exact.usage().bytes, total);
+            drop(batch);
+            assert_eq!(exact.usage(), StagingUsage::default());
+        }
+    }
+    assert!(
+        c.backend
+            .prefetch_version(BUCKET, key, &version, 2, size)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        meta_cache::usage(c.meta.as_ref(), CACHE_TIER)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        c.backend
+            .prefetch_version(BUCKET, key, &version, 3, size)
+            .await
+            .unwrap(),
+        3
+    );
+    for part in &manifest.parts {
+        let copies = meta_cache::placements_of(c.meta.as_ref(), &part.generation)
+            .await
+            .unwrap();
+        assert_eq!(copies.len(), part.chunk_count as usize);
+    }
+    let out = c
+        .backend
+        .get_object(s3::request(GetObjectInput {
+            bucket: BUCKET.into(),
+            key: key.into(),
+            version_id: Some(version),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(s3::collect(out.body).await.unwrap(), expected);
+    assert_eq!(c.backend.cache_stats().hits, 3);
+}
+
 /// E2E case `prefetch_and_pin_populate_synchronously`.
 pub async fn prefetch_and_pin_populate_synchronously<S: KvStore + 'static>(start: impl Starter<S>) {
     let c = cluster(&start).await;
@@ -811,6 +1998,17 @@ macro_rules! cache_suite {
             eviction_respects_watermarks_lru_and_pins,
             admission_rejects_over_capacity_and_large_chunks,
             prefetch_and_pin_populate_synchronously,
+            prefetch_retained_version,
+            prefetch_deleted_plan,
+            staging_recheck_and_retry,
+            staging_pool_overlapping_jobs,
+            staging_reader_window,
+            staging_reader_capacity_fallback,
+            staging_shared_reader_recovery,
+            staging_multipart_tail_retry,
+            staging_requires_second_replica,
+            staging_requires_parity,
+            prefetch_retained_multipart,
             crash_states_are_recovered_idempotently,
             cache_survives_durable_repair_gc_and_fenced_cache_epoch,
         );

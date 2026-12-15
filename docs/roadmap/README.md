@@ -4,7 +4,8 @@ The [product roadmap](../../ROADMAP.md) covers native tiering for ordinary
 S3 clients and planned placement for AI/ML training.
 
 The active plan is [Phase 4](phase-4.md). arca-lake is experimental;
-0.2.1, a maintenance release of the 0.2 line, is the latest (2026-11-30 (JST; 2026-11-29 23:15 UTC), [0.2.1 release](https://github.com/akam1o/arca-lake/releases/tag/v0.2.1));
+see the [0.3.0 release notes](../release/0.3.0-release-notes.md).
+0.2.1 was a maintenance release of the 0.2 line (2026-11-30 (JST; 2026-11-29 23:15 UTC), [0.2.1 release](https://github.com/akam1o/arca-lake/releases/tag/v0.2.1));
 0.2.0 is the second experimental release (2026-11-29, [0.2.0 release](https://github.com/akam1o/arca-lake/releases/tag/v0.2.0));
 0.1.0, the first, was published on 2026-11-23 ([0.1.0 release](https://github.com/akam1o/arca-lake/releases/tag/v0.1.0)).
 A delivered implementation or completed development phase does

@@ -221,9 +221,10 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _in_flight = InFlightGuard(&self.put_stats.in_flight);
         let lease_ms = u64::try_from(self.cfg.lease.as_millis()).unwrap_or(u64::MAX);
-        let pending = object::begin_put(self.meta.as_ref(), bucket, key, now, lease_ms)
-            .await
-            .map_err(meta_err)?;
+        let begin = std::time::Instant::now();
+        let pending = object::begin_put(self.meta.as_ref(), bucket, key, now, lease_ms).await;
+        self.put_stats.begin_put.observe(begin.elapsed());
+        let pending = pending.map_err(meta_err)?;
         let generation = pending.generation;
 
         let result = async {

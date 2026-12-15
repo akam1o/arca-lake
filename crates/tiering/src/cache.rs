@@ -14,6 +14,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use arca_lake_common::{chunk_id, split_chunk_id};
+use arca_lake_ec::{ErasureCoder, StripeLayout};
 use arca_lake_metadata::KvStore;
 use arca_lake_metadata::ops::cache as meta_cache;
 use arca_lake_metadata::ops::gc as meta_gc;
@@ -457,6 +458,130 @@ pub async fn read_cached(
         parts: r.parts,
         missing: r.missing,
     })
+}
+
+/// Verify the entire cache stripe, including padding and redundancy.
+/// Ordinary reads deliberately skip parity when the data shards suffice.
+/// Staging instead requires every member, without repair or fallback.
+///
+/// # Errors
+///
+/// A missing member, failed read, invalid group, or mismatch against the
+/// chunk checksum or the canonical encoding of its data.
+pub async fn verify_cached(
+    clients: &NodeClients,
+    coders: &Coders,
+    group: &GroupRecord,
+    addr_of: AddrOf<'_>,
+    generation: &GenId,
+    index: u32,
+    chunk: &ChunkRecord,
+) -> Result<(), TierError> {
+    let k = usize::from(group.data_shards);
+    if !group.is_cache() || k == 0 || group.members.len() != k + usize::from(group.parity_shards) {
+        return Err(TierError::Other("invalid cache stripe".into()));
+    }
+    if is_raw(group) {
+        if group.members.len() != 1 {
+            return Err(TierError::Other("invalid raw cache group".into()));
+        }
+        read_cached(clients, coders, group, addr_of, generation, index, chunk).await?;
+        return Ok(());
+    }
+    let coder = coders.for_group(group)?;
+    let len =
+        usize::try_from(chunk.len).map_err(|_| TierError::Other("invalid chunk length".into()))?;
+    let layout = StripeLayout::new(len, k, coder.shard_alignment());
+    let cid = chunk_id(generation, index);
+    let fetch = |i: usize| {
+        let node = group.members[i].node_id;
+        async move {
+            let addr =
+                addr_of(node).ok_or_else(|| TierError::Other(format!("unknown node {node}")))?;
+            let shard = ShardRef {
+                group_id: group.id,
+                chunk_id: cid,
+                shard_index: u16::try_from(i)
+                    .map_err(|_| TierError::Other("invalid shard index".into()))?,
+            };
+            let bytes = clients
+                .get_shard(&addr, shard, 0, 0)
+                .await
+                .map_err(|status| TierError::Node { addr, status })?;
+            if bytes.len() != layout.shard_len() {
+                return Err(TierError::Corrupt(format!(
+                    "cached chunk {index} shard {i} length mismatch"
+                )));
+            }
+            Ok(bytes)
+        }
+    };
+    let shards = futures::future::try_join_all((0..group.members.len()).map(fetch)).await?;
+    if !stripe_matches(coder.as_ref(), layout, &shards, chunk.crc32c)? {
+        return Err(TierError::Corrupt(format!(
+            "cached chunk {index} stripe mismatch"
+        )));
+    }
+    Ok(())
+}
+
+// Caller has checked all shard lengths and member counts. Borrow the data
+// directly so verification allocates only the regenerated parity payload.
+fn stripe_matches(
+    coder: &dyn ErasureCoder,
+    layout: StripeLayout,
+    shards: &[Bytes],
+    checksum: u32,
+) -> Result<bool, TierError> {
+    let (data, parity) = shards.split_at(layout.data_shards());
+    let mut remaining = layout.chunk_len();
+    let mut logical = Vec::with_capacity(data.len());
+    for shard in data {
+        let take = remaining.min(shard.len());
+        if shard[take..].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        logical.push(&shard[..take]);
+        remaining -= take;
+    }
+    if arca_lake_storage::format::crc32c_parts(&logical) != checksum {
+        return Ok(false);
+    }
+    let refs: Vec<&[u8]> = data.iter().map(AsRef::as_ref).collect();
+    let mut expected = vec![vec![0; layout.shard_len()]; parity.len()];
+    let mut output: Vec<_> = expected.iter_mut().map(Vec::as_mut_slice).collect();
+    coder
+        .encode(&refs, &mut output)
+        .map_err(|e| TierError::Other(format!("encode: {e}")))?;
+    Ok(expected
+        .iter()
+        .zip(parity)
+        .all(|(a, b)| a.as_slice() == b.as_ref()))
+}
+
+#[test]
+fn stripe_verification_checks_redundancy_padding_and_checksum() {
+    let coders = Coders::default();
+    for scheme in arca_lake_ec::available_schemes() {
+        let k = if scheme == arca_lake_ec::SchemeId::ReplicationV1 {
+            1
+        } else {
+            2
+        };
+        let coder = coders.get(scheme.as_str(), k, 1).unwrap();
+        let data = b"abcde";
+        let checksum = arca_lake_storage::format::crc32c(data);
+        let (layout, shards) = encode_chunk(coder.as_ref(), usize::from(k), data).unwrap();
+        assert!(stripe_matches(coder.as_ref(), layout, &shards, checksum).unwrap());
+        assert!(!stripe_matches(coder.as_ref(), layout, &shards, checksum ^ 1).unwrap());
+        for i in 0..shards.len() {
+            let mut changed = shards.clone();
+            let mut bytes = changed[i].to_vec();
+            *bytes.last_mut().unwrap() ^= 1;
+            changed[i] = Bytes::from(bytes);
+            assert!(!stripe_matches(coder.as_ref(), layout, &changed, checksum).unwrap());
+        }
+    }
 }
 
 /// Rewrite the shards `missing` of a cached chunk from its bytes (after a
