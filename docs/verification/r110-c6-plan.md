@@ -1,9 +1,10 @@
-# R-110, a sixth campaign: plan (draft, not approved)
+# R-110, a sixth campaign: plan (approved)
 
-Status: **draft for the maintainer's review; not approved, no run, no host
-contact for it.** Written 2026-12-20 against main `21ccb263` and the
+Status: **approved by the user on 2026-12-20** (this text as merged in
+#236; r110-next-plan.md §15 "2026-12-20, a sixth campaign r110-c6"). No
+run and no host contact for it yet. Written 2026-12-20 on the
 refusal-first work of [r110-refusal-first-p1.md](r110-refusal-first-p1.md)
-(PR #235, not merged). R-110 stays open.
+(merged in #235, main `8c3d92e6`). R-110 stays open.
 
 It follows [r110-c5-plan.md](r110-c5-plan.md) (closed 2026-12-13 after M1
 and CAP1) and changes only what §1 names. Everything not stated here is as
@@ -166,11 +167,12 @@ and the driver still waits for D1's quiet point.
 ## 8. Before any host contact
 
 1. This plan approved by the maintainer (D15 decided: D15a); the approval
-   recorded in r110-next-plan.md §15 before any host contact.
-2. PR #235 (refusal-first design and tools) merged.
+   recorded in r110-next-plan.md §15 before any host contact: done
+   2026-12-20.
+2. PR #235 (refusal-first design and tools) merged: done, main `8c3d92e6`.
 3. **The campaign's tools change**, reviewed and merged like r110-c5's
-   (drafted on branch `dev/r110-c6`, on top of PR #235; tests in
-   `tests/test_c6.py`; not reviewed, not merged). S1's gate takes the
+   (#236; tests in `tests/test_c6.py`; reviewed independently once, its
+   findings addressed). S1's gate takes the
    campaign's last Complete CAP (CAP2 after a CAP1 whose row 13a did not
    pass); `check_c6_cap2` computes CAP1's rows again from its evidence at
    CAP2's claim:
