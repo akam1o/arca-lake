@@ -141,6 +141,13 @@ after D1: about 7,300 s against CAP1's 6,286 s):
 | **M1 → CAP1 → S1** | about 19 h | **about 22 h**, plus review between runs |
 | at most five runs | — | about 65 h (limits as r110-c5 §6) |
 
+- **Limits fit the new order** (checked offline on 2026-12-20 with r110-c5
+  CAP1's configuration adapted to this campaign, which validates and runs
+  stage 4 as `s4_refusal_first`): stage 4 at most about 6,600 s (the fill
+  capped at 63,525 PUTs at 20/s, 3,176 s; D1's 7,940 deletes, 397 s; the
+  quiet point by 3,000 s after D1's last acknowledgement, the hold inside
+  it) against stage 4's maximum of 12,000 s; the run's 54,000 s and the
+  500,000 attempts (`att_m` 446,170) unchanged.
 - **Hosts:** as r110-c5 (operator and evidence on HOST_C, every test process
   on HOST_B, nothing on HOST_A). HOST_B's data mount had 98 GB free on
   2026-12-20 (read only), against about 21 GB per CAP or S run. The three
