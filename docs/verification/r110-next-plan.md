@@ -3807,3 +3807,32 @@ only. r110-c3, r110-c4 and r110-c5 stay closed.
    user's plan approval; the user confirms again before the preflight.
 7. **Next:** with the user's confirmation, M1's formal preflight, then
    M1 (about 2 h; every test process on HOST_B).
+
+### 2026-12-20, r110-c6: M1 Complete (R_b 105,876); CAP1's configuration and approval (no CAP run yet)
+
+r110-c3, r110-c4 and r110-c5 stay closed.
+
+1. **M1's preflight** (2026-12-19T17:36:27Z; the user confirmed it and M1
+   on 2026-12-20): every check passed, the archive and the binary
+   included; slot 1 claimed.
+2. **M1** `r110-c6-m1-20261219T173428Z`, run in tmux on HOST_C from
+   17:36:39Z to 19:27:48Z (1 h 51 min): **Complete**, no finding, nothing
+   missing (`result.json` sha256 `b4fdef2f…41cf`, the ledger's verdict
+   line seq 4). Evidence (185 MB) in
+   `~/r110-dev/r110-c6-operator/evidence/` on HOST_C; no test process left
+   on HOST_B; its run directory stays on HOST_B's data mount (97 GB
+   free).
+3. **R_b 105,876** (`driver.py derive-s` on M1's evidence; node0, C_r
+   8,192.41 bytes, linearity within its tolerance): the same as r110-c5's
+   M1, so this campaign's values are those of r110-c6-plan.md §3: L0
+   63,525, **D1 7,940**, stage 4's maximum 63,525, L1 31,762, live set
+   127,050.
+4. **CAP1's configuration** `r110-c6-cap1-20261219T192827Z` (sha256
+   `e18d17c0…644d`): r110-c5 CAP1's stages, caps and limits at these
+   values, `stage4_order` refusal-first, `cohort_accounting`, the
+   archive's binary; the driver's `check` passed. **Its approval** (slot
+   2; window 2026-12-19T19:28:45Z to 2026-12-20T18:28:45Z, against the
+   run's 57,600 s) passed the approval checks, the scale check (R_b from
+   M1's evidence) and the slot rule, offline on HOST_C (no claim).
+5. **Next:** with the user's confirmation, CAP1's preflight and CAP1
+   (about 8.5 h); then the gate after M1 and CAP1, row 13a included.
