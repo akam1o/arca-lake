@@ -1,4 +1,7 @@
-//! Operator-only dataset estimates. No storage RPCs, credentials or pinning.
+//! Operator-only dataset planning and bounded cache staging.
+
+mod stage;
+pub(super) use stage::{StageArgs, stage};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -244,6 +247,10 @@ async fn context<S: KvStore>(store: &S) -> Result<dataset::Context, &'static str
     let gate = dataset::context(store)
         .await
         .map_err(|_| "cannot read planning context or cluster not readable")?;
+    checked_context(gate)
+}
+
+fn checked_context(gate: dataset::Context) -> Result<dataset::Context, &'static str> {
     let caps = arca_lake_controller::capabilities();
     if !caps.reads_schema(gate.schema) || !caps.reads_schema(gate.schema_write) {
         return Err("uninitialized or incompatible metadata schema");
@@ -257,6 +264,31 @@ async fn estimate<S: KvStore>(
     manifest: Manifest,
 ) -> Result<Report, &'static str> {
     estimate_window::<LOOKUP_WINDOW, _>(store, args, manifest).await
+}
+
+// A vanished bucket makes every requested version missing. Keep those
+// results in the same ordering path as missing versions of a live key.
+async fn lookup_versions<S: KvStore>(
+    store: &S,
+    bucket: &str,
+    key: &str,
+    requests: &[(usize, &str)],
+) -> Result<Vec<dataset::Lookup>, MetaError> {
+    let ids;
+    let versions = if let [(_, id)] = requests {
+        std::slice::from_ref(id)
+    } else {
+        ids = requests.iter().map(|&(_, id)| id).collect::<Vec<_>>();
+        &ids
+    };
+    match dataset::resolve_many(store, bucket, key, versions).await {
+        Ok(results) if results.len() == requests.len() => Ok(results),
+        Err(MetaError::NoSuchBucket) => {
+            Ok(requests.iter().map(|_| dataset::Lookup::Missing).collect())
+        }
+        Ok(_) => Err(MetaError::Codec("incomplete dataset lookup".into())),
+        Err(error) => Err(error),
+    }
 }
 
 async fn estimate_window<const WINDOW: usize, S: KvStore>(
@@ -319,15 +351,10 @@ async fn estimate_window<const WINDOW: usize, S: KvStore>(
             }
         }
         let lookups = window.into_iter().map(|(bucket, key, batch)| async move {
-            let ids: Vec<_> = batch.iter().map(|&(_, id)| id).collect();
-            let results = match dataset::resolve_many(store, bucket, key, &ids).await {
-                Ok(results) => results,
-                Err(MetaError::NoSuchBucket) => {
-                    batch.iter().map(|_| dataset::Lookup::Missing).collect()
-                }
-                Err(_) => return Err("cannot resolve dataset version"),
-            };
-            Ok((batch, results))
+            lookup_versions(store, bucket, key, batch)
+                .await
+                .map_err(|_| "cannot resolve dataset version")
+                .map(|results| (batch, results))
         });
         // Join in key order. Traversal, the observation budget and the
         // final binding check remain serial and outside the lookup window.
@@ -365,17 +392,19 @@ async fn estimate_window<const WINDOW: usize, S: KvStore>(
     Ok(plan.report)
 }
 
-pub(super) async fn run<S: KvStore>(store: &S, args: &Args) -> ExitCode {
+fn read_manifest(args: &Args) -> Result<Manifest, String> {
     if args.cache_tier.is_empty() || args.allowed.iter().any(String::is_empty) {
-        return super::fail("cache tier and bucket scope cannot be empty");
+        return Err("cache tier and bucket scope cannot be empty".into());
     }
     let mut bytes = Vec::new();
-    if let Err(e) = std::fs::File::open(&args.manifest)
+    std::fs::File::open(&args.manifest)
         .and_then(|file| file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
-    {
-        return super::fail(e);
-    }
-    let manifest = match parse(&bytes) {
+        .map_err(|e| e.to_string())?;
+    parse(&bytes).map_err(str::to_owned)
+}
+
+pub(super) async fn run<S: KvStore>(store: &S, args: &Args) -> ExitCode {
+    let manifest = match read_manifest(args) {
         Ok(m) => m,
         Err(e) => return super::fail(e),
     };
@@ -615,7 +644,7 @@ mod tests {
         ));
     }
 
-    struct Counting<S = MemKv>(S, AtomicUsize);
+    pub(super) struct Counting<S = MemKv>(pub(super) S, pub(super) AtomicUsize);
     impl<S: KvStore> KvStore for Counting<S> {
         type Tx = S::Tx;
         async fn begin(&self) -> Result<Self::Tx, KvError> {
@@ -640,6 +669,311 @@ mod tests {
         let store = Counting(MemKv::default(), AtomicUsize::new(0));
         init_manifest_store(&store.0).await;
         store
+    }
+
+    async fn check_staging_history<S: KvStore>(kv: S) {
+        use futures::{StreamExt, TryStreamExt, stream};
+        let mut entries = Vec::new();
+        for i in 0..4 * dataset::VERSION_BATCH {
+            let key = if i % 2 == 0 { "z" } else { "a" };
+            let pending = object::begin_put(&kv, "inputs", key, 1, 60_000)
+                .await
+                .unwrap();
+            let version = object::commit_put(
+                &kv,
+                &pending.generation,
+                &object::CommitInfo::default(),
+                &object::Precondition::default(),
+                2,
+            )
+            .await
+            .unwrap();
+            entries.push(Entry {
+                key: key.into(),
+                ..entry(&version.version_id)
+            });
+        }
+        // Repeat the first entry across the window boundary.
+        entries.insert(
+            dataset::VERSION_BATCH,
+            Entry {
+                key: "z".into(),
+                ..entry(&entries[0].version_id)
+            },
+        );
+        let manifest = Manifest { format: 1, entries };
+        let store = Counting(kv, AtomicUsize::new(0));
+        let mut baseline = 0;
+        for grouped in [false, true, true, false] {
+            store.1.store(0, Ordering::Relaxed);
+            let start = std::time::Instant::now();
+            let rows = if grouped {
+                stage::bind(&store, &manifest).await.unwrap()
+            } else {
+                let mut seen = HashSet::new();
+                let unique = manifest
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| seen.insert(*e));
+                let kv = &store;
+                stream::iter(unique)
+                    .map(|(index, e)| async move {
+                        let dataset::Lookup::Object(binding) =
+                            dataset::resolve(kv, &e.bucket, &e.key, &e.version_id).await?
+                        else {
+                            panic!("expected retained version")
+                        };
+                        Ok::<_, MetaError>((index, *binding))
+                    })
+                    .buffered(LOOKUP_WINDOW)
+                    .try_collect()
+                    .await
+                    .unwrap()
+            };
+            let elapsed = start.elapsed();
+            let reads = store.1.load(Ordering::Relaxed);
+            eprintln!("staging history grouped={grouped} transactions={reads} elapsed={elapsed:?}");
+            assert_eq!(rows.len(), 4 * dataset::VERSION_BATCH);
+            for (position, (index, binding)) in rows.iter().enumerate() {
+                assert_eq!(
+                    *index,
+                    position + usize::from(position >= dataset::VERSION_BATCH)
+                );
+                assert_eq!(
+                    binding.version().version_id,
+                    manifest.entries[*index].version_id
+                );
+            }
+            if grouped {
+                assert!(reads * 10 < baseline);
+            } else {
+                baseline = reads;
+            }
+        }
+        check_distinct_staging_keys(&store).await;
+        check_lookup_failures(store, manifest).await;
+    }
+
+    async fn check_distinct_staging_keys<S: KvStore>(store: &Counting<S>) {
+        use arca_lake_metadata::{Txn, keys};
+        let (json, _) = retained_shards(&store.0, 24).await;
+        let mut manifest = parse(json.as_bytes()).unwrap();
+        // A newer marker must not hide the requested data version.
+        let marker = object::delete_object(store, "inputs", &manifest.entries[0].key, 4)
+            .await
+            .unwrap()
+            .delete_marker_version
+            .unwrap();
+        for cap in [1, 3, 8] {
+            store.1.store(0, Ordering::Relaxed);
+            let rows = stage::bind_with_limit(store, &manifest, cap).await.unwrap();
+            assert_eq!(store.1.load(Ordering::Relaxed), 24);
+            assert_eq!(rows.len(), 24);
+            for (i, (index, bound)) in rows.iter().enumerate() {
+                assert_eq!(*index, i);
+                assert_eq!(bound.version().version_id, manifest.entries[i].version_id);
+            }
+        }
+        let rows = stage::bind(store, &manifest).await.unwrap();
+        let damaged = keys::gen_header(&rows[2].1.version().generation);
+        let mut tx = store.begin().await.unwrap();
+        let saved = tx.get(&damaged).await.unwrap().unwrap();
+        tx.set(&damaged, b"bad");
+        tx.commit().await.unwrap();
+        let original = std::mem::replace(&mut manifest.entries[0].version_id, marker);
+        assert_eq!(
+            stage::bind(store, &manifest).await.err().as_deref(),
+            Some("entry 0: delete marker")
+        );
+        manifest.entries[0].version_id = "a".repeat(32);
+        assert_eq!(
+            stage::bind(store, &manifest).await.err().as_deref(),
+            Some("entry 0: missing version")
+        );
+        manifest.entries[0].version_id = original;
+        assert_eq!(
+            stage::bind(store, &manifest).await.err().as_deref(),
+            Some("cannot resolve version batch starting at entry 2")
+        );
+        let mut tx = store.begin().await.unwrap();
+        tx.set(&damaged, &saved);
+        tx.commit().await.unwrap();
+        assert_eq!(stage::bind(store, &manifest).await.unwrap().len(), 24);
+    }
+
+    async fn check_lookup_failures<S: KvStore>(store: S, mut manifest: Manifest) {
+        use arca_lake_metadata::{Txn, keys};
+
+        // A later failure on key "a" must not hide an earlier one on "z".
+        manifest.entries[67].version_id = "a".repeat(32);
+        manifest.entries[68].version_id = "b".repeat(32);
+        assert_eq!(
+            stage::bind(&store, &manifest).await.err().as_deref(),
+            Some("entry 67: missing version")
+        );
+        manifest.entries[68].bucket = "absent".into();
+        assert_eq!(
+            stage::bind(&store, &manifest).await.err().as_deref(),
+            Some("entry 67: missing version")
+        );
+        manifest.entries[65].bucket = "absent".into();
+        assert_eq!(
+            stage::bind(&store, &manifest).await.err().as_deref(),
+            Some("entry 65: missing version")
+        );
+        // A malformed bucket record sorts before both other buckets.
+        // Its lookup failure must not mask a prior missing version.
+        let key = keys::bucket_by_name("aaa-broken");
+        let mut tx = store.begin().await.unwrap();
+        assert!(tx.get(&key).await.unwrap().is_none());
+        tx.set(&key, &[0xff]);
+        tx.commit().await.unwrap();
+        manifest.entries[68].bucket = "aaa-broken".into();
+        assert_eq!(
+            stage::bind(&store, &manifest).await.err().as_deref(),
+            Some("entry 65: missing version")
+        );
+        manifest.entries[65].bucket = "aaa-broken".into();
+        assert_eq!(
+            stage::bind(&store, &manifest).await.err().as_deref(),
+            Some("cannot resolve version batch starting at entry 65")
+        );
+        let mut tx = store.begin().await.unwrap();
+        tx.clear(&key);
+        tx.commit().await.unwrap();
+        assert_eq!(
+            stage::bind(&store, &manifest).await.err().as_deref(),
+            Some("entry 65: missing version")
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_marker_key_fails_planning_and_staging_before_recovery() {
+        use arca_lake_metadata::{Txn, keys};
+        let store = manifest_store().await;
+        let pending = object::begin_put(&store, "inputs", "a/b", 1, 60_000)
+            .await
+            .unwrap();
+        object::commit_put(
+            &store,
+            &pending.generation,
+            &object::CommitInfo::default(),
+            &object::Precondition::default(),
+            2,
+        )
+        .await
+        .unwrap();
+        let marker = object::delete_object(&store, "inputs", "a/b", 3)
+            .await
+            .unwrap()
+            .delete_marker_version
+            .unwrap();
+        let manifest = || Manifest {
+            format: 1,
+            entries: vec![entry(&marker)],
+        };
+        let mut tx = store.begin().await.unwrap();
+        let range = keys::versions_range(pending.bucket_id, "a/b");
+        let (key, raw) = tx.get_range(&range, 1, false).await.unwrap().pop().unwrap();
+        let mut alias = key.clone();
+        alias.push(0);
+        tx.clear(&key);
+        tx.set(&alias, &raw);
+        tx.commit().await.unwrap();
+        assert_eq!(
+            stage::bind(&store, &manifest()).await.err().as_deref(),
+            Some("cannot resolve version batch starting at entry 0")
+        );
+        assert_eq!(
+            estimate(&store, &args(), manifest()).await.err(),
+            Some("cannot resolve dataset version")
+        );
+        let mut tx = store.begin().await.unwrap();
+        tx.clear(&alias);
+        tx.set(&key, &raw);
+        tx.commit().await.unwrap();
+        assert_eq!(
+            stage::bind(&store, &manifest()).await.err().as_deref(),
+            Some("entry 0: delete marker")
+        );
+        assert!(estimate(&store, &args(), manifest()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn staging_history_preserves_manifest_order() {
+        check_staging_history(manifest_store().await.0).await;
+    }
+
+    #[cfg(feature = "fdb")]
+    #[tokio::test]
+    #[ignore = "requires a dedicated empty FoundationDB database for fixture creation"]
+    async fn staging_history_on_private_fdb() {
+        check_staging_history(empty_private_store().await).await;
+    }
+
+    // Diagnostic control: no gateway, controller, storage nodes or staging
+    // commands. Keep all slots, including late ones, and print after the run.
+    #[cfg(feature = "fdb")]
+    #[tokio::test]
+    #[ignore = "requires a dedicated empty FoundationDB database for fixture creation"]
+    async fn staging_commit_cadence_fdb() {
+        use std::time::{Duration, Instant};
+
+        let store = Counting(empty_private_store().await, AtomicUsize::new(0));
+        let info = object::CommitInfo {
+            size: 4096,
+            chunk_count: 1,
+            ..Default::default()
+        };
+        let mut samples = Vec::with_capacity(480);
+        let origin = Instant::now();
+        let mut due = Duration::ZERO;
+        for (phase, period) in [125, 100, 100, 125].into_iter().enumerate() {
+            for slot in 0..120 {
+                // The FDB network has its own thread. Sleep to an absolute
+                // deadline without adding a runtime timer tick to each slot.
+                std::thread::sleep(due.saturating_sub(origin.elapsed()));
+                let before = store.1.load(Ordering::Relaxed);
+                let start = origin.elapsed();
+                let (pending, commit) =
+                    object::begin_put_timed(&store, "inputs", "foreground", 1, 60_000).await;
+                let pending = pending.unwrap();
+                let opened = origin.elapsed();
+                append_fixture(&store, &pending.generation, 1).await;
+                let appended = origin.elapsed();
+                object::commit_pending_put(
+                    &store,
+                    &pending,
+                    "foreground",
+                    &info,
+                    &object::Precondition::default(),
+                    3,
+                    None,
+                )
+                .await
+                .unwrap();
+                let end = origin.elapsed();
+                let attempts = store.1.load(Ordering::Relaxed) - before;
+                assert!(commit <= opened.checked_sub(start).unwrap() && attempts >= 3);
+                samples.push([
+                    phase as u128,
+                    slot,
+                    due.as_nanos(),
+                    start.as_nanos(),
+                    opened.as_nanos(),
+                    appended.as_nanos(),
+                    end.as_nanos(),
+                    commit.as_nanos(),
+                    attempts as u128,
+                ]);
+                due += Duration::from_millis(period);
+            }
+        }
+        println!(
+            "commit_cadence_ns={}",
+            serde_json::to_string(&samples).unwrap()
+        );
     }
 
     async fn fixture_copy<S: KvStore>(kv: &S) -> CachePlacement {
@@ -880,7 +1214,7 @@ mod tests {
     }
 
     #[cfg(feature = "fdb")]
-    async fn empty_private_store() -> arca_lake_metadata::fdb::FdbKv {
+    pub(super) async fn open_empty_private_store() -> arca_lake_metadata::fdb::FdbKv {
         use arca_lake_metadata::Txn;
         use arca_lake_metadata::fdb::FdbKv;
         use arca_lake_metadata::kv::KeyRange;
@@ -897,6 +1231,125 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 0, "fixture requires an empty database");
+        kv
+    }
+
+    #[cfg(feature = "fdb")]
+    #[tokio::test]
+    #[ignore = "requires a dedicated empty FoundationDB database for fixture creation"]
+    async fn pinned_get_lookup_fdb() {
+        let store = empty_private_store().await;
+        let pending = object::begin_put(&store, "inputs", "item", 1, 60_000)
+            .await
+            .unwrap();
+        append_fixture(&store, &pending.generation, 1).await;
+        let version = object::commit_put(
+            &store,
+            &pending.generation,
+            &object::CommitInfo {
+                size: 4096,
+                chunk_count: 1,
+                ..Default::default()
+            },
+            &object::Precondition::default(),
+            3,
+        )
+        .await
+        .unwrap();
+        let hint = object::GetBucketHint::default();
+        let id = Some(version.version_id.as_str());
+        // Keep the bucket hint warm for both paths. Each matching read
+        // consumes the generation prediction, leaving the bucket alone.
+        let expected = hint
+            .read_manifest(&store, "inputs", "item", id)
+            .await
+            .unwrap();
+        assert!(matches!(&expected.0, object::ManifestFound::Manifest(m)
+            if m.pointer.generation == pending.generation && m.is_latest && m.chunks.len() == 1));
+        for pair in 0..110 {
+            let mut ns = [0; 2];
+            for i in [pair % 2, 1 - pair % 2] {
+                if i == 1 {
+                    hint.note_put("inputs", "item", pending, &version.version_id);
+                }
+                let start = std::time::Instant::now();
+                let actual = hint
+                    .read_manifest(&store, "inputs", "item", id)
+                    .await
+                    .unwrap();
+                ns[i] = start.elapsed().as_nanos();
+                assert_eq!(actual, expected);
+            }
+            if pair >= 10 {
+                eprintln!("pinned_ns serial={} parallel={}", ns[0], ns[1]);
+            }
+        }
+    }
+
+    #[cfg(feature = "fdb")]
+    #[tokio::test]
+    #[ignore = "requires a dedicated empty FoundationDB database for fixture creation"]
+    async fn staging_gate_reads_fdb() {
+        use arca_lake_metadata::{Txn, keys};
+        use std::time::Instant;
+
+        let store = open_empty_private_store().await;
+        let points = [
+            keys::schema_version(),
+            keys::schema_write(),
+            keys::format_write(),
+            keys::cluster_state(),
+            keys::incarnation_seq(),
+        ];
+        let range = keys::buckets_range();
+        // A writer relying on an empty range must conflict with the first
+        // bucket, even when none of the compatibility keys changed.
+        compat::init(&store, &arca_lake_controller::capabilities(), "test", 1)
+            .await
+            .unwrap();
+        let mut pending = store.begin().await.unwrap();
+        let (expected, present) = pending
+            .get_many_with_presence(&points, &range)
+            .await
+            .unwrap();
+        assert!(!present);
+        bucket::create_bucket(&store, "inputs", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        pending.set(b"probe", b"stale");
+        assert_eq!(pending.commit().await, Err(KvError::Conflict));
+        assert!(compat::gate(&store).await.unwrap().has_data);
+
+        // Alternate request order and compare the same five point keys
+        // and one bounded range, including transaction creation and commit.
+        for pair in 0..110 {
+            let mut ns = [0; 2];
+            for i in [pair % 2, 1 - pair % 2] {
+                let start = Instant::now();
+                let mut tx = store.begin().await.unwrap();
+                let (values, found) = if i == 0 {
+                    let values = tx.get_many(&points).await.unwrap();
+                    (
+                        values,
+                        !tx.get_range(&range, 1, false).await.unwrap().is_empty(),
+                    )
+                } else {
+                    tx.get_many_with_presence(&points, &range).await.unwrap()
+                };
+                tx.commit().await.unwrap();
+                ns[i] = start.elapsed().as_nanos();
+                assert_eq!(values, expected);
+                assert!(found);
+            }
+            if pair >= 10 {
+                eprintln!("gate_ns serial={} parallel={}", ns[0], ns[1]);
+            }
+        }
+    }
+
+    #[cfg(feature = "fdb")]
+    async fn empty_private_store() -> arca_lake_metadata::fdb::FdbKv {
+        let kv = open_empty_private_store().await;
         init_manifest_store(&kv).await;
         kv
     }
@@ -1200,26 +1653,27 @@ mod tests {
         sustained_history(&store, &json, usage, COUNT, false).await;
     }
 
+    #[derive(Default)]
+    pub(super) struct Yielding {
+        kv: MemKv,
+        active: AtomicUsize,
+        pub(super) peak: AtomicUsize,
+    }
+    impl KvStore for Yielding {
+        type Tx = <MemKv as KvStore>::Tx;
+        async fn begin(&self) -> Result<Self::Tx, KvError> {
+            let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;
+            self.peak.fetch_max(active, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            self.active.fetch_sub(1, Ordering::Relaxed);
+            self.kv.begin().await
+        }
+        fn limits(&self) -> Limits {
+            self.kv.limits()
+        }
+    }
     #[tokio::test]
     async fn lookup_window_bounds_outstanding_reads_and_isolates_version_batches() {
-        struct Yielding {
-            kv: MemKv,
-            active: AtomicUsize,
-            peak: AtomicUsize,
-        }
-        impl KvStore for Yielding {
-            type Tx = <MemKv as KvStore>::Tx;
-            async fn begin(&self) -> Result<Self::Tx, KvError> {
-                let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;
-                self.peak.fetch_max(active, Ordering::Relaxed);
-                tokio::task::yield_now().await;
-                self.active.fetch_sub(1, Ordering::Relaxed);
-                self.kv.begin().await
-            }
-            fn limits(&self) -> Limits {
-                self.kv.limits()
-            }
-        }
         let store = Yielding {
             kv: manifest_store().await.0,
             active: AtomicUsize::new(0),
@@ -1234,9 +1688,18 @@ mod tests {
                 })
                 .collect();
             entries.extend((0..dataset::VERSION_BATCH).map(|i| entry(&format!("{i:032x}"))));
-            let report = estimate(&store, &args(), Manifest { format: 1, entries })
-                .await
-                .unwrap();
+            let manifest = Manifest { format: 1, entries };
+            for cap in [1, 3, LOOKUP_WINDOW] {
+                assert_eq!(
+                    stage::bind_with_limit(&store, &manifest, cap)
+                        .await
+                        .err()
+                        .as_deref(),
+                    Some("entry 0: missing version")
+                );
+                assert_eq!(store.peak.swap(0, Ordering::Relaxed), cap.min(keys + 1));
+            }
+            let report = estimate(&store, &args(), manifest).await.unwrap();
             assert_eq!(store.peak.swap(0, Ordering::Relaxed), expected);
             assert_eq!(report.unresolved.len(), keys + dataset::VERSION_BATCH);
             assert!(
@@ -1279,11 +1742,12 @@ mod tests {
     #[tokio::test]
     async fn denied_without_even_an_initialized_store() {
         let manifest = parse(br#"{"format":1,"entries":[{"bucket":"other","key":"private","version_id":"01940427ab0070008000000000000001"}]}"#).unwrap();
-        let kv = MemKv::default();
+        let kv = Counting(MemKv::default(), AtomicUsize::new(0));
         let report = estimate(&kv, &args(), manifest).await.unwrap();
         assert_eq!(report.unresolved[0].reason, "denied");
         assert!(!serde_json::to_string(&report).unwrap().contains("private"));
-        assert!(kv.is_empty());
+        assert_eq!(kv.1.load(Ordering::Relaxed), 0);
+        assert!(kv.0.is_empty());
     }
 
     #[tokio::test]

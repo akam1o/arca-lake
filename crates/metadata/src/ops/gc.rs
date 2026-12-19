@@ -64,6 +64,15 @@ pub async fn expire_pending<S: KvStore>(
                     tx.clear(k);
                     return Ok(false);
                 };
+                let canonical = keys::pending(lease_until_ms, generation);
+                if *k != canonical {
+                    // A stale head can occupy the entire scan limit. Move
+                    // it to the header's deadline in the same transaction;
+                    // only a canonical candidate may retire the generation.
+                    tx.clear(k);
+                    tx.set(&canonical, &[]);
+                    return Ok(false);
+                }
                 if lease_until_ms > *now_ms {
                     return Ok(false);
                 }
@@ -102,7 +111,9 @@ pub async fn collectable<S: KvStore>(
     grace_ms: u64,
     limit: usize,
 ) -> Result<Vec<GenId>> {
-    let cutoff = now_ms.saturating_sub(grace_ms);
+    let Some(cutoff) = now_ms.checked_sub(grace_ms) else {
+        return Ok(Vec::new());
+    };
     let entries = transact(store, (cutoff, limit), |tx, env| {
         Box::pin(async move {
             let (cutoff, limit) = *env;
@@ -134,7 +145,26 @@ pub async fn collectable_page<S: KvStore>(
     after: Option<&crate::kv::Key>,
     limit: usize,
 ) -> Result<(Vec<GenId>, Option<crate::kv::Key>)> {
-    let cutoff = now_ms.saturating_sub(grace_ms);
+    let (entries, next) = collectable_entries(store, now_ms, grace_ms, after, limit).await?;
+    Ok((entries.into_iter().map(|(_, g)| g).collect(), next))
+}
+
+/// [`collectable_page`], keeping each raw queue key so that the caller can
+/// remove exactly that entry if it is stale, even if it is not canonical.
+///
+/// # Errors
+///
+/// Backend errors.
+pub async fn collectable_entries<S: KvStore>(
+    store: &S,
+    now_ms: u64,
+    grace_ms: u64,
+    after: Option<&crate::kv::Key>,
+    limit: usize,
+) -> Result<(Vec<(crate::kv::Key, GenId)>, Option<crate::kv::Key>)> {
+    let Some(cutoff) = now_ms.checked_sub(grace_ms) else {
+        return Ok((Vec::new(), None));
+    };
     let full = keys::retired_until_range(cutoff);
     let begin = match after {
         Some(k) if *k >= full.begin => {
@@ -161,10 +191,51 @@ pub async fn collectable_page<S: KvStore>(
     Ok((
         entries
             .iter()
-            .filter_map(|(k, _)| keys::gen_from_index_key(k))
+            .filter_map(|(k, _)| Some((k.clone(), keys::gen_from_index_key(k)?)))
             .collect(),
         next,
     ))
+}
+
+/// Remove the queue entry `key` for `generation` if it still exists and
+/// no retiring header claims it: the header is gone, or its canonical
+/// entry is a different key (another retirement time, or a noncanonical
+/// encoding of the same one). `finish` clears only the canonical entry,
+/// so such an entry would otherwise be found again on every pass. Returns
+/// whether this call removed it. Never touches a committed generation.
+///
+/// # Errors
+///
+/// Backend errors, or an undecodable header.
+pub async fn clear_stale_entry<S: KvStore>(
+    store: &S,
+    key: &crate::kv::Key,
+    generation: &GenId,
+) -> Result<bool> {
+    transact(store, (key, *generation), |tx, env| {
+        Box::pin(async move {
+            let (key, generation) = env;
+            // Only an entry of the retired queue, never another index with
+            // the same tuple shape (pending leases, repair tasks).
+            if !keys::retired_until_range(u64::MAX).contains(key)
+                || keys::gen_from_index_key(key) != Some(*generation)
+                || tx.get(key).await?.is_none()
+            {
+                return Ok(false);
+            }
+            let stale = match generation_header(tx, generation).await {
+                Ok(h) => matches!(h.state, GenState::Retiring { since_ms }
+                    if keys::retired(since_ms, generation) != **key),
+                Err(MetaError::NoSuchGeneration) => true,
+                Err(e) => return Err(e),
+            };
+            if stale {
+                tx.clear(key);
+            }
+            Ok(stale)
+        })
+    })
+    .await
 }
 
 /// The retired queue: entries (counted up to `cap`) and the time the
@@ -366,19 +437,8 @@ pub async fn finish<S: KvStore>(store: &S, generation: &GenId) -> Result<()> {
             }
             // Cache placements live in the generation's subspace; their
             // recency entries and usage are outside it.
-            for (index, p) in crate::ops::cache::placements_in_tx(tx, generation).await? {
-                tx.clear(&keys::cache_recency(
-                    &p.tier,
-                    p.last_access_ms,
-                    generation,
-                    index,
-                ));
-                tx.atomic_add(
-                    &keys::cache_usage(&p.tier),
-                    -i64::try_from(p.bytes).unwrap_or(i64::MAX),
-                )
-                .await?;
-            }
+            let entries = crate::ops::cache::placements_in_tx(tx, generation).await?;
+            crate::ops::cache::release_indexes(tx, generation, &entries).await?;
             tx.clear(&keys::retired(since_ms, generation));
             tx.clear(&keys::access(generation));
             tx.clear_range(&keys::gen_range(generation));
@@ -421,9 +481,7 @@ async fn generations_with_prefix<X: Txn>(
         let Some((k, _)) = first.into_iter().next() else {
             break;
         };
-        let Some(generation) = keys::gen_from_gen_key(&k) else {
-            break;
-        };
+        let generation = scanned_generation(&k)?;
         let header = match tx.get(&keys::gen_header(&generation)).await? {
             Some(h) => Some(decode::<GenerationHeader>(&h)?),
             None => None,
@@ -483,11 +541,28 @@ pub async fn attribute_shards<S: KvStore>(
     .await
 }
 
+// An undecodable first row does not establish absence of a generation.
+fn scanned_generation(key: &[u8]) -> Result<GenId> {
+    keys::gen_from_gen_key(key).ok_or_else(|| MetaError::Codec("invalid generation key".into()))
+}
+
 fn chunk_id_of(prefix: &[u8; 12], index: u32) -> [u8; 16] {
     let mut cid = [0u8; 16];
     cid[..12].copy_from_slice(prefix);
     cid[12..].copy_from_slice(&index.to_be_bytes());
     cid
+}
+
+// A foreign placement is neither proof of ownership nor permission
+// to reclaim the queried shard in a different group.
+fn checked_chunk(value: &[u8], expected: [u8; 16]) -> Result<ChunkRecord> {
+    let record: ChunkRecord = decode(value)?;
+    if record.chunk_id != expected {
+        return Err(MetaError::Codec(
+            "misplaced chunk during attribution".into(),
+        ));
+    }
+    Ok(record)
 }
 
 async fn attribute_in_tx<X: Txn>(
@@ -504,9 +579,9 @@ async fn attribute_in_tx<X: Txn>(
                 .collect::<Vec<_>>(),
         )
         .await?;
-    let firsts: Vec<Option<GenId>> = firsts
+    let firsts: Vec<Result<Option<GenId>>> = firsts
         .into_iter()
-        .map(|f| f.and_then(|(k, _)| keys::gen_from_gen_key(&k)))
+        .map(|f| f.map(|(k, _)| scanned_generation(&k)).transpose())
         .collect();
     // For a shard with a generation: its header, the migration intent of
     // its chunk, its chunk record, and whether a second generation shares
@@ -514,7 +589,7 @@ async fn attribute_in_tx<X: Txn>(
     let mut point = Vec::new();
     let mut after = Vec::new();
     for ((prefix, index, _), first) in shards.iter().zip(&firsts) {
-        if let Some(g) = first {
+        if let Ok(Some(g)) = first {
             point.push(keys::gen_header(g));
             point.push(keys::migration(&chunk_id_of(prefix, *index)));
             point.push(keys::gen_chunk(g, *index));
@@ -529,10 +604,13 @@ async fn attribute_in_tx<X: Txn>(
     let mut values = values.into_iter();
     let mut seconds = seconds.into_iter();
     let mut out = Vec::with_capacity(shards.len());
-    for (&(prefix, index, group_id), first) in shards.iter().zip(&firsts) {
-        if first.is_none() {
-            out.push(Ok(ShardAttribution::NoGeneration));
-            continue;
+    for (&(prefix, index, group_id), first) in shards.iter().zip(firsts) {
+        match first {
+            Ok(Some(_)) => {}
+            other => {
+                out.push(other.map(|_| ShardAttribution::NoGeneration));
+                continue;
+            }
         }
         let (header, intent, chunk) = (
             values.next().flatten(),
@@ -547,7 +625,13 @@ async fn attribute_in_tx<X: Txn>(
             )?);
             continue;
         }
-        out.push(per_shard(decide_one(header, intent, chunk, group_id))?);
+        out.push(per_shard(decide_one(
+            header,
+            intent,
+            chunk,
+            chunk_id_of(&prefix, index),
+            group_id,
+        ))?);
     }
     Ok(out)
 }
@@ -567,6 +651,7 @@ fn decide_one(
     header: Option<Vec<u8>>,
     intent: Option<Vec<u8>>,
     chunk: Option<Vec<u8>>,
+    expected: [u8; 16],
     group_id: u64,
 ) -> Result<ShardAttribution> {
     let header = header.map(|h| decode::<GenerationHeader>(&h)).transpose()?;
@@ -580,7 +665,7 @@ fn decide_one(
         return Ok(ShardAttribution::Referenced);
     }
     if let Some(v) = chunk {
-        let record: ChunkRecord = decode(&v)?;
+        let record = checked_chunk(&v, expected)?;
         if record.placement.group_id == group_id {
             return Ok(ShardAttribution::Referenced);
         }
@@ -611,7 +696,7 @@ async fn attribute_one<X: Txn>(
             return Ok(ShardAttribution::Referenced);
         }
         if let Some(v) = tx.get(&keys::gen_chunk(generation, index)).await? {
-            let record: ChunkRecord = decode(&v)?;
+            let record = checked_chunk(&v, chunk_id_of(prefix, index))?;
             if record.placement.group_id == group_id {
                 return Ok(ShardAttribution::Referenced);
             }
@@ -671,7 +756,7 @@ pub async fn scrub_attribution<S: KvStore>(
                     in_flight = true;
                 }
                 if let Some(v) = tx.get(&keys::gen_chunk(generation, index)).await? {
-                    let record: ChunkRecord = decode(&v)?;
+                    let record = checked_chunk(&v, chunk_id_of(&prefix, index))?;
                     if record.placement.group_id == group_id {
                         if is_live(header.as_ref()) {
                             return Ok(ScrubAttribution::Placed(record));
@@ -710,7 +795,10 @@ pub(crate) async fn recorded_in_group<X: Txn>(
 ) -> Result<bool> {
     for (generation, _) in generations_with_prefix(tx, prefix).await? {
         if let Some(v) = tx.get(&keys::gen_chunk(&generation, index)).await?
-            && decode::<ChunkRecord>(&v)?.placement.group_id == group_id
+            && checked_chunk(&v, chunk_id_of(prefix, index))?
+                .placement
+                .group_id
+                == group_id
         {
             return Ok(true);
         }
@@ -801,7 +889,7 @@ pub async fn chunk_record_in_group<S: KvStore>(
                     continue;
                 }
                 if let Some(v) = tx.get(&keys::gen_chunk(&generation, index)).await? {
-                    let record: ChunkRecord = decode(&v)?;
+                    let record = checked_chunk(&v, chunk_id_of(&prefix, index))?;
                     if record.placement.group_id == group_id {
                         return Ok(Some(record));
                     }
@@ -839,7 +927,7 @@ pub async fn chunk_may_be_in_group<S: KvStore>(
                 }
                 match tx.get(&keys::gen_chunk(&generation, index)).await? {
                     Some(v) => {
-                        let record: ChunkRecord = decode(&v)?;
+                        let record = checked_chunk(&v, chunk_id_of(&prefix, index))?;
                         if record.placement.group_id == group_id {
                             return Ok(true);
                         }
@@ -913,7 +1001,7 @@ pub async fn chunk_record_of<S: KvStore>(
                     continue;
                 }
                 if let Some(v) = tx.get(&keys::gen_chunk(&generation, index)).await? {
-                    return Ok(Some(decode::<ChunkRecord>(&v)?));
+                    return checked_chunk(&v, chunk_id_of(&prefix, index)).map(Some);
                 }
             }
             Ok(None)
@@ -973,25 +1061,46 @@ pub async fn live_chunks_page<S: KvStore>(
                 let Some((k, _)) = first.into_iter().next() else {
                     break;
                 };
-                let Some(generation) = keys::gen_from_gen_key(&k) else {
-                    break;
-                };
+                let generation = scanned_generation(&k)?;
                 seen += 1;
                 last = Some(generation);
                 begin = keys::gen_range(&generation).end;
-                let header = match tx.get(&keys::gen_header(&generation)).await? {
-                    Some(h) => Some(decode::<GenerationHeader>(&h)?),
-                    None => None,
+                let Some(raw) = tx.get(&keys::gen_header(&generation)).await? else {
+                    continue;
                 };
-                if !is_live(header.as_ref()) {
+                let header = decode::<GenerationHeader>(&raw)?;
+                if !is_live(Some(&header)) {
                     continue;
                 }
+                // Pending writes can have uncommitted, non-contiguous
+                // appends. Only a committed header declares final totals.
+                let committed = header.state == GenState::Committed;
+                let root = matches!(header.kind, GenKind::MultipartRoot { .. });
+                let invalid = || MetaError::Codec("invalid committed chunk layout".into());
+                let mut offset = 0u64;
                 let mut chunks = Vec::new();
-                for (_, v) in tx
+                for (key, v) in tx
                     .get_range(&keys::gen_chunks_range(&generation), usize::MAX, false)
                     .await?
                 {
-                    chunks.push(decode::<ChunkRecord>(&v)?);
+                    let index = keys::chunk_index_from(&key)
+                        .ok_or_else(|| MetaError::Codec("invalid live chunk key".into()))?;
+                    let chunk = checked_chunk(&v, arca_lake_common::chunk_id(&generation, index))?;
+                    if committed {
+                        if root || index as usize != chunks.len() || chunk.offset != offset {
+                            return Err(invalid());
+                        }
+                        offset = offset
+                            .checked_add(u64::from(chunk.len))
+                            .ok_or_else(invalid)?;
+                    }
+                    chunks.push(chunk);
+                }
+                if committed
+                    && (chunks.len() != header.chunk_count as usize
+                        || (!root && offset != header.size))
+                {
+                    return Err(invalid());
                 }
                 out.push((generation, chunks));
             }

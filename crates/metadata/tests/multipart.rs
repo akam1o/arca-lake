@@ -33,6 +33,134 @@ const LEASE: u64 = 60_000;
 const MIN_PART: u64 = 5 << 20;
 
 #[test]
+fn overflowing_leases_cannot_publish_already_expired_pending_generations() {
+    run(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let upload = multipart::create_upload(&kv, "b", "k", &UploadInfo::default(), 1)
+            .await
+            .unwrap();
+        let (result, commit) = object::begin_put_timed(&kv, "b", "k", 2, u64::MAX).await;
+        assert!(matches!(result, Err(MetaError::InvalidArgument(_))));
+        assert!(commit.is_zero());
+        assert!(matches!(
+            multipart::begin_part(&kv, "b", "k", &upload.upload_id, 1, 2, u64::MAX).await,
+            Err(MetaError::InvalidArgument(_))
+        ));
+        assert!(gc::expire_pending(&kv, 2, 10).await.unwrap().is_empty());
+    });
+}
+
+#[test]
+fn gc_observes_exact_lease_and_grace_boundaries_without_wrapping() {
+    run(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Enabled, 0)
+            .await
+            .unwrap();
+        let first = object::begin_put(&kv, "b", "k", 0, LEASE).await.unwrap();
+        object::abort_put(&kv, &first.generation, 0).await.unwrap();
+        assert!(gc::collectable(&kv, 1, 2, 10).await.unwrap().is_empty());
+        assert_eq!(
+            gc::collectable_page(&kv, 1, 2, None, 10).await.unwrap(),
+            (vec![], None)
+        );
+        assert_eq!(
+            gc::collectable(&kv, 2, 2, 10).await.unwrap(),
+            [first.generation]
+        );
+        gc::finish(&kv, &first.generation).await.unwrap();
+        let last = object::begin_put(&kv, "b", "k", 2, u64::MAX - 2)
+            .await
+            .unwrap();
+        assert!(
+            gc::expire_pending(&kv, u64::MAX - 1, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            gc::expire_pending(&kv, u64::MAX, 10).await.unwrap(),
+            [last.generation]
+        );
+        assert!(
+            gc::collectable(&kv, u64::MAX, 1, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            gc::collectable_page(&kv, u64::MAX, 0, None, 10)
+                .await
+                .unwrap(),
+            (vec![last.generation], None)
+        );
+    });
+}
+
+#[test]
+fn upload_scans_reject_a_redirected_expiry_candidate() {
+    use arca_lake_metadata::{KvStore, Txn, records::encode};
+    run(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let old = multipart::create_upload(&kv, "b", "a", &UploadInfo::default(), 1)
+            .await
+            .unwrap();
+        let fresh = multipart::create_upload(&kv, "b", "a", &UploadInfo::default(), 100)
+            .await
+            .unwrap();
+        let loc = keys::mpu(old.bucket_id, &old.key, &old.upload_id);
+        let mut redirected = old.clone();
+        redirected.upload_id = fresh.upload_id;
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&loc, &encode(&redirected).unwrap());
+        tx.commit().await.unwrap();
+        let req = multipart::ListUploadsRequest {
+            max_uploads: 10,
+            ..Default::default()
+        };
+        assert!(matches!(
+            multipart::sweep_candidates(&kv, Some(50), 10).await,
+            Err(MetaError::Codec(_))
+        ));
+        assert!(matches!(
+            multipart::list_uploads(&kv, "b", &req).await,
+            Err(MetaError::Codec(_))
+        ));
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&loc, &encode(&old).unwrap());
+        tx.commit().await.unwrap();
+        assert_eq!(
+            multipart::sweep_candidates(&kv, Some(50), 10)
+                .await
+                .unwrap(),
+            std::slice::from_ref(&old)
+        );
+        assert!(
+            multipart::sweep_candidates(&kv, Some(50), 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        multipart::abort_and_discard(&kv, "b", "a", &old.upload_id, 0, 150)
+            .await
+            .unwrap();
+        assert_eq!(
+            multipart::list_uploads(&kv, "b", &req)
+                .await
+                .unwrap()
+                .uploads,
+            [fresh]
+        );
+    });
+}
+
+#[test]
 fn exact_key_marker_keeps_nul_extended_uploads() {
     run(async {
         let kv = MemKv::default();
@@ -294,6 +422,118 @@ fn create_upload_seal_complete_and_read() {
             multipart::abort(&kv, "b", "k", &uid).await.unwrap_err(),
             MetaError::NoSuchUpload
         );
+    });
+}
+
+#[test]
+fn complete_rejects_noncanonical_unlisted_part_then_preserves_sparse_selection() {
+    use arca_lake_metadata::records::{PartRecord, decode, encode};
+    use arca_lake_metadata::{KvStore, Txn};
+    run(async {
+        let kv = MemKv::default();
+        let b = bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let uid = multipart::create_upload(&kv, "b", "k", &UploadInfo::default(), 1)
+            .await
+            .unwrap()
+            .upload_id;
+        let mut owners = Vec::new();
+        for n in [1, 2, 3, 7, 8] {
+            owners.push(
+                upload_part(&kv, "b", "k", &uid, n, MIN_PART, "etag", None, 2)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let parts = listed(&[(2, "etag"), (7, "etag")]);
+        let pre = Precondition::default();
+        let req = complete_req(&parts, new_gen_id(), &pre, "root");
+        let key = keys::part(&uid, 8);
+        let mut alias = key.strip_suffix(&[0x15, 8]).unwrap().to_vec();
+        alias.extend_from_slice(&[0x16, 0, 8]);
+        let mut tx = kv.begin().await.unwrap();
+        let raw = tx.get(&key).await.unwrap().unwrap();
+        tx.clear(&key);
+        tx.set(&alias, &raw);
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            multipart::complete(&kv, "b", "k", &uid, &req, 3).await,
+            Err(MetaError::Codec(_))
+        ));
+        assert!(matches!(
+            multipart::list_parts(&kv, "b", "k", &uid, 0, 10).await,
+            Err(MetaError::Codec(_))
+        ));
+        assert!(read_manifest(&kv, "b", "k", None).await.unwrap().is_none());
+        let mut tx = kv.begin().await.unwrap();
+        tx.clear(&alias);
+        tx.set(&key, &raw);
+        let selected = keys::part(&uid, 7);
+        let saved = tx.get(&selected).await.unwrap().unwrap();
+        let mut oversized: PartRecord = decode(&saved).unwrap();
+        oversized.size = u64::MAX;
+        tx.set(&selected, &encode(&oversized).unwrap());
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            multipart::complete(&kv, "b", "k", &uid, &req, 3).await,
+            Err(MetaError::Codec(_))
+        ));
+        assert!(read_manifest(&kv, "b", "k", None).await.unwrap().is_none());
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&selected, &saved);
+        tx.commit().await.unwrap();
+        let done = multipart::complete(&kv, "b", "k", &uid, &req, 4)
+            .await
+            .unwrap();
+        assert_eq!(done.unlisted, [1, 3, 8]);
+        assert_eq!(done.size, MIN_PART * 2);
+        let manifest = read_manifest(&kv, "b", "k", None).await.unwrap().unwrap();
+        assert_eq!(manifest.parts[0].generation, owners[1]);
+        assert_eq!(manifest.parts[1].generation, owners[3]);
+        assert_eq!(manifest.parts[1].offset, MIN_PART);
+        // A noncanonical key must not make cleanup repeatedly clear
+        // a different key and report progress forever.
+        let mut tx = kv.begin().await.unwrap();
+        tx.clear(&key);
+        tx.set(&alias, &raw);
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            multipart::discard_parts(&kv, b.id, "k", &uid, 5, 5).await,
+            Err(MetaError::Codec(_))
+        ));
+        let mut tx = kv.begin().await.unwrap();
+        tx.clear(&alias);
+        tx.set(&key, &raw);
+        // Part 1 is unlisted, so the later part 7 is checked against
+        // the manifest already read for that gap. A redirected sealed
+        // record must roll back the earlier unlisted retirements.
+        let mut redirected: PartRecord = decode(&saved).unwrap();
+        redirected.generation = owners[1];
+        tx.set(&selected, &encode(&redirected).unwrap());
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            multipart::discard_parts(&kv, b.id, "k", &uid, 10, 5).await,
+            Err(MetaError::Codec(_))
+        ));
+        for g in &owners {
+            assert_eq!(state(&kv, g).await, GenState::Committed);
+        }
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&selected, &saved);
+        tx.commit().await.unwrap();
+        assert_eq!(
+            multipart::discard_parts(&kv, b.id, "k", &uid, 10, 5)
+                .await
+                .unwrap(),
+            5
+        );
+        for (i, g) in owners.iter().enumerate() {
+            assert_eq!(
+                state(&kv, g).await == GenState::Committed,
+                matches!(i, 1 | 3)
+            );
+        }
     });
 }
 
@@ -687,9 +927,6 @@ fn ten_thousand_parts_complete_in_one_transaction_within_limits() {
         assert_eq!(state(&kv, &gens[0]).await, GenState::Committed);
         // Overwrite the object: the root retires; finishing it retires the
         // parts in bounded steps (I-MP2) and never in one transaction.
-        bucket::set_versioning(&kv, "b", Versioning::Disabled)
-            .await
-            .unwrap();
         object::delete_version(&kv, "b", &key, &done.version_id, 5)
             .await
             .unwrap();
@@ -844,6 +1081,305 @@ fn complete_and_abort_race_has_exactly_one_winner() {
             }
         });
     }
+}
+
+#[test]
+fn completed_cleanup_rejects_redirected_root_and_preserves_live_parts() {
+    use arca_lake_metadata::{KvStore, Txn, records};
+    run(async {
+        let kv = MemKv::default();
+        let b = bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let mut uploads = Vec::new();
+        for _ in 0..2 {
+            let uid = multipart::create_upload(&kv, "b", "k", &UploadInfo::default(), 1)
+                .await
+                .unwrap()
+                .upload_id;
+            let part = upload_part(&kv, "b", "k", &uid, 1, 10, "same", None, 2)
+                .await
+                .unwrap();
+            let root = new_gen_id();
+            multipart::complete(
+                &kv,
+                "b",
+                "k",
+                &uid,
+                &complete_req(&listed(&[(1, "same")]), root, &Precondition::default(), "x"),
+                3,
+            )
+            .await
+            .unwrap();
+            uploads.push((uid, root, part));
+        }
+        let (uid, root, part) = uploads[0];
+        let key = keys::mpu(b.id, "k", &uid);
+        let sealed = keys::part(&uid, 1);
+        let mut tx = kv.begin().await.unwrap();
+        let saved = tx.get(&key).await.unwrap().unwrap();
+        let mut upload: records::MultipartRecord = records::decode(&saved).unwrap();
+        let header = get_generation_in(&mut tx, &part).await.unwrap();
+        let discard = || multipart::discard_parts(&kv, b.id, "k", &uid, 10, 4);
+        for wrong in [uploads[1].1, new_gen_id(), part] {
+            upload.state = MultipartState::Completed { root: wrong };
+            let mut tx = kv.begin().await.unwrap();
+            tx.set(&key, &records::encode(&upload).unwrap());
+            tx.commit().await.unwrap();
+            assert!(matches!(discard().await, Err(MetaError::Codec(_))));
+            let mut tx = kv.begin().await.unwrap();
+            assert!(tx.get(&sealed).await.unwrap().is_some());
+            assert!(matches!(
+                multipart::part_is_referenced(&mut tx, &header, &part).await,
+                Err(MetaError::Codec(_))
+            ));
+            assert_eq!(state(&kv, &part).await, GenState::Committed);
+        }
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&key, &saved);
+        let rk = keys::part_ref(&root, 1);
+        let original = tx.get(&rk).await.unwrap().unwrap();
+        let mut reference: records::PartRef = records::decode(&original).unwrap();
+        reference.generation = uploads[1].2;
+        tx.set(&rk, &records::encode(&reference).unwrap());
+        tx.commit().await.unwrap();
+        assert!(matches!(discard().await, Err(MetaError::Codec(_))));
+        let mut tx = kv.begin().await.unwrap();
+        assert!(matches!(
+            multipart::part_is_referenced(&mut tx, &header, &part).await,
+            Err(MetaError::Codec(_))
+        ));
+        assert!(tx.get(&sealed).await.unwrap().is_some());
+        tx.clear(&rk);
+        tx.commit().await.unwrap();
+        // A lost reference is not evidence that Complete omitted this part.
+        assert!(matches!(discard().await, Err(MetaError::Codec(_))));
+        let mut tx = kv.begin().await.unwrap();
+        assert!(matches!(
+            multipart::part_is_referenced(&mut tx, &header, &part).await,
+            Err(MetaError::Codec(_))
+        ));
+        assert!(tx.get(&sealed).await.unwrap().is_some());
+        assert_eq!(state(&kv, &part).await, GenState::Committed);
+        // Even a complete, contiguous manifest can name the same live
+        // generation under a different number after metadata damage.
+        let misplaced = keys::part_ref(&root, 2);
+        let mut moved: records::PartRef = records::decode(&original).unwrap();
+        moved.part_number = 2;
+        tx.set(&misplaced, &records::encode(&moved).unwrap());
+        tx.commit().await.unwrap();
+        assert!(matches!(discard().await, Err(MetaError::Codec(_))));
+        let mut tx = kv.begin().await.unwrap();
+        assert!(matches!(
+            multipart::part_is_referenced(&mut tx, &header, &part).await,
+            Err(MetaError::Codec(_))
+        ));
+        assert!(tx.get(&sealed).await.unwrap().is_some());
+        tx.clear(&misplaced);
+        tx.set(&rk, &original);
+        tx.commit().await.unwrap();
+        assert_eq!(discard().await.unwrap(), 1);
+        assert_eq!(discard().await.unwrap(), 0);
+        let mut tx = kv.begin().await.unwrap();
+        assert!(
+            multipart::part_is_referenced(&mut tx, &header, &part)
+                .await
+                .unwrap()
+        );
+        for (_, _, generation) in uploads {
+            assert_eq!(state(&kv, &generation).await, GenState::Committed);
+        }
+    });
+}
+
+#[test]
+fn retiring_root_still_named_by_pointer_or_history_keeps_its_parts() {
+    use arca_lake_metadata::{KvStore, Txn};
+    run(async {
+        let kv = MemKv::default();
+        let b = bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let uid = multipart::create_upload(&kv, "b", "k", &UploadInfo::default(), 1)
+            .await
+            .unwrap()
+            .upload_id;
+        let part = upload_part(&kv, "b", "k", &uid, 1, 10, "one", None, 2)
+            .await
+            .unwrap();
+        let root = new_gen_id();
+        let done = multipart::complete(
+            &kv,
+            "b",
+            "k",
+            &uid,
+            &complete_req(
+                &listed(&[(1, "one")]),
+                root,
+                &Precondition::default(),
+                "root",
+            ),
+            3,
+        )
+        .await
+        .unwrap();
+        let current = keys::object_current(b.id, "k");
+        let mut tx = kv.begin().await.unwrap();
+        let pointer = tx.get(&current).await.unwrap().unwrap();
+        let mut history = tx
+            .get_range(&keys::versions_range(b.id, "k"), 2, false)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 1);
+        let reference = keys::part_ref(&root, 1);
+        let sealed = keys::part(&uid, 1);
+        let saved = tx.get(&reference).await.unwrap().unwrap();
+        let record = tx.get(&sealed).await.unwrap().unwrap();
+        object::delete_version(&kv, "b", "k", &done.version_id, 4)
+            .await
+            .unwrap();
+        for (key, value) in [(current, pointer), history.pop().unwrap()] {
+            let mut tx = kv.begin().await.unwrap();
+            tx.set(&key, &value);
+            tx.commit().await.unwrap();
+            assert!(matches!(
+                multipart::finish_root_step(&kv, &root, 1, 5).await,
+                Err(MetaError::WrongGenerationState(..))
+            ));
+            assert_eq!(state(&kv, &part).await, GenState::Committed);
+            let mut tx = kv.begin().await.unwrap();
+            assert_eq!(tx.get(&reference).await.unwrap().unwrap(), saved);
+            assert_eq!(tx.get(&sealed).await.unwrap().unwrap(), record);
+            // A missing reference can be normal during a partial drain,
+            // but not evidence of an unlisted part if the root is live.
+            tx.clear(&reference);
+            tx.commit().await.unwrap();
+            assert!(matches!(
+                multipart::discard_parts(&kv, b.id, "k", &uid, 1, 5).await,
+                Err(MetaError::WrongGenerationState(..))
+            ));
+            assert_eq!(state(&kv, &part).await, GenState::Committed);
+            let mut tx = kv.begin().await.unwrap();
+            assert_eq!(tx.get(&sealed).await.unwrap().unwrap(), record);
+            let header = get_generation(&kv, &part).await.unwrap();
+            assert!(
+                multipart::part_is_referenced(&mut tx, &header, &part)
+                    .await
+                    .unwrap()
+            );
+            tx.set(&reference, &saved);
+            tx.clear(&key);
+            tx.commit().await.unwrap();
+        }
+        assert!(
+            !multipart::finish_root_step(&kv, &root, 10, 5)
+                .await
+                .unwrap()
+        );
+        assert_eq!(state(&kv, &part).await, GenState::Retiring { since_ms: 4 });
+    });
+}
+
+#[test]
+fn cleanup_cannot_retire_a_part_from_another_upload_of_the_same_key() {
+    use arca_lake_metadata::{KvStore, Txn, records};
+    run(async {
+        let kv = MemKv::default();
+        let b = bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let info = UploadInfo::default();
+        let create = || multipart::create_upload(&kv, "b", "k", &info, 1);
+        let uid = create().await.unwrap().upload_id;
+        let other = create().await.unwrap().upload_id;
+        let part = upload_part(&kv, "b", "k", &uid, 1, 10, "same", None, 2)
+            .await
+            .unwrap();
+        let live = upload_part(&kv, "b", "k", &other, 1, 10, "same", None, 2)
+            .await
+            .unwrap();
+        let parts = listed(&[(1, "same")]);
+        let pre = Precondition::default();
+        let root = new_gen_id();
+        let done = multipart::complete(
+            &kv,
+            "b",
+            "k",
+            &uid,
+            &complete_req(&parts, root, &pre, "root"),
+            3,
+        )
+        .await
+        .unwrap();
+        object::delete_version(&kv, "b", "k", &done.version_id, 4)
+            .await
+            .unwrap();
+        let reference = keys::part_ref(&root, 1);
+        let sealed = keys::part(&uid, 1);
+        let mut tx = kv.begin().await.unwrap();
+        let saved = tx.get(&reference).await.unwrap().unwrap();
+        let saved_part = tx.get(&sealed).await.unwrap().unwrap();
+        let mut r: records::PartRef = records::decode(&saved).unwrap();
+        r.generation = live;
+        tx.set(&reference, &records::encode(&r).unwrap());
+        tx.commit().await.unwrap();
+        let finish = || multipart::finish_root_step(&kv, &root, 10, 5);
+        assert!(matches!(finish().await, Err(MetaError::Codec(_))));
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&reference, &saved);
+        let foreign = tx.get(&keys::part(&other, 1)).await.unwrap().unwrap();
+        tx.set(&sealed, &foreign);
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            multipart::discard_parts(&kv, b.id, "k", &uid, 10, 5).await,
+            Err(MetaError::Codec(_))
+        ));
+        assert!(matches!(finish().await, Err(MetaError::Codec(_))));
+        assert_eq!(state(&kv, &part).await, GenState::Committed);
+        let mut tx = kv.begin().await.unwrap();
+        assert_eq!(tx.get(&reference).await.unwrap(), Some(saved));
+        tx.set(&sealed, &saved_part);
+        tx.commit().await.unwrap();
+        assert!(!finish().await.unwrap());
+        // A corrupted upload ID must not redirect a repeated cleanup
+        // into an open upload even after all references are gone.
+        let root_key = keys::gen_header(&root);
+        let mut tx = kv.begin().await.unwrap();
+        let original = tx.get(&root_key).await.unwrap().unwrap();
+        let mut wrong: records::GenerationHeader = records::decode(&original).unwrap();
+        wrong.kind = GenKind::MultipartRoot {
+            upload_id: other,
+            part_count: 1,
+        };
+        tx.set(&root_key, &records::encode(&wrong).unwrap());
+        tx.commit().await.unwrap();
+        assert!(matches!(finish().await, Err(MetaError::Codec(_))));
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&root_key, &original);
+        tx.commit().await.unwrap();
+        assert!(!finish().await.unwrap());
+        assert!(matches!(state(&kv, &part).await, GenState::Retiring { .. }));
+        assert_eq!(state(&kv, &live).await, GenState::Committed);
+        multipart::complete(
+            &kv,
+            "b",
+            "k",
+            &other,
+            &complete_req(&parts, new_gen_id(), &pre, "root"),
+            6,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_manifest(&kv, "b", "k", None)
+                .await
+                .unwrap()
+                .unwrap()
+                .parts[0]
+                .generation,
+            live
+        );
+    });
 }
 
 #[test]

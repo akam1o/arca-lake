@@ -2,8 +2,8 @@
 //! incarnation inside every transaction that writes (RFC-015 §5.6,
 //! ADR-0016).
 //!
-//! The cluster-state record is read in the commit of a transaction that
-//! buffered a write, so the read is part of the conflict set: a restore
+//! The cluster-state record is read at commit or alongside a write-intent
+//! read in the same transaction, always in the conflict set: a restore
 //! that changes the incarnation, or an operator that flips the state,
 //! after the read but before this commit makes the commit conflict and
 //! retry, where the check then fails with [`KvError::ClusterState`] (never
@@ -93,6 +93,7 @@ impl<S: KvStore> KvStore for GuardedKv<S> {
             inner: self.inner.begin().await?,
             expect: Arc::clone(&self.expect),
             dirty: false,
+            checked_key: None,
         })
     }
 
@@ -106,6 +107,18 @@ pub struct GuardedTx<T> {
     inner: T,
     expect: Arc<Expectation>,
     dirty: bool,
+    // Only a successful check, scoped to this transaction. A local write
+    // to this key must be visible to the guard at commit.
+    checked_key: Option<Key>,
+}
+
+impl<T> GuardedTx<T> {
+    fn mark_write(&mut self, key: &[u8]) {
+        self.dirty = true;
+        if self.checked_key.as_deref() == Some(key) {
+            self.checked_key = None;
+        }
+    }
 }
 
 impl<T: std::fmt::Debug> std::fmt::Debug for GuardedTx<T> {
@@ -154,6 +167,38 @@ impl<T: Txn> Txn for GuardedTx<T> {
         self.inner.get(key).await
     }
 
+    async fn get_for_write(&mut self, key: &[u8]) -> Result<Option<Value>, KvError> {
+        if self.checked_key.is_some() {
+            return self.inner.get(key).await;
+        }
+        let mut keys = Vec::with_capacity(2);
+        keys.push(key.to_vec());
+        Ok(self.get_many_for_write(keys).await?.pop().flatten())
+    }
+
+    async fn get_many_for_write(
+        &mut self,
+        mut keys: Vec<Key>,
+    ) -> Result<Vec<Option<Value>>, KvError> {
+        if self.checked_key.is_some() {
+            return self.inner.get_many(&keys).await;
+        }
+        keys.push(crate::keys::cluster_state());
+        let mut values = self.inner.get_many(&keys).await?;
+        if values.len() != keys.len() {
+            return Err(KvError::Backend("incomplete guarded read".into()));
+        }
+        let state = values.pop().flatten();
+        // Defer refusals and codec errors to commit: a missing bucket can
+        // still abort the operation without ever issuing a write.
+        if let Ok(record) = state.as_deref().map(crate::records::decode).transpose()
+            && check(record.as_ref(), &self.expect).is_ok()
+        {
+            self.checked_key = keys.pop();
+        }
+        Ok(values)
+    }
+
     async fn get_snapshot(&mut self, key: &[u8]) -> Result<Option<Value>, KvError> {
         self.inner.get_snapshot(key).await
     }
@@ -178,8 +223,28 @@ impl<T: Txn> Txn for GuardedTx<T> {
         self.inner.get_range_pair(left, right, limit).await
     }
 
+    async fn get_many_with_presence(
+        &mut self,
+        keys: &[Key],
+        range: &KeyRange,
+    ) -> Result<(Vec<Option<Value>>, bool), KvError> {
+        self.inner.get_many_with_presence(keys, range).await
+    }
+
+    async fn get_range_pair_with_values(
+        &mut self,
+        left: &KeyRange,
+        right: &KeyRange,
+        limit: usize,
+        keys: &[Key],
+    ) -> Result<crate::kv::RangePairWithValues, KvError> {
+        self.inner
+            .get_range_pair_with_values(left, right, limit, keys)
+            .await
+    }
+
     async fn atomic_add(&mut self, key: &[u8], delta: i64) -> Result<(), KvError> {
-        self.dirty = true;
+        self.mark_write(key);
         self.inner.atomic_add(key, delta).await
     }
 
@@ -193,17 +258,24 @@ impl<T: Txn> Txn for GuardedTx<T> {
     }
 
     fn set(&mut self, key: &[u8], value: &[u8]) {
-        self.dirty = true;
+        self.mark_write(key);
         self.inner.set(key, value);
     }
 
     fn clear(&mut self, key: &[u8]) {
-        self.dirty = true;
+        self.mark_write(key);
         self.inner.clear(key);
     }
 
     fn clear_range(&mut self, range: &KeyRange) {
         self.dirty = true;
+        if self
+            .checked_key
+            .as_deref()
+            .is_some_and(|k| range.contains(k))
+        {
+            self.checked_key = None;
+        }
         self.inner.clear_range(range);
     }
 
@@ -214,7 +286,7 @@ impl<T: Txn> Txn for GuardedTx<T> {
         // the incarnation, not the phase; a pass that started while
         // `Active` must stop deciding deletions once the cluster leaves
         // it, or once the incarnation changed under it (a restore).
-        if self.dirty || self.expect.class == OpClass::Delete {
+        if self.checked_key.is_none() && (self.dirty || self.expect.class == OpClass::Delete) {
             let state = compat::cluster_state_in_tx(&mut self.inner)
                 .await
                 .map_err(|e| KvError::Backend(e.to_string()))?;
@@ -246,7 +318,23 @@ mod tests {
                 .await
                 .unwrap();
             let client = GuardedKv::new(Arc::clone(&base), st.incarnation, OpClass::ClientWrite);
+            let key = crate::keys::cluster_state();
+            for mutation in 0..4 {
+                let mut tx = client.begin().await.unwrap();
+                assert_eq!(tx.get_for_write(b"x").await.unwrap(), None);
+                tx.set(b"x", b"must roll back");
+                assert_eq!(tx.checked_key.as_ref(), Some(&key));
+                match mutation {
+                    0 => tx.clear(&key),
+                    1 => tx.clear_range(&KeyRange::point(&key)),
+                    2 => tx.set(&key, b""),
+                    _ => tx.atomic_add(&key, 1).await.unwrap(),
+                }
+                assert!(tx.checked_key.is_none());
+                assert!(tx.commit().await.is_err());
+            }
             let mut tx = client.begin().await.unwrap();
+            assert_eq!(tx.get_for_write(b"x").await.unwrap(), None);
             tx.set(b"x", b"1");
             tx.commit().await.unwrap();
 

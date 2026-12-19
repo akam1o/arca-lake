@@ -7,9 +7,45 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::kv::KvStore;
+use crate::kv::{KvStore, Txn};
+use crate::ops::delete_fence::DeleteFenceRecord;
 use crate::ops::{read, write};
 use crate::{keys, transact};
+
+/// First gateway observation: neither record may fail to load at startup.
+/// Refresh reads them separately because their failure policies differ.
+///
+/// # Errors
+///
+/// Backend or decoding errors.
+pub async fn current_with_delete_fence<S: KvStore>(
+    store: &S,
+) -> Result<(Option<AdmissionRecord>, DeleteFenceRecord)> {
+    transact(store, (), |tx, ()| {
+        Box::pin(async move {
+            let values = tx
+                .get_many(&[keys::admission(), keys::delete_fence()])
+                .await?;
+            let [admission, fence] = values.as_slice() else {
+                return Err(crate::MetaError::Codec(
+                    "incomplete gateway observation".into(),
+                ));
+            };
+            Ok((
+                admission
+                    .as_deref()
+                    .map(crate::records::decode)
+                    .transpose()?,
+                fence
+                    .as_deref()
+                    .map(crate::records::decode)
+                    .transpose()?
+                    .unwrap_or_default(),
+            ))
+        })
+    })
+    .await
+}
 
 /// What one tier admits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

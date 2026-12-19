@@ -1,12 +1,12 @@
 //! Authentication, authorization and audit (RFC-012 §5.1–5.3, §5.7).
 //!
-//! - [`CredentialStore`]: access keys mapped to principals, loaded from a
+//! - [`CredentialStore`](crate::auth::CredentialStore): access keys mapped to principals, loaded from a
 //!   TOML file (or given programmatically), reloadable without restart;
 //!   implements `s3s::auth::S3Auth` so that SigV4 verification stays in
 //!   `s3s`.
-//! - [`Authorizer`]: `s3s::access::S3Access` implementing the nine rules of
+//! - [`Authorizer`](crate::auth::Authorizer): `s3s::access::S3Access` implementing the nine rules of
 //!   RFC-012 §5.3.2 over the bucket owner and the bucket policy subset.
-//! - [`AuditRecord`]: one structured record per request on the tracing
+//! - [`AuditRecord`](crate::auth::AuditRecord): one structured record per request on the tracing
 //!   target `arca.audit`, filled by the authorizer and the HTTP layer and
 //!   emitted when the response is complete. Never contains secrets.
 

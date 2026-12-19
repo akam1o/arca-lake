@@ -384,6 +384,294 @@ fn write_orphan(c: &TestCluster, node: usize, group: u64, unix_ms: u64, index: u
 }
 
 #[tokio::test]
+async fn restore_does_not_accept_a_chunk_without_a_durable_group() {
+    let c = cluster(3, 2, 1).await;
+    put(&c, "healthy", 10).await;
+    put(&c, "lost", 11).await;
+    let m = c.manifest(BUCKET, "lost").await;
+    let generation = m.pointer.generation;
+    let mut chunk = m.chunks[0].1.clone();
+    chunk.placement.group_id = 999;
+    let mut tx = c.meta.begin().await.unwrap();
+    tx.set(
+        &keys::gen_chunk(&generation, 0),
+        &records::encode(&chunk).unwrap(),
+    );
+    tx.commit().await.unwrap();
+    let before = c.total_shards().await;
+    let (rep, _) = verify_in_single_pages(&c, ClusterPhase::RecoveryRequired).await;
+    assert_eq!(rep.counts.unreadable_chunks, 1);
+    assert_eq!(rep.affected.len(), 1);
+    let lost = &rep.affected[0];
+    assert_eq!(lost.generation, generation);
+    assert_eq!((lost.group, lost.have, lost.need), (999, 0, 2));
+    assert_eq!(lost.why, "no-durable-group");
+    assert_eq!(c.total_shards().await, before);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn restore_finishes_both_walks_at_the_last_group_id() {
+    let c = cluster(3, 2, 1).await;
+    put(&c, "original", 19).await;
+    let group = group_of(&c, "original").await;
+    let mut tx = c.meta.begin().await.unwrap();
+    tx.set(&keys::group_counter(), &(u64::MAX - 1).to_le_bytes());
+    tx.commit().await.unwrap();
+    let last = cluster::create_group(c.meta.as_ref(), group).await.unwrap();
+    assert_eq!(last.id, u64::MAX);
+    let (rep, _) = verify_in_single_pages(&c, ClusterPhase::ReadOnly).await;
+    assert_eq!(rep.counts.epochs_raised, 2);
+    assert_eq!(rep.counts.unreadable_chunks, 0);
+    assert_eq!(c.total_shards().await, 3);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn damaged_cluster_counters_cannot_redirect_live_placements() {
+    let c = cluster(3, 2, 1).await;
+    put(&c, "original", 18).await;
+    let original = cluster::map_snapshot(c.meta.as_ref()).await.unwrap();
+    let mut replacement = group_of(&c, "original").await;
+    replacement.members.swap(0, 1);
+    for value in [
+        Some(vec![1]),
+        None,
+        Some(0_u64.to_le_bytes().to_vec()),
+        Some(u64::MAX.to_le_bytes().to_vec()),
+    ] {
+        let mut tx = c.meta.begin().await.unwrap();
+        for key in [keys::node_counter(), keys::group_counter()] {
+            if let Some(raw) = &value {
+                tx.set(&key, raw);
+            } else {
+                tx.clear(&key);
+            }
+        }
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            cluster::create_group(c.meta.as_ref(), replacement.clone()).await,
+            Err(MetaError::Codec(_))
+        ));
+        assert!(matches!(
+            cluster::create_group_in_domain(c.meta.as_ref(), replacement.clone(), "host", now_ms())
+                .await,
+            Err(MetaError::Codec(_))
+        ));
+        assert!(matches!(
+            cluster::register_node(c.meta.as_ref(), "new-node", vec![], vec![0], now_ms()).await,
+            Err(MetaError::Codec(_))
+        ));
+        let current = cluster::map_snapshot(c.meta.as_ref()).await.unwrap();
+        assert_eq!(current.version, original.version);
+        assert_eq!(current.nodes, original.nodes);
+        assert_eq!(current.groups, original.groups);
+    }
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn restore_cannot_wrap_an_exhausted_metadata_or_member_epoch() {
+    for on_member in [false, true] {
+        let c = cluster(3, 2, 1).await;
+        put(&c, "epoch", 17).await;
+        let group = group_of(&c, "epoch").await;
+        if on_member {
+            let member = member_node(&c, &group, 0);
+            c.clients
+                .update_epoch(&c.nodes[member].addr.to_string(), group.id, u64::MAX)
+                .await
+                .unwrap();
+        } else {
+            cluster::update_group(c.meta.as_ref(), group.id, |g| {
+                g.epoch = u64::MAX;
+                true
+            })
+            .await
+            .unwrap();
+        }
+        let before = cluster::get_group(c.meta.as_ref(), group.id).await.unwrap();
+        let marked = compat::mark_restoring(c.meta.as_ref(), None, None, "admin", now_ms())
+            .await
+            .unwrap();
+        let admin = GuardedKv::new(Arc::clone(&c.meta), marked.incarnation, OpClass::Admin);
+        let result = recovery_pass(
+            &admin,
+            &c.clients,
+            &RecoveryOptions::default(),
+            None,
+            "ctl",
+            now_ms(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(arca_lake_controller::ControlError::Meta(MetaError::Codec(
+                _
+            )))
+        ));
+        assert_eq!(state(&c).await.state, ClusterPhase::Restoring);
+        assert_eq!(
+            cluster::get_group(c.meta.as_ref(), group.id).await.unwrap(),
+            before
+        );
+        assert_eq!(c.total_shards().await, 3);
+        c.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn restore_rejects_duplicate_members_even_with_enough_data_shards() {
+    let c = cluster(3, 2, 1).await;
+    put(&c, "duplicate", 16).await;
+    let mut group = group_of(&c, "duplicate").await;
+    group.members[2] = group.members[0];
+    let mut tx = c.meta.begin().await.unwrap();
+    tx.set(&keys::group(group.id), &records::encode(&group).unwrap());
+    tx.commit().await.unwrap();
+    let (rep, _) = verify_in_single_pages(&c, ClusterPhase::RecoveryRequired).await;
+    assert_eq!(rep.counts.unreadable_chunks, 1);
+    assert_eq!(rep.affected[0].why, "profile-mismatch");
+    let repairs = itasks::tasks(c.meta.as_ref(), usize::MAX).await.unwrap();
+    assert!(repairs.is_empty(), "unexpected repairs: {repairs:?}");
+    assert_eq!(c.total_shards().await, 3);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn restore_does_not_queue_repairs_with_a_conflicting_chunk_profile() {
+    let c = cluster(3, 2, 1).await;
+    let mut affected = Vec::new();
+    for (seed, key) in [(14, "wrong-scheme"), (15, "wrong-counts")] {
+        put(&c, key, seed).await;
+        let m = c.manifest(BUCKET, key).await;
+        let group = group_of(&c, key).await;
+        let mut chunk = m.chunks[0].1.clone();
+        if key == "wrong-scheme" {
+            chunk.scheme = "unexpected".into();
+        } else {
+            chunk.data_shards = 1;
+            chunk.parity_shards = 2;
+            c.node_store(member_node(&c, &group, 2))
+                .delete(ShardKey {
+                    group_id: group.id,
+                    chunk_id: chunk.chunk_id,
+                    shard_index: 2,
+                })
+                .unwrap();
+        }
+        let mut tx = c.meta.begin().await.unwrap();
+        tx.set(
+            &keys::gen_chunk(&m.pointer.generation, 0),
+            &records::encode(&chunk).unwrap(),
+        );
+        tx.commit().await.unwrap();
+        affected.push(m.pointer.generation);
+    }
+    let (rep, _) = verify_in_single_pages(&c, ClusterPhase::RecoveryRequired).await;
+    assert_eq!(rep.counts.unreadable_chunks, 2);
+    assert_eq!(rep.affected.len(), 2);
+    for generation in affected {
+        assert!(
+            rep.affected
+                .iter()
+                .any(|a| a.generation == generation && a.why == "profile-mismatch")
+        );
+    }
+    let repairs = itasks::tasks(c.meta.as_ref(), usize::MAX).await.unwrap();
+    assert!(repairs.is_empty(), "unexpected repairs: {repairs:?}");
+    assert_eq!(c.total_shards().await, 5);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn foreign_index_alone_cannot_hide_an_absent_stripe() {
+    let c = cluster(3, 2, 1).await;
+    put(&c, "lost", 12).await;
+    let m = c.manifest(BUCKET, "lost").await;
+    let group = group_of(&c, "lost").await;
+    let key = |shard_index| ShardKey {
+        group_id: group.id,
+        chunk_id: m.chunks[0].1.chunk_id,
+        shard_index,
+    };
+    for i in 0..3u16 {
+        c.node_store(member_node(&c, &group, usize::from(i)))
+            .delete(key(i))
+            .unwrap();
+    }
+    c.node_store(member_node(&c, &group, 0))
+        .put(key(1), &[7; 4096])
+        .unwrap();
+    let (rep, _) = verify_in_single_pages(&c, ClusterPhase::RecoveryRequired).await;
+    assert_eq!(rep.counts.unreadable_chunks, 1);
+    assert_eq!(rep.counts.missing, 3);
+    assert_eq!(rep.affected[0].generation, m.pointer.generation);
+    assert_eq!(rep.affected[0].have, 0);
+    assert_eq!(c.total_shards().await, 1);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn restore_limits_orphan_only_presence_pages() {
+    let c = cluster(3, 2, 1).await;
+    put(&c, "healthy", 13).await;
+    let group = group_of(&c, "healthy").await;
+    let node = member_node(&c, &group, 0);
+    let first = write_orphan(&c, node, group.id, 1, 0);
+    let second = write_orphan(&c, node, group.id, 2, 0);
+    let (rep, positions) = verify_in_single_pages(&c, ClusterPhase::ReadOnly).await;
+    assert_eq!(rep.counts.orphan_pre_t, 2);
+    assert!(
+        positions.starts_with(&[first.chunk_id, second.chunk_id]),
+        "{positions:?}"
+    );
+    assert_eq!(c.total_shards().await, 5);
+    c.shutdown().await;
+}
+
+async fn verify_in_single_pages(
+    c: &TestCluster,
+    expected: ClusterPhase,
+) -> (recovery::RestoreReport, Vec<[u8; 16]>) {
+    let mut positions = Vec::new();
+    let marked = compat::mark_restoring(c.meta.as_ref(), None, None, "admin", now_ms())
+        .await
+        .unwrap();
+    let admin = GuardedKv::new(Arc::clone(&c.meta), marked.incarnation, OpClass::Admin);
+    let opts = RecoveryOptions {
+        page: 1,
+        page_bytes: 0,
+        pages_per_pass: 1,
+    };
+    for _ in 0..100 {
+        if recovery_pass(&admin, &c.clients, &opts, None, "ctl", now_ms())
+            .await
+            .unwrap()
+            .finished
+        {
+            break;
+        }
+        if let recovery::RecoveryPhase::Presence {
+            after: Some(id), ..
+        } = recovery::cursor(c.meta.as_ref())
+            .await
+            .unwrap()
+            .unwrap()
+            .phase
+        {
+            positions.push(id);
+        }
+    }
+    assert_eq!(state(c).await.state, expected);
+    let report = recovery::report(c.meta.as_ref(), &marked.incarnation)
+        .await
+        .unwrap()
+        .unwrap();
+    (report, positions)
+}
+
+#[tokio::test]
 async fn recovery_catches_up_epochs_and_classifies_every_restore_finding() {
     let c = cluster(3, 2, 1).await;
     let mut objects = Vec::new();

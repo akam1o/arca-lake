@@ -288,12 +288,8 @@ pub async fn list_versions<S: KvStore>(
                     }
                     let pointer: CurrentPointer = decode(v)?;
                     let mut records = Vec::new();
-                    for (_, rv) in tx
-                        .get_range(&keys::versions_range(b.id, &key), usize::MAX, false)
-                        .await?
-                    {
-                        records.push(decode::<VersionRecord>(&rv)?);
-                    }
+                    super::object::visit_versions(tx, b.id, &key, |_, row| records.push(row))
+                        .await?;
                     let mut entries = versions_of_key(&key, Some(&pointer), &records);
                     if let Some(marker) = skip_through_version.take()
                         && let Some(pos) = entries.iter().position(|e| e.version_id == marker)

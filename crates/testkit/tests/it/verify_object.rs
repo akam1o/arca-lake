@@ -228,6 +228,17 @@ async fn decode_reports_records_that_do_not_match_the_data() {
     })
     .await
     .unwrap();
+    assert!(s3::get(&c.backend, BUCKET, "mp").await.is_err());
+    verify_object(
+        c.meta.as_ref(),
+        &c.clients,
+        BUCKET,
+        "mp",
+        None,
+        VerifyMode::ReadOnly,
+    )
+    .await
+    .unwrap();
     let d = decode_object(
         c.meta.as_ref(),
         &c.clients,

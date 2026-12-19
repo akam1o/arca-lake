@@ -17,7 +17,7 @@ arca_controller_admission_excluded_groups	gauge	controller	groups	-	durable grou
 arca_controller_backpressure_state	gauge	controller	state	-	worst write admission state of the tiers (0 normal, 1 warning, 2 throttled, 3 write rejected, 4 recovery only; leader)
 arca_controller_cache_chunks_reconstructed_total	counter	controller	chunks	-	cache chunks rebuilt by cache-group repair
 arca_controller_cache_evicted_total	counter	controller	chunks	-	cache copies evicted by the LRU pass
-arca_controller_cache_over_watermark	gauge	controller	bool	-	1 while cache usage is above the high watermark
+arca_controller_cache_over_watermark	gauge	controller	bool	-	Last cache tier: eviction missed the low watermark or usage exceeded the high watermark while fenced at startup
 arca_controller_cache_repairs_completed_total	counter	controller	repairs	-	cache-group member repairs completed
 arca_controller_cache_repairs_started_total	counter	controller	repairs	-	cache-group member repairs started
 arca_controller_cache_usage_bytes	gauge	controller	bytes	-	bytes recorded as cached on the cache tier
@@ -172,6 +172,8 @@ arca_gateway_admission_rejected_total	counter	gateway	requests	-	requests refuse
 arca_gateway_admission_state	gauge	gateway	state	-	write admission state this gateway applies to its tier (0 normal, 1 warning, 2 throttled, 3 write rejected, 4 recovery only; includes escalation of a stale record)
 arca_gateway_admission_throttled_total	counter	gateway	requests	-	requests refused with SlowDown by the throttle
 arca_gateway_auth_failures_total	counter	gateway	requests	reason=unknown_key|inactive_key|expired_key	requests refused for their access key, by reason
+arca_gateway_begin_put_commit_seconds	histogram	gateway	seconds	-	Time in transaction commits within begin_put including retries
+arca_gateway_append_commit_seconds	histogram	gateway	seconds	-	Time in transaction commits within a successful chunk append including retries
 arca_gateway_cache_admission_rejected_capacity_total	counter	gateway	events	-	read-through cache: admission rejected capacity (RFC-006 §5.3)
 arca_gateway_cache_admission_rejected_generation_total	counter	gateway	events	-	read-through cache: admission rejected generation (RFC-006 §5.3)
 arca_gateway_cache_admission_rejected_size_total	counter	gateway	events	-	read-through cache: admission rejected size (RFC-006 §5.3)
@@ -203,9 +205,10 @@ arca_gateway_cache_shards_repaired_total	counter	gateway	events	-	read-through c
 arca_gateway_cache_sync_inserted_bytes_total	counter	gateway	bytes	-	logical chunk bytes inserted by synchronous fills including partially completed operations
 arca_gateway_cache_sync_rejected_capacity_total	counter	gateway	events	-	synchronous chunk fills rejected by the cache capacity check
 arca_gateway_credentials_reload_failures_total	counter	gateway	reloads	-	credential file reloads refused
-arca_gateway_degraded_reads_total	counter	gateway	reads	-	GETs decoded around a missing or corrupt shard
+arca_gateway_degraded_reads_total	counter	gateway	reads	-	Durable chunk reads recovered despite missing or unusable shards
 arca_gateway_get_cache_bytes_total	counter	gateway	bytes	-	GetObject logical chunk bytes assembled from validated cache copies before range clipping
 arca_gateway_get_durable_bytes_total	counter	gateway	bytes	-	GetObject logical chunk bytes assembled from durable placement before range clipping, including fallback
+arca_gateway_get_phase_seconds	histogram	gateway	seconds	phase=describe|map|chunk	GetObject description and routing time per request and read time per chunk
 arca_gateway_get_streamed_bytes_total	counter	gateway	bytes	-	GetObject body bytes accepted by the response channel after range clipping
 arca_gateway_integrity_reports_dropped_total	counter	gateway	reports	-	read-path integrity reports dropped (queue full or error)
 arca_gateway_integrity_reports_total	counter	gateway	reports	-	integrity findings reported to metadata by the read path

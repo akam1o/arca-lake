@@ -14,6 +14,44 @@ use arca_lake_protocol::storage::v1::HealthRequest;
 use arca_lake_testkit::{ClusterOptions, TestCluster, now_ms};
 use bytes::Bytes;
 
+#[tokio::test]
+async fn a_misfiled_identity_does_not_replace_a_good_gateway_observation() {
+    use arca_lake_metadata::{KvStore, Txn, keys};
+
+    let c = TestCluster::start(ClusterOptions {
+        node_identities: true,
+        groups: 1,
+        ..ClusterOptions::rs(3, 2, 1, 1 << 20, 0)
+    })
+    .await;
+    let node = &c.nodes[0];
+    let addr = node.addr.to_string();
+    c.backend.refresh_node_identities().await;
+    let observed = || c.backend.node_clients().noted_identity(&addr);
+    let before = observed().expect("acknowledged at startup");
+    assert_eq!(before.0, node.id);
+
+    let key = keys::node_identity(node.id);
+    let mut tx = c.meta.begin().await.unwrap();
+    let original = tx.get(&key).await.unwrap().unwrap();
+    let other = tx
+        .get(&keys::node_identity(c.nodes[1].id))
+        .await
+        .unwrap()
+        .unwrap();
+    tx.set(&key, &other);
+    tx.commit().await.unwrap();
+    c.backend.refresh_node_identities().await;
+    assert_eq!(observed(), Some(before));
+
+    let mut tx = c.meta.begin().await.unwrap();
+    tx.set(&key, &original);
+    tx.commit().await.unwrap();
+    c.backend.refresh_node_identities().await;
+    assert_eq!(observed(), Some(before));
+    c.shutdown().await;
+}
+
 async fn adopt(c: &TestCluster, i: usize, node_id: u64, token: [u8; 16]) {
     c.clients
         .health_with(

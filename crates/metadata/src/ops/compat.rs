@@ -34,9 +34,14 @@ pub const LEGACY_SCHEMA: u64 = 2;
 /// Storage format those builds wrote.
 pub const LEGACY_FORMAT: u64 = 1;
 
-fn u64_of(v: Option<Vec<u8>>) -> Option<u64> {
-    v.and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
-        .map(u64::from_le_bytes)
+fn counter(raw: Option<&[u8]>) -> Result<Option<u64>> {
+    raw.map(|bytes| {
+        bytes
+            .try_into()
+            .map(u64::from_le_bytes)
+            .map_err(|_| MetaError::Codec("invalid compatibility counter".into()))
+    })
+    .transpose()
 }
 
 /// Everything the startup gate needs, read in one transaction.
@@ -50,7 +55,7 @@ pub struct Gate {
     pub format_write: Option<u64>,
     /// The cluster state record, if initialised.
     pub cluster: Option<ClusterStateRecord>,
-    /// Whether any key outside the `("al","meta",…)` subspace exists.
+    /// Whether a bucket or generation exists (routing records do not count).
     pub has_data: bool,
     /// Sequence of the incarnation (0: not recorded, an earlier release's
     /// store; nodes then order incarnations as before).
@@ -81,33 +86,40 @@ pub fn required_node_schema(schema_write: Option<u64>) -> u64 {
 ///
 /// # Errors
 ///
-/// Backend errors.
+/// Backend errors or malformed gate records.
 pub async fn gate<S: KvStore>(store: &S) -> Result<Gate> {
     transact(store, (), |tx, ()| {
         Box::pin(async move {
-            let schema = u64_of(tx.get(&keys::schema_version()).await?);
-            let schema_write = u64_of(tx.get(&keys::schema_write()).await?);
-            let format_write = u64_of(tx.get(&keys::format_write()).await?);
-            let cluster = read(tx, &keys::cluster_state()).await?;
-            let incarnation_seq = u64_of(tx.get(&keys::incarnation_seq()).await?).unwrap_or(0);
+            let (values, has_bucket) = tx
+                .get_many_with_presence(
+                    &[
+                        keys::schema_version(),
+                        keys::schema_write(),
+                        keys::format_write(),
+                        keys::cluster_state(),
+                        keys::incarnation_seq(),
+                    ],
+                    &keys::buckets_range(),
+                )
+                .await?;
+            let [schema, schema_write, format_write, cluster, seq] = values.as_slice() else {
+                return Err(MetaError::Codec("incomplete compatibility gate".into()));
+            };
             // A bucket or a generation means the store holds user data
             // written by some release; node and group records alone are a
             // cluster being set up.
-            let has_data = !tx
-                .get_range(&keys::buckets_range(), 1, false)
-                .await?
-                .is_empty()
+            let has_data = has_bucket
                 || !tx
                     .get_range(&keys::all_generations_range(), 1, false)
                     .await?
                     .is_empty();
             Ok(Gate {
-                schema,
-                schema_write,
-                format_write,
-                cluster,
+                schema: counter(schema.as_deref())?,
+                schema_write: counter(schema_write.as_deref())?,
+                format_write: counter(format_write.as_deref())?,
+                cluster: cluster.as_deref().map(decode).transpose()?,
                 has_data,
-                incarnation_seq,
+                incarnation_seq: counter(seq.as_deref())?.unwrap_or(0),
             })
         })
     })
@@ -118,7 +130,7 @@ pub async fn gate<S: KvStore>(store: &S) -> Result<Gate> {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GateError {
     /// The schema is outside this build's window (RFC-014 §5.4).
-    #[error("metadata schema M{schema} requires software with M in [{schema}, {}] (this build reads [{min}, {max}])", schema + 1)]
+    #[error("metadata schema M{schema} requires software with M in [{schema}, {}] (this build reads [{min}, {max}])", schema.saturating_add(1))]
     Schema {
         /// Stored schema.
         schema: u64,
@@ -138,6 +150,8 @@ pub enum GateError {
 /// What a starting process may write to an uninitialised store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stamp {
+    /// Operator jobs may use an existing store but never initialize one.
+    ExistingOnly,
     /// Initialise an empty store; refuse a store with data and no key
     /// (gateways: they are many and start in any order).
     FreshOnly,
@@ -174,7 +188,7 @@ pub async fn check_startup<S: KvStore>(
                 .to_string(),
             ));
         }
-        None if !g.has_data => {
+        None if !g.has_data && stamp != Stamp::ExistingOnly => {
             init(store, caps, who, now_ms).await?;
             g = gate(store).await?;
         }
@@ -496,7 +510,7 @@ pub async fn mark_restoring_above<S: KvStore>(
                 // The incarnation's sequence: above the restored store's and
                 // above every node's (`at_least`, collected by `recovery
                 // begin`), since the restored counter itself went back.
-                let seq = u64_of(tx.get(&keys::incarnation_seq()).await?)
+                let seq = counter(tx.get(&keys::incarnation_seq()).await?.as_deref())?
                     .unwrap_or(0)
                     .max(*at_least)
                     .checked_add(1)
@@ -525,7 +539,7 @@ pub async fn raise_version<S: KvStore>(store: &S, key: VersionKey, value: u64) -
         Box::pin(async move {
             let (key, value) = *env;
             let k = key.key();
-            let cur = u64_of(tx.get(&k).await?).unwrap_or(0);
+            let cur = counter(tx.get(&k).await?.as_deref())?.unwrap_or(0);
             if value > cur {
                 tx.set(&k, &value.to_le_bytes());
                 Ok(value)
@@ -728,7 +742,7 @@ pub async fn advance_upgrade_raising<S: KvStore>(
                 }
                 if let Some((key, value)) = raise {
                     let k = key.key();
-                    let current = u64_of(tx.get(&k).await?).unwrap_or(0);
+                    let current = counter(tx.get(&k).await?.as_deref())?.unwrap_or(0);
                     if *value > current {
                         tx.set(&k, &value.to_le_bytes());
                     }

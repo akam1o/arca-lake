@@ -576,6 +576,16 @@ pub struct NodeClients {
     required_node_schema: Arc<AtomicU64>,
 }
 
+// A dropped GET or a failed sibling in a stripe can cancel an RPC at
+// any await. Do not leave cache population yielding to a phantom read.
+struct InFlightRead(Arc<AtomicU64>);
+
+impl Drop for InFlightRead {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// A node's identity: its id and the token it acknowledged.
 type NodeIdentity = (u64, [u8; 16]);
 
@@ -979,11 +989,17 @@ impl NodeClients {
     /// Capabilities learned from `addr` (after any RPC to it).
     #[must_use]
     pub fn node_caps(&self, addr: &str) -> Option<NodeCaps> {
+        self.cached_caps(addr, NodeCaps::clone)
+    }
+
+    // Hot RPC paths only need a version or a schema number. Avoid
+    // cloning the software string and release the lock before any I/O.
+    fn cached_caps<T>(&self, addr: &str, select: impl FnOnce(&NodeCaps) -> T) -> Option<T> {
         self.negotiated
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(addr)
-            .cloned()
+            .map(select)
     }
 
     /// The protocol version to send to `addr` (RFC-014 §5.2): on first use
@@ -995,8 +1011,8 @@ impl NodeClients {
     ///
     /// The `Health` RPC's error, or the incompatibility.
     pub async fn version_for(&self, addr: &str) -> Result<u32, tonic::Status> {
-        if let Some(c) = self.node_caps(addr) {
-            return c.compatible();
+        if let Some(version) = self.cached_caps(addr, NodeCaps::compatible) {
+            return version;
         }
         let resp = self
             .unary(async {
@@ -1016,7 +1032,7 @@ impl NodeClients {
             self.negotiated
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(addr.to_string(), caps.clone());
+                .insert(addr.to_string(), caps);
         }
         if v.is_err() {
             self.stats
@@ -1056,14 +1072,20 @@ impl NodeClients {
             .sum()
     }
 
-    fn read_counter(&self, addr: &str) -> Arc<AtomicU64> {
-        Arc::clone(
-            self.reads_in_flight
+    fn begin_read(&self, addr: &str) -> InFlightRead {
+        let counter = {
+            let mut reads = self
+                .reads_in_flight
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(addr.to_string())
-                .or_default(),
-        )
+                .unwrap_or_else(PoisonError::into_inner);
+            reads.get(addr).cloned().unwrap_or_else(|| {
+                let counter = Arc::new(AtomicU64::new(0));
+                reads.insert(addr.to_owned(), Arc::clone(&counter));
+                counter
+            })
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        InFlightRead(counter)
     }
 
     /// The policy in force.
@@ -1412,8 +1434,8 @@ impl NodeClients {
         if required == 0 {
             return Ok(());
         }
-        let reported = match self.node_caps(addr) {
-            Some(c) if c.seen.elapsed() <= WRITE_CAPS_MAX_AGE => c.caps.schema_max,
+        let reported = match self.cached_caps(addr, |c| (c.seen, c.caps.schema_max)) {
+            Some((seen, max)) if seen.elapsed() <= WRITE_CAPS_MAX_AGE => max,
             _ => self.health(addr).await?.schema_max,
         };
         if reported < required {
@@ -1697,15 +1719,11 @@ impl NodeClients {
             shard: Some(shard),
             group_id: Some(shard.group_id),
         };
-        let counter = self.read_counter(addr);
-        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let r = self
-            .with_retry(ctx, |fault| {
-                self.get_shard_raw(addr, shard, offset, len, fault)
-            })
-            .await;
-        counter.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        r
+        let _read = self.begin_read(addr);
+        self.with_retry(ctx, |fault| {
+            self.get_shard_raw(addr, shard, offset, len, fault)
+        })
+        .await
     }
 
     async fn get_shard_raw(

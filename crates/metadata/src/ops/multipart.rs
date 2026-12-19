@@ -20,8 +20,8 @@
 use crate::error::Result;
 use crate::kv::{ConflictBackoff, KvStore, Txn, transact_with_backoff};
 use crate::ops::object::{
-    PendingGeneration, Precondition, Publish, check_preconditions, publish_version,
-    require_pending, retire, version_records,
+    PendingGeneration, Precondition, Publish, check_preconditions, pending_deadline,
+    publish_version, require_pending, retire, visit_versions,
 };
 use crate::ops::{bucket_by_id, bucket_by_name, current_pointer, generation_header, read, write};
 use crate::records::{
@@ -81,7 +81,17 @@ pub async fn create_upload<S: KvStore>(
                 checksum_type: info.checksum_type,
                 state: MultipartState::Open,
             };
-            write(tx, &keys::mpu(b.id, key, &upload_id), &record)?;
+            // A timed-out create can still commit after a retry has
+            // returned this ID and the client has completed or aborted it.
+            // Conflict on the upload key even when it is initially absent.
+            let upload = keys::mpu(b.id, key, &upload_id);
+            if let Some(raw) = tx.get_for_write(&upload).await? {
+                if decode::<MultipartRecord>(&raw)? != record {
+                    return Err(MetaError::NoSuchUpload);
+                }
+            } else {
+                write(tx, &upload, &record)?;
+            }
             Ok(record)
         })
     })
@@ -94,7 +104,47 @@ async fn upload_record<X: Txn>(
     key: &str,
     upload_id: &UploadId,
 ) -> Result<Option<MultipartRecord>> {
-    read(tx, &keys::mpu(bucket_id, key, upload_id)).await
+    let record: Option<MultipartRecord> = read(tx, &keys::mpu(bucket_id, key, upload_id)).await?;
+    if let Some(r) = &record
+        && (r.bucket_id != bucket_id || r.key != key || r.upload_id != *upload_id)
+    {
+        return Err(MetaError::Codec("inconsistent upload owner".into()));
+    }
+    Ok(record)
+}
+
+// A scan has no caller-supplied upload identity. In particular the sweeper
+// must not use an old initiation time to abort a different, newer upload.
+fn scanned_upload(k: &[u8], value: &[u8]) -> Result<MultipartRecord> {
+    let record: MultipartRecord = decode(value)?;
+    if keys::mpu(record.bucket_id, &record.key, &record.upload_id) != k {
+        return Err(MetaError::Codec("inconsistent upload owner".into()));
+    }
+    Ok(record)
+}
+
+// Cleanup can encounter the same part twice (reference and redundant
+// sealed record). A retiring part is valid, a pending or foreign one is not.
+fn check_part_owner(
+    h: &GenerationHeader,
+    bucket_id: u64,
+    key: &str,
+    upload_id: UploadId,
+    part_number: u32,
+) -> Result<()> {
+    if h.bucket_id != bucket_id
+        || h.key != key
+        || h.kind
+            != (GenKind::Part {
+                upload_id,
+                part_number,
+            })
+        || !(1..=MAX_PART_NUMBER).contains(&part_number)
+        || matches!(h.state, GenState::Pending { .. })
+    {
+        return Err(MetaError::Codec("inconsistent part owner".into()));
+    }
+    Ok(())
 }
 
 async fn open_upload<X: Txn>(
@@ -135,7 +185,7 @@ pub async fn get_upload<S: KvStore>(
 /// # Errors
 ///
 /// [`MetaError::NoSuchBucket`], [`MetaError::NoSuchUpload`] (upload missing
-/// or not open), [`MetaError::InvalidArgument`] (part number).
+/// or not open), [`MetaError::InvalidArgument`] (part number or lease deadline).
 pub async fn begin_part<S: KvStore>(
     store: &S,
     bucket: &str,
@@ -150,8 +200,8 @@ pub async fn begin_part<S: KvStore>(
             "part number must be between 1 and {MAX_PART_NUMBER}"
         )));
     }
+    let lease_until_ms = pending_deadline(now_ms, lease_ms)?;
     let generation = new_gen_id();
-    let lease_until_ms = now_ms + lease_ms;
     transact_idempotent(
         store,
         (
@@ -167,7 +217,7 @@ pub async fn begin_part<S: KvStore>(
             Box::pin(async move {
                 let (bucket, key, upload_id, part_number, now_ms, lease_until_ms, generation) =
                     *env;
-                let b = bucket_by_name(tx, bucket).await?;
+                let (b, existing) = super::object::begin_inputs(tx, bucket, &generation).await?;
                 let record = open_upload(tx, b.id, key, &upload_id).await?;
                 let header = GenerationHeader {
                     state: GenState::Pending { lease_until_ms },
@@ -185,7 +235,7 @@ pub async fn begin_part<S: KvStore>(
                     },
                     checksum: None,
                 };
-                write(tx, &keys::gen_header(&generation), &header)?;
+                super::object::write_initial_header(tx, &generation, existing, &header)?;
                 tx.set(&keys::pending(lease_until_ms, &generation), &[]);
                 Ok(PendingGeneration {
                     generation,
@@ -255,7 +305,14 @@ pub async fn seal_part<S: KvStore>(
                 && prev.generation != generation
             {
                 let prev_header = generation_header(tx, &prev.generation).await?;
-                retire(tx, &prev.generation, &prev_header, now_ms)?;
+                check_part_owner(
+                    &prev_header,
+                    header.bucket_id,
+                    &header.key,
+                    upload_id,
+                    part_number,
+                )?;
+                retire(tx, &prev.generation, prev_header, now_ms)?;
                 superseded = Some(prev.generation);
             }
             let committed = GenerationHeader {
@@ -422,7 +479,7 @@ pub async fn list_uploads<S: KvStore>(
                     }
                     last = Some((key.clone(), upload_id));
                     begin = keys::mpu_after(b.id, &key, Some(&upload_id));
-                    let record: MultipartRecord = decode(v)?;
+                    let record = scanned_upload(k, v)?;
                     if record.state == MultipartState::Open {
                         resp.uploads.push(record);
                     }
@@ -561,25 +618,33 @@ pub async fn complete_with<S: KvStore>(
                     MultipartState::Open => {}
                     MultipartState::Aborting => return Err(MetaError::NoSuchUpload),
                     MultipartState::Completed { root } => {
-                        return already_completed(tx, &b, key, root, req).await;
+                        return already_completed(tx, &b, key, upload_id, root, req).await;
                     }
                 }
                 // Every sealed part, in one range read (≤ 10 000 records).
-                let mut records: Vec<(u32, PartRecord)> = Vec::new();
-                for (k, v) in tx
-                    .get_range(&keys::parts_range(&upload_id), usize::MAX, false)
-                    .await?
-                {
-                    let n = keys::part_number_from(&k)
+                let range = keys::parts_range(&upload_id);
+                let rows = tx
+                    .get_range(&range, MAX_PART_NUMBER as usize + 1, false)
+                    .await?;
+                let mut records = Vec::with_capacity(rows.len());
+                for (k, v) in rows {
+                    let n = keys::generation_index_in(&range.begin, &k)
+                        .filter(|n| (1..=MAX_PART_NUMBER).contains(n))
                         .ok_or_else(|| MetaError::Codec("unexpected key in parts range".into()))?;
                     records.push((n, decode::<PartRecord>(&v)?));
                 }
                 let mut refs = Vec::with_capacity(req.parts.len());
                 let mut offset = 0u64;
                 let mut checksum_inputs: Vec<(u64, Vec<u8>)> = Vec::new();
-                let mut listed = std::collections::BTreeSet::new();
+                // Both sequences are strictly increasing: canonical tuple
+                // integers in the scan and the checked request above.
+                let mut records = records.into_iter().peekable();
+                let mut unlisted = Vec::new();
                 for (i, p) in req.parts.iter().enumerate() {
-                    let Some((_, rec)) = records.iter().find(|(n, _)| *n == p.part_number) else {
+                    while let Some((n, _)) = records.next_if(|(n, _)| *n < p.part_number) {
+                        unlisted.push(n);
+                    }
+                    let Some((_, rec)) = records.next_if(|(n, _)| *n == p.part_number) else {
                         return Err(MetaError::InvalidPart(p.part_number));
                     };
                     if rec.etag != p.etag {
@@ -596,17 +661,18 @@ pub async fn complete_with<S: KvStore>(
                     if let Some(c) = &rec.checksum {
                         checksum_inputs.push((rec.size, c.value.clone()));
                     }
-                    listed.insert(p.part_number);
                     refs.push(PartRef {
                         generation: rec.generation,
                         part_number: p.part_number,
                         offset,
                         size: rec.size,
                         chunk_count: rec.chunk_count,
-                        etag: rec.etag.clone(),
-                        checksum: rec.checksum.clone(),
+                        etag: rec.etag,
+                        checksum: rec.checksum,
                     });
-                    offset += rec.size;
+                    offset = offset
+                        .checked_add(rec.size)
+                        .ok_or_else(|| MetaError::Codec("multipart size overflow".into()))?;
                 }
                 let size = offset;
                 // Object checksum: derived when every listed part carries one.
@@ -650,11 +716,7 @@ pub async fn complete_with<S: KvStore>(
                     }
                     _ => None,
                 };
-                let unlisted: Vec<u32> = records
-                    .iter()
-                    .map(|(n, _)| *n)
-                    .filter(|n| !listed.contains(n))
-                    .collect();
+                unlisted.extend(records.map(|(n, _)| n));
 
                 let current = current_pointer(tx, b.id, key).await?;
                 check_preconditions(tx, b.id, key, req.pre, current.as_ref()).await?;
@@ -727,6 +789,7 @@ async fn already_completed<X: Txn>(
     tx: &mut X,
     b: &BucketRecord,
     key: &str,
+    upload_id: UploadId,
     root: GenId,
     req: &CompleteRequest<'_>,
 ) -> Result<Completed> {
@@ -735,13 +798,30 @@ async fn already_completed<X: Txn>(
         Err(MetaError::NoSuchGeneration) => return Err(MetaError::NoSuchUpload),
         Err(e) => return Err(e),
     };
-    let mut refs = Vec::new();
-    for (_, v) in tx
-        .get_range(&keys::part_refs_range(&root), usize::MAX, false)
-        .await?
-    {
-        refs.push(decode::<PartRef>(&v)?);
+    // GC can already be removing references of a deleted version.
+    if header.state != GenState::Committed {
+        return Err(MetaError::NoSuchUpload);
     }
+    let GenKind::MultipartRoot {
+        upload_id: owner,
+        part_count,
+    } = header.kind
+    else {
+        return Err(MetaError::Codec("invalid completed upload root".into()));
+    };
+    if owner != upload_id || header.bucket_id != b.id || header.key != key {
+        return Err(MetaError::Codec(
+            "inconsistent completed upload owner".into(),
+        ));
+    }
+    let refs = super::object::manifest_parts(
+        tx,
+        &root,
+        &header,
+        part_count,
+        super::object::ManifestUse::Read,
+    )
+    .await?;
     let same = refs.len() == req.parts.len()
         && refs
             .iter()
@@ -753,12 +833,17 @@ async fn already_completed<X: Txn>(
     // The version id: the pointer if the root is current, else its record.
     let version_id = match current_pointer(tx, b.id, key).await? {
         Some(c) if c.generation == root => c.version_id,
-        _ => version_records(tx, b.id, key)
-            .await?
-            .into_iter()
-            .find(|(_, v)| v.generation == root)
-            .map(|(_, v)| v.version_id)
-            .ok_or(MetaError::NoSuchUpload)?,
+        _ => {
+            // Keep only the newest match, still validating all history.
+            let mut found = None;
+            visit_versions(tx, b.id, key, |_, v| {
+                if found.is_none() && v.generation == root {
+                    found = Some(v.version_id);
+                }
+            })
+            .await?;
+            found.ok_or(MetaError::NoSuchUpload)?
+        }
     };
     Ok(Completed {
         root,
@@ -771,6 +856,87 @@ async fn already_completed<X: Txn>(
     })
 }
 
+// A completed upload still exists while its retiring root is being
+// drained. A missing or foreign root is not evidence that parts are idle.
+struct CleanupRoot {
+    id: GenId,
+    header: GenerationHeader,
+    listed: Option<ListedParts>,
+}
+
+struct ListedParts {
+    by_number: Vec<(u32, GenId)>,
+    generations: std::collections::HashSet<GenId>,
+}
+
+async fn check_cleanup_root<X: Txn>(
+    tx: &mut X,
+    upload: &MultipartRecord,
+    root: &GenId,
+) -> Result<CleanupRoot> {
+    let header: Option<GenerationHeader> = read(tx, &keys::gen_header(root)).await?;
+    let header = header.filter(|h| {
+        h.bucket_id == upload.bucket_id
+            && h.key == upload.key
+            && matches!(h.state, GenState::Committed | GenState::Retiring { .. })
+            && matches!(h.kind, GenKind::MultipartRoot { upload_id, .. } if upload_id == upload.upload_id)
+    }).ok_or_else(|| MetaError::Codec("inconsistent cleanup root".into()))?;
+    Ok(CleanupRoot {
+        id: *root,
+        header,
+        listed: None,
+    })
+}
+
+// A missing point read can mean either an unlisted part or a lost row.
+// Validate a live manifest once per transaction, only on the first gap.
+// A retiring root legitimately loses references as GC drains it.
+async fn check_unlisted<X: Txn>(
+    tx: &mut X,
+    root: &mut CleanupRoot,
+    generation: &GenId,
+    reuse: bool,
+) -> Result<()> {
+    if matches!(root.header.state, GenState::Retiring { .. }) {
+        return Ok(());
+    }
+    let GenKind::MultipartRoot { part_count, .. } = root.header.kind else {
+        return Err(MetaError::Codec("invalid cleanup root".into()));
+    };
+    let listed = if let Some(listed) = &root.listed {
+        listed
+    } else {
+        let refs = super::object::manifest_parts(
+            tx,
+            &root.id,
+            &root.header,
+            part_count,
+            super::object::ManifestUse::Read,
+        )
+        .await?;
+        // GC checks just one generation. Avoid building a batch index.
+        if !reuse {
+            return if refs.iter().any(|r| r.generation == *generation) {
+                Err(MetaError::Codec("misplaced part reference".into()))
+            } else {
+                Ok(())
+            };
+        }
+        let (by_number, generations) = refs
+            .into_iter()
+            .map(|r| ((r.part_number, r.generation), r.generation))
+            .unzip();
+        root.listed.insert(ListedParts {
+            by_number,
+            generations,
+        })
+    };
+    if listed.generations.contains(generation) {
+        return Err(MetaError::Codec("misplaced part reference".into()));
+    }
+    Ok(())
+}
+
 /// Retire a part generation unless it is still referenced (I-MP1): by the
 /// part record of an open upload, or by its root's reference after
 /// completion. Clears the part record when the part is not referenced
@@ -778,22 +944,42 @@ async fn already_completed<X: Txn>(
 async fn retire_part_if_unreferenced<X: Txn>(
     tx: &mut X,
     upload: &MultipartRecord,
+    root: Option<&mut CleanupRoot>,
     part_number: u32,
     rec: &PartRecord,
     now_ms: u64,
 ) -> Result<bool> {
-    let referenced = match upload.state {
-        MultipartState::Open => true,
-        MultipartState::Aborting => false,
-        MultipartState::Completed { root } => {
-            let r: Option<PartRef> = read(tx, &keys::part_ref(&root, part_number)).await?;
-            r.is_some_and(|r| r.generation == rec.generation)
-                && tx.get(&keys::gen_header(&root)).await?.is_some()
+    let referenced = match (upload.state, root) {
+        (MultipartState::Open, _) => return Ok(false),
+        (MultipartState::Aborting, _) => false,
+        (MultipartState::Completed { .. }, Some(root)) => {
+            // The first gap read the entire ordered manifest in this
+            // transaction. Cleanup never mutates those references.
+            let listed = if let Some(index) = &root.listed {
+                index
+                    .by_number
+                    .binary_search_by_key(&part_number, |r| r.0)
+                    .ok()
+                    .map(|i| index.by_number[i])
+            } else {
+                let r: Option<PartRef> = read(tx, &keys::part_ref(&root.id, part_number)).await?;
+                r.map(|r| (r.part_number, r.generation))
+            };
+            // The sealed record cannot be superseded after Complete.
+            if let Some(reference) = listed {
+                if reference != (part_number, rec.generation) {
+                    return Err(MetaError::Codec("inconsistent sealed part".into()));
+                }
+                true
+            } else {
+                check_unlisted(tx, root, &rec.generation, true).await?;
+                false
+            }
+        }
+        (MultipartState::Completed { .. }, None) => {
+            return Err(MetaError::Codec("missing cleanup root".into()));
         }
     };
-    if referenced && upload.state == MultipartState::Open {
-        return Ok(false);
-    }
     tx.clear(&keys::part(&upload.upload_id, part_number));
     if referenced {
         // Referenced through the root: the record is redundant, the
@@ -802,7 +988,14 @@ async fn retire_part_if_unreferenced<X: Txn>(
     }
     match generation_header(tx, &rec.generation).await {
         Ok(h) => {
-            retire(tx, &rec.generation, &h, now_ms)?;
+            check_part_owner(
+                &h,
+                upload.bucket_id,
+                &upload.key,
+                upload.upload_id,
+                part_number,
+            )?;
+            retire(tx, &rec.generation, h, now_ms)?;
             Ok(true)
         }
         Err(MetaError::NoSuchGeneration) => Ok(false),
@@ -845,12 +1038,36 @@ pub async fn discard_parts<S: KvStore>(
                 let entries = tx
                     .get_range(&keys::parts_range(&upload_id), batch, false)
                     .await?;
+                let mut root = if !entries.is_empty()
+                    && let MultipartState::Completed { root } = upload.state
+                {
+                    let checked = check_cleanup_root(tx, &upload, &root).await?;
+                    if matches!(checked.header.state, GenState::Retiring { .. })
+                        && root_is_referenced(tx, &checked.header, root).await?
+                    {
+                        return Err(MetaError::WrongGenerationState(
+                            "referenced",
+                            "unreferenced",
+                        ));
+                    }
+                    Some(checked)
+                } else {
+                    None
+                };
                 let mut n = 0;
                 for (k, v) in entries {
                     let part_number = keys::part_number_from(&k)
                         .ok_or_else(|| MetaError::Codec("unexpected key in parts range".into()))?;
                     let rec: PartRecord = decode(&v)?;
-                    retire_part_if_unreferenced(tx, &upload, part_number, &rec, now_ms).await?;
+                    retire_part_if_unreferenced(
+                        tx,
+                        &upload,
+                        root.as_mut(),
+                        part_number,
+                        &rec,
+                        now_ms,
+                    )
+                    .await?;
                     n += 1;
                 }
                 if upload.state == MultipartState::Aborting && n < batch {
@@ -921,6 +1138,8 @@ pub async fn abort_and_discard<S: KvStore>(
     now_ms: u64,
 ) -> Result<()> {
     let upload = abort(store, bucket, key, upload_id).await?;
+    // Match discard_parts' minimum so an empty page terminates the loop.
+    let batch = batch.max(1);
     while discard_parts(store, upload.bucket_id, key, upload_id, batch, now_ms).await? >= batch {}
     Ok(())
 }
@@ -941,6 +1160,9 @@ pub async fn sweep_candidates<S: KvStore>(
     // upload space was read in one transaction, which outgrows the store's
     // transaction limits and the controller's memory with many uploads).
     const PAGE: usize = 1000;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let full = crate::kv::KeyRange::prefix(&foundationdb_tuple::pack(&("al", "mpu")));
     let mut begin = full.begin.clone();
     let mut out = Vec::new();
@@ -953,7 +1175,7 @@ pub async fn sweep_candidates<S: KvStore>(
                 let more = entries.len() == PAGE;
                 let mut page = Vec::new();
                 for (k, v) in entries {
-                    let r: MultipartRecord = decode(&v)?;
+                    let r = scanned_upload(&k, &v)?;
                     let wanted = match r.state {
                         MultipartState::Open => {
                             expire_before_ms.is_some_and(|t| r.initiated_ms < t)
@@ -1004,7 +1226,9 @@ pub async fn sweep_candidates<S: KvStore>(
 ///
 /// # Errors
 ///
-/// [`MetaError::WrongGenerationState`] if the root is not retiring.
+/// [`MetaError::WrongGenerationState`] if the root is not retiring or is
+/// still referenced by a pointer or version,
+/// [`MetaError::InvalidArgument`] if its retirement is later than `now_ms`.
 pub async fn finish_root_step<S: KvStore>(
     store: &S,
     root: &GenId,
@@ -1028,12 +1252,49 @@ pub async fn finish_root_step_counted<S: KvStore>(
     batch: usize,
     now_ms: u64,
 ) -> Result<(bool, usize)> {
-    transact(store, (*root, batch.max(1), now_ms), |tx, env| {
+    finish_root_step_due(store, root, batch, now_ms)
+        .await?
+        .ok_or_else(|| MetaError::InvalidArgument("retirement is in the future".into()))
+}
+
+// The controller's final reference check runs *after* draining the root.
+// Guard each destructive step in its own transaction.
+async fn root_is_referenced<X: Txn>(
+    tx: &mut X,
+    header: &GenerationHeader,
+    root: GenId,
+) -> Result<bool> {
+    let mut referenced = current_pointer(tx, header.bucket_id, &header.key)
+        .await?
+        .is_some_and(|p| p.generation == root);
+    if !referenced {
+        visit_versions(tx, header.bucket_id, &header.key, |_, v| {
+            referenced |= v.generation == root;
+        })
+        .await?;
+    }
+    Ok(referenced)
+}
+
+/// GC's first check for every queued generation. A stale queue timestamp
+/// must not shorten the grace period, even for a root whose first step
+/// would remove part references. `None` means the header is not yet due.
+///
+/// # Errors
+///
+/// As [`finish_root_step`].
+pub async fn finish_root_step_due<S: KvStore>(
+    store: &S,
+    root: &GenId,
+    batch: usize,
+    cutoff_ms: u64,
+) -> Result<Option<(bool, usize)>> {
+    transact(store, (*root, batch.max(1), cutoff_ms), |tx, env| {
         Box::pin(async move {
-            let (root, batch, now_ms) = *env;
+            let (root, batch, cutoff_ms) = *env;
             let header = match generation_header(tx, &root).await {
                 Ok(h) => h,
-                Err(MetaError::NoSuchGeneration) => return Ok((false, 0)),
+                Err(MetaError::NoSuchGeneration) => return Ok(Some((false, 0))),
                 Err(e) => return Err(e),
             };
             let GenState::Retiring { since_ms } = header.state else {
@@ -1042,10 +1303,26 @@ pub async fn finish_root_step_counted<S: KvStore>(
                     "retiring",
                 ));
             };
+            if since_ms > cutoff_ms {
+                return Ok(None);
+            }
             let GenKind::MultipartRoot { upload_id, .. } = header.kind else {
-                return Ok((false, 0));
+                return Ok(Some((false, 0)));
             };
-            let since = since_ms.min(now_ms);
+            if root_is_referenced(tx, &header, root).await? {
+                return Err(MetaError::WrongGenerationState(
+                    "referenced",
+                    "unreferenced",
+                ));
+            }
+            // A completed cleanup may already have cleared the upload.
+            // Never follow a damaged root into another upload's records.
+            if let Some(upload) =
+                upload_record(tx, header.bucket_id, &header.key, &upload_id).await?
+                && upload.state != (MultipartState::Completed { root })
+            {
+                return Err(MetaError::Codec("inconsistent retiring upload".into()));
+            }
             let refs = tx
                 .get_range(&keys::part_refs_range(&root), batch, false)
                 .await?;
@@ -1053,9 +1330,19 @@ pub async fn finish_root_step_counted<S: KvStore>(
             let mut retired = 0;
             for (k, v) in &refs {
                 let r: PartRef = decode(v)?;
+                if keys::part_ref_number_from(k) != Some(r.part_number) {
+                    return Err(MetaError::Codec("inconsistent part reference".into()));
+                }
                 match generation_header(tx, &r.generation).await {
                     Ok(h) => {
-                        retire(tx, &r.generation, &h, since)?;
+                        check_part_owner(
+                            &h,
+                            header.bucket_id,
+                            &header.key,
+                            upload_id,
+                            r.part_number,
+                        )?;
+                        retire(tx, &r.generation, h, since_ms)?;
                         retired += 1;
                     }
                     Err(MetaError::NoSuchGeneration) => {}
@@ -1065,7 +1352,7 @@ pub async fn finish_root_step_counted<S: KvStore>(
                 n += 1;
             }
             if n >= batch {
-                return Ok((true, retired));
+                return Ok(Some((true, retired)));
             }
             // Remaining part records (unlisted parts a dead gateway never
             // discarded, or redundant records): all garbage now.
@@ -1074,9 +1361,12 @@ pub async fn finish_root_step_counted<S: KvStore>(
                 .await?;
             for (k, v) in &parts {
                 let rec: PartRecord = decode(v)?;
+                let number = keys::part_number_from(k)
+                    .ok_or_else(|| MetaError::Codec("unexpected key in parts range".into()))?;
                 match generation_header(tx, &rec.generation).await {
                     Ok(h) => {
-                        retire(tx, &rec.generation, &h, since)?;
+                        check_part_owner(&h, header.bucket_id, &header.key, upload_id, number)?;
+                        retire(tx, &rec.generation, h, since_ms)?;
                         retired += 1;
                     }
                     Err(MetaError::NoSuchGeneration) => {}
@@ -1086,10 +1376,10 @@ pub async fn finish_root_step_counted<S: KvStore>(
                 n += 1;
             }
             if n >= batch {
-                return Ok((true, retired));
+                return Ok(Some((true, retired)));
             }
             tx.clear(&keys::mpu(header.bucket_id, &header.key, &upload_id));
-            Ok((false, retired))
+            Ok(Some((false, retired)))
         })
     })
     .await
@@ -1125,9 +1415,32 @@ pub async fn part_is_referenced<X: Txn>(
         }
         MultipartState::Aborting => Ok(false),
         MultipartState::Completed { root } => {
+            let mut checked = check_cleanup_root(tx, &upload, &root).await?;
             let r: Option<PartRef> = read(tx, &keys::part_ref(&root, part_number)).await?;
-            Ok(r.is_some_and(|r| r.generation == *generation)
-                && tx.get(&keys::gen_header(&root)).await?.is_some())
+            let Some(r) = r else {
+                if matches!(checked.header.state, GenState::Retiring { .. }) {
+                    return root_is_referenced(tx, &checked.header, root).await;
+                }
+                check_unlisted(tx, &mut checked, generation, false).await?;
+                return Ok(false);
+            };
+            if r.part_number != part_number {
+                return Err(MetaError::Codec("inconsistent part reference".into()));
+            }
+            if r.generation == *generation {
+                return Ok(true);
+            }
+            // A superseded generation can legitimately differ from the
+            // listed part. Only trust a replacement owned by this upload.
+            let replacement = generation_header(tx, &r.generation).await?;
+            check_part_owner(
+                &replacement,
+                header.bucket_id,
+                &header.key,
+                upload_id,
+                part_number,
+            )?;
+            Ok(false)
         }
     }
 }

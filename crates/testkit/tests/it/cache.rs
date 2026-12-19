@@ -611,13 +611,20 @@ mod trace {
             "window arm={pair} position={position} epoch={epoch} unix_us={unix_us} put_us={} get_offset_us={get_offset_us}",
             puts.0.as_micros()
         );
-        for (op, (done, lags, samples, phases, txns)) in [("get", gets), ("put", puts)] {
-            assert!(done <= elapsed, "foreground outlasted reader");
+        // Keep both streams, including the slow one, when the overlap
+        // check fails. The summary tool rejects failed runs.
+        let get_done = gets.0;
+        let put_done = puts.0;
+        for (op, (_, lags, samples, phases, txns)) in [("get", gets), ("put", puts)] {
             let lag = lags.iter().max().unwrap();
             eprintln!(
                 "foreground arm={pair} ahead={ahead} epoch={epoch} op={op} max_lag_us={lag} samples_us={samples:?} lag_us={lags:?} phases_us={phases:?} txns={txns:?}"
             );
         }
+        assert!(
+            get_done <= elapsed && put_done <= elapsed,
+            "foreground outlasted reader: reader={elapsed:?} get={get_done:?} put={put_done:?}"
+        );
         for (key, body) in writes {
             assert_eq!(s3::get(&fg, &bucket, &key).await.unwrap().0, body);
         }
@@ -870,9 +877,23 @@ mod trace {
                 .await
                 .unwrap();
                 self.eviction_us += now.elapsed().as_micros();
-                assert!(!report.fenced && !report.stopped && !report.over_watermark);
-                assert_eq!(report.delete_failures, 0);
-                assert!(report.usage_before <= cfg.capacity_bytes);
+                assert!(
+                    !report.fenced && !report.stopped && !report.over_watermark,
+                    "eviction after read {} (low={}, high={}): {report:?}",
+                    self.waits.len(),
+                    cfg.low_bytes(),
+                    cfg.high_bytes()
+                );
+                assert_eq!(report.delete_failures, 0, "{report:?}");
+                assert!(
+                    report.usage_before <= cfg.capacity_bytes,
+                    "capacity after read {} (previous peak={}, evicted={}, limit={}): {report:?}; cache={:?}",
+                    self.waits.len(),
+                    self.peak,
+                    self.evicted,
+                    cfg.capacity_bytes,
+                    c.backend.cache_stats()
+                );
                 self.evicted += report.evicted;
                 self.peak = self.peak.max(report.usage_before);
             }
@@ -1031,7 +1052,7 @@ mod trace {
 mod staging {
     use std::sync::{Arc, Mutex};
 
-    use arca_lake_gateway::cluster::{StagingBatch, StagingMode};
+    use arca_lake_gateway::cluster::{StagingBatch, StagingFailure, StagingMode};
     use arca_lake_metadata::kv::{Key, KeyRange, Limits, Value};
     use arca_lake_metadata::mem::MemKv;
     use arca_lake_metadata::ops::{bucket, cache, dataset};
@@ -1039,21 +1060,30 @@ mod staging {
     use arca_lake_metadata::{KvError, KvStore, Txn, keys};
     use arca_lake_testkit::{ClusterOptions, TestCluster, s3};
 
+    type Resume = tokio::sync::oneshot::Sender<()>;
+    type InsertBarrier = tokio::sync::oneshot::Sender<Resume>;
+
     // Interpose after the verifier's placement lookup commits, leaving
     // physical bytes readable until after the verifier has returned.
     #[derive(Clone, Default)]
     struct Evict {
         store: Arc<MemKv>,
         armed: Arc<Mutex<Option<GenId>>>,
+        watch_range: Arc<Mutex<bool>>,
         pause: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
         before_insert: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+        before_commit: Arc<Mutex<Option<InsertBarrier>>>,
+        after_insert: Arc<Mutex<Option<InsertBarrier>>>,
         before_begin: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+        after_scan: Arc<Mutex<Option<InsertBarrier>>>,
+        binding_read: Arc<Mutex<Option<Resume>>>,
     }
 
     struct EvictTx {
         tx: <MemKv as KvStore>::Tx,
         hook: Evict,
         observed: Option<GenId>,
+        binding_read: Option<Resume>,
         inserting: bool,
     }
 
@@ -1070,6 +1100,7 @@ mod staging {
                 tx: self.store.begin().await?,
                 hook: self.clone(),
                 observed: None,
+                binding_read: None,
                 inserting: false,
             })
         }
@@ -1080,8 +1111,21 @@ mod staging {
     }
 
     impl Txn for EvictTx {
+        // Do not introduce read conflicts through the trait defaults:
+        // only staging's explicit counter read should fence publication.
+        async fn get_snapshot(&mut self, key: &[u8]) -> Result<Option<Value>, KvError> {
+            self.tx.get_snapshot(key).await
+        }
+
+        async fn atomic_add(&mut self, key: &[u8], delta: i64) -> Result<(), KvError> {
+            self.tx.atomic_add(key, delta).await
+        }
+
         async fn get(&mut self, key: &[u8]) -> Result<Option<Value>, KvError> {
             let value = self.tx.get(key).await?;
+            if key == keys::bucket_by_name("cache") {
+                self.binding_read = self.hook.binding_read.lock().unwrap().take();
+            }
             if let Some(g) = *self.hook.armed.lock().unwrap()
                 && key == keys::cache_placement(&g, 0)
                 && value.is_some()
@@ -1097,7 +1141,16 @@ mod staging {
             limit: usize,
             reverse: bool,
         ) -> Result<Vec<(Key, Value)>, KvError> {
-            self.tx.get_range(range, limit, reverse).await
+            let rows = self.tx.get_range(range, limit, reverse).await?;
+            if *self.hook.watch_range.lock().unwrap()
+                && let Some(g) = *self.hook.armed.lock().unwrap()
+                && rows
+                    .first()
+                    .is_some_and(|(k, _)| *k == keys::cache_placement(&g, 0))
+            {
+                self.observed = Some(g);
+            }
+            Ok(rows)
         }
 
         fn set(&mut self, key: &[u8], value: &[u8]) {
@@ -1119,6 +1172,13 @@ mod staging {
 
         async fn commit(self) -> Result<u64, KvError> {
             if self.inserting {
+                let step = self.hook.before_commit.lock().unwrap().take();
+                if let Some(signal) = step {
+                    self.hook.armed.lock().unwrap().take();
+                    let (resume, wait) = tokio::sync::oneshot::channel();
+                    signal.send(resume).unwrap();
+                    wait.await.unwrap();
+                }
                 let pause = self.hook.before_insert.lock().unwrap().take();
                 if let Some(signal) = pause {
                     self.hook.armed.lock().unwrap().take();
@@ -1127,6 +1187,24 @@ mod staging {
                 }
             }
             let version = self.tx.commit().await?;
+            let step = self.hook.after_scan.lock().unwrap().take();
+            if let Some(signal) = step {
+                let (resume, wait) = tokio::sync::oneshot::channel();
+                signal.send(resume).unwrap();
+                wait.await.unwrap();
+            }
+            if let Some(signal) = self.binding_read {
+                signal.send(()).unwrap();
+            }
+            if self.inserting {
+                let step = self.hook.after_insert.lock().unwrap().take();
+                if let Some(signal) = step {
+                    self.hook.armed.lock().unwrap().take();
+                    let (resume, wait) = tokio::sync::oneshot::channel();
+                    signal.send(resume).unwrap();
+                    wait.await.unwrap();
+                }
+            }
             if let Some(g) = self.observed {
                 assert_eq!(self.hook.armed.lock().unwrap().take(), Some(g));
                 let pause = self.hook.pause.lock().unwrap().take();
@@ -1256,6 +1334,123 @@ mod staging {
     }
 
     #[tokio::test]
+    async fn pooled_fill_refreshes_after_peer_cancelled_between_scan_and_lock() {
+        use arca_lake_gateway::cluster::StagingPool;
+        use arca_lake_protocol::client::{FaultAction, Rpc};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::time::{Duration, timeout};
+
+        let c = fixture().await;
+        let store = c.meta.as_ref();
+        let pointer = c.manifest("cache", "input").await.pointer;
+        let dataset::Lookup::Object(binding) =
+            dataset::resolve(store, "cache", "input", &pointer.version_id)
+                .await
+                .unwrap()
+        else {
+            panic!("missing retained input");
+        };
+        let pool = StagingPool::new(&c.backend, 2, 1, 3);
+        let mut first = pool.admit(&[&binding], StagingMode::Fill).await.unwrap();
+        let mut peer = pool.admit(&[&binding], StagingMode::Fill).await.unwrap();
+        let (scanned, paused) = tokio::sync::oneshot::channel();
+        *store.after_scan.lock().unwrap() = Some(scanned);
+        let mut cold = Box::pin(first.advance());
+        let resume = tokio::select! {
+            result = &mut cold => panic!("expected stalled scan: {result:?}"),
+            signal = paused => signal.unwrap(),
+        };
+        // The peer publishes but never receives the commit response. It
+        // releases the writer lock without publishing a completion signal.
+        let (inserted, committed) = tokio::sync::oneshot::channel();
+        *store.armed.lock().unwrap() = Some(pointer.generation);
+        *store.after_insert.lock().unwrap() = Some(inserted);
+        tokio::select! {
+            result = peer.advance() => panic!("expected paused insert: {result:?}"),
+            signal = timeout(Duration::from_secs(5), committed) => drop(signal.unwrap().unwrap()),
+        }
+        assert_eq!(peer.progress().checked, 0);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let observed = reads.clone();
+        c.backend
+            .node_clients()
+            .set_fault_hook(Some(Arc::new(move |ctx| {
+                assert_ne!(ctx.rpc, Rpc::PutShard);
+                if ctx.rpc == Rpc::GetShard {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+                FaultAction::None
+            })));
+        resume.send(()).unwrap();
+        assert!(
+            timeout(Duration::from_secs(5), cold)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(first.progress().inserted_bytes, 0);
+        assert_eq!(reads.load(Ordering::Relaxed), 1, "cache read-back only");
+        c.backend.node_clients().set_fault_hook(None);
+        drop((first, peer));
+        c.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn queued_fill_can_stop_before_owner_commits_then_retry() {
+        use arca_lake_gateway::cluster::{StagingPool, StagingUsage};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::time::{Duration, timeout};
+
+        let c = fixture().await;
+        let store = c.meta.as_ref();
+        let pointer = c.manifest("cache", "input").await.pointer;
+        let dataset::Lookup::Object(binding) =
+            dataset::resolve(store, "cache", "input", &pointer.version_id)
+                .await
+                .unwrap()
+        else {
+            panic!("missing retained input");
+        };
+        let pool = StagingPool::new(&c.backend, 2, 1, 3);
+        let mut owner = pool.admit(&[&binding], StagingMode::Fill).await.unwrap();
+        let mut peer = pool.admit(&[&binding], StagingMode::Fill).await.unwrap();
+        let usage = pool.usage();
+        let (signal, paused) = tokio::sync::oneshot::channel();
+        *store.before_commit.lock().unwrap() = Some(signal);
+        *store.armed.lock().unwrap() = Some(pointer.generation);
+        let mut filling = Box::pin(owner.advance());
+        let resume = tokio::select! {
+            result = &mut filling => panic!("expected pending commit: {result:?}"),
+            signal = paused => signal.unwrap(),
+        };
+        let stop = AtomicBool::new(false);
+        let (signal, reached) = tokio::sync::oneshot::channel();
+        *store.binding_read.lock().unwrap() = Some(signal);
+        let mut waiting = Box::pin(peer.advance_interruptible(|| stop.load(Ordering::Relaxed)));
+        tokio::select! {
+            result = &mut waiting => panic!("expected queued writer: {result:?}"),
+            signal = reached => signal.unwrap(),
+        }
+        stop.store(true, Ordering::Relaxed);
+        let err = timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("stop must not depend on owner progress")
+            .unwrap_err();
+        assert_eq!(err.code().as_str(), "OperationAborted");
+        assert_eq!(peer.progress().checked, 0);
+        assert_eq!(pool.usage(), usage);
+        resume.send(()).unwrap();
+        assert!(filling.await.unwrap());
+        assert_eq!(owner.progress().inserted_bytes, 3);
+        assert!(peer.advance().await.unwrap());
+        assert_eq!(peer.progress().bytes, 3);
+        assert_eq!(peer.progress().inserted_bytes, 0);
+        drop((owner, peer));
+        assert_eq!(pool.usage(), StagingUsage::default());
+        c.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn shared_reader_wakes_after_interrupted_batch_fill() {
         check_shared_interruption(true).await;
     }
@@ -1302,6 +1497,15 @@ mod staging {
         let mut paused = Some(filling);
         let mut waiting = Box::pin(reader.advance(1, 0));
         if before_insert {
+            // The reader reaches the writer lock in the same poll as
+            // its binding commit. Do not use the verifier's transaction
+            // count to give the reader a head start.
+            let (signal, reached) = tokio::sync::oneshot::channel();
+            *store.binding_read.lock().unwrap() = Some(signal);
+            tokio::select! {
+                result = &mut waiting => panic!("second fill bypassed owner: {result:?}"),
+                result = timeout(Duration::from_secs(5), reached) => result.unwrap().unwrap(),
+            }
             tokio::select! {
                 biased;
                 result = &mut waiting => panic!("second fill bypassed owner: {result:?}"),
@@ -1334,6 +1538,457 @@ mod staging {
         assert_eq!(pool.usage().jobs, 3);
         drop((owner, reader, verify));
         assert_eq!(pool.usage(), StagingUsage::default());
+        c.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn admission_closes_between_chunks_and_retry_only_fills_the_tail() {
+        use arca_lake_gateway::cluster::admission::{NORMAL, THROTTLED, staging_reason};
+        use arca_lake_metadata::ops::admission::{AdmissionRecord, TierAdmission};
+        const CHUNK: usize = 256 << 10;
+        let c = fixture().await;
+        let store = c.meta.as_ref();
+        s3::put(
+            &c.backend,
+            "cache",
+            "large",
+            vec![42; CHUNK + 11].into(),
+            &s3::PutOptions::default(),
+        )
+        .await
+        .unwrap();
+        let pointer = c.manifest("cache", "large").await.pointer;
+        let dataset::Lookup::Object(binding) =
+            dataset::resolve(store, "cache", "large", &pointer.version_id)
+                .await
+                .unwrap()
+        else {
+            panic!("missing retained input")
+        };
+        let mut batch = StagingBatch::new(
+            &c.backend,
+            &[&binding],
+            2,
+            CHUNK as u64 + 11,
+            StagingMode::AdmittedFill,
+        )
+        .await
+        .unwrap();
+        let update = |generation, state, cache_state| {
+            let watch = c.backend.cluster();
+            watch.admission.observe(
+                Some(AdmissionRecord {
+                    incarnation: watch.incarnation,
+                    generation,
+                    computed_ms: arca_lake_testkit::now_ms(),
+                    ttl_ms: 30_000,
+                    tiers: [
+                        ("default", state),
+                        (arca_lake_testkit::CACHE_TIER, cache_state),
+                    ]
+                    .map(|(tier, state)| TierAdmission {
+                        tier: tier.into(),
+                        state,
+                        ..TierAdmission::default()
+                    })
+                    .into(),
+                    ..AdmissionRecord::default()
+                }),
+                std::time::Instant::now(),
+            );
+        };
+        update(1, NORMAL, NORMAL);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *store.armed.lock().unwrap() = Some(pointer.generation);
+        *store.after_insert.lock().unwrap() = Some(tx);
+        let (result, ()) = tokio::join!(batch.advance(), async {
+            let resume = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+                .await
+                .unwrap()
+                .unwrap();
+            update(2, THROTTLED, NORMAL);
+            resume.send(()).unwrap();
+        });
+        let refusal = result.unwrap_err();
+        assert_eq!(refusal.code().as_str(), "SlowDown");
+        assert_eq!(batch.progress().checked, 0);
+        let partial = batch.timings();
+        assert!(
+            cache::get(store, &pointer.generation, 0)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            cache::get(store, &pointer.generation, 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        update(3, NORMAL, THROTTLED);
+        // Reporting must retain the decision even after the next refresh.
+        assert_eq!(staging_reason(&refusal), Some("throttled"));
+        let blocked = batch.advance().await.unwrap_err();
+        assert_eq!(staging_reason(&blocked), Some("cache_throttled"));
+        assert!(
+            cache::get(store, &pointer.generation, 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        update(4, NORMAL, NORMAL);
+        assert!(batch.advance().await.unwrap());
+        assert_eq!(batch.progress().inserted_bytes, 11);
+        assert_eq!(batch.progress().bytes, CHUNK as u64 + 11);
+        check_retry_timings(&mut batch, partial).await;
+        drop(batch);
+        c.shutdown().await;
+    }
+
+    async fn check_retry_timings<S: KvStore + 'static>(
+        batch: &mut StagingBatch<'_, S>,
+        partial: arca_lake_gateway::cluster::StagingTimings,
+    ) {
+        assert!(!partial.fill.is_zero());
+        assert!(partial.readback.is_zero());
+        assert!(batch.timings().fill > partial.fill);
+        assert!(!batch.timings().readback.is_zero());
+        batch.restart(StagingMode::Verify).await.unwrap();
+        assert!(batch.timings().fill.is_zero() && batch.timings().readback.is_zero());
+        assert!(batch.advance().await.unwrap());
+        assert!(batch.timings().fill.is_zero());
+        assert!(!batch.timings().records.is_zero());
+        assert!(!batch.timings().verification_checks.is_zero());
+        assert!(!batch.timings().readback.is_zero());
+    }
+
+    #[tokio::test]
+    async fn staging_rechecks_capacity_after_a_concurrent_population_without_rewriting_shards() {
+        Box::pin(check_capacity_race(StagingMode::AdmittedFill)).await;
+    }
+
+    #[tokio::test]
+    async fn retained_reader_fill_cannot_spend_space_claimed_before_its_commit() {
+        Box::pin(check_capacity_race(StagingMode::Fill)).await;
+    }
+
+    async fn check_capacity_race(mode: StagingMode) {
+        use arca_lake_metadata::ops::admission::{AdmissionRecord, TierAdmission};
+        use arca_lake_protocol::client::{FaultAction, Rpc};
+        use arca_lake_testkit::CACHE_TIER;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let c = with_capacity(3).await;
+        let store = c.meta.as_ref();
+        s3::put(
+            &c.backend,
+            "cache",
+            "winner",
+            bytes::Bytes::from_static(b"xyz"),
+            &s3::PutOptions::default(),
+        )
+        .await
+        .unwrap();
+        let pointer = c.manifest("cache", "input").await.pointer;
+        let dataset::Lookup::Object(binding) =
+            dataset::resolve(store, "cache", "input", &pointer.version_id)
+                .await
+                .unwrap()
+        else {
+            panic!("missing retained input")
+        };
+        let watch = c.backend.cluster();
+        watch.admission.observe(
+            Some(AdmissionRecord {
+                incarnation: watch.incarnation,
+                generation: 1,
+                computed_ms: arca_lake_testkit::now_ms(),
+                ttl_ms: 30_000,
+                tiers: ["default", CACHE_TIER]
+                    .map(|tier| TierAdmission {
+                        tier: tier.into(),
+                        ..TierAdmission::default()
+                    })
+                    .into(),
+                ..AdmissionRecord::default()
+            }),
+            std::time::Instant::now(),
+        );
+        let mut batch = StagingBatch::new(&c.backend, &[&binding], 1, 3, mode)
+            .await
+            .unwrap();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let observed = writes.clone();
+        let cid = arca_lake_common::chunk_id(&pointer.generation, 0);
+        c.backend
+            .node_clients()
+            .set_fault_hook(Some(Arc::new(move |ctx| {
+                if ctx.rpc == Rpc::PutShard && ctx.shard.is_some_and(|s| s.chunk_id == cid) {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+                FaultAction::None
+            })));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *store.armed.lock().unwrap() = Some(pointer.generation);
+        *store.before_commit.lock().unwrap() = Some(tx);
+        let (result, ()) = tokio::join!(batch.advance(), async {
+            let resume = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+                .await
+                .unwrap()
+                .unwrap();
+            c.backend.prefetch("cache", "winner").await.unwrap();
+            resume.send(()).unwrap();
+        });
+        assert_eq!(
+            StagingFailure::from_error(&result.unwrap_err()),
+            Some(StagingFailure::Capacity)
+        );
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+        assert_eq!(batch.progress().checked, 0);
+        assert_eq!(cache::usage(store, CACHE_TIER).await.unwrap(), 3);
+        assert!(
+            cache::get(store, &pointer.generation, 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(c.cache_placements("cache", "winner").await.len(), 1);
+        c.backend.node_clients().set_fault_hook(None);
+        drop(batch);
+        c.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sealed_target_rejects_inflight_placement_before_charging_usage() {
+        use arca_lake_metadata::ops::cluster::update_group;
+        use arca_lake_metadata::records::GroupState;
+        use arca_lake_testkit::CACHE_TIER;
+
+        let c = with_capacity(3).await;
+        let store = c.meta.as_ref();
+        let pointer = c.manifest("cache", "input").await.pointer;
+        let dataset::Lookup::Object(binding) =
+            dataset::resolve(store, "cache", "input", &pointer.version_id)
+                .await
+                .unwrap()
+        else {
+            panic!("missing retained input")
+        };
+        let map = c.backend.map();
+        let target = arca_lake_tiering::cache::choose_group(
+            map.groups.values(),
+            CACHE_TIER,
+            &arca_lake_common::chunk_id(&pointer.generation, 0),
+        )
+        .unwrap();
+        let mut batch = StagingBatch::new(&c.backend, &[&binding], 1, 3, StagingMode::Fill)
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *store.armed.lock().unwrap() = Some(pointer.generation);
+        *store.before_commit.lock().unwrap() = Some(tx);
+        let (result, ()) = tokio::join!(batch.advance(), async {
+            let resume = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+                .await
+                .unwrap()
+                .unwrap();
+            update_group(store, target.id, |g| {
+                g.state = GroupState::Sealed;
+                true
+            })
+            .await
+            .unwrap();
+            resume.send(()).unwrap();
+        });
+        let err = result.unwrap_err();
+        assert_eq!(
+            StagingFailure::from_error(&err),
+            Some(StagingFailure::TargetChanged)
+        );
+        assert_eq!(
+            err.message(),
+            Some("cache admission rejected: cache group changed")
+        );
+        assert_eq!(batch.progress().checked, 0);
+        assert_eq!(cache::usage(store, CACHE_TIER).await.unwrap(), 0);
+        assert!(
+            cache::get(store, &pointer.generation, 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        update_group(store, target.id, |g| {
+            g.state = GroupState::Active;
+            true
+        })
+        .await
+        .unwrap();
+        assert!(batch.advance().await.unwrap());
+        assert_eq!(batch.progress().inserted_bytes, 3);
+        assert_eq!(cache::usage(store, CACHE_TIER).await.unwrap(), 3);
+        drop(batch);
+        c.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn staging_follows_repaired_membership_between_chunks() {
+        const CHUNK: usize = 256 << 10;
+        let mut c = fixture().await;
+        let data = bytes::Bytes::from(arca_lake_testkit::random_bytes(2 * CHUNK + 11, 42));
+        s3::put(
+            &c.backend,
+            "cache",
+            "repair",
+            data.clone(),
+            &s3::PutOptions::default(),
+        )
+        .await
+        .unwrap();
+        let manifest = c.manifest("cache", "repair").await;
+        let group_id = manifest.chunks[0].1.placement.group_id;
+        let group = c
+            .groups()
+            .await
+            .into_iter()
+            .find(|g| g.id == group_id)
+            .unwrap();
+        let lost = c.node_index(&group.members[0]).unwrap();
+        let second = c.node_index(&group.members[1]).unwrap();
+        let backend = c.extra_backend().await.unwrap();
+        let store = c.meta.clone();
+        let dataset::Lookup::Object(binding) = dataset::resolve(
+            store.as_ref(),
+            "cache",
+            "repair",
+            &manifest.pointer.version_id,
+        )
+        .await
+        .unwrap() else {
+            panic!("missing retained input")
+        };
+        let mut batch = StagingBatch::new(
+            &backend,
+            &[&binding],
+            3,
+            data.len() as u64,
+            StagingMode::Fill,
+        )
+        .await
+        .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *store.armed.lock().unwrap() = Some(manifest.pointer.generation);
+        *store.after_insert.lock().unwrap() = Some(tx);
+        let repair = async {
+            let resume = rx.await.unwrap();
+            c.stop_node(lost).await;
+            let replacement = c.add_node().await;
+            let report = c.repair(group_id, 0, replacement).await;
+            assert!(report.complete && report.reconstructed >= 3, "{report:?}");
+            // The old map now has only one surviving member of the 2+1 group.
+            c.stop_node(second).await;
+            let uncached = c.uncached_backend().await.unwrap();
+            assert_eq!(s3::get(&uncached, "cache", "repair").await.unwrap().0, data);
+            uncached.shutdown().await;
+            resume.send(()).unwrap();
+        };
+        let (result, work) = tokio::join!(
+            batch.advance(),
+            tokio::time::timeout(std::time::Duration::from_secs(30), repair)
+        );
+        work.unwrap();
+        assert!(result.unwrap());
+        assert_eq!(backend.integrity_stats().unreadable_reads, 0);
+        assert_eq!(batch.progress().chunks, 3);
+        assert_eq!(batch.progress().inserted_bytes, data.len() as u64);
+        assert_eq!(s3::get(&backend, "cache", "repair").await.unwrap().0, data);
+        assert_eq!(backend.cache_stats().get_cache_bytes, data.len() as u64);
+        drop(batch);
+        backend.shutdown().await;
+        c.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn overwrite_and_eviction_progress_while_fill_waits_for_readback() {
+        use arca_lake_tiering::cache::{CacheTierConfig, evict_tier};
+        use s3s::{S3, dto::GetObjectInput};
+
+        let c = with_capacity(3).await;
+        let foreground = c.uncached_backend().await.unwrap();
+        let store = c.meta.as_ref();
+        let pointer = c.manifest("cache", "input").await.pointer;
+        let dataset::Lookup::Object(binding) =
+            dataset::resolve(store, "cache", "input", &pointer.version_id)
+                .await
+                .unwrap()
+        else {
+            panic!("missing retained input")
+        };
+        let mut batch = StagingBatch::new(&c.backend, &[&binding], 1, 3, StagingMode::Fill)
+            .await
+            .unwrap();
+        let initial = batch.progress();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *store.armed.lock().unwrap() = Some(pointer.generation);
+        *store.after_insert.lock().unwrap() = Some(tx);
+        let competing_work = async {
+            let resume = rx.await.unwrap();
+            s3::put(
+                &foreground,
+                "cache",
+                "input",
+                bytes::Bytes::from_static(b"new"),
+                &s3::PutOptions::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                s3::get(&foreground, "cache", "input")
+                    .await
+                    .unwrap()
+                    .0
+                    .as_ref(),
+                b"new"
+            );
+            let map = c.backend.map();
+            let cfg = CacheTierConfig {
+                capacity_bytes: 3,
+                high_watermark: 0.8,
+                low_watermark: 0.0,
+                ..ClusterOptions::default_cache()
+            };
+            let addr = |id| map.node_addr(id).map(str::to_string);
+            let report = evict_tier(store, &c.clients, &cfg, &map.groups, &addr)
+                .await
+                .unwrap();
+            assert_eq!((report.evicted, report.usage_after), (1, 0));
+            resume.send(()).unwrap();
+        };
+        let (result, work) = tokio::join!(
+            batch.advance(),
+            tokio::time::timeout(std::time::Duration::from_secs(10), competing_work)
+        );
+        work.unwrap();
+        assert!(result.is_err());
+        assert_eq!(batch.progress(), initial);
+        assert!(batch.advance().await.unwrap());
+        assert_eq!(batch.progress().inserted_bytes, 3);
+        let response = c
+            .backend
+            .get_object(s3::request(GetObjectInput {
+                bucket: "cache".into(),
+                key: "input".into(),
+                version_id: Some(pointer.version_id),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            s3::collect(response.output.body).await.unwrap().as_ref(),
+            b"abc"
+        );
+        assert_eq!(c.backend.cache_stats().get_cache_bytes, 3);
+        drop(batch);
+        foreground.shutdown().await;
         c.shutdown().await;
     }
 
@@ -1416,8 +2071,8 @@ mod staging {
         let initial = job.progress();
         let err = job.advance().await.unwrap_err();
         assert_eq!(
-            err.message(),
-            Some("cache admission rejected: over capacity")
+            StagingFailure::from_error(&err),
+            Some(StagingFailure::Capacity)
         );
         assert_eq!(job.progress(), initial);
         assert!(
@@ -1486,17 +2141,63 @@ mod staging {
     }
 
     #[tokio::test]
+    async fn verify_rechecks_a_copy_evicted_after_the_short_page() {
+        let c = fixture().await;
+        let store = c.meta.as_ref();
+        let pointer = c.manifest("cache", "input").await.pointer;
+        c.backend.prefetch("cache", "input").await.unwrap();
+        let dataset::Lookup::Object(binding) =
+            dataset::resolve(store, "cache", "input", &pointer.version_id)
+                .await
+                .unwrap()
+        else {
+            panic!("missing retained input");
+        };
+        let mut batch = StagingBatch::new(&c.backend, &[&binding], 1, 3, StagingMode::Verify)
+            .await
+            .unwrap();
+        *store.watch_range.lock().unwrap() = true;
+        *store.armed.lock().unwrap() = Some(pointer.generation);
+        let err = batch.advance().await.unwrap_err();
+        assert_eq!(
+            StagingFailure::from_error(&err),
+            Some(StagingFailure::TargetChanged)
+        );
+        assert!(!batch.timings().readback.is_zero());
+        assert_eq!(batch.progress().checked, 0);
+        let retry = batch.advance().await.unwrap_err();
+        assert_eq!(
+            StagingFailure::from_error(&retry),
+            Some(StagingFailure::MissingCopy)
+        );
+        assert_eq!(batch.progress().checked, 0);
+        assert_eq!(
+            cache::usage(store, arca_lake_testkit::CACHE_TIER)
+                .await
+                .unwrap(),
+            0
+        );
+        drop(batch);
+        c.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn eviction_during_readback_invalidates_verified_coverage() {
         let c = fixture().await;
         let store = c.meta.as_ref();
         let pointer = c.manifest("cache", "input").await.pointer;
         c.backend.prefetch("cache", "input").await.unwrap();
+        *store.watch_range.lock().unwrap() = true;
         *store.armed.lock().unwrap() = Some(pointer.generation);
         let err = c
             .backend
             .prefetch_version("cache", "input", &pointer.version_id, 1, 3)
             .await
             .unwrap_err();
+        assert_eq!(
+            StagingFailure::from_error(&err),
+            Some(StagingFailure::TargetChanged)
+        );
         assert_eq!(
             err.message(),
             Some("cache copy changed during verification")

@@ -128,6 +128,9 @@ pub struct GcReport {
     pub deferred: usize,
     /// The batch read a full page of the queue: more follows it.
     pub more: bool,
+    /// Queue entries removed because no retiring generation claimed them
+    /// (header gone or retired at another time). Not counted as collected.
+    pub stale_entries: usize,
 }
 
 /// What reconciling one node did.
@@ -227,18 +230,25 @@ pub async fn run_once_with<S: KvStore>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let (gens, next) = gc::collectable_page(meta, now_ms, grace_ms, after.as_ref(), limit).await?;
+    let (mut gens, next) =
+        gc::collectable_entries(meta, now_ms, grace_ms, after.as_ref(), limit).await?;
+    // Two entries for one generation must not collect it twice at once.
+    // A dropped duplicate is found again once its generation is finished.
+    let mut seen = std::collections::HashSet::new();
+    gens.retain(|(_, g)| seen.insert(*g));
     report.more = next.is_some();
     *stats
         .cursor
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
     stats.discover.observe(t.elapsed());
+    // Discovery returns no candidates when the grace exceeds now.
+    let cutoff_ms = now_ms.saturating_sub(grace_ms);
     let work: Vec<_> = gens
         .iter()
-        .map(|g| {
+        .map(|(entry, g)| {
             Box::pin(collect_one(
-                meta, clients, &nodes, &groups, g, now_ms, stats,
+                meta, clients, &nodes, &groups, entry, g, cutoff_ms, stats,
             ))
         })
         .collect();
@@ -258,6 +268,7 @@ pub async fn run_once_with<S: KvStore>(
             }
             Outcome::Deferred => report.deferred += 1,
             Outcome::Referenced => report.skipped_referenced += 1,
+            Outcome::Stale => report.stale_entries += 1,
         }
     }
     stats.batch.observe(started.elapsed());
@@ -279,19 +290,34 @@ enum Outcome {
     Deferred,
     /// Still referenced (invariant violation: nothing deleted).
     Referenced,
+    /// A queue entry with no retiring generation behind it was removed.
+    Stale,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn collect_one<S: KvStore>(
     meta: &S,
     clients: &NodeClients,
     nodes: &HashMap<u64, NodeRecord>,
     groups: &HashMap<u64, GroupRecord>,
+    entry: &arca_lake_metadata::kv::Key,
     generation: &GenId,
-    now_ms: u64,
+    cutoff_ms: u64,
     stats: &GcStats,
 ) -> Result<Outcome, ControlError> {
     let started = std::time::Instant::now();
-    let r = collect_one_inner(meta, clients, nodes, groups, generation, now_ms, stats).await;
+    let r = collect_one_inner(meta, clients, nodes, groups, generation, cutoff_ms, stats).await;
+    // finish clears the entry matching the header in its transaction. An
+    // entry whose generation is already gone is stale: remove exactly it.
+    let r = match r {
+        Ok(Outcome::Stale) => match gc::clear_stale_entry(meta, entry, generation).await {
+            Ok(true) => Ok(Outcome::Stale),
+            Ok(false) => Ok(Outcome::Deferred),
+            Err(e) if is_deferrable(&e) => Ok(Outcome::Deferred),
+            Err(e) => Err(e.into()),
+        },
+        other => other,
+    };
     stats.collect.observe(started.elapsed());
     r
 }
@@ -303,23 +329,26 @@ async fn collect_one_inner<S: KvStore>(
     nodes: &HashMap<u64, NodeRecord>,
     groups: &HashMap<u64, GroupRecord>,
     generation: &GenId,
-    now_ms: u64,
+    cutoff_ms: u64,
     stats: &GcStats,
 ) -> Result<Outcome, ControlError> {
     // A multipart root first retires its parts in bounded steps (I-MP2);
     // its own metadata is finished only once no reference remains.
-    let root = match finish_root_parts(meta, generation, now_ms, stats).await {
-        Ok(root) => root,
+    let root = match finish_root_parts(meta, generation, cutoff_ms, stats).await {
+        Ok(Some(root)) => root,
+        Ok(None) => return Ok(Outcome::Deferred),
         Err(e) if is_deferrable(&e) => return Ok(Outcome::Deferred),
         Err(e) => return Err(e.into()),
     };
     let t = std::time::Instant::now();
-    let verified = verify_unreferenced(meta, generation).await;
+    let verified = verify_unreferenced(meta, generation, cutoff_ms).await;
     stats.verify.observe(t.elapsed());
     bump(&stats.txn_verify, 1);
     let (chunks, cached) = match verified {
-        Ok(Some(found)) => found,
-        Ok(None) => return Ok(Outcome::Referenced),
+        Ok(Verification::Ready(chunks, cached)) => (chunks, cached),
+        Ok(Verification::Referenced) => return Ok(Outcome::Referenced),
+        Ok(Verification::NotDue) => return Ok(Outcome::Deferred),
+        Ok(Verification::Missing) => return Ok(Outcome::Stale),
         Err(e) if is_deferrable(&e) => return Ok(Outcome::Deferred),
         Err(e) => return Err(e.into()),
     };
@@ -379,29 +408,30 @@ pub const ROOT_FINISH_BATCH: usize = 256;
 /// transaction. A non-root or a non-retiring generation is a no-op here
 /// (`verify_unreferenced` decides what happens to it).
 /// Returns whether any step did work (the generation is a multipart root
-/// with parts left).
+/// with parts left), or `None` if the header's grace has not elapsed.
 async fn finish_root_parts<S: KvStore>(
     meta: &S,
     generation: &GenId,
-    now_ms: u64,
+    cutoff_ms: u64,
     stats: &GcStats,
-) -> Result<bool, MetaError> {
+) -> Result<Option<bool>, MetaError> {
     let mut root = false;
     loop {
         let t = std::time::Instant::now();
         let step =
-            multipart::finish_root_step_counted(meta, generation, ROOT_FINISH_BATCH, now_ms).await;
+            multipart::finish_root_step_due(meta, generation, ROOT_FINISH_BATCH, cutoff_ms).await;
         stats.root_step.observe(t.elapsed());
         bump(&stats.txn_root_step, 1);
         match step {
-            Ok((more, retired)) => {
+            Ok(None) => return Ok(None),
+            Ok(Some((more, retired))) => {
                 bump(&stats.parts_retired, retired as u64);
                 root |= retired > 0;
                 if !more {
-                    return Ok(root);
+                    return Ok(Some(root));
                 }
             }
-            Err(MetaError::WrongGenerationState(..)) => return Ok(root),
+            Err(MetaError::WrongGenerationState(..)) => return Ok(Some(root)),
             Err(e) => return Err(e),
         }
     }
@@ -494,33 +524,45 @@ fn is_deferrable(e: &MetaError) -> bool {
     )
 }
 
-/// In one transaction: confirm that `generation` is retiring and that no
+enum Verification {
+    Ready(Vec<ChunkRecord>, Vec<(u32, CachePlacement)>),
+    Referenced,
+    NotDue,
+    Missing,
+}
+
+/// In one transaction: confirm that `generation` is due and that no
 /// current pointer or version record of its key references it, and return
-/// its chunk records. `None` means "do not touch".
+/// its chunk records.
 ///
 /// A retiring generation can never become referenced again (no recipe moves
 /// a generation out of `Retiring`), so the check does not need to be in the
 /// same transaction as the deletions that follow.
-type Unreferenced = (Vec<ChunkRecord>, Vec<(u32, CachePlacement)>);
-
 async fn verify_unreferenced<S: KvStore>(
     meta: &S,
     generation: &GenId,
-) -> Result<Option<Unreferenced>, MetaError> {
-    transact(meta, *generation, |tx, generation| {
+    cutoff_ms: u64,
+) -> Result<Verification, MetaError> {
+    transact(meta, *generation, move |tx, generation| {
         Box::pin(async move {
             let Some(header) = tx.get(&keys::gen_header(generation)).await? else {
-                // Already finished (idempotent re-run): nothing to delete.
-                return Ok(Some((Vec::new(), Vec::new())));
+                // Already finished: finish clears its own queue entry in
+                // the same transaction, so this entry is stale.
+                return Ok(Verification::Missing);
             };
             let header: GenerationHeader = decode(&header)?;
-            if !matches!(header.state, GenState::Retiring { .. }) {
-                return Ok(None);
+            let GenState::Retiring { since_ms } = header.state else {
+                return Ok(Verification::Referenced);
+            };
+            // A stale queue entry may have selected a committed object
+            // that only retired after the multipart step's read version.
+            if since_ms > cutoff_ms {
+                return Ok(Verification::NotDue);
             }
             // I-MP1 (RFC-007 §5.3.4): a part named by an open upload's part
             // record or by its root's reference is never collected.
             if multipart::part_is_referenced(tx, &header, generation).await? {
-                return Ok(None);
+                return Ok(Verification::Referenced);
             }
             if let Some(p) = tx
                 .get(&keys::object_current(header.bucket_id, &header.key))
@@ -528,7 +570,7 @@ async fn verify_unreferenced<S: KvStore>(
             {
                 let pointer: CurrentPointer = decode(&p)?;
                 if pointer.generation == *generation {
-                    return Ok(None);
+                    return Ok(Verification::Referenced);
                 }
             }
             for (_, v) in tx
@@ -541,18 +583,27 @@ async fn verify_unreferenced<S: KvStore>(
             {
                 let record: VersionRecord = decode(&v)?;
                 if record.generation == *generation {
-                    return Ok(None);
+                    return Ok(Verification::Referenced);
                 }
             }
             let mut out = Vec::new();
-            for (_, v) in tx
+            for (key, v) in tx
                 .get_range(&keys::gen_chunks_range(generation), usize::MAX, false)
                 .await?
             {
-                out.push(decode::<ChunkRecord>(&v)?);
+                // A misplaced record must never direct delete RPCs at a
+                // different generation. Validate the whole batch first;
+                // aborted writes can have sparse indices.
+                let chunk: ChunkRecord = decode(&v)?;
+                let index = keys::chunk_index_from(&key)
+                    .ok_or_else(|| MetaError::Codec("invalid retired chunk key".into()))?;
+                if chunk.chunk_id != arca_lake_common::chunk_id(generation, index) {
+                    return Err(MetaError::Codec("misplaced retired chunk".into()));
+                }
+                out.push(chunk);
             }
             let cached = arca_lake_metadata::ops::cache::placements_in_tx(tx, generation).await?;
-            Ok(Some((out, cached)))
+            Ok(Verification::Ready(out, cached))
         })
     })
     .await
@@ -1105,7 +1156,7 @@ const RECLAIM_NODE_ERRORS: u64 = 8;
 ///
 /// A record whose judgement or reclaim fails is counted in `errors` and
 /// skipped (the next pass retries it); the node is left for the next pass
-/// only after [`RECLAIM_NODE_ERRORS`] consecutive node errors, or when its
+/// only after `RECLAIM_NODE_ERRORS` consecutive node errors, or when its
 /// listing fails.
 ///
 /// # Errors

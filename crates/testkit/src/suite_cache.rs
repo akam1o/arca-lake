@@ -816,7 +816,7 @@ pub async fn staging_recheck_and_retry<S: KvStore + 'static>(start: impl Starter
         .await
         .unwrap()
         .unwrap();
-    batch.restart(StagingMode::Verify);
+    batch.restart(StagingMode::Verify).await.unwrap();
     assert_eq!(batch.progress().last_checked_ms, None);
     assert!(batch.advance().await.unwrap());
     let prefix = batch.progress();
@@ -966,6 +966,76 @@ pub async fn staging_reader_capacity_fallback<S: KvStore + 'static>(start: impl 
             .unwrap(),
         2 * bytes
     );
+    c.shutdown().await;
+}
+
+/// A foreground acknowledgement arrives while the next speculative
+/// source read is in flight and is followed by a capacity refusal.
+pub async fn staging_reader_late_prefix<S: KvStore + 'static>(start: impl Starter<S>) {
+    use arca_lake_gateway::cluster::{StagingMode, StagingPool, StagingUsage};
+    use arca_lake_protocol::client::{FaultAction, Rpc};
+    use std::sync::Arc;
+    use tokio::sync::{Notify, Semaphore, watch};
+
+    let bytes = CHUNK - 7;
+    let c = start(ClusterOptions {
+        cache: Some(CacheTierConfig {
+            capacity_bytes: bytes,
+            ..ClusterOptions::default_cache()
+        }),
+        ..options()
+    })
+    .await;
+    s3::create_bucket(&c.backend, BUCKET).await.unwrap();
+    let versions = retained_inputs(&c).await;
+    let inputs: Vec<_> = versions.iter().collect();
+    let pool = StagingPool::new(&c.backend, 1, 3, 3 * bytes);
+    let batch = pool.admit(&inputs, StagingMode::Fill).await.unwrap();
+    let mut reader = batch.reader(0, 2, 2 * bytes);
+    assert!(reader.reshuffle(1, &[0, 2, 1]).unwrap());
+    let last = chunk_id(&inputs[1].version().generation, 0);
+    let blocked = Arc::new(Notify::new());
+    let permits = Arc::new(Semaphore::new(0));
+    let signal = blocked.clone();
+    let held = permits.clone();
+    c.backend
+        .node_clients()
+        .set_fault_hook(Some(Arc::new(move |ctx| {
+            if ctx.rpc == Rpc::GetShard && ctx.shard.is_some_and(|s| s.chunk_id == last) {
+                signal.notify_one();
+                return FaultAction::Hold(held.clone());
+            }
+            FaultAction::None
+        })));
+    let (tx, rx) = watch::channel(1);
+    let foreground = async {
+        blocked.notified().await;
+        let hits = c.backend.cache_stats().hits;
+        // The second position is the current version, already verified.
+        assert_eq!(
+            s3::get(&c.backend, BUCKET, "input").await.unwrap().0,
+            payload(1, 3)
+        );
+        assert_eq!(c.backend.cache_stats().hits, hits + 1);
+        tx.send(2).unwrap();
+        permits.add_permits(3);
+    };
+    let ((), report) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(foreground, reader.follow_after_first_report(rx, 3))
+    })
+    .await
+    .unwrap();
+    c.backend.node_clients().set_fault_hook(None);
+    assert_eq!(
+        report.error.unwrap().message(),
+        Some("cache admission rejected: over capacity")
+    );
+    assert_eq!(report.failed_index, Some(1));
+    assert_eq!(report.consumed, 2);
+    assert_eq!(report.stats.acknowledged_bytes, u128::from(bytes));
+    assert_eq!(report.stats.abandoned_bytes, 0);
+    assert_eq!(report.stats.pending_bytes, 0);
+    assert_eq!(pool.usage(), StagingUsage::default());
     c.shutdown().await;
 }
 
@@ -1327,7 +1397,54 @@ pub async fn staging_pool_overlapping_jobs<S: KvStore + 'static>(start: impl Sta
     assert_eq!(reader.stats().abandoned_bytes, 0);
     drop(reader);
     assert_eq!(capped.usage(), StagingUsage::default());
+    check_fill_restart(&c, [a, d, b], bytes).await;
     c.shutdown().await;
+}
+
+async fn check_fill_restart<S: KvStore + 'static>(
+    c: &TestCluster<S>,
+    inputs: [&arca_lake_metadata::ops::dataset::Retained; 3],
+    bytes: u64,
+) {
+    use arca_lake_gateway::cluster::{StagingFailure, StagingMode, StagingPool, StagingUsage};
+    let pool = StagingPool::new(&c.backend, 1, 3, 3 * bytes);
+    let mut batch = pool.admit(&inputs, StagingMode::Verify).await.unwrap();
+    assert!(batch.advance().await.unwrap());
+    let prefix = batch.progress();
+    let usage = pool.usage();
+    let store = c.meta.as_ref();
+    // The middle generation is cold. Losing the final version must block
+    // the whole switch to fill, even though the prefix is still readable.
+    let cold = inputs[1].version().generation;
+    assert!(meta_cache::get(store, &cold, 0).await.unwrap().is_none());
+    arca_lake_metadata::ops::object::delete_version(
+        store,
+        BUCKET,
+        "input",
+        &inputs[2].version().version_id,
+        now_ms(),
+    )
+    .await
+    .unwrap();
+    for mode in [StagingMode::Fill, StagingMode::AdmittedFill] {
+        let err = batch.restart(mode).await.unwrap_err();
+        assert_eq!(
+            StagingFailure::from_error(&err),
+            Some(StagingFailure::VersionGone)
+        );
+        assert_eq!(batch.progress(), prefix);
+        assert_eq!(pool.usage(), usage);
+        assert_eq!(pool.pending(), 0);
+    }
+    assert!(batch.advance().await.is_err());
+    assert!(meta_cache::get(store, &cold, 0).await.unwrap().is_none());
+    drop(batch);
+    assert_eq!(pool.usage(), StagingUsage::default());
+    let mut retry = pool.admit(&inputs[..2], StagingMode::Verify).await.unwrap();
+    retry.restart(StagingMode::Fill).await.unwrap();
+    assert!(retry.advance().await.unwrap());
+    assert!(retry.advance().await.unwrap());
+    assert_eq!(retry.progress().inserted_bytes, bytes);
 }
 
 /// A readable copy is not fully protected if a redundant member is down.
@@ -1571,6 +1688,16 @@ pub async fn staging_multipart_tail_retry<S: KvStore + 'static>(start: impl Star
         c.backend.cache_stats().populated == 2
     })
     .await;
+    // Sparse placements restart at each part: index 1 in the first,
+    // then index 0 in the second. Neither byte should need durable I/O.
+    let cold = c.backend.cache_stats();
+    let repeated = s3::get_range(&c.backend, BUCKET, key, split - 1, split)
+        .await
+        .unwrap();
+    assert_eq!(repeated, range);
+    let warm = c.backend.cache_stats();
+    assert_eq!(warm.hits - cold.hits, 2);
+    assert_eq!(warm.get_durable_bytes, cold.get_durable_bytes);
     s3::put(
         &c.backend,
         BUCKET,
@@ -1675,6 +1802,28 @@ pub async fn staging_multipart_tail_retry<S: KvStore + 'static>(start: impl Star
     assert_eq!(c.backend.cache_stats().hits - recovered.hits, 4);
     drop((reader, batch));
     assert_eq!(pool.usage(), StagingUsage::default());
+    // A reader can hold the resolved root while GC collects the part
+    // references. A fresh admission must distinguish that from corruption.
+    arca_lake_metadata::ops::object::delete_version(
+        store,
+        BUCKET,
+        key,
+        &binding.version().version_id,
+        now_ms(),
+    )
+    .await
+    .unwrap();
+    assert!(c.gc(now_ms() + 120_000, 0).await.collected > 0);
+    for mode in [StagingMode::Verify, StagingMode::Fill] {
+        use arca_lake_gateway::cluster::StagingFailure;
+        let error = pool.admit(&[&binding], mode).await.err().unwrap();
+        assert_eq!(
+            StagingFailure::from_error(&error),
+            Some(StagingFailure::VersionGone)
+        );
+        assert_eq!(pool.usage(), StagingUsage::default());
+    }
+    assert_eq!(s3::get(&c.backend, BUCKET, key).await.unwrap().0, "new");
     c.shutdown().await;
 }
 
@@ -2004,6 +2153,7 @@ macro_rules! cache_suite {
             staging_pool_overlapping_jobs,
             staging_reader_window,
             staging_reader_capacity_fallback,
+            staging_reader_late_prefix,
             staging_shared_reader_recovery,
             staging_multipart_tail_retry,
             staging_requires_second_replica,

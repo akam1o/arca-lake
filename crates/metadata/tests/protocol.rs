@@ -15,8 +15,8 @@ use std::future::Future;
 use arca_lake_metadata::MetaError;
 use arca_lake_metadata::mem::MemKv;
 use arca_lake_metadata::ops::object::{
-    CommitInfo, Precondition, abort_put, append_chunks, begin_put, commit_put, delete_object,
-    get_generation, head_object, read_manifest,
+    CommitInfo, Precondition, abort_put, append_chunks, begin_put, commit_pending_put, commit_put,
+    delete_object, get_generation, head_object, read_manifest,
 };
 use arca_lake_metadata::ops::{bucket, gc, list};
 use arca_lake_metadata::records::{ChunkRecord, DurablePlacement, GenState, Versioning};
@@ -71,6 +71,98 @@ async fn put(
     let recs: Vec<_> = (0..chunks).map(chunk).collect();
     append_chunks(kv, &p.generation, &recs, now).await?;
     commit_put(kv, &p.generation, &info(etag, chunks), pre, now).await
+}
+
+#[test]
+fn publication_checks_bucket_identity_before_current_pointer() {
+    use arca_lake_metadata::{KvStore, Txn, keys};
+    run(async {
+        let kv = MemKv::default();
+        for name in ["b", "other"] {
+            bucket::create_bucket(&kv, name, Versioning::Enabled, 1)
+                .await
+                .unwrap();
+        }
+        let p = begin_put(&kv, "b", "k", 2, LEASE).await.unwrap();
+        let id = keys::bucket_by_id(p.bucket_id);
+        let pointer = keys::object_current(p.bucket_id, "k");
+        let mut tx = kv.begin().await.unwrap();
+        let original = tx.get(&id).await.unwrap().unwrap();
+        let wrong = tx
+            .get(&keys::bucket_by_name("other"))
+            .await
+            .unwrap()
+            .unwrap();
+        tx.clear(&id);
+        tx.set(&pointer, b"bad");
+        tx.commit().await.unwrap();
+        let attrs = info("empty", 0);
+        let pre = Precondition::default();
+        let publish = || commit_put(&kv, &p.generation, &attrs, &pre, 3);
+        let direct = || commit_pending_put(&kv, &p, "k", &attrs, &pre, 3, None);
+        assert_eq!(direct().await.unwrap_err(), MetaError::NoSuchBucket);
+        assert_eq!(publish().await.unwrap_err(), MetaError::NoSuchBucket);
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&id, &wrong);
+        tx.clear(&pointer);
+        tx.commit().await.unwrap();
+        assert!(matches!(publish().await, Err(MetaError::Codec(_))));
+        assert!(matches!(direct().await, Err(MetaError::Codec(_))));
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&id, &original);
+        tx.set(&pointer, b"bad");
+        tx.commit().await.unwrap();
+        assert!(matches!(publish().await, Err(MetaError::Codec(_))));
+        assert!(matches!(direct().await, Err(MetaError::Codec(_))));
+        let mut tx = kv.begin().await.unwrap();
+        tx.clear(&pointer);
+        tx.commit().await.unwrap();
+        assert_eq!(publish().await.unwrap().generation, p.generation);
+    });
+}
+
+#[test]
+fn pending_publication_checks_owner_live_lease_and_competing_pointer() {
+    use arca_lake_metadata::ops::object::renew_lease;
+    run(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let p = begin_put(&kv, "b", "k", 2, 10).await.unwrap();
+        let mut wrong = p;
+        wrong.bucket_id += 1;
+        let attrs = info("empty", 0);
+        let pre = Precondition {
+            if_none_match_any: true,
+            ..Default::default()
+        };
+        for (pending, key) in [(&wrong, "k"), (&p, "k\0")] {
+            assert!(matches!(
+                commit_pending_put(&kv, pending, key, &attrs, &pre, 3, None).await,
+                Err(MetaError::InvalidArgument(_))
+            ));
+        }
+        renew_lease(&kv, &p.generation, 4, LEASE).await.unwrap();
+        let q = begin_put(&kv, "b", "k", 5, LEASE).await.unwrap();
+        let (a, b) = futures::join!(
+            commit_pending_put(&kv, &p, "k", &attrs, &pre, 12, None),
+            commit_pending_put(&kv, &q, "k", &attrs, &pre, 12, None)
+        );
+        assert!(matches!(
+            (a, b),
+            (Ok(_), Err(MetaError::PreconditionFailed))
+                | (Err(MetaError::PreconditionFailed), Ok(_))
+        ));
+        let mut expired = begin_put(&kv, "b", "k", 13, 1).await.unwrap();
+        expired.lease_until_ms = u64::MAX;
+        assert_eq!(
+            commit_pending_put(&kv, &expired, "k", &attrs, &pre, 14, None)
+                .await
+                .unwrap_err(),
+            MetaError::LeaseExpired
+        );
+    });
 }
 
 #[test]

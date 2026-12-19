@@ -205,18 +205,21 @@ impl PopulationQueue {
             (job.done)(None);
             return false;
         };
-        match sender.try_send(job) {
-            Ok(()) => {
+        match sender.try_reserve() {
+            Ok(slot) => {
+                // Account before publishing: a worker on another thread
+                // can take the job immediately and decrement a zero gauge.
                 self.shared.stats.enqueued.fetch_add(1, Relaxed);
                 self.shared.stats.queued.fetch_add(1, Relaxed);
+                slot.send(job);
                 true
             }
-            Err(mpsc::error::TrySendError::Full(job)) => {
+            Err(mpsc::error::TrySendError::Full(())) => {
                 self.shared.stats.dropped_full.fetch_add(1, Relaxed);
                 (job.done)(None);
                 false
             }
-            Err(mpsc::error::TrySendError::Closed(job)) => {
+            Err(mpsc::error::TrySendError::Closed(())) => {
                 self.shared.stats.dropped_shutdown.fetch_add(1, Relaxed);
                 (job.done)(None);
                 false

@@ -3,18 +3,48 @@
 //! Every mutation bumps the map version so that gateways can poll one key
 //! to learn that their cached cluster map is stale.
 
+use std::collections::HashMap;
+
 use crate::error::Result;
 use crate::kv::{KeyRange, KvStore, Txn};
 use crate::ops::{read, write};
 use crate::records::{GroupRecord, NodeRecord, decode};
 use crate::{MetaError, keys, transact};
 
-async fn bump_map_version<X: Txn>(tx: &mut X) -> Result<u64> {
-    let next = tx
-        .get(&keys::map_version())
+fn checked_node(key: &[u8], raw: &[u8]) -> Result<NodeRecord> {
+    let node = decode::<NodeRecord>(raw)?;
+    if key != keys::node(node.id) {
+        return Err(MetaError::Codec("inconsistent cluster node ID".into()));
+    }
+    Ok(node)
+}
+
+pub(super) async fn read_node<X: Txn>(tx: &mut X, id: u64) -> Result<Option<NodeRecord>> {
+    let key = keys::node(id);
+    tx.get(&key)
         .await?
-        .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
-        .map_or(1, |b| u64::from_le_bytes(b) + 1);
+        .map(|raw| checked_node(&key, &raw))
+        .transpose()
+}
+
+pub(super) fn checked_group(key: &[u8], raw: &[u8]) -> Result<GroupRecord> {
+    let group = decode::<GroupRecord>(raw)?;
+    if key != keys::group(group.id) {
+        return Err(MetaError::Codec("inconsistent cluster group ID".into()));
+    }
+    Ok(group)
+}
+
+pub(super) async fn read_group<X: Txn>(tx: &mut X, id: u64) -> Result<GroupRecord> {
+    let key = keys::group(id);
+    let raw = tx.get(&key).await?.ok_or(MetaError::NoSuchGroup(id))?;
+    checked_group(&key, &raw)
+}
+
+async fn bump_map_version<X: Txn>(tx: &mut X) -> Result<u64> {
+    let next = decode_map_version(tx.get(&keys::map_version()).await?.as_deref())?
+        .checked_add(1)
+        .ok_or_else(|| MetaError::Codec("cluster map version exhausted".into()))?;
     tx.set(&keys::map_version(), &next.to_le_bytes());
     Ok(next)
 }
@@ -26,29 +56,101 @@ pub(crate) async fn bump_map_version_in_tx<X: Txn>(tx: &mut X) -> Result<u64> {
 }
 
 async fn next_id<X: Txn>(tx: &mut X, counter: &[u8]) -> Result<u64> {
-    let next = tx
-        .get(counter)
-        .await?
-        .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
-        .map_or(1, |b| u64::from_le_bytes(b) + 1);
+    let previous = match tx.get(counter).await? {
+        None => 0,
+        Some(raw) => u64::from_le_bytes(
+            raw.as_slice()
+                .try_into()
+                .map_err(|_| MetaError::Codec("invalid cluster ID counter".into()))?,
+        ),
+    };
+    let next = previous
+        .checked_add(1)
+        .ok_or_else(|| MetaError::Codec("cluster ID counter exhausted".into()))?;
     tx.set(counter, &next.to_le_bytes());
     Ok(next)
+}
+
+async fn next_group_id<X: Txn>(tx: &mut X) -> Result<u64> {
+    let id = next_id(tx, &keys::group_counter()).await?;
+    // A missing or rolled-back counter must not overwrite an existing
+    // placement group or allocate an earlier hole in the group table.
+    let mut range = KeyRange::prefix(&keys::groups_prefix());
+    range.begin = keys::group(id);
+    if !tx.get_range(&range, 1, false).await?.is_empty() {
+        return Err(MetaError::Codec("group ID counter behind groups".into()));
+    }
+    Ok(id)
+}
+
+pub(super) fn decode_map_version(value: Option<&[u8]>) -> Result<u64> {
+    match value {
+        None => Ok(0),
+        Some(raw) => {
+            Ok(u64::from_le_bytes(raw.try_into().map_err(|_| {
+                MetaError::Codec("invalid cluster map version".into())
+            })?))
+        }
+    }
+}
+
+/// Routing records and the version that identifies them, at one read version.
+pub struct MapSnapshot {
+    /// Current map counter.
+    pub version: u64,
+    /// Nodes by registered ID.
+    pub nodes: HashMap<u64, NodeRecord>,
+    /// Groups by assigned ID.
+    pub groups: HashMap<u64, GroupRecord>,
+}
+
+/// Load both routing tables and their version together. A concurrent map
+/// change must not pair new group members with an older node table.
+///
+/// # Errors
+///
+/// Backend errors, malformed records or mismatched record IDs.
+pub async fn map_snapshot<S: KvStore>(store: &S) -> Result<MapSnapshot> {
+    let ([nodes, groups], values) = transact(store, (), |tx, ()| {
+        Box::pin(async move {
+            Ok(tx
+                .get_range_pair_with_values(
+                    &KeyRange::prefix(&keys::nodes_prefix()),
+                    &KeyRange::prefix(&keys::groups_prefix()),
+                    usize::MAX,
+                    &[keys::map_version()],
+                )
+                .await?)
+        })
+    })
+    .await?;
+    let [version] = values.as_slice() else {
+        return Err(MetaError::Codec("incomplete cluster map lookup".into()));
+    };
+    let mut map = MapSnapshot {
+        version: decode_map_version(version.as_deref())?,
+        nodes: HashMap::with_capacity(nodes.len()),
+        groups: HashMap::with_capacity(groups.len()),
+    };
+    for (key, raw) in nodes {
+        let node = checked_node(&key, &raw)?;
+        map.nodes.insert(node.id, node);
+    }
+    for (key, raw) in groups {
+        let group = checked_group(&key, &raw)?;
+        map.groups.insert(group.id, group);
+    }
+    Ok(map)
 }
 
 /// Current cluster-map version (0 when nothing was ever registered).
 ///
 /// # Errors
 ///
-/// Backend errors.
+/// Backend errors or a malformed counter.
 pub async fn map_version<S: KvStore>(store: &S) -> Result<u64> {
     transact(store, (), |tx, ()| {
-        Box::pin(async move {
-            Ok(tx
-                .get(&keys::map_version())
-                .await?
-                .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
-                .map_or(0, u64::from_le_bytes))
-        })
+        Box::pin(async move { decode_map_version(tx.get(&keys::map_version()).await?.as_deref()) })
     })
     .await
 }
@@ -74,7 +176,7 @@ pub async fn register_node<S: KvStore>(
                 .get_range(&KeyRange::prefix(&keys::nodes_prefix()), usize::MAX, false)
                 .await?
                 .into_iter()
-                .map(|(_, v)| decode::<NodeRecord>(&v))
+                .map(|(k, v)| checked_node(&k, &v))
                 .collect::<Result<Vec<_>>>()?;
             let existing = all.iter().find(|n| n.address == *address).cloned();
             // No new node while a finalize is past its cut-off: its last
@@ -115,6 +217,9 @@ pub async fn register_node<S: KvStore>(
                 n.id
             } else {
                 let id = next_id(tx, &keys::node_counter()).await?;
+                if all.iter().any(|n| n.id >= id) {
+                    return Err(MetaError::Codec("node ID counter behind nodes".into()));
+                }
                 crate::ops::node_lifecycle::new_identity_in_tx(tx, id).await?;
                 id
             };
@@ -158,7 +263,7 @@ async fn missing_domain_labels<X: crate::kv::Txn>(
         .get_range(&KeyRange::prefix(&keys::groups_prefix()), usize::MAX, false)
         .await?
         .into_iter()
-        .map(|(_, v)| decode::<GroupRecord>(&v))
+        .map(|(k, v)| checked_group(&k, &v))
         .collect::<Result<Vec<_>>>()?;
     let mut needed: std::collections::BTreeMap<&str, Vec<u64>> = std::collections::BTreeMap::new();
     for g in groups.iter().filter(|g| g.members.len() > 1) {
@@ -197,7 +302,7 @@ pub async fn list_nodes<S: KvStore>(store: &S) -> Result<Vec<NodeRecord>> {
             tx.get_range(&KeyRange::prefix(&keys::nodes_prefix()), usize::MAX, false)
                 .await?
                 .into_iter()
-                .map(|(_, v)| decode::<NodeRecord>(&v))
+                .map(|(k, v)| checked_node(&k, &v))
                 .collect()
         })
     })
@@ -214,7 +319,7 @@ pub async fn create_group<S: KvStore>(store: &S, group: GroupRecord) -> Result<G
     transact(store, group, |tx, group| {
         Box::pin(async move {
             let mut g = group.clone();
-            g.id = next_id(tx, &keys::group_counter()).await?;
+            g.id = next_group_id(tx).await?;
             g.epoch = 1;
             write(tx, &keys::group(g.id), &g)?;
             bump_map_version(tx).await?;
@@ -240,7 +345,7 @@ pub async fn create_group_in_domain<S: KvStore>(
         Box::pin(async move {
             let (group, label, now_ms) = env;
             let mut g = group.clone();
-            g.id = next_id(tx, &keys::group_counter()).await?;
+            g.id = next_group_id(tx).await?;
             g.epoch = 1;
             write(tx, &keys::group(g.id), &g)?;
             crate::ops::group_domain::put_in_tx(
@@ -270,7 +375,7 @@ pub async fn list_groups<S: KvStore>(store: &S) -> Result<Vec<GroupRecord>> {
             tx.get_range(&KeyRange::prefix(&keys::groups_prefix()), usize::MAX, false)
                 .await?
                 .into_iter()
-                .map(|(_, v)| decode::<GroupRecord>(&v))
+                .map(|(k, v)| checked_group(&k, &v))
                 .collect()
         })
     })
@@ -283,14 +388,7 @@ pub async fn list_groups<S: KvStore>(store: &S) -> Result<Vec<GroupRecord>> {
 ///
 /// [`MetaError::NoSuchGroup`].
 pub async fn get_group<S: KvStore>(store: &S, id: u64) -> Result<GroupRecord> {
-    transact(store, id, |tx, id| {
-        Box::pin(async move {
-            read(tx, &keys::group(*id))
-                .await?
-                .ok_or(MetaError::NoSuchGroup(*id))
-        })
-    })
-    .await
+    transact(store, id, |tx, id| Box::pin(read_group(tx, *id))).await
 }
 
 /// Apply `change` to a group record in one transaction. Returning `false`
@@ -307,10 +405,12 @@ where
     transact(store, (id, change), |tx, env| {
         Box::pin(async move {
             let (id, change) = env;
-            let mut group: GroupRecord = read(tx, &keys::group(*id))
-                .await?
-                .ok_or(MetaError::NoSuchGroup(*id))?;
-            if change(&mut group) {
+            let mut group = read_group(tx, *id).await?;
+            let changed = change(&mut group);
+            if group.id != *id {
+                return Err(MetaError::InvalidArgument("cannot change group ID".into()));
+            }
+            if changed {
                 write(tx, &keys::group(*id), &group)?;
                 bump_map_version(tx).await?;
             }
@@ -330,7 +430,7 @@ pub async fn touch_node<S: KvStore>(store: &S, node_id: u64, now_ms: u64) -> Res
     transact(store, (node_id, now_ms), |tx, env| {
         Box::pin(async move {
             let (node_id, now_ms) = *env;
-            let Some(mut record) = read::<NodeRecord, _>(tx, &keys::node(node_id)).await? else {
+            let Some(mut record) = read_node(tx, node_id).await? else {
                 return Ok(());
             };
             if record.last_seen_ms < now_ms {

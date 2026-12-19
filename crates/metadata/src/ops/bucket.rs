@@ -90,6 +90,13 @@ pub async fn set_versioning<S: KvStore>(
         Box::pin(async move {
             let (name, versioning) = *env;
             let mut record = bucket_by_name(tx, name).await?;
+            // S3 never returns a bucket to unversioned. Disabled writes do
+            // not read history, so retained versions could lose their data.
+            if versioning == Versioning::Disabled && record.versioning != Versioning::Disabled {
+                return Err(MetaError::InvalidArgument(
+                    "versioning cannot return to Disabled".into(),
+                ));
+            }
             record.versioning = versioning;
             write(tx, &keys::bucket_by_name(name), &record)?;
             write(tx, &keys::bucket_by_id(record.id), &record)?;

@@ -131,6 +131,161 @@ async fn writes_work(c: &TestCluster) -> bool {
         .is_ok()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_that_leaves_service_after_fencing_cannot_join_the_group() {
+    use arca_lake_metadata::ops::{cluster as routing, node_lifecycle};
+    enum Change {
+        Device,
+        Quarantine,
+        Drain,
+    }
+    for change in [Change::Device, Change::Quarantine, Change::Drain] {
+        let c = cluster().await;
+        let body = Bytes::from_static(b"before the fence");
+        s3::put(
+            &c.backend,
+            BUCKET,
+            "kept",
+            body.clone(),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+        let g = c.groups().await.remove(0);
+        let spare = c
+            .nodes
+            .iter()
+            .find(|n| !g.members.iter().any(|m| m.node_id == n.id))
+            .unwrap()
+            .id;
+        let replacement = GroupMember {
+            node_id: spare,
+            device_id: 0,
+        };
+        membership::request_replace(c.meta.as_ref(), g.id, 0, Some(spare), "operator", now_ms())
+            .await
+            .unwrap();
+        let result = replace_member_with(
+            c.meta.as_ref(),
+            &c.clients,
+            g.id,
+            0,
+            replacement,
+            &RepairOptions::default(),
+            async |step| {
+                if step == RepairStep::Fenced {
+                    match change {
+                        Change::Device => {
+                            let node = routing::list_nodes(c.meta.as_ref())
+                                .await?
+                                .into_iter()
+                                .find(|n| n.id == spare)
+                                .unwrap();
+                            routing::register_node(
+                                c.meta.as_ref(),
+                                &node.address,
+                                node.labels,
+                                vec![],
+                                now_ms(),
+                            )
+                            .await?;
+                        }
+                        Change::Quarantine => {
+                            node_lifecycle::quarantine(c.meta.as_ref(), spare, "test", now_ms())
+                                .await?;
+                        }
+                        Change::Drain => {
+                            membership::drain_node(c.meta.as_ref(), spare, "test", now_ms())
+                                .await?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(ControlError::Meta(
+                    arca_lake_metadata::MetaError::InvalidArgument(_)
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(c.groups().await.remove(0), g);
+        assert_eq!(epoch_intent::open(c.meta.as_ref()).await.unwrap().len(), 1);
+        let ctl = spawn(Arc::clone(&c.meta), ctl()).await.unwrap();
+        wait_until(
+            "the rejected move settled",
+            Duration::from_secs(30),
+            async || {
+                epoch_intent::open(c.meta.as_ref())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            },
+        )
+        .await;
+        let after = c.groups().await.remove(0);
+        assert_eq!(after.members, g.members);
+        assert_eq!(after.epoch, g.epoch + 1);
+        assert_eq!(
+            membership::replace_requests(c.meta.as_ref())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(writes_work(&c).await);
+        assert_eq!(s3::get(&c.backend, BUCKET, "kept").await.unwrap().0, body);
+        ctl.shutdown().await;
+        c.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_move_cannot_borrow_a_request_for_a_different_target() {
+    let c = TestCluster::start(ClusterOptions {
+        groups: 1,
+        ..ClusterOptions::rs(5, 2, 1, 128 * KIB, 0)
+    })
+    .await;
+    s3::create_bucket(&c.backend, BUCKET).await.unwrap();
+    let g = c.groups().await.remove(0);
+    let (objects, epoch, first) = interrupted_move(&c).await;
+    let wanted = c
+        .nodes
+        .iter()
+        .find(|n| n.id != first.node_id && !g.members.iter().any(|m| m.node_id == n.id))
+        .unwrap()
+        .id;
+    membership::request_replace(c.meta.as_ref(), g.id, 0, Some(wanted), "operator", now_ms())
+        .await
+        .unwrap();
+    let ctl = spawn(Arc::clone(&c.meta), ctl()).await.unwrap();
+    wait_until(
+        "the requested replacement completed",
+        Duration::from_secs(30),
+        async || {
+            membership::replace_requests(c.meta.as_ref())
+                .await
+                .unwrap()
+                .is_empty()
+        },
+    )
+    .await;
+    let after = c.groups().await.remove(0);
+    assert_eq!(after.members[0].node_id, wanted);
+    assert_eq!(after.epoch, epoch + 2);
+    assert!(writes_work(&c).await);
+    for (key, data) in objects {
+        assert_eq!(s3::get(&c.backend, BUCKET, &key).await.unwrap().0, data);
+    }
+    ctl.shutdown().await;
+    c.shutdown().await;
+}
+
 /// No longer wanted (no request, no drain, the member healthy): the leader
 /// settles the epoch with the membership unchanged; writes resume.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

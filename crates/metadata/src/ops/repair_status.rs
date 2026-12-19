@@ -17,8 +17,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::kv::{KeyRange, KvStore, Txn as _};
-use crate::ops::{read, write};
+use crate::kv::{KeyRange, KvStore, Txn};
+use crate::ops::write;
 use crate::records::{Record, decode};
 use crate::{keys, transact};
 
@@ -153,6 +153,23 @@ fn reported(mut s: RepairStatus) -> RepairStatus {
     s
 }
 
+fn checked_status(key: &[u8], raw: &[u8]) -> Result<RepairStatus> {
+    let status = decode::<RepairStatus>(raw)?;
+    if key != keys::repair_status(status.group) {
+        return Err(crate::MetaError::Codec(
+            "inconsistent repair status group ID".into(),
+        ));
+    }
+    Ok(status)
+}
+
+async fn read_status<X: Txn>(tx: &mut X, key: &[u8]) -> Result<Option<RepairStatus>> {
+    tx.get(key)
+        .await?
+        .map(|raw| checked_status(key, &raw))
+        .transpose()
+}
+
 /// The status of `group`, if any.
 ///
 /// # Errors
@@ -160,7 +177,7 @@ fn reported(mut s: RepairStatus) -> RepairStatus {
 /// Backend errors.
 pub async fn get<S: KvStore>(store: &S, group: u64) -> Result<Option<RepairStatus>> {
     transact(store, group, |tx, group| {
-        Box::pin(async move { read(tx, &keys::repair_status(*group)).await })
+        Box::pin(async move { read_status(tx, &keys::repair_status(*group)).await })
     })
     .await
     .map(|s| s.map(reported))
@@ -173,7 +190,11 @@ pub async fn get<S: KvStore>(store: &S, group: u64) -> Result<Option<RepairStatu
 /// Backend errors; `Fenced` for a former leader.
 pub async fn put<S: KvStore>(store: &S, status: &RepairStatus) -> Result<()> {
     transact(store, status, |tx, status| {
-        Box::pin(async move { write(tx, &keys::repair_status(status.group), &stored(status)) })
+        Box::pin(async move {
+            let key = keys::repair_status(status.group);
+            read_status(tx, &key).await?;
+            write(tx, &key, &stored(status))
+        })
     })
     .await
 }
@@ -186,7 +207,10 @@ pub async fn put<S: KvStore>(store: &S, status: &RepairStatus) -> Result<()> {
 pub async fn clear<S: KvStore>(store: &S, group: u64) -> Result<()> {
     transact(store, group, |tx, group| {
         Box::pin(async move {
-            tx.clear(&keys::repair_status(*group));
+            let key = keys::repair_status(*group);
+            if read_status(tx, &key).await?.is_some() {
+                tx.clear(&key);
+            }
             Ok(())
         })
     })
@@ -208,7 +232,7 @@ pub async fn list<S: KvStore>(store: &S) -> Result<Vec<RepairStatus>> {
             )
             .await?
             .into_iter()
-            .map(|(_, v)| decode::<RepairStatus>(&v).map(reported))
+            .map(|(key, v)| checked_status(&key, &v).map(reported))
             .collect()
         })
     })
@@ -219,6 +243,54 @@ pub async fn list<S: KvStore>(store: &S) -> Result<Vec<RepairStatus>> {
 mod tests {
     use super::*;
     use crate::mem::MemKv;
+    use crate::ops::read;
+
+    #[test]
+    fn foreign_status_cannot_redirect_repair_or_be_discarded() {
+        futures::executor::block_on(async {
+            let kv = MemKv::default();
+            let first = RepairStatus {
+                group: 1,
+                epoch: 2,
+                target: 4,
+                untrusted: vec![3],
+                ..RepairStatus::default()
+            };
+            put(&kv, &first).await.unwrap();
+            let mut key = keys::repair_status(2);
+            let mut tx = kv.begin().await.unwrap();
+            let raw = tx.get(&keys::repair_status(1)).await.unwrap().unwrap();
+            tx.set(&key, &raw);
+            tx.commit().await.unwrap();
+            let result = list(&kv).await;
+            assert!(
+                matches!(result, Err(crate::MetaError::Codec(_))),
+                "{result:?}"
+            );
+            assert!(matches!(get(&kv, 2).await, Err(crate::MetaError::Codec(_))));
+            assert!(matches!(
+                clear(&kv, 2).await,
+                Err(crate::MetaError::Codec(_))
+            ));
+            let second = RepairStatus {
+                group: 2,
+                ..RepairStatus::default()
+            };
+            assert!(matches!(
+                put(&kv, &second).await,
+                Err(crate::MetaError::Codec(_))
+            ));
+            let mut tx = kv.begin().await.unwrap();
+            assert_eq!(tx.get(&key).await.unwrap(), Some(raw.clone()));
+            tx.clear(&key);
+            key = keys::repair_status(1);
+            key.push(0);
+            tx.set(&key, &raw);
+            tx.commit().await.unwrap();
+            assert!(matches!(list(&kv).await, Err(crate::MetaError::Codec(_))));
+            assert_eq!(get(&kv, 1).await.unwrap(), Some(first));
+        });
+    }
 
     /// Stored as a reason 0.1.0 decodes, reported as written (ADR-0038).
     #[test]

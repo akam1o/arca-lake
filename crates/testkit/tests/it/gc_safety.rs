@@ -93,6 +93,260 @@ async fn pending_generation_is_never_collected_before_its_lease_whatever_the_gra
 }
 
 #[tokio::test]
+async fn retired_chunk_cannot_redirect_gc_to_the_live_overwrite() {
+    use arca_lake_controller::ControlError;
+    use arca_lake_metadata::MetaError;
+
+    let c = cluster(1).await;
+    let opts = PutOptions::default();
+    s3::put(&c.backend, BUCKET, "obj", payload(2 << 20, 1), &opts)
+        .await
+        .unwrap();
+    let old = c.manifest(BUCKET, "obj").await.pointer.generation;
+    let data = payload(200 << 10, 2);
+    s3::put(&c.backend, BUCKET, "obj", data.clone(), &opts)
+        .await
+        .unwrap();
+    let live = c.manifest(BUCKET, "obj").await.pointer.generation;
+    let baseline = c.total_shards().await;
+    let last = keys::gen_chunk(&old, 1);
+    let mut tx = c.meta.begin().await.unwrap();
+    let saved = tx.get(&last).await.unwrap().unwrap();
+    let foreign = tx.get(&keys::gen_chunk(&live, 0)).await.unwrap().unwrap();
+    tx.set(&last, &foreign);
+    tx.commit().await.unwrap();
+
+    let due = now_ms() + 120_000;
+    let result = gc::run_once(c.meta.as_ref(), &c.clients, due, 0, 10).await;
+    assert_eq!(c.total_shards().await, baseline);
+    assert!(matches!(
+        result,
+        Err(ControlError::Meta(MetaError::Codec(_)))
+    ));
+    assert_eq!(s3::get(&c.backend, BUCKET, "obj").await.unwrap().0, data);
+    let mut tx = c.meta.begin().await.unwrap();
+    assert_eq!(tx.get(&last).await.unwrap().unwrap(), foreign);
+    let first = tx.get(&keys::gen_chunk(&old, 0)).await.unwrap().unwrap();
+    tx.set(&last, &first);
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        gc::run_once(c.meta.as_ref(), &c.clients, due, 0, 10).await,
+        Err(ControlError::Meta(MetaError::Codec(_)))
+    ));
+    assert_eq!(c.total_shards().await, baseline);
+    let mut tx = c.meta.begin().await.unwrap();
+    tx.set(&last, &saved);
+    let mut malformed = last.clone();
+    malformed.push(0);
+    tx.set(&malformed, &saved);
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        gc::run_once(c.meta.as_ref(), &c.clients, due, 0, 10).await,
+        Err(ControlError::Meta(MetaError::Codec(_)))
+    ));
+    assert_eq!(c.total_shards().await, baseline);
+    let mut tx = c.meta.begin().await.unwrap();
+    tx.clear(&malformed);
+    tx.commit().await.unwrap();
+    let report = c.gc(due, 0).await;
+    assert_eq!(report.collected, 1);
+    assert_eq!(report.shards_deleted, 6);
+    assert_eq!(c.total_shards().await, 3);
+    assert_eq!(s3::get(&c.backend, BUCKET, "obj").await.unwrap().0, data);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn retirement_between_gc_checks_still_gets_the_full_grace() {
+    use arca_lake_metadata::{KvError, kv::Limits, mem::MemKv, ops::object};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct RetireBeforeVerify<'a> {
+        store: &'a MemKv,
+        stats: &'a gc::GcStats,
+        fired: AtomicBool,
+        now: u64,
+    }
+    impl KvStore for RetireBeforeVerify<'_> {
+        type Tx = <MemKv as KvStore>::Tx;
+        fn limits(&self) -> Limits {
+            self.store.limits()
+        }
+        async fn begin(&self) -> Result<Self::Tx, KvError> {
+            if self.stats.txn_root_step.load(Ordering::Relaxed) > 0
+                && !self.fired.swap(true, Ordering::Relaxed)
+            {
+                object::delete_object(self.store, BUCKET, "obj", self.now)
+                    .await
+                    .unwrap();
+            }
+            self.store.begin().await
+        }
+    }
+    let c = cluster(1).await;
+    s3::put(
+        &c.backend,
+        BUCKET,
+        "obj",
+        payload(200 << 10, 9),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    let generation = c.manifest(BUCKET, "obj").await.pointer.generation;
+    let mut tx = c.meta.begin().await.unwrap();
+    tx.set(&keys::retired(1, &generation), &[]);
+    tx.commit().await.unwrap();
+    let now = now_ms();
+    let grace = 600_000;
+    let stats = gc::GcStats::default();
+    let meta = RetireBeforeVerify {
+        store: &c.meta,
+        stats: &stats,
+        fired: AtomicBool::new(false),
+        now,
+    };
+    let report = gc::run_once_with(&meta, &c.clients, now, grace, 10, &stats)
+        .await
+        .unwrap();
+    assert!(meta.fired.load(Ordering::Relaxed));
+    assert_eq!(c.total_shards().await, 3, "{report:?}");
+    assert_eq!((report.deferred, report.shards_deleted), (1, 0));
+    let mut tx = c.meta.begin().await.unwrap();
+    tx.clear(&keys::retired(1, &generation));
+    tx.commit().await.unwrap();
+    assert_eq!(c.gc(now + grace - 1, grace).await.shards_deleted, 0);
+    assert_eq!(c.gc(now + grace, grace).await.shards_deleted, 3);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stale_queue_entry_is_removed_once_and_not_counted_as_collected() {
+    use arca_lake_metadata::ops::object;
+    let c = cluster(1).await;
+    s3::put(
+        &c.backend,
+        BUCKET,
+        "obj",
+        payload(200 << 10, 11),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    let generation = c.manifest(BUCKET, "obj").await.pointer.generation;
+    let now = now_ms();
+    object::delete_object(c.meta.as_ref(), BUCKET, "obj", now)
+        .await
+        .unwrap();
+    let mut tx = c.meta.begin().await.unwrap();
+    tx.set(&keys::retired(1, &generation), &[]);
+    tx.commit().await.unwrap();
+    let grace = 600_000;
+    let first = c.gc(now + grace, grace).await;
+    assert_eq!(
+        (first.collected, first.shards_deleted, first.stale_entries),
+        (1, 3, 0),
+        "{first:?}"
+    );
+    let second = c.gc(now + grace, grace).await;
+    assert_eq!(
+        (second.collected, second.stale_entries, second.deferred),
+        (0, 1, 0),
+        "{second:?}"
+    );
+    let third = c.gc(now + grace, grace).await;
+    assert_eq!(third, arca_lake_controller::gc::GcReport::default());
+    assert_eq!(
+        arca_lake_metadata::ops::gc::backlog(c.meta.as_ref(), 10)
+            .await
+            .unwrap()
+            .0,
+        0
+    );
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_noncanonical_queue_key_is_removed_by_its_own_bytes_once() {
+    use arca_lake_metadata::ops::{gc as meta_gc, object};
+    let c = cluster(1).await;
+    s3::put(
+        &c.backend,
+        BUCKET,
+        "obj",
+        payload(200 << 10, 12),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    let generation = c.manifest(BUCKET, "obj").await.pointer.generation;
+    let now = now_ms();
+    object::delete_object(c.meta.as_ref(), BUCKET, "obj", now)
+        .await
+        .unwrap();
+    // The integer 1 spelled with a redundant zero byte (0x16 0x00 0x01).
+    let canonical = keys::retired(1, &generation);
+    let at = canonical
+        .windows(3)
+        .position(|w| w == [0x15, 0x01, 0x01])
+        .unwrap();
+    let mut alias = canonical[..at].to_vec();
+    alias.extend_from_slice(&[0x16, 0x00, 0x01]);
+    alias.extend_from_slice(&canonical[at + 2..]);
+    assert_eq!(keys::retired_since_from(&alias), Some(1));
+    let mut tx = c.meta.begin().await.unwrap();
+    tx.set(&alias, &[]);
+    tx.commit().await.unwrap();
+    // Other indexes share the tuple shape; the queue API must not touch them.
+    for other in [
+        keys::pending(1, &generation),
+        keys::repair_task(1, &generation),
+    ] {
+        let mut tx = c.meta.begin().await.unwrap();
+        tx.set(&other, &[]);
+        tx.commit().await.unwrap();
+        assert!(
+            !meta_gc::clear_stale_entry(c.meta.as_ref(), &other, &generation)
+                .await
+                .unwrap()
+        );
+        let mut tx = c.meta.begin().await.unwrap();
+        assert!(tx.get(&other).await.unwrap().is_some());
+        tx.clear(&other);
+        tx.commit().await.unwrap();
+    }
+    // While the generation retires at another time, the alias is stale but
+    // removing it must not touch the canonical entry or the header.
+    assert!(
+        meta_gc::clear_stale_entry(c.meta.as_ref(), &alias, &generation)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !meta_gc::clear_stale_entry(c.meta.as_ref(), &alias, &generation)
+            .await
+            .unwrap()
+    );
+    let mut tx = c.meta.begin().await.unwrap();
+    tx.set(&alias, &[]);
+    tx.commit().await.unwrap();
+    let grace = 600_000;
+    let first = c.gc(now + grace, grace).await;
+    assert_eq!((first.collected, first.shards_deleted), (1, 3), "{first:?}");
+    let second = c.gc(now + grace, grace).await;
+    assert_eq!(
+        (second.collected, second.stale_entries),
+        (0, 1),
+        "{second:?}"
+    );
+    assert_eq!(
+        c.gc(now + grace, grace).await,
+        arca_lake_controller::gc::GcReport::default()
+    );
+    assert_eq!(meta_gc::backlog(c.meta.as_ref(), 10).await.unwrap().0, 0);
+    c.shutdown().await;
+}
+
+#[tokio::test]
 async fn gc_refuses_to_collect_a_referenced_generation_even_when_queued() {
     let c = cluster(2).await;
     let data = payload(200 << 10, 3);
@@ -254,6 +508,59 @@ async fn concurrent_puts_and_deletes_then_gc_leave_exactly_the_visible_shards() 
         expected,
         "only the visible version's shards remain"
     );
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_queue_times_cannot_bypass_grace_for_objects_or_multipart_parts() {
+    let c = cluster(1).await;
+    let part = payload(200 << 10, 9);
+    s3::put(
+        &c.backend,
+        BUCKET,
+        "obj",
+        part.clone(),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    crate::gc_bench::multipart_upload(&c.backend, BUCKET, "mp", &part, 1).await;
+    let object = c.manifest(BUCKET, "obj").await.pointer.generation;
+    let root = c.manifest(BUCKET, "mp").await.pointer.generation;
+    let shards = c.total_shards().await;
+    s3::delete(&c.backend, BUCKET, "obj").await.unwrap();
+    s3::delete(&c.backend, BUCKET, "mp").await.unwrap();
+    let mut tx = c.meta.begin().await.unwrap();
+    for g in [&object, &root] {
+        tx.set(&keys::retired(1, g), &[]);
+    }
+    tx.commit().await.unwrap();
+    let grace = 600_000;
+    let now = now_ms();
+    let report = gc::run_once(c.meta.as_ref(), &c.clients, now, grace, 10)
+        .await
+        .unwrap();
+    assert_eq!(report.shards_deleted, 0);
+    assert_eq!(report.collected, 0);
+    assert_eq!(c.total_shards().await, shards);
+    let mut tx = c.meta.begin().await.unwrap();
+    assert_eq!(
+        tx.get_range(&keys::part_refs_range(&root), 2, false)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    for g in [&object, &root] {
+        tx.clear(&keys::retired(1, g));
+    }
+    tx.commit().await.unwrap();
+    for _ in 0..2 {
+        gc::run_once(c.meta.as_ref(), &c.clients, now + grace, grace, 10)
+            .await
+            .unwrap();
+    }
+    assert_eq!(c.total_shards().await, 0);
     c.shutdown().await;
 }
 

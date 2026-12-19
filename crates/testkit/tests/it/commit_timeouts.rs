@@ -312,6 +312,82 @@ async fn abort(s3: &impl S3, upload_id: &str) -> S3Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn delayed_create_cannot_reopen_a_completed_or_discarded_upload() {
+    use arca_lake_metadata::KvError;
+    use arca_lake_metadata::ops::{bucket, dataset, multipart};
+    use arca_lake_metadata::records::{Versioning, upload_id_from_str};
+
+    let c = TestCluster::start_with(
+        Arc::new(FaultKv::new(MemKv::default())),
+        ClusterOptions::rs(3, 2, 1, MIB, 0),
+    )
+    .await;
+    let s3 = &c.backend;
+    let meta = c.meta.as_ref();
+    s3::create_bucket(s3, BUCKET).await.unwrap();
+    bucket::set_versioning(meta, BUCKET, Versioning::Enabled)
+        .await
+        .unwrap();
+    for (fault, finish) in [
+        (CommitFault::TimeoutDelayed, true),
+        (CommitFault::TimeoutDelayed, false),
+        (CommitFault::TimeoutAfterApply, false),
+        (CommitFault::TimeoutWithoutApply, false),
+    ] {
+        meta.inject(|w| w.iter().any(|k| keys::mpu_from(k).is_some()), fault, 1);
+        let id = create_upload(s3).await;
+        let uid = upload_id_from_str(&id).unwrap();
+        let etag = upload_part(s3, &id, 1).await.unwrap();
+        if finish {
+            complete(s3, &id, &[(1, etag)]).await.unwrap();
+        } else {
+            abort(s3, &id).await.unwrap();
+        }
+        let before = multipart::get_upload(meta, BUCKET, KEY, &uid)
+            .await
+            .unwrap();
+        let late = meta.apply_delayed().await;
+        assert_eq!(
+            multipart::get_upload(meta, BUCKET, KEY, &uid)
+                .await
+                .unwrap(),
+            before
+        );
+        assert!(matches!(
+            (fault, late.as_slice()),
+            (CommitFault::TimeoutDelayed, [Err(KvError::Conflict)])
+                | (
+                    CommitFault::TimeoutAfterApply | CommitFault::TimeoutWithoutApply,
+                    []
+                )
+        ));
+        assert_eq!(
+            *upload_part(s3, &id, 2).await.unwrap_err().code(),
+            s3s::S3ErrorCode::NoSuchUpload
+        );
+    }
+    let manifest = c.manifest(BUCKET, KEY).await;
+    let dataset::Lookup::Object(bound) =
+        dataset::resolve(meta, BUCKET, KEY, &manifest.pointer.version_id)
+            .await
+            .unwrap()
+    else {
+        panic!("missing completed version")
+    };
+    let far = now_ms() + 3_600_000;
+    arca_lake_controller::gc::sweep_multipart(meta, far, Some(far), 100)
+        .await
+        .unwrap();
+    c.gc(far, 0).await;
+    c.gc(far, 0).await;
+    c.reconcile(far, 0).await;
+    assert_eq!(bound.verify_preflight(meta, 1).await.unwrap(), Some(1));
+    assert_eq!(s3::get(s3, BUCKET, KEY).await.unwrap().0, part(1));
+    assert_eq!(c.total_shards().await, 3);
+    c.shutdown().await;
+}
+
 async fn retired_queue(c: &TestCluster<FaultKv<MemKv>>) -> usize {
     arca_lake_metadata::transact(c.meta.as_ref(), (), |tx, ()| {
         Box::pin(async move {

@@ -14,13 +14,13 @@ mod staging;
 mod write;
 
 pub use backend::{
-    CacheStatsSnapshot, ClusterBackend, ClusterConfig, FaultPoint, IntegrityStats,
-    IntegrityStatsSnapshot, PutStats, PutStatsSnapshot,
+    CacheStatsSnapshot, ClusterBackend, ClusterConfig, FaultPoint, GetStatsSnapshot,
+    IntegrityStats, IntegrityStatsSnapshot, PutStats, PutStatsSnapshot,
 };
 pub use map::ClusterMap;
 pub use popqueue::{PopQueueStats, PopQueueStatsSnapshot, PopulationQueue};
 pub use staging::{
-    ReaderReport, ReaderStats, ReaderWindow, StagingBatch, StagingMode, StagingPool,
-    StagingProgress, StagingUsage,
+    ReaderReport, ReaderStats, ReaderWindow, StagingBatch, StagingFailure, StagingMode,
+    StagingPool, StagingProgress, StagingTimings, StagingUsage,
 };
 pub use write::{Committed, FAILED_WRITE_SETTLE};

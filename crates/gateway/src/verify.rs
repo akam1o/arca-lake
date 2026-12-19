@@ -169,7 +169,7 @@ pub async fn decode_object<S: KvStore>(
     version_id: Option<&str>,
     good: &GoodShards,
 ) -> Result<DecodeReport, String> {
-    let manifest = match object::read_manifest_version(meta, bucket, key, version_id, None)
+    let manifest = match object::inspect_manifest_version(meta, bucket, key, version_id)
         .await
         .map_err(|e| e.to_string())?
     {

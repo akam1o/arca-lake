@@ -377,6 +377,7 @@ async fn a_partial_copys_cleanup_needs_the_nodes_identities_and_its_refusals_are
             .is_err()
     );
     assert_eq!(bare.stats().cleanup_refused, 2);
+    assert_eq!(bare.stats().cleanup_left, 1, "one partial copy, two shards");
     assert_eq!(bare.stats().cleanup_failed, 0, "a refusal is not a failure");
     assert_eq!(left([0xc1; 16]), 2, "the partial copy is left behind");
     // With them: deleted, nothing counted.
@@ -397,6 +398,7 @@ async fn a_partial_copys_cleanup_needs_the_nodes_identities_and_its_refusals_are
     );
     assert_eq!(stamped.stats().cleanup_refused, 0);
     assert_eq!(stamped.stats().cleanup_failed, 0);
+    assert_eq!(stamped.stats().cleanup_left, 0);
     assert_eq!(left([0xc2; 16]), 0, "the partial copy was deleted");
     // The same cleanup lost in transport (no node refused it): counted as
     // failed, not as refused, and the copy is left behind.
@@ -420,6 +422,7 @@ async fn a_partial_copys_cleanup_needs_the_nodes_identities_and_its_refusals_are
         "a transport failure is not a refusal"
     );
     assert_eq!(unreachable.stats().cleanup_failed, 2);
+    assert_eq!(unreachable.stats().cleanup_left, 1);
     assert_eq!(left([0xc3; 16]), 2, "the partial copy is left behind");
     c.shutdown().await;
 }

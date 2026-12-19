@@ -33,6 +33,11 @@ proptest! {
 }
 
 #[test]
+fn misplaced_record_cannot_authorize_reconciliation_or_scrub() {
+    futures::executor::block_on(support::check_misplaced(&MemKv::default()));
+}
+
+#[test]
 fn an_empty_batch_reads_nothing() {
     futures::executor::block_on(async {
         let kv = MemKv::default();

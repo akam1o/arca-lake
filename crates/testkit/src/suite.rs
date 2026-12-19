@@ -123,6 +123,8 @@ pub async fn put_get_across_three_nodes_with_multiple_chunks<S: KvStore + 'stati
 pub async fn small_object_uses_replication_and_survives_two_node_loss<S: KvStore + 'static>(
     start: impl Starter<S>,
 ) {
+    use arca_lake_tiering::durable::{Coders, read_chunk_alternates};
+
     let mut c = cluster(&start, 3).await;
     let data = payload(1000, 2);
     s3::put(
@@ -141,6 +143,52 @@ pub async fn small_object_uses_replication_and_survives_two_node_loss<S: KvStore
         (m.chunks[0].1.data_shards, m.chunks[0].1.parity_shards),
         (1, 2)
     );
+
+    // A single healthy source must still pass the manifest CRC check.
+    // Simulate a rebuilding primary with no address at its new location.
+    let mut chunk = m.chunks[0].1.clone();
+    let mut group = c
+        .groups()
+        .await
+        .into_iter()
+        .find(|g| g.id == chunk.placement.group_id)
+        .unwrap();
+    let coder = Coders::default().for_group(&group).unwrap();
+    let primary = group.members[0].node_id;
+    group.members[0].node_id = u64::MAX;
+    let source = |id| {
+        assert!(id == u64::MAX || id == primary, "unexpected parity lookup");
+        c.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.addr.to_string())
+    };
+    let alternates = [(0, primary)];
+    let read = read_chunk_alternates(
+        &c.clients,
+        &group,
+        &source,
+        &alternates,
+        &chunk,
+        coder.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read.missing, Vec::<usize>::new());
+    assert_eq!(read.parts.concat(), data.as_ref());
+    chunk.crc32c ^= 1;
+    assert!(matches!(
+        read_chunk_alternates(
+            &c.clients,
+            &group,
+            &source,
+            &alternates,
+            &chunk,
+            coder.as_ref(),
+        )
+        .await,
+        Err(arca_lake_tiering::TierError::Corrupt(_))
+    ));
 
     c.stop_node(0).await;
     c.stop_node(1).await;

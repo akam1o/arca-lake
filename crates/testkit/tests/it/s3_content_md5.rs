@@ -472,16 +472,16 @@ impl Intercept for PolicyQuery {
 async fn anonymous(addr: SocketAddr, head: &str, body: &[u8]) -> (u16, String) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    s.write_all(
-        format!(
-            "{head}\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .as_bytes(),
+    // Send these small requests in one write. Authorization can reject
+    // the headers immediately; a separate body write can race the close
+    // and reset the connection before we read the rejection.
+    let mut request = format!(
+        "{head}\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
     )
-    .await
-    .unwrap();
-    s.write_all(body).await.unwrap();
+    .into_bytes();
+    request.extend_from_slice(body);
+    s.write_all(&request).await.unwrap();
     let mut buf = Vec::new();
     s.read_to_end(&mut buf).await.unwrap();
     let text = String::from_utf8_lossy(&buf).into_owned();

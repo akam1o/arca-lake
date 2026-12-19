@@ -34,7 +34,9 @@
 //! prefix so that listing is a range read, and the string encoding of the
 //! tuple layer lets a key prefix be turned into a key range.
 
-use foundationdb_tuple::{Bytes, pack, unpack};
+use std::borrow::Cow;
+
+use foundationdb_tuple::{Bytes, PackError, PackResult, TupleDepth, TupleUnpack, pack, unpack};
 
 use crate::kv::{Key, KeyRange, strinc};
 use crate::records::{GenId, UploadId};
@@ -464,8 +466,9 @@ pub fn parts_after(upload_id: &UploadId, after: u32) -> KeyRange {
 /// Part number from a part record key, if it is one.
 #[must_use]
 pub fn part_number_from(key: &[u8]) -> Option<u32> {
-    let (_, _, _, n): (String, String, Bytes<'_>, u64) = unpack(key).ok()?;
-    u32::try_from(n).ok()
+    let (root, space, upload, n): (Cow<'_, str>, Cow<'_, str>, Bytes<'_>, Index) =
+        unpack(key).ok()?;
+    (root == ROOT && space == "mpp" && upload.len() == size_of::<UploadId>()).then_some(n.0)
 }
 
 /// Part manifest reference `part_number` of a multipart root.
@@ -489,8 +492,7 @@ pub fn part_refs_range(root: &GenId) -> KeyRange {
 /// Part number from a part reference key, if it is one.
 #[must_use]
 pub fn part_ref_number_from(key: &[u8]) -> Option<u32> {
-    let (_, _, _, tag, n): (String, String, Bytes<'_>, String, u64) = unpack(key).ok()?;
-    (tag == "m").then(|| u32::try_from(n).ok()).flatten()
+    generation_index(key, "m")
 }
 
 /// Bucket ID allocator.
@@ -551,12 +553,57 @@ pub fn version(bucket_id: u64, key: &str, ordinal: u64) -> Key {
     pack(&(ROOT, "v", bucket_id, key, u64::MAX - ordinal))
 }
 
+/// History from the newest row through `ordinal`, inclusive.
+pub(crate) fn versions_through(bucket_id: u64, key: &str, ordinal: u64) -> KeyRange {
+    use foundationdb_tuple::TuplePack;
+    let begin = pack(&(ROOT, "v", bucket_id, key));
+    // A tuple integer takes at most nine bytes, plus the exclusive bound.
+    let mut end = Vec::with_capacity(begin.len() + 10);
+    end.extend_from_slice(&begin);
+    (u64::MAX - ordinal).pack_into_vec(&mut end);
+    end.push(0);
+    KeyRange::new(begin, end)
+}
+
 /// Ordinal from a version record key, if it is one.
 #[must_use]
 pub fn version_ordinal_from(key: &[u8]) -> Option<u64> {
-    unpack::<(String, String, u64, String, u64)>(key)
-        .ok()
-        .map(|t| u64::MAX - t.4)
+    let (_, _, bucket, name, descending) =
+        unpack::<(String, String, u64, String, u64)>(key).ok()?;
+    let ordinal = u64::MAX - descending;
+    (version(bucket, &name, ordinal) == key).then_some(ordinal)
+}
+
+// The tuple reader accepts redundant leading zeroes. Never use such a
+// row to clear the distinct, minimally encoded key for the same ordinal.
+fn canonical_ordinal(suffix: &[u8]) -> Option<u64> {
+    use foundationdb_tuple::TuplePack;
+    let descending = unpack::<u64>(suffix).ok()?;
+    let mut encoded = [0; 9];
+    let mut out = encoded.as_mut_slice();
+    descending.pack_root(&mut out).ok()?;
+    let len = 9 - out.len();
+    (encoded[..len] == *suffix).then_some(u64::MAX - descending)
+}
+
+/// With the original exact versions range, validate the tuple prefix
+/// byte-for-byte and decode only the remaining descending ordinal.
+pub(crate) fn version_ordinal_in(range: &KeyRange, key: &[u8]) -> Option<u64> {
+    let suffix = key.strip_prefix(range.begin.as_slice())?;
+    canonical_ordinal(suffix)
+}
+
+/// A retained binding must address exactly the key the writer would use.
+pub(crate) fn canonical_version_key(range: &KeyRange, key: &[u8]) -> bool {
+    // Paging advances `begin`; `after_exact_string` preserves the original
+    // tuple prefix in the exclusive end on every page.
+    let Some(prefix) = range.end.strip_suffix(&[0xff]) else {
+        return false;
+    };
+    let Some(suffix) = key.strip_prefix(prefix) else {
+        return false;
+    };
+    canonical_ordinal(suffix).is_some()
 }
 
 /// All version records of an object key, newest first.
@@ -588,7 +635,11 @@ pub fn gen_chunk(generation: &GenId, index: u32) -> Key {
 /// All chunk records of a generation, in index order.
 #[must_use]
 pub fn gen_chunks_range(generation: &GenId) -> KeyRange {
-    KeyRange::prefix(&pack(&(ROOT, "g", Bytes::from(&generation[..]), "c")))
+    KeyRange::prefix(&gen_chunks_prefix(generation))
+}
+
+pub(crate) fn gen_chunks_prefix(generation: &GenId) -> Key {
+    pack(&(ROOT, "g", Bytes::from(&generation[..]), "c"))
 }
 
 /// Chunk records `indices` of a generation.
@@ -629,14 +680,17 @@ pub fn cache_tokens(generation: &GenId, index: u32) -> Key {
 /// All cache placements of a generation, in index order.
 #[must_use]
 pub fn cache_placements_range(generation: &GenId) -> KeyRange {
-    KeyRange::prefix(&pack(&(ROOT, "g", Bytes::from(&generation[..]), "x")))
+    KeyRange::prefix(&cache_prefix(generation))
+}
+
+fn cache_prefix(generation: &GenId) -> Key {
+    pack(&(ROOT, "g", Bytes::from(&generation[..]), "x"))
 }
 
 /// Chunk index from a cache-placement key, if it is one.
 #[must_use]
 pub fn cache_index_from(key: &[u8]) -> Option<u32> {
-    let (_, _, _, tag, index): (String, String, Bytes<'_>, String, u64) = unpack(key).ok()?;
-    (tag == "x").then(|| u32::try_from(index).ok()).flatten()
+    generation_index(key, "x")
 }
 
 /// Recency index entry of a cached chunk on `tier`.
@@ -662,12 +716,23 @@ pub fn cache_recency_range_from(tier: &str, from_ms: u64) -> KeyRange {
 /// `(generation, index)` from a recency key, if it is one.
 #[must_use]
 pub fn cache_recency_from(key: &[u8]) -> Option<(GenId, u32)> {
-    let (_, _, _, _, generation, index): (String, String, String, u64, Bytes<'_>, u64) =
-        unpack(key).ok()?;
-    Some((
-        <[u8; 16]>::try_from(generation.as_ref()).ok()?,
-        u32::try_from(index).ok()?,
-    ))
+    cache_recency_entry(key).map(|(_, generation, index)| (generation, index))
+}
+
+/// Check the exact encoding even for index rows without a placement.
+pub(crate) fn cache_recency_entry(key: &[u8]) -> Option<(u64, GenId, u32)> {
+    type Row<'a> = (
+        Cow<'a, str>,
+        Cow<'a, str>,
+        Cow<'a, str>,
+        u64,
+        Bytes<'a>,
+        u64,
+    );
+    let (_, _, tier, time, generation, index) = unpack::<Row<'_>>(key).ok()?;
+    let generation = GenId::try_from(generation.as_ref()).ok()?;
+    let index = u32::try_from(index).ok()?;
+    (key == cache_recency(&tier, time, &generation, index)).then_some((time, generation, index))
 }
 
 /// Bytes cached on `tier` (little-endian u64).
@@ -697,9 +762,37 @@ pub fn gen_range(generation: &GenId) -> KeyRange {
 /// Chunk index from a chunk-record key, if it is one.
 #[must_use]
 pub fn chunk_index_from(key: &[u8]) -> Option<u32> {
-    unpack::<(String, String, Bytes<'_>, String, u64)>(key)
-        .ok()
-        .and_then(|t| u32::try_from(t.4).ok())
+    generation_index(key, "c")
+}
+
+// The tuple decoder accepts padded integers and extended encodings.
+// A point lookup would miss such a row. For a u32 the writer always
+// emits one type byte and the minimum number of big-endian value bytes.
+struct Index(u32);
+
+impl<'a> TupleUnpack<'a> for Index {
+    fn unpack(input: &'a [u8], depth: TupleDepth) -> PackResult<(&'a [u8], Self)> {
+        let (rest, index) = u32::unpack(input, depth)?;
+        let bytes = index.bit_width().div_ceil(8) as usize;
+        if input.len() - rest.len() != 1 + bytes {
+            return Err(PackError::UnsupportedIntLength);
+        }
+        Ok((rest, Self(index)))
+    }
+}
+
+pub(crate) fn generation_index_in(prefix: &[u8], key: &[u8]) -> Option<u32> {
+    Some(unpack::<Index>(key.strip_prefix(prefix)?).ok()?.0)
+}
+
+fn generation_index(key: &[u8], expected: &str) -> Option<u32> {
+    // Borrow the three fixed strings rather than allocating them per row.
+    type Row<'a> = (Cow<'a, str>, Cow<'a, str>, Bytes<'a>, Cow<'a, str>, Index);
+    let (root, space, generation, tag, index) = unpack::<Row<'_>>(key).ok()?;
+    if root != ROOT || space != "g" || generation.len() != size_of::<GenId>() || tag != expected {
+        return None;
+    }
+    Some(index.0)
 }
 
 /// Pending-generation index entry.
@@ -713,7 +806,7 @@ pub fn pending(lease_until_ms: u64, generation: &GenId) -> Key {
 pub fn pending_expired_range(now_ms: u64) -> KeyRange {
     KeyRange::new(
         pack(&(ROOT, "pend")),
-        pack(&(ROOT, "pend", now_ms.saturating_add(1))),
+        strinc(&pack(&(ROOT, "pend", now_ms))),
     )
 }
 
@@ -747,10 +840,7 @@ pub fn retired_since_from(key: &[u8]) -> Option<u64> {
 /// Retired-generation entries retired at or before `cutoff_ms`.
 #[must_use]
 pub fn retired_until_range(cutoff_ms: u64) -> KeyRange {
-    KeyRange::new(
-        pack(&(ROOT, "gc")),
-        pack(&(ROOT, "gc", cutoff_ms.saturating_add(1))),
-    )
+    KeyRange::new(pack(&(ROOT, "gc")), strinc(&pack(&(ROOT, "gc", cutoff_ms))))
 }
 
 /// Controller leader record (holder, fencing token, lease).
@@ -939,11 +1029,80 @@ mod tests {
     fn version_ranges_stop_before_escaped_nul_extensions() {
         for key in ["k", "k\0", "水\0x"] {
             let range = versions_range(7, key);
-            for ordinal in [0, 1, u64::MAX] {
+            for ordinal in [0, 1, u64::MAX - 256, u64::MAX - 255, u64::MAX] {
+                let encoded = version(7, key, ordinal);
+                let head = versions_through(7, key, ordinal);
+                assert_eq!(head.end.strip_suffix(&[0]), Some(encoded.as_slice()));
+                assert!(head.contains(&encoded));
+                if ordinal > 0 {
+                    assert!(!head.contains(&version(7, key, ordinal - 1)));
+                }
+                assert!(head.contains(&version(7, key, u64::MAX)));
+                assert!(canonical_version_key(&range, &encoded));
+                assert!(!canonical_version_key(&range, &version(8, key, ordinal)));
+                assert_eq!(version_ordinal_in(&range, &encoded), Some(ordinal));
+                assert_eq!(version_ordinal_in(&range, &version(8, key, ordinal)), None);
+                for len in range.begin.len()..encoded.len() {
+                    assert_eq!(version_ordinal_in(&range, &encoded[..len]), None);
+                }
                 assert!(range.contains(&version(7, key, ordinal)));
                 assert!(!range.contains(&version(8, key, ordinal)));
                 for suffix in ["\0", "\0suffix", "x"] {
+                    assert!(!head.contains(&version(7, &format!("{key}{suffix}"), ordinal)));
                     assert!(!range.contains(&version(7, &format!("{key}{suffix}"), ordinal)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generation_indices_require_the_expected_namespace_and_width() {
+        for g in [[0; 16], [0xff; 16]] {
+            let prefix = gen_chunks_prefix(&g);
+            let cache = cache_placements_range(&g);
+            let dense = |key: &[u8]| generation_index_in(&cache.begin, key);
+            assert_eq!(dense(&cache_placement(&[1; 16], 0)), None);
+            for i in [
+                0,
+                1,
+                255,
+                256,
+                65535,
+                65536,
+                0xff_ffff,
+                0x100_0000,
+                u32::MAX,
+            ] {
+                let chunk = gen_chunk(&g, i);
+                let placement = cache_placement(&g, i);
+                assert_eq!(generation_index_in(&prefix, &chunk), Some(i));
+                assert_eq!(generation_index_in(&prefix, &placement), None);
+                assert_eq!(chunk_index_from(&chunk), Some(i));
+                assert_eq!(cache_index_from(&placement), Some(i));
+                assert_eq!(dense(&placement), Some(i));
+                assert_eq!(dense(&chunk), None);
+                assert_eq!(chunk_index_from(&placement), None);
+                assert_eq!(cache_index_from(&chunk), None);
+            }
+            for alias in [&[0x15, 0][..], &[0x16, 0, 1], &[0x1d, 1, 1], &[0x1d, 0]] {
+                let chunk = [prefix.as_slice(), alias].concat();
+                assert_eq!(generation_index_in(&prefix, &chunk), None);
+                assert_eq!(chunk_index_from(&chunk), None);
+                let placement = [cache_placements_range(&g).begin.as_slice(), alias].concat();
+                assert_eq!(cache_index_from(&placement), None);
+                assert_eq!(dense(&placement), None);
+            }
+            for tag in ["c", "x"] {
+                let id = Bytes::from(&g[..]);
+                for bad in [
+                    pack(&("other", "g", &id, tag, 0_u64)),
+                    pack(&(ROOT, "other", &id, tag, 0_u64)),
+                    pack(&(ROOT, "g", Bytes::from(&g[..15]), tag, 0_u64)),
+                    pack(&(ROOT, "g", &id, tag, 1_u64 << 32)),
+                    pack(&(ROOT, "g", &id, tag, 0_u64, 1_u64)),
+                ] {
+                    assert_eq!(chunk_index_from(&bad), None);
+                    assert_eq!(cache_index_from(&bad), None);
                 }
             }
         }

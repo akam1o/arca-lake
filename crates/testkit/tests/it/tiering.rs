@@ -147,6 +147,27 @@ async fn migration_copies_verifies_switches_and_retires() {
     );
     c.backend.refresh_map().await.unwrap();
     assert_eq!(s3::get(&c.backend, BUCKET, "o").await.unwrap().0, data);
+    // A worker that planned the same move before the winner committed
+    // can still read the old source until reconciliation. It must not
+    // overwrite and then clean up the winner's authoritative copies.
+    let both = c.total_shards().await;
+    let replay = migrate_chunk(
+        c.meta.as_ref(),
+        &c.clients,
+        &coders,
+        &|_| panic!("stale plan reached shard I/O"),
+        &source,
+        &fast,
+        &m.pointer.generation,
+        0,
+        &m.chunks[0].1,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(c.total_shards().await, both);
+    assert!(matches!(replay, MigrateOutcome::Skipped(_)));
+    assert_eq!(s3::get(&c.backend, BUCKET, "o").await.unwrap().0, data);
     // Source shards are left to reconciliation (it deletes only what it
     // listed, Phase 3.5 audit CON-5); then the total is unchanged.
     assert_eq!(c.reconcile(now_ms() + 3_600_000, 0).await, 9);
@@ -1513,6 +1534,40 @@ async fn access<S: arca_lake_metadata::KvStore + 'static>(
     object::access_of(c.meta.as_ref(), &m.pointer.generation)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn migration_cannot_publish_a_target_that_became_discardable() {
+    refuse_changed_target(|g| g.role = arca_lake_metadata::records::GroupRole::Cache).await;
+}
+
+#[tokio::test]
+async fn migration_cannot_publish_reordered_shards_at_the_same_epoch() {
+    refuse_changed_target(|g| g.members.swap(0, 1)).await;
+}
+
+async fn refuse_changed_target(change: fn(&mut GroupRecord)) {
+    let (c, fast) = cluster().await;
+    let t0 = now_ms();
+    let (m, fence) = hot_object(&c, "o", 1, t0).await;
+    let source = m.chunks[0].1.placement.group_id;
+    let target = fast.id;
+    let hook = once_before_switch(c.meta.clone(), move |meta| {
+        Box::pin(async move {
+            // Simulate inconsistent group metadata without an epoch bump.
+            cluster::update_group(meta.as_ref(), target, |g| {
+                change(g);
+                true
+            })
+            .await
+            .unwrap();
+        })
+    });
+    let report = pass_with(&c, fence, t0 + 1_000, Some(hook)).await;
+    assert_eq!(report.promoted_chunks, 0, "{report:?}");
+    assert_eq!(placements(&c, "o").await, vec![source]);
+    assert_eq!(access(&c, &m).await.unwrap().count, 9);
+    c.shutdown().await;
 }
 
 /// R-118: a switch refused because the target group's epoch changed

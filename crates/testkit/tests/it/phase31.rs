@@ -1140,6 +1140,204 @@ async fn copy(
 }
 
 #[tokio::test]
+async fn retained_get_rejects_part_from_another_upload_of_the_same_key() {
+    use arca_lake_metadata::ops::dataset::{Lookup, resolve};
+    use arca_lake_metadata::{Txn, records};
+
+    let c = cluster().await;
+    let s3 = &c.backend;
+    set_versioning(s3, BucketVersioningStatus::ENABLED).await;
+    let key = "reused";
+    let old = payload(4096, 91);
+    let new = payload(4096, 92);
+    let mut manifests = Vec::new();
+    for bytes in [old.clone(), new.clone()] {
+        let upload = create_upload(s3, key, None).await;
+        let (etag, _) = upload_part(s3, key, &upload, 1, bytes, None).await.unwrap();
+        complete(s3, key, &upload, &[(1, etag)]).await.unwrap();
+        manifests.push(c.manifest(BUCKET, key).await);
+    }
+    let version = Some(manifests[0].pointer.version_id.as_str());
+    let Lookup::Object(bound) = resolve(
+        c.meta.as_ref(),
+        BUCKET,
+        key,
+        &manifests[0].pointer.version_id,
+    )
+    .await
+    .unwrap() else {
+        panic!("missing retained source")
+    };
+    copy(s3, key, version, "saved", None, None).await.unwrap();
+    let before = c.manifest(BUCKET, "saved").await.pointer;
+    let k = keys::part_ref(&manifests[0].pointer.generation, 1);
+    let mut tx = c.meta.begin().await.unwrap();
+    let raw = tx.get(&k).await.unwrap().unwrap();
+    // Substitute the entire ref, including the new part's matching ETag.
+    tx.set(&k, &records::encode(&manifests[1].parts[0]).unwrap());
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        bound.verify_preflight(c.meta.as_ref(), 1).await,
+        Err(arca_lake_metadata::MetaError::Codec(_))
+    ));
+    assert!(matches!(
+        bound.fill_preflight(c.meta.as_ref(), 1, "fast").await,
+        Err(arca_lake_metadata::MetaError::Codec(_))
+    ));
+    assert!(get_version(s3, key, version).await.is_err());
+    assert!(copy(s3, key, version, "saved", None, None).await.is_err());
+    assert_eq!(c.manifest(BUCKET, "saved").await.pointer, before);
+    assert_eq!(s3::get(s3, BUCKET, key).await.unwrap().0, new);
+    let mut tx = c.meta.begin().await.unwrap();
+    tx.set(&k, &raw);
+    tx.commit().await.unwrap();
+    assert_eq!(
+        bound.verify_preflight(c.meta.as_ref(), 1).await.unwrap(),
+        Some(1)
+    );
+    assert_eq!(get_version(s3, key, version).await.unwrap().0, old);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn incomplete_retained_source_never_replaces_copy_destination() {
+    use arca_lake_metadata::{Txn, records};
+
+    let c = cluster().await;
+    let s3 = &c.backend;
+    set_versioning(s3, BucketVersioningStatus::ENABLED).await;
+    let data = payload(MIB as usize + 11, 61);
+    let latest = payload(33, 62);
+    let destination = payload(9, 63);
+    for multipart in [true, false] {
+        let key = if multipart { "multi" } else { "ordinary" };
+        if multipart {
+            let upload = create_upload(s3, key, None).await;
+            let (etag, _) = upload_part(s3, key, &upload, 1, data.clone(), None)
+                .await
+                .unwrap();
+            complete(s3, key, &upload, &[(1, etag)]).await.unwrap();
+        } else {
+            s3::put(s3, BUCKET, key, data.clone(), &PutOptions::default())
+                .await
+                .unwrap();
+        }
+        let manifest = c.manifest(BUCKET, key).await;
+        let version = Some(manifest.pointer.version_id.as_str());
+        let owner = manifest
+            .parts
+            .first()
+            .map_or(manifest.pointer.generation, |p| p.generation);
+        s3::put(s3, BUCKET, key, latest.clone(), &PutOptions::default())
+            .await
+            .unwrap();
+        s3::put(
+            s3,
+            BUCKET,
+            "dst",
+            destination.clone(),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+        let before = c.manifest(BUCKET, "dst").await.pointer;
+        let upload = create_upload(s3, "part-dst", None).await;
+        upload_part(s3, "part-dst", &upload, 1, destination.clone(), None)
+            .await
+            .unwrap();
+        let original_parts = list_parts(s3, "part-dst", &upload).await;
+        let replace_part = || {
+            let mut b = s3s::dto::UploadPartCopyInput::builder();
+            b.set_bucket(BUCKET.into());
+            b.set_key("part-dst".into());
+            b.set_upload_id(upload.clone());
+            b.set_part_number(1);
+            b.set_copy_source(CopySource::Bucket {
+                bucket: BUCKET.into(),
+                key: key.into(),
+                version_id: version.map(Into::into),
+            });
+            s3.upload_part_copy(request(b.build().unwrap()))
+        };
+        let root = keys::gen_header(&manifest.pointer.generation);
+        let header = &manifest.header;
+        for damaged in [
+            records::GenerationHeader {
+                bucket_id: header.bucket_id + 1,
+                ..header.clone()
+            },
+            records::GenerationHeader {
+                key: "other".into(),
+                ..header.clone()
+            },
+            records::GenerationHeader {
+                state: records::GenState::Retiring { since_ms: 1 },
+                ..header.clone()
+            },
+            records::GenerationHeader {
+                etag: "other".into(),
+                ..header.clone()
+            },
+        ] {
+            let mut tx = c.meta.begin().await.unwrap();
+            tx.set(&root, &records::encode(&damaged).unwrap());
+            tx.commit().await.unwrap();
+            assert!(get_version(s3, key, version).await.is_err());
+            assert!(copy(s3, key, version, "dst", None, None).await.is_err());
+            assert!(replace_part().await.is_err());
+            assert_eq!(c.manifest(BUCKET, "dst").await.pointer, before);
+            assert_eq!(list_parts(s3, "part-dst", &upload).await, original_parts);
+            assert_eq!(s3::get(s3, BUCKET, key).await.unwrap().0, latest);
+        }
+        let tail = keys::gen_chunk(&owner, 1);
+        let mut tx = c.meta.begin().await.unwrap();
+        tx.set(&root, &records::encode(header).unwrap());
+        let raw = tx.get(&tail).await.unwrap().unwrap();
+        tx.clear(&tail);
+        tx.commit().await.unwrap();
+        let record = records::decode::<records::ChunkRecord>(&raw).unwrap();
+        for damaged in [
+            None,
+            Some(records::ChunkRecord {
+                offset: u64::MAX,
+                ..record.clone()
+            }),
+            Some(records::ChunkRecord {
+                chunk_id: arca_lake_common::chunk_id(&owner, 0),
+                ..record.clone()
+            }),
+            Some(records::ChunkRecord { len: 10, ..record }),
+        ] {
+            if let Some(row) = damaged {
+                let mut tx = c.meta.begin().await.unwrap();
+                tx.set(&tail, &records::encode(&row).unwrap());
+                tx.commit().await.unwrap();
+            }
+            assert!(copy(s3, key, version, "dst", None, None).await.is_err());
+            assert_eq!(c.manifest(BUCKET, "dst").await.pointer, before);
+            assert!(replace_part().await.is_err());
+            assert_eq!(list_parts(s3, "part-dst", &upload).await, original_parts);
+            assert!(get_version(s3, key, version).await.is_err());
+            assert_eq!(s3::get(s3, BUCKET, key).await.unwrap().0, latest);
+        }
+        let mut tx = c.meta.begin().await.unwrap();
+        tx.set(&tail, &raw);
+        tx.commit().await.unwrap();
+        assert_eq!(get_version(s3, key, version).await.unwrap().0, data);
+        copy(s3, key, version, "dst", None, None).await.unwrap();
+        assert_eq!(s3::get(s3, BUCKET, "dst").await.unwrap().0, data);
+        replace_part().await.unwrap();
+        let parts = list_parts(s3, "part-dst", &upload).await;
+        assert_eq!(parts, vec![(1, md5_hex(&data), data.len() as i64)]);
+        complete(s3, "part-dst", &upload, &[(1, parts[0].1.clone())])
+            .await
+            .unwrap();
+        assert_eq!(s3::get(s3, BUCKET, "part-dst").await.unwrap().0, data);
+    }
+    c.shutdown().await;
+}
+
+#[tokio::test]
 async fn copy_object_is_a_physical_copy_with_fixed_source_version() {
     let c = cluster().await;
     let s3 = &c.backend;

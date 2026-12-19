@@ -23,6 +23,493 @@ fn run<T>(f: impl Future<Output = T>) -> T {
 
 const LEASE: u64 = 60_000;
 
+#[test]
+fn versioning_cannot_return_to_disabled() {
+    run(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Disabled, 1)
+            .await
+            .unwrap();
+        bucket::set_versioning(&kv, "b", Versioning::Disabled)
+            .await
+            .unwrap();
+        for mode in [Versioning::Enabled, Versioning::Suspended] {
+            bucket::set_versioning(&kv, "b", mode).await.unwrap();
+            let result = bucket::set_versioning(&kv, "b", Versioning::Disabled).await;
+            assert!(
+                matches!(result, Err(MetaError::InvalidArgument(_))),
+                "{result:?}"
+            );
+            assert_eq!(bucket::get_bucket(&kv, "b").await.unwrap().versioning, mode);
+        }
+    });
+}
+
+#[test]
+fn deleting_current_rejects_a_restore_row_above_it() {
+    use arca_lake_metadata::{KvStore, Txn, keys};
+    run(async {
+        let kv = MemKv::default();
+        let b = bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        put(&kv, "k", "a", 2).await;
+        let (middle, _) = put(&kv, "k", "b", 3).await;
+        let (live, id) = put(&kv, "k", "c", 4).await;
+        let (low, high) = (keys::version(b.id, "k", 0), keys::version(b.id, "k", 3));
+        let current = keys::object_current(b.id, "k");
+        let mut tx = kv.begin().await.unwrap();
+        let row = tx.get(&low).await.unwrap().unwrap();
+        let pointer = tx.get(&current).await.unwrap().unwrap();
+        tx.clear(&low);
+        tx.set(&high, &row);
+        tx.commit().await.unwrap();
+        let result = delete_version(&kv, "b", "k", &id, 5).await;
+        assert!(matches!(result, Err(MetaError::Codec(_))), "{result:?}");
+        let mut tx = kv.begin().await.unwrap();
+        assert_eq!(tx.get(&current).await.unwrap(), Some(pointer));
+        tx.clear(&high);
+        tx.set(&low, &row);
+        tx.commit().await.unwrap();
+        assert_eq!(state(&kv, &live).await, GenState::Committed);
+        assert!(gc::collectable(&kv, 100, 0, 10).await.unwrap().is_empty());
+        assert_eq!(
+            delete_version(&kv, "b", "k", &id, 6).await.unwrap().retired,
+            Some(live)
+        );
+        assert!(
+            matches!(head_version(&kv,"b","k",None).await.unwrap(),Found::Object(i) if i.pointer.generation==middle)
+        );
+    });
+}
+
+#[test]
+fn publishing_cannot_retire_the_generation_it_publishes() {
+    use arca_lake_metadata::{
+        KvStore, Txn, keys,
+        records::{CurrentPointer, VersionRecord, decode, encode},
+    };
+    run(async {
+        for history in [false, true] {
+            let kv = MemKv::default();
+            let b = bucket::create_bucket(&kv, "b", Versioning::Disabled, 1)
+                .await
+                .unwrap();
+            let (old, _) = put(&kv, "k", "old", 2).await;
+            if history {
+                bucket::set_versioning(&kv, "b", Versioning::Enabled)
+                    .await
+                    .unwrap();
+                put(&kv, "k", "numbered", 3).await;
+            }
+            bucket::set_versioning(&kv, "b", Versioning::Suspended)
+                .await
+                .unwrap();
+            let pending = begin_put(&kv, "b", "k", 4, LEASE).await.unwrap().generation;
+            let key = if history {
+                keys::version(b.id, "k", 0)
+            } else {
+                keys::object_current(b.id, "k")
+            };
+            let mut tx = kv.begin().await.unwrap();
+            let original = tx.get(&key).await.unwrap().unwrap();
+            let bad = if history {
+                let mut row: VersionRecord = decode(&original).unwrap();
+                row.generation = pending;
+                encode(&row).unwrap()
+            } else {
+                let mut row: CurrentPointer = decode(&original).unwrap();
+                row.generation = pending;
+                encode(&row).unwrap()
+            };
+            tx.set(&key, &bad);
+            tx.commit().await.unwrap();
+            let info = CommitInfo {
+                size: 1,
+                etag: "new".into(),
+                ..Default::default()
+            };
+            let pre = Precondition::default();
+            let commit = || commit_put(&kv, &pending, &info, &pre, 5);
+            let result = commit().await;
+            assert!(matches!(result, Err(MetaError::Codec(_))), "{result:?}");
+            assert!(matches!(
+                state(&kv, &pending).await,
+                GenState::Pending { .. }
+            ));
+            assert!(gc::collectable(&kv, 100, 0, 10).await.unwrap().is_empty());
+            let mut tx = kv.begin().await.unwrap();
+            assert_eq!(tx.get(&key).await.unwrap(), Some(bad));
+            tx.set(&key, &original);
+            tx.commit().await.unwrap();
+            commit().await.unwrap();
+            assert_eq!(state(&kv, &pending).await, GenState::Committed);
+            assert!(matches!(state(&kv, &old).await, GenState::Retiring { .. }));
+        }
+    });
+}
+
+#[test]
+fn deleting_current_cannot_restore_a_foreign_or_inconsistent_root() {
+    use arca_lake_metadata::{
+        KvStore, Txn, keys,
+        records::{VersionRecord, decode, encode},
+    };
+    run(async {
+        let kv = MemKv::default();
+        let b = bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let (foreign, _) = put(&kv, "other", "same", 2).await;
+        let (old, _) = put(&kv, "k", "same", 3).await;
+        let (live, id) = put(&kv, "k", "latest", 4).await;
+        let history = keys::version(b.id, "k", 0);
+        let current = keys::object_current(b.id, "k");
+        let mut tx = kv.begin().await.unwrap();
+        let original = tx.get(&history).await.unwrap().unwrap();
+        let pointer = tx.get(&current).await.unwrap().unwrap();
+        drop(tx);
+        let row: VersionRecord = decode(&original).unwrap();
+        for bad in [
+            VersionRecord {
+                generation: foreign,
+                ..row.clone()
+            },
+            VersionRecord {
+                size: 2,
+                ..row.clone()
+            },
+            VersionRecord {
+                etag: "wrong".into(),
+                ..row
+            },
+        ] {
+            let mut tx = kv.begin().await.unwrap();
+            tx.set(&history, &encode(&bad).unwrap());
+            tx.commit().await.unwrap();
+            let result = delete_version(&kv, "b", "k", &id, 5).await;
+            assert!(matches!(result, Err(MetaError::Codec(_))), "{result:?}");
+            assert_eq!(
+                kv.begin()
+                    .await
+                    .unwrap()
+                    .get(&current)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                pointer
+            );
+            assert_eq!(state(&kv, &live).await, GenState::Committed);
+            assert!(gc::collectable(&kv, 100, 0, 10).await.unwrap().is_empty());
+        }
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&history, &original);
+        tx.commit().await.unwrap();
+        assert_eq!(
+            delete_version(&kv, "b", "k", &id, 6).await.unwrap().retired,
+            Some(live)
+        );
+        assert!(
+            matches!(head_version(&kv,"b","k",None).await.unwrap(),Found::Object(i) if i.pointer.generation==old)
+        );
+        assert_eq!(state(&kv, &foreign).await, GenState::Committed);
+    });
+}
+
+#[test]
+fn retiring_a_version_must_not_take_another_versions_generation() {
+    use arca_lake_metadata::{
+        KvStore, Txn, keys,
+        records::{VersionRecord, decode, encode},
+    };
+    run(async {
+        for suspended in [false, true] {
+            for victim_current in [false, true] {
+                let kv = MemKv::default();
+                let b = bucket::create_bucket(
+                    &kv,
+                    "b",
+                    if suspended {
+                        Versioning::Disabled
+                    } else {
+                        Versioning::Enabled
+                    },
+                    1,
+                )
+                .await
+                .unwrap();
+                let (old, id) = put(&kv, "k", "same", 2).await;
+                if suspended {
+                    bucket::set_versioning(&kv, "b", Versioning::Enabled)
+                        .await
+                        .unwrap();
+                }
+                let (victim, kept) = put(&kv, "k", "same", 3).await;
+                if !victim_current {
+                    put(&kv, "k", "latest", 4).await;
+                }
+                if suspended {
+                    bucket::set_versioning(&kv, "b", Versioning::Suspended)
+                        .await
+                        .unwrap();
+                }
+                let key = keys::version(b.id, "k", 0);
+                let mut tx = kv.begin().await.unwrap();
+                let original = tx.get(&key).await.unwrap().unwrap();
+                let mut row: VersionRecord = decode(&original).unwrap();
+                row.generation = victim;
+                let corrupt = encode(&row).unwrap();
+                tx.set(&key, &corrupt);
+                tx.commit().await.unwrap();
+                if suspended {
+                    let result = delete_object(&kv, "b", "k", 5).await;
+                    assert!(matches!(result, Err(MetaError::Codec(_))), "{result:?}");
+                }
+                let result = delete_version(&kv, "b", "k", &id, 5).await;
+                assert!(matches!(result, Err(MetaError::Codec(_))), "{result:?}");
+                assert_eq!(state(&kv, &victim).await, GenState::Committed);
+                assert!(gc::collectable(&kv, 100, 0, 10).await.unwrap().is_empty());
+                let mut tx = kv.begin().await.unwrap();
+                assert_eq!(tx.get(&key).await.unwrap(), Some(corrupt));
+                tx.set(&key, &original);
+                tx.commit().await.unwrap();
+                assert_eq!(
+                    delete_version(&kv, "b", "k", &id, 6).await.unwrap().retired,
+                    Some(old)
+                );
+                assert!(
+                    matches!(head_version(&kv,"b","k",Some(&kept)).await.unwrap(),Found::Object(i) if i.pointer.generation==victim)
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn a_pointer_only_null_and_a_retained_version_cannot_share_data() {
+    use arca_lake_metadata::{
+        KvStore, Txn, keys,
+        records::{CurrentPointer, decode, encode},
+    };
+    run(async {
+        let kv = MemKv::default();
+        let b = bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let (kept, id) = put(&kv, "k", "same", 2).await;
+        bucket::set_versioning(&kv, "b", Versioning::Suspended)
+            .await
+            .unwrap();
+        let (null, _) = put(&kv, "k", "same", 3).await;
+        let key = keys::object_current(b.id, "k");
+        let mut tx = kv.begin().await.unwrap();
+        let original = tx.get(&key).await.unwrap().unwrap();
+        let mut pointer: CurrentPointer = decode(&original).unwrap();
+        pointer.generation = kept;
+        tx.set(&key, &encode(&pointer).unwrap());
+        tx.commit().await.unwrap();
+        for version in ["null", id.as_str()] {
+            assert!(matches!(
+                delete_version(&kv, "b", "k", version, 4).await,
+                Err(MetaError::Codec(_))
+            ));
+        }
+        assert!(matches!(
+            delete_object(&kv, "b", "k", 4).await,
+            Err(MetaError::Codec(_))
+        ));
+        assert_eq!(state(&kv, &kept).await, GenState::Committed);
+        assert!(gc::collectable(&kv, 100, 0, 10).await.unwrap().is_empty());
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&key, &original);
+        tx.commit().await.unwrap();
+        assert_eq!(
+            delete_object(&kv, "b", "k", 5).await.unwrap().retired,
+            Some(null)
+        );
+        assert_eq!(state(&kv, &kept).await, GenState::Committed);
+    });
+}
+
+#[test]
+fn integer_alias_cannot_redirect_a_version_delete() {
+    use arca_lake_metadata::{
+        KvStore, Txn, keys,
+        records::{CurrentPointer, decode, encode},
+    };
+    run(async {
+        let kv = MemKv::default();
+        let b = bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let (old, id) = put(&kv, "k", "old", 2).await;
+        let (live, live_id) = put(&kv, "k", "live", 3).await;
+        let source = keys::version(b.id, "k", 0);
+        let second = keys::version(b.id, "k", 1);
+        let canonical = keys::version(b.id, "k", u64::MAX - 1);
+        let mut alias = keys::versions_range(b.id, "k").begin;
+        // A positive two-byte tuple integer with a redundant leading zero.
+        alias.extend([0x16, 0, 1]);
+        let key = keys::object_current(b.id, "k");
+        let mut tx = kv.begin().await.unwrap();
+        let first = tx.get(&source).await.unwrap().unwrap();
+        let latest = tx.get(&second).await.unwrap().unwrap();
+        let mut c: CurrentPointer = decode(&tx.get(&key).await.unwrap().unwrap()).unwrap();
+        c.next_ordinal = u64::MAX;
+        tx.set(&key, &encode(&c).unwrap());
+        tx.clear(&source);
+        tx.clear(&second);
+        tx.set(&canonical, &latest);
+        tx.set(&alias, &first);
+        tx.commit().await.unwrap();
+        let deleted = delete_version(&kv, "b", "k", &id, 4).await;
+        let mut tx = kv.begin().await.unwrap();
+        assert_eq!(
+            tx.get(&canonical).await.unwrap(),
+            Some(latest),
+            "{deleted:?}"
+        );
+        assert!(matches!(deleted, Err(MetaError::Codec(_))));
+        assert_eq!(keys::version_ordinal_from(&alias), None);
+        assert_eq!(keys::version_ordinal_from(&canonical), Some(u64::MAX - 1));
+        assert!(matches!(
+            list::list_versions(
+                &kv,
+                "b",
+                &ListVersionsRequest {
+                    max_keys: 10,
+                    ..Default::default()
+                }
+            )
+            .await,
+            Err(MetaError::Codec(_))
+        ));
+        assert_eq!(state(&kv, &old).await, GenState::Committed);
+        assert!(matches!(
+            object::version_id_of(&kv, b.id, "k", &old).await,
+            Err(MetaError::Codec(_))
+        ));
+        tx.clear(&alias);
+        tx.set(&source, &first);
+        tx.commit().await.unwrap();
+        assert_eq!(
+            object::version_id_of(&kv, b.id, "k", &old).await.unwrap(),
+            Some(id.clone())
+        );
+        assert_eq!(
+            delete_version(&kv, "b", "k", &id, 5).await.unwrap().retired,
+            Some(old)
+        );
+        assert_eq!(
+            object::version_id_of(&kv, b.id, "k", &live).await.unwrap(),
+            Some(live_id)
+        );
+    });
+}
+
+#[test]
+fn publication_never_reuses_or_wraps_a_history_ordinal() {
+    use arca_lake_metadata::{
+        KvStore, Txn, keys,
+        records::{CurrentPointer, decode, encode},
+    };
+    run(async {
+        let kv = MemKv::default();
+        let b = bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let (_, first) = put(&kv, "k", "first", 2).await;
+        let (_, second) = put(&kv, "k", "second", 3).await;
+        let key = keys::object_current(b.id, "k");
+        let mut tx = kv.begin().await.unwrap();
+        let original = tx.get(&key).await.unwrap().unwrap();
+        let mut pointer: CurrentPointer = decode(&original).unwrap();
+        let range = keys::versions_range(b.id, "k");
+        let history = tx.get_range(&range, 10, false).await.unwrap();
+        assert_eq!(history.len(), 2);
+        for ordinal in [Some(1), Some(0), None, Some(u64::MAX)] {
+            let mut tx = kv.begin().await.unwrap();
+            let corrupt = ordinal.map(|n| {
+                pointer.next_ordinal = n;
+                encode(&pointer).unwrap()
+            });
+            if let Some(raw) = &corrupt {
+                tx.set(&key, raw);
+            } else {
+                tx.clear(&key);
+            }
+            tx.commit().await.unwrap();
+            let result = delete_object(&kv, "b", "k", 4).await;
+            assert!(
+                matches!(result, Err(MetaError::Codec(_))),
+                "{ordinal:?}: {result:?}"
+            );
+            let mut tx = kv.begin().await.unwrap();
+            assert_eq!(tx.get(&key).await.unwrap(), corrupt);
+            assert_eq!(tx.get_range(&range, 10, false).await.unwrap(), history);
+        }
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&key, &original);
+        tx.commit().await.unwrap();
+        delete_object(&kv, "b", "k", 5).await.unwrap();
+        let listed = versions(&kv, 10).await;
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[1].1, second);
+        assert_eq!(listed[2].1, first);
+    });
+}
+
+#[test]
+fn reenable_does_not_displace_history_with_a_rolled_back_null_pointer() {
+    use arca_lake_metadata::{
+        KvStore, Txn, keys,
+        records::{CurrentPointer, decode, encode},
+    };
+    run(async {
+        let kv = MemKv::default();
+        let b = bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let (_, old) = put(&kv, "k", "old", 2).await;
+        bucket::set_versioning(&kv, "b", Versioning::Suspended)
+            .await
+            .unwrap();
+        let (null, _) = put(&kv, "k", "null", 3).await;
+        let key = keys::object_current(b.id, "k");
+        let mut tx = kv.begin().await.unwrap();
+        let raw = tx.get(&key).await.unwrap().unwrap();
+        let mut c: CurrentPointer = decode(&raw).unwrap();
+        c.next_ordinal = 1;
+        tx.set(&key, &encode(&c).unwrap());
+        tx.commit().await.unwrap();
+        bucket::set_versioning(&kv, "b", Versioning::Enabled)
+            .await
+            .unwrap();
+        let pending = begin_put(&kv, "b", "k", 4, LEASE).await.unwrap();
+        let info = CommitInfo::default();
+        let pre = Precondition::default();
+        let commit = || commit_put(&kv, &pending.generation, &info, &pre, 5);
+        assert!(matches!(commit().await, Err(MetaError::Codec(_))));
+        assert!(matches!(
+            state(&kv, &pending.generation).await,
+            GenState::Pending { .. }
+        ));
+        assert_eq!(state(&kv, &null).await, GenState::Committed);
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&key, &raw);
+        tx.commit().await.unwrap();
+        let published = commit().await.unwrap();
+        delete_version(&kv, "b", "k", &published.version_id, 6)
+            .await
+            .unwrap();
+        put(&kv, "k", "last", 7).await;
+        let rows = versions(&kv, 10).await;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].1, "null");
+        assert_eq!(rows[2].1, old);
+    });
+}
+
 async fn put(kv: &MemKv, key: &str, etag: &str, now: u64) -> (GenId, String) {
     let p = begin_put(kv, "b", key, now, LEASE).await.unwrap();
     let c = commit_put(
@@ -175,6 +662,144 @@ fn delete_marker_then_delete_of_marker_restores_and_version_delete_of_current() 
         let collectable = gc::collectable(&kv, 1_000, 0, 100).await.unwrap();
         assert_eq!(collectable.len(), 2);
         bucket::delete_bucket(&kv, "b").await.unwrap();
+    });
+}
+
+#[test]
+fn damaged_references_cannot_retire_another_keys_generation() {
+    use arca_lake_metadata::{KvStore, Txn, keys, records};
+    run(async {
+        for mode in [
+            Versioning::Disabled,
+            Versioning::Suspended,
+            Versioning::Enabled,
+        ] {
+            let kv = MemKv::default();
+            let b = bucket::create_bucket(&kv, "b", mode, 1).await.unwrap();
+            let (victim, _) = put(&kv, "other", "same", 2).await;
+            let (old, id) = put(&kv, "k", "same", 2).await;
+            let history = mode != Versioning::Disabled;
+            if history {
+                bucket::set_versioning(&kv, "b", Versioning::Enabled)
+                    .await
+                    .unwrap();
+                put(&kv, "k", "newer", 3).await;
+                bucket::set_versioning(&kv, "b", mode).await.unwrap();
+            }
+            let key = if history {
+                keys::version(b.id, "k", 0)
+            } else {
+                keys::object_current(b.id, "k")
+            };
+            let mut tx = kv.begin().await.unwrap();
+            let saved = tx.get(&key).await.unwrap().unwrap();
+            let bad = if history {
+                let mut row: records::VersionRecord = records::decode(&saved).unwrap();
+                row.generation = victim;
+                records::encode(&row).unwrap()
+            } else {
+                let mut row: records::CurrentPointer = records::decode(&saved).unwrap();
+                row.generation = victim;
+                records::encode(&row).unwrap()
+            };
+            tx.set(&key, &bad);
+            tx.commit().await.unwrap();
+            let pending = begin_put(&kv, "b", "k", 4, LEASE).await.unwrap();
+            let info = CommitInfo::default();
+            let pre = Precondition::default();
+            let publish = || commit_put(&kv, &pending.generation, &info, &pre, 5);
+            if mode != Versioning::Enabled {
+                assert!(matches!(publish().await, Err(MetaError::Codec(_))));
+                assert!(matches!(
+                    delete_object(&kv, "b", "k", 5).await,
+                    Err(MetaError::Codec(_))
+                ));
+            }
+            assert!(matches!(
+                delete_version(&kv, "b", "k", &id, 5).await,
+                Err(MetaError::Codec(_))
+            ));
+            let mut tx = kv.begin().await.unwrap();
+            assert_eq!(tx.get(&key).await.unwrap(), Some(bad));
+            tx.set(&key, &saved);
+            tx.commit().await.unwrap();
+            if mode == Versioning::Enabled {
+                assert_eq!(
+                    delete_version(&kv, "b", "k", &id, 6).await.unwrap().retired,
+                    Some(old)
+                );
+                object::abort_put(&kv, &pending.generation, 6)
+                    .await
+                    .unwrap();
+            } else {
+                assert_eq!(publish().await.unwrap().retired, Some(old));
+            }
+            assert_eq!(state(&kv, &victim).await, GenState::Committed);
+            assert_eq!(
+                head_object(&kv, "b", "other")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .pointer
+                    .generation,
+                victim
+            );
+        }
+    });
+}
+
+#[test]
+fn suspended_publish_rechecks_history_after_null_before_retiring_it() {
+    use arca_lake_metadata::{KvStore, Txn, keys};
+
+    run(async {
+        let kv = MemKv::default();
+        let b = bucket::create_bucket(&kv, "b", Versioning::Enabled, 1)
+            .await
+            .unwrap();
+        let (old, id) = put(&kv, "k", "pinned", 2).await;
+        bucket::set_versioning(&kv, "b", Versioning::Suspended)
+            .await
+            .unwrap();
+        let (null, _) = put(&kv, "k", "displaced", 3).await;
+        bucket::set_versioning(&kv, "b", Versioning::Enabled)
+            .await
+            .unwrap();
+        let (latest, _) = put(&kv, "k", "current", 4).await;
+        bucket::set_versioning(&kv, "b", Versioning::Suspended)
+            .await
+            .unwrap();
+        let pending = begin_put(&kv, "b", "k", 5, LEASE).await.unwrap();
+        let info = CommitInfo::default();
+        let pre = Precondition::default();
+        let publish = || commit_put(&kv, &pending.generation, &info, &pre, 6);
+        // Newest first: the damaged row comes after the displaced null.
+        let key = keys::version(b.id, "k", 0);
+        let mut tx = kv.begin().await.unwrap();
+        let saved = tx.get(&key).await.unwrap().unwrap();
+        tx.set(&key, b"broken");
+        tx.commit().await.unwrap();
+        assert!(matches!(publish().await, Err(MetaError::Codec(_))));
+        assert_eq!(state(&kv, &null).await, GenState::Committed);
+        assert!(matches!(
+            state(&kv, &pending.generation).await,
+            GenState::Pending { .. }
+        ));
+        let mut tx = kv.begin().await.unwrap();
+        tx.set(&key, &saved);
+        tx.commit().await.unwrap();
+        assert_eq!(
+            object::current_generation(&kv, "b", "k").await.unwrap(),
+            Some(latest)
+        );
+        let committed = publish().await.unwrap();
+        assert_eq!(committed.retired, Some(null));
+        assert!(matches!(state(&kv, &null).await, GenState::Retiring { .. }));
+        assert_eq!(state(&kv, &latest).await, GenState::Committed);
+        assert!(matches!(
+            object::read_get_manifest(&kv, "b", "k", Some(&id)).await.unwrap().0,
+            ManifestFound::Manifest(m) if m.pointer.generation == old && !m.is_latest
+        ));
     });
 }
 

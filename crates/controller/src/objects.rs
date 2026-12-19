@@ -196,7 +196,9 @@ pub async fn verify_object<S: KvStore>(
     version_id: Option<&str>,
     mode: VerifyMode,
 ) -> Result<ObjectCheck, ControlError> {
-    let manifest = match object::read_manifest_version(meta, bucket, key, version_id, None).await? {
+    // This pass verifies shards by identity, never by byte offset. Allow
+    // the subsequent --decode pass to report the exact layout mismatch.
+    let manifest = match object::inspect_manifest_version(meta, bucket, key, version_id).await? {
         ManifestFound::Manifest(m) => m,
         ManifestFound::DeleteMarker { version_id, .. } => {
             return Err(ControlError::Other(format!(

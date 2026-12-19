@@ -108,6 +108,26 @@ impl<T: Txn> Txn for FencedTx<T> {
         self.inner.get_range_pair(left, right, limit).await
     }
 
+    async fn get_many_with_presence(
+        &mut self,
+        keys: &[Key],
+        range: &KeyRange,
+    ) -> Result<(Vec<Option<Value>>, bool), KvError> {
+        self.inner.get_many_with_presence(keys, range).await
+    }
+
+    async fn get_range_pair_with_values(
+        &mut self,
+        left: &KeyRange,
+        right: &KeyRange,
+        limit: usize,
+        keys: &[Key],
+    ) -> Result<crate::kv::RangePairWithValues, KvError> {
+        self.inner
+            .get_range_pair_with_values(left, right, limit, keys)
+            .await
+    }
+
     async fn atomic_add(&mut self, key: &[u8], delta: i64) -> Result<(), KvError> {
         self.inner.atomic_add(key, delta).await
     }

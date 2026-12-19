@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::kv::{KeyRange, KvStore, Txn};
 use crate::ops::membership::{NodeLifecycle, NodeStateRecord};
-use crate::ops::{read, write};
-use crate::records::{GroupRecord, Record, decode};
+use crate::ops::write;
+use crate::records::{Record, decode};
 use crate::{MetaError, keys, transact};
 
 /// Why a node is out of the cluster beyond decommission.
@@ -132,9 +132,25 @@ pub fn state_of(
     }
 }
 
+fn checked_retirement(key: &[u8], raw: &[u8]) -> Result<NodeRetirementRecord> {
+    let r = decode::<NodeRetirementRecord>(raw)?;
+    if key != keys::node_retirement(r.node_id) {
+        return Err(MetaError::Codec("inconsistent retirement node ID".into()));
+    }
+    Ok(r)
+}
+
+async fn read_retirement<X: Txn>(tx: &mut X, node_id: u64) -> Result<Option<NodeRetirementRecord>> {
+    let key = keys::node_retirement(node_id);
+    tx.get(&key)
+        .await?
+        .map(|raw| checked_retirement(&key, &raw))
+        .transpose()
+}
+
 async fn read_state<X: Txn>(tx: &mut X, node_id: u64) -> Result<State> {
-    let l: Option<NodeStateRecord> = read(tx, &keys::node_state(node_id)).await?;
-    let r: Option<NodeRetirementRecord> = read(tx, &keys::node_retirement(node_id)).await?;
+    let l = super::membership::read_drain(tx, node_id).await?;
+    let r = read_retirement(tx, node_id).await?;
     Ok(state_of(l.as_ref(), r.as_ref()))
 }
 
@@ -170,7 +186,7 @@ pub async fn retirements<S: KvStore>(store: &S) -> Result<Vec<NodeRetirementReco
             tx.get_range(&keys::node_retirements_range(), usize::MAX, false)
                 .await?
                 .into_iter()
-                .map(|(_, v)| decode::<NodeRetirementRecord>(&v))
+                .map(|(key, v)| checked_retirement(&key, &v))
                 .collect()
         })
     })
@@ -183,7 +199,7 @@ async fn groups_listing<X: Txn>(tx: &mut X, node_id: u64) -> Result<Vec<u64>> {
         .get_range(&KeyRange::prefix(&keys::groups_prefix()), usize::MAX, false)
         .await?
         .into_iter()
-        .map(|(_, v)| decode::<GroupRecord>(&v))
+        .map(|(key, v)| super::cluster::checked_group(&key, &v))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .filter(|g| g.members.iter().any(|m| m.node_id == node_id))
@@ -197,7 +213,7 @@ async fn requests_naming<X: Txn>(tx: &mut X, node_id: u64) -> Result<Vec<u64>> {
         .get_range(&keys::replace_requests_range(), usize::MAX, false)
         .await?
         .into_iter()
-        .map(|(_, v)| decode::<crate::ops::membership::ReplaceRequest>(&v))
+        .map(|(key, v)| super::membership::checked_request(&key, &v))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .filter(|r| r.from_node == node_id || r.to_node == Some(node_id))
@@ -228,15 +244,15 @@ pub async fn unregister<S: KvStore>(
             no_restore_in_progress(tx).await?;
                 let (node_id, by, reason, now_ms) = env;
                 let node_id = *node_id;
-                if tx.get(&keys::node(node_id)).await?.is_none() {
+                if super::cluster::read_node(tx, node_id).await?.is_none() {
                     return Err(MetaError::InvalidArgument(format!("node {node_id} unknown")));
                 }
-                let cur: Option<NodeRetirementRecord> =
-                    read(tx, &keys::node_retirement(node_id)).await?;
+                let cur = read_retirement(tx, node_id).await?;
                 if let Some(r) = cur.as_ref().filter(|r| r.is_removed()) {
                     return Ok(r.clone());
                 }
-                match read_state(tx, node_id).await? {
+                let drain = super::membership::read_drain(tx, node_id).await?;
+                match state_of(drain.as_ref(), cur.as_ref()) {
                     State::Decommissioned | State::Quarantined => {}
                     s => {
                         return Err(MetaError::InvalidArgument(format!(
@@ -286,9 +302,10 @@ pub async fn keep_removed<S: KvStore>(store: &S, node_id: u64, now_ms: u64) -> R
         Box::pin(async move {
             no_restore_in_progress(tx).await?;
             let (node_id, now_ms) = *env;
-            if tx.get(&keys::node(node_id)).await?.is_none() {
+            if super::cluster::read_node(tx, node_id).await?.is_none() {
                 return Ok(());
             }
+            read_retirement(tx, node_id).await?;
             let r = NodeRetirementRecord {
                 node_id,
                 state: Retirement::Removed {
@@ -321,8 +338,7 @@ pub async fn quarantine<S: KvStore>(
         Box::pin(async move {
             no_restore_in_progress(tx).await?;
             let (node_id, reason, now_ms) = env;
-            let cur: Option<NodeRetirementRecord> =
-                read(tx, &keys::node_retirement(*node_id)).await?;
+            let cur = read_retirement(tx, *node_id).await?;
             if cur.is_some() {
                 return Ok(false);
             }
@@ -355,7 +371,7 @@ pub async fn rejoin<S: KvStore>(store: &S, node_id: u64, fresh_identity: bool) -
         Box::pin(async move {
             no_restore_in_progress(tx).await?;
             let (node_id, fresh) = *env;
-            if tx.get(&keys::node(node_id)).await?.is_none() {
+            if super::cluster::read_node(tx, node_id).await?.is_none() {
                 return Err(MetaError::InvalidArgument(format!(
                     "node {node_id} unknown"
                 )));
@@ -373,6 +389,8 @@ pub async fn rejoin<S: KvStore>(store: &S, node_id: u64, fresh_identity: bool) -
                     "node {node_id} is still a member of groups {groups:?}"
                 )));
             }
+            // Neither reuse nor discard an identity belonging to another node.
+            read_identity(tx, node_id).await?;
             tx.clear(&keys::node_retirement(node_id));
             tx.clear(&keys::node_state(node_id));
             if fresh {
@@ -385,6 +403,22 @@ pub async fn rejoin<S: KvStore>(store: &S, node_id: u64, fresh_identity: bool) -
     .await
 }
 
+fn checked_identity(key: &[u8], raw: &[u8]) -> Result<NodeIdentityRecord> {
+    let r = decode::<NodeIdentityRecord>(raw)?;
+    if key != keys::node_identity(r.node_id) {
+        return Err(MetaError::Codec("inconsistent node identity ID".into()));
+    }
+    Ok(r)
+}
+
+async fn read_identity<X: Txn>(tx: &mut X, node_id: u64) -> Result<Option<NodeIdentityRecord>> {
+    let key = keys::node_identity(node_id);
+    tx.get(&key)
+        .await?
+        .map(|raw| checked_identity(&key, &raw))
+        .transpose()
+}
+
 /// The identity given to a node, if any.
 ///
 /// # Errors
@@ -392,7 +426,7 @@ pub async fn rejoin<S: KvStore>(store: &S, node_id: u64, fresh_identity: bool) -
 /// Backend errors.
 pub async fn identity<S: KvStore>(store: &S, node_id: u64) -> Result<Option<NodeIdentityRecord>> {
     transact(store, node_id, |tx, node_id| {
-        Box::pin(async move { read(tx, &keys::node_identity(*node_id)).await })
+        Box::pin(async move { read_identity(tx, *node_id).await })
     })
     .await
 }
@@ -406,9 +440,7 @@ pub async fn ensure_identity<S: KvStore>(store: &S, node_id: u64) -> Result<Node
     transact(store, node_id, |tx, node_id| {
         Box::pin(async move {
             no_restore_in_progress(tx).await?;
-            if let Some(r) =
-                read::<NodeIdentityRecord, _>(tx, &keys::node_identity(*node_id)).await?
-            {
+            if let Some(r) = read_identity(tx, *node_id).await? {
                 return Ok(r);
             }
             let r = NodeIdentityRecord {
@@ -435,7 +467,7 @@ pub async fn import_identity<S: KvStore>(store: &S, node_id: u64, token: [u8; 16
     transact(store, (node_id, token), |tx, env| {
         Box::pin(async move {
             let (node_id, token) = *env;
-            if tx.get(&keys::node_identity(node_id)).await?.is_some() {
+            if read_identity(tx, node_id).await?.is_some() {
                 return Ok(false);
             }
             write(
@@ -517,7 +549,7 @@ pub async fn adopt_if_unconfirmed<S: KvStore>(
         Box::pin(async move {
             no_restore_in_progress(tx).await?;
             let (node_id, token) = *env;
-            if tx.get(&keys::node_identity(node_id)).await?.is_some()
+            if read_identity(tx, node_id).await?.is_some()
                 || read_state(tx, node_id).await? == State::Quarantined
             {
                 return Ok(false);
@@ -545,7 +577,7 @@ pub async fn adopt_if_unconfirmed<S: KvStore>(
 ///
 /// Backend errors.
 pub async fn new_identity_in_tx<X: Txn>(tx: &mut X, node_id: u64) -> Result<()> {
-    if tx.get(&keys::node_identity(node_id)).await?.is_none() {
+    if read_identity(tx, node_id).await?.is_none() {
         write(
             tx,
             &keys::node_identity(node_id),
@@ -574,7 +606,7 @@ pub async fn acknowledge_identity<S: KvStore>(
         Box::pin(async move {
             no_restore_in_progress(tx).await?;
             let (node_id, token) = *env;
-            let cur: Option<NodeIdentityRecord> = read(tx, &keys::node_identity(node_id)).await?;
+            let cur = read_identity(tx, node_id).await?;
             if let Some(mut r) = cur.filter(|r| r.token == token && !r.acknowledged) {
                 r.acknowledged = true;
                 write(tx, &keys::node_identity(node_id), &r)?;
@@ -598,7 +630,7 @@ pub async fn identities<S: KvStore>(
             tx.get_range(&keys::node_identities_range(), usize::MAX, false)
                 .await?
                 .into_iter()
-                .map(|(_, v)| decode::<NodeIdentityRecord>(&v).map(|r| (r.node_id, r)))
+                .map(|(key, v)| checked_identity(&key, &v).map(|r| (r.node_id, r)))
                 .collect()
         })
     })
@@ -619,4 +651,124 @@ pub async fn states<S: KvStore>(store: &S) -> Result<std::collections::HashMap<u
         out.insert(r.node_id, state_of(None, Some(&r)));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mem::MemKv;
+    use crate::ops::{cluster, membership};
+
+    #[test]
+    fn misfiled_identity_cannot_be_acknowledged_or_lost_on_rejoin() {
+        futures::executor::block_on(async {
+            let kv = MemKv::default();
+            let id = cluster::register_node(&kv, "n1", vec![], vec![0], 1)
+                .await
+                .unwrap()
+                .id;
+            keep_removed(&kv, id, 2).await.unwrap();
+            let version = cluster::map_version(&kv).await.unwrap();
+            let key = keys::node_identity(id);
+            let foreign = NodeIdentityRecord {
+                node_id: id + 1,
+                token: [7; 16],
+                acknowledged: false,
+            };
+            let raw = crate::records::encode(&foreign).unwrap();
+            let mut tx = kv.begin().await.unwrap();
+            tx.set(&key, &raw);
+            tx.commit().await.unwrap();
+            assert!(matches!(
+                acknowledge_identity(&kv, id, foreign.token).await,
+                Err(MetaError::Codec(_))
+            ));
+            assert!(matches!(identity(&kv, id).await, Err(MetaError::Codec(_))));
+            assert!(matches!(
+                ensure_identity(&kv, id).await,
+                Err(MetaError::Codec(_))
+            ));
+            assert!(matches!(identities(&kv).await, Err(MetaError::Codec(_))));
+            for fresh in [false, true] {
+                assert!(matches!(
+                    rejoin(&kv, id, fresh).await,
+                    Err(MetaError::Codec(_))
+                ));
+            }
+            assert_eq!(state(&kv, id).await.unwrap(), State::Removed);
+            assert_eq!(cluster::map_version(&kv).await.unwrap(), version);
+            assert_eq!(
+                kv.begin().await.unwrap().get(&key).await.unwrap(),
+                Some(raw)
+            );
+            set_identity(&kv, id, [8; 16]).await.unwrap();
+            assert_eq!(rejoin(&kv, id, false).await.unwrap(), State::Removed);
+            assert_eq!(identity(&kv, id).await.unwrap().unwrap().node_id, id);
+        });
+    }
+
+    #[test]
+    fn a_foreign_lifecycle_record_cannot_authorize_removal() {
+        futures::executor::block_on(async {
+            for retirement in [false, true] {
+                let kv = MemKv::default();
+                let id = cluster::register_node(&kv, "n1", vec![], vec![0], 1)
+                    .await
+                    .unwrap()
+                    .id;
+                let version = cluster::map_version(&kv).await.unwrap();
+                let (key, raw) = if retirement {
+                    (
+                        keys::node_retirement(id),
+                        crate::records::encode(&NodeRetirementRecord {
+                            node_id: id + 1,
+                            state: Retirement::Quarantined {
+                                since_ms: 2,
+                                reason: "other".into(),
+                            },
+                        })
+                        .unwrap(),
+                    )
+                } else {
+                    (
+                        keys::node_state(id),
+                        crate::records::encode(&NodeStateRecord {
+                            node_id: id + 1,
+                            blocked: None,
+                            state: NodeLifecycle::Decommissioned {
+                                since_ms: 2,
+                                at_ms: 3,
+                            },
+                        })
+                        .unwrap(),
+                    )
+                };
+                let mut tx = kv.begin().await.unwrap();
+                tx.set(&key, &raw);
+                tx.commit().await.unwrap();
+                let result = unregister(&kv, id, "operator", "test", 4).await;
+                assert!(matches!(result, Err(MetaError::Codec(_))), "{result:?}");
+                assert!(matches!(states(&kv).await, Err(MetaError::Codec(_))));
+                assert!(matches!(
+                    rejoin(&kv, id, true).await,
+                    Err(MetaError::Codec(_))
+                ));
+                if !retirement {
+                    assert!(matches!(
+                        membership::cancel_drain(&kv, id).await,
+                        Err(MetaError::Codec(_))
+                    ));
+                    assert!(matches!(
+                        membership::update_drain(&kv, id, Some(5), None).await,
+                        Err(MetaError::Codec(_))
+                    ));
+                }
+                assert_eq!(cluster::map_version(&kv).await.unwrap(), version);
+                assert_eq!(
+                    kv.begin().await.unwrap().get(&key).await.unwrap(),
+                    Some(raw)
+                );
+            }
+        });
+    }
 }

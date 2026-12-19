@@ -186,6 +186,17 @@ async fn migrate_inner<S: KvStore>(
     mut before_switch: impl AsyncFnMut(),
     policy_generation: Option<u64>,
 ) -> Result<MigrateOutcome, TierError> {
+    use arca_lake_metadata::ops::object::{MigrationIntent, MigrationStart, begin_migration_from};
+    if source_group.is_cache() || target.is_cache() {
+        return Err(TierError::Corrupt(
+            "migration requires durable groups".into(),
+        ));
+    }
+    if record.chunk_id != arca_lake_common::chunk_id(generation, index)
+        || record.placement.group_id != source_group.id
+    {
+        return Err(TierError::Corrupt("migration source mismatch".into()));
+    }
     if record.placement.group_id == target.id {
         return Ok(MigrateOutcome::AlreadyThere);
     }
@@ -197,16 +208,15 @@ async fn migrate_inner<S: KvStore>(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    if !arca_lake_metadata::ops::object::begin_migration(
-        meta,
-        &record.chunk_id,
-        target.id,
-        &attempt,
-        now,
-    )
-    .await?
-    {
-        return Ok(MigrateOutcome::Skipped(IN_FLIGHT));
+    let intent = MigrationIntent {
+        target_group: target.id,
+        attempt,
+        since_ms: now,
+    };
+    match begin_migration_from(meta, generation, index, record, intent).await? {
+        MigrationStart::Acquired => {}
+        MigrationStart::InFlight => return Ok(MigrateOutcome::Skipped(IN_FLIGHT)),
+        MigrationStart::Stale => return Ok(MigrateOutcome::Skipped("migration source changed")),
     }
     // 1. Read and verify the chunk from its current placement.
     let read = async {
@@ -256,7 +266,7 @@ async fn migrate_inner<S: KvStore>(
         },
         ..record.clone()
     };
-    let switched = arca_lake_metadata::ops::object::switch_placement_fenced(
+    let switched = arca_lake_metadata::ops::object::switch_placement_checked(
         meta,
         generation,
         index,
@@ -264,6 +274,7 @@ async fn migrate_inner<S: KvStore>(
         &new_record,
         &attempt,
         policy_generation,
+        Some(target),
     )
     .await?;
     if switched != arca_lake_metadata::ops::object::Switch::Switched {

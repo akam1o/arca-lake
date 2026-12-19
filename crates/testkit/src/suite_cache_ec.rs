@@ -466,7 +466,14 @@ pub async fn controller_cache_repair_rebuilds_a_lost_member_within_budget<S: KvS
     start: impl Starter<S>,
     protection: CacheProtection,
 ) {
+    use arca_lake_gateway::cluster::{StagingBatch, StagingMode};
+    use arca_lake_metadata::ops::{bucket, dataset};
+    use arca_lake_metadata::records::Versioning;
+
     let mut c = cluster(&start, protection).await;
+    bucket::set_versioning(c.meta.as_ref(), BUCKET, Versioning::Enabled)
+        .await
+        .unwrap();
     let g = cache_group(&c).await;
     let nodes = member_nodes(&c, &g);
     let a = put_and_cache(&c, "a", 2, 7).await;
@@ -516,6 +523,75 @@ pub async fn controller_cache_repair_rebuilds_a_lost_member_within_budget<S: KvS
     assert_eq!(after.members[0], replacement);
     assert_eq!(after.epoch, g.epoch + 1);
     assert_eq!(c.shard_count(spare, g.id), 4);
+
+    let pointer = c.manifest(BUCKET, "a").await.pointer;
+    let copy = meta_cache::get(c.meta.as_ref(), &pointer.generation, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(copy.epoch, g.epoch);
+    // A read that started against the old membership must not claim
+    // readiness after the replacement, even with an unchanged copy key.
+    let observed = dataset::VerifiedCopy {
+        generation: &pointer.generation,
+        index: 0,
+        copy: &copy,
+        group: &g,
+    };
+    assert!(
+        observed
+            .confirm_and_next(c.meta.as_ref(), &pointer.generation, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let repaired = dataset::VerifiedCopy {
+        group: &after,
+        ..observed
+    };
+    let (next, version) = repaired
+        .confirm_and_next(c.meta.as_ref(), &pointer.generation, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(next.is_some());
+    assert_eq!(
+        next,
+        meta_cache::get(c.meta.as_ref(), &pointer.generation, 1)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        repaired
+            .confirm_and_next(c.meta.as_ref(), &pointer.generation, 2)
+            .await
+            .unwrap(),
+        Some((None, version))
+    );
+    let dataset::Lookup::Object(binding) =
+        dataset::resolve(c.meta.as_ref(), BUCKET, "a", &pointer.version_id)
+            .await
+            .unwrap()
+    else {
+        panic!("missing retained version")
+    };
+    let usage = meta_cache::usage(c.meta.as_ref(), CACHE_TIER)
+        .await
+        .unwrap();
+    let mut batch = StagingBatch::new(&c.backend, &[&binding], 2, CHUNK * 2, StagingMode::Verify)
+        .await
+        .unwrap();
+    assert!(batch.advance().await.unwrap());
+    batch.restart(StagingMode::Fill).await.unwrap();
+    assert!(batch.advance().await.unwrap());
+    assert_eq!(batch.progress().inserted_bytes, 0);
+    assert_eq!(
+        meta_cache::usage(c.meta.as_ref(), CACHE_TIER)
+            .await
+            .unwrap(),
+        usage
+    );
+    drop(batch);
 
     // Readers see clean hits from the new membership.
     c.backend.refresh_map().await.unwrap();

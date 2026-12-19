@@ -165,8 +165,8 @@ struct CacheArgs {
     /// Capacity of the cache tier in bytes (0 = unlimited, no eviction).
     #[arg(long = "cache-capacity-bytes", default_value_t = 0)]
     cache_capacity_bytes: u64,
-    /// Fraction of the capacity above which eviction starts and admissions
-    /// are rejected.
+    /// Fraction of capacity above which eviction starts. Inserts check
+    /// the full cache capacity.
     #[arg(long = "cache-high-watermark", default_value_t = 0.9)]
     cache_high_watermark: f64,
     /// Fraction of the capacity eviction aims for.
@@ -1005,6 +1005,8 @@ enum AdminCommand {
     },
     /// Estimate protected cache space for retained versions (read-only, JSON).
     DatasetPlan(dataset::Args),
+    /// Verify or fill retained versions in a cache tier (experimental, JSON).
+    DatasetStage(Box<dataset::StageArgs>),
     /// Print the bytes recorded as cached on a tier (JSON).
     CacheUsage {
         /// Cache tier name.
@@ -1077,7 +1079,7 @@ enum AdminCommand {
         /// Confirm.
         #[arg(long)]
         yes: bool,
-        /// Withdraw the request.
+        /// Withdraw the request for this member. If supplied, --node must also match.
         #[arg(long)]
         cancel: bool,
         /// Show what would happen (target, capacity, bytes to move, what
@@ -1756,6 +1758,7 @@ async fn run_gateway(args: GatewayArgs) -> ExitCode {
                     &stats_backend.node_clients().stats(),
                 );
                 render_put_stats(&mut out, &stats_backend.put_stats());
+                render_get_stats(&mut out, &stats_backend.get_stats());
                 render_queue_and_txn_stats(&mut out, &stats_backend.population_queue_stats());
                 render_commit_queue_stats(&mut out, &stats_backend.commit_queue_stats());
                 render_integrity_stats(&mut out, &stats_backend.integrity_stats());
@@ -2237,10 +2240,12 @@ async fn run_controller(args: ControllerArgs) -> ExitCode {
 
 #[allow(clippy::too_many_lines)]
 async fn run_admin(args: AdminArgs) -> ExitCode {
+    let opening = std::time::Instant::now();
     let meta = match open_meta(&args.cluster_file, &args.fdb_tls) {
         Ok(m) => m,
         Err(e) => return fail(e),
     };
+    let metadata_open = opening.elapsed();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -2358,6 +2363,11 @@ async fn run_admin(args: AdminArgs) -> ExitCode {
             }
         }
         AdminCommand::DatasetPlan(plan) => dataset::run(meta.as_ref(), &plan).await,
+        AdminCommand::DatasetStage(stage) => {
+            #[cfg(feature = "fdb")]
+            meta.set_background_priority(stage.background_metadata());
+            Box::pin(dataset::stage(meta, &stage, metadata_open)).await
+        }
         AdminCommand::CacheUsage { tier } => {
             match arca_lake_metadata::ops::cache::usage(meta.as_ref(), &tier).await {
                 Ok(bytes) => {
@@ -2418,7 +2428,7 @@ async fn run_admin(args: AdminArgs) -> ExitCode {
                 .await;
             }
             if cancel {
-                return match membership::clear_replace(meta.as_ref(), group).await {
+                return match membership::cancel_replace(meta.as_ref(), group, index, node).await {
                     Ok(Some(r)) => {
                         println!(
                             "withdrew the request for member {} of group {group} (a rebuild already started continues until the group is complete)",
@@ -2539,167 +2549,210 @@ async fn run_admin(args: AdminArgs) -> ExitCode {
                     }
                 }
             }
-            let nodes = arca_lake_metadata::ops::cluster::list_nodes(meta.as_ref()).await;
-            let groups = arca_lake_metadata::ops::cluster::list_groups(meta.as_ref()).await;
-            let leader = arca_lake_metadata::ops::leader::current(meta.as_ref()).await;
-            let domains = arca_lake_metadata::ops::group_domain::list(meta.as_ref())
-                .await
-                .unwrap_or_default();
-            match (nodes, groups, leader) {
-                (Ok(nodes), Ok(groups), Ok(leader)) => {
-                    for n in nodes {
-                        println!(
-                            "node {} {} labels {:?} last_seen_ms {}",
-                            n.id, n.address, n.labels, n.last_seen_ms
-                        );
-                    }
-                    for g in groups {
-                        println!(
-                            "group {} tier {} {} {}+{} epoch {} {:?} members {:?}",
-                            g.id,
-                            g.tier,
-                            g.scheme,
-                            g.data_shards,
-                            g.parity_shards,
-                            g.epoch,
-                            g.state,
-                            g.members.iter().map(|m| m.node_id).collect::<Vec<_>>()
-                        );
-                    }
-                    // A line of its own (scripts parse the group lines).
-                    for d in domains.values() {
-                        println!(
-                            "failure_domain group {} label {} source {} set_ms {}",
-                            d.group,
-                            d.label,
-                            d.source.as_str(),
-                            d.set_ms
-                        );
-                    }
-                    // ADR-0038 (R-119): groups that break or lack their
-                    // failure domain.
-                    if let Ok(a) =
-                        arca_lake_controller::failure_domain::audit(meta.as_ref(), None, now).await
-                    {
-                        println!("{}", a.enforcement());
-                        for f in &a.findings {
-                            println!("failure domain: {f}");
-                        }
-                        if !a.at_risk.is_empty() {
-                            println!("{}", a.at_risk_line());
-                        }
-                    }
-                    match leader {
-                        Some(l) => println!(
-                            "leader {} token {} lease_until_ms {}",
-                            l.holder, l.token, l.lease_until_ms
-                        ),
-                        None => println!("leader: none"),
-                    }
-                    if let Ok(states) =
-                        arca_lake_metadata::ops::membership::node_states(meta.as_ref()).await
-                    {
-                        for r in states {
-                            println!(
-                                "node {} lifecycle {:?} blocked {:?}",
-                                r.node_id, r.state, r.blocked
-                            );
-                        }
-                    }
-                    if let Ok(reqs) =
-                        arca_lake_metadata::ops::membership::replace_requests(meta.as_ref()).await
-                    {
-                        for r in reqs {
-                            println!(
-                                "replace group {} member {} from node {} to {:?} requested_ms {} last_error {:?}",
-                                r.group,
-                                r.index,
-                                r.from_node,
-                                r.to_node,
-                                r.requested_ms,
-                                r.last_error
-                            );
-                        }
-                    }
-                    // Phase 3.13 (R-104): why each rebuilding group is
-                    // where it is.
-                    if let Ok(statuses) =
-                        arca_lake_metadata::ops::repair_status::list(meta.as_ref()).await
-                    {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
-                        for s in statuses {
-                            println!(
-                                "repair group {} member {} target {} epoch {} status {} since_ms {} last_progress_ms {} stalled_s {} failures {} retargets {} next_attempt_ms {} former {:?} detail {:?}",
-                                s.group,
-                                s.index,
-                                s.target,
-                                s.epoch,
-                                s.reason.as_str(),
-                                s.since_ms,
-                                s.last_progress_ms,
-                                now.saturating_sub(s.last_progress_ms.max(s.since_ms)) / 1000,
-                                s.failures,
-                                s.retargets,
-                                s.next_attempt_ms,
-                                s.former,
-                                s.detail
-                            );
-                            // Phase 3.14: what the operator can do.
-                            if let Some(action) = repair_action(s.reason) {
-                                println!("  group {}: {action}", s.group);
-                            }
-                        }
-                    }
-                    // Phase 3.14 (ADR-0032): room reserved by member moves.
-                    if let (Ok(resv), Ok(groups)) = (
-                        arca_lake_metadata::ops::reservation::list(meta.as_ref()).await,
-                        arca_lake_metadata::ops::cluster::list_groups(meta.as_ref()).await,
-                    ) {
-                        for r in resv {
-                            println!(
-                                "reservation node {} group {} member {} epoch {} kind {} bytes {} written {} remaining {} holds {}",
-                                r.node,
-                                r.group,
-                                r.index,
-                                r.epoch,
-                                r.kind.as_str(),
-                                r.bytes,
-                                r.written,
-                                r.remaining(),
-                                groups.iter().any(|g| r.holds(g))
-                            );
-                        }
-                    }
-                    // Phase 3.14: background sweeps' cursors.
-                    if let Ok(cursors) =
-                        arca_lake_metadata::ops::bg_cursor::list(meta.as_ref()).await
-                    {
-                        for (name, c) in cursors {
-                            println!(
-                                "sweep {name} sweeps {} last_sweep_ms {} sweep_started_ms {} last_pass_ms {} last_pass_items {} last_pass_errors {} at_start {}",
-                                c.sweeps,
-                                c.last_sweep_ms,
-                                c.sweep_started_ms,
-                                c.last_pass_ms,
-                                c.last_pass_items,
-                                c.last_pass_errors,
-                                c.after.is_empty()
-                            );
-                        }
-                    }
-                    ExitCode::SUCCESS
-                }
-                (n, g, l) => fail(
-                    n.err()
-                        .or(g.err())
-                        .or(l.err())
-                        .map_or_else(|| "unknown".to_string(), |e| e.to_string()),
-                ),
-            }
+            cluster_status(meta.as_ref(), now).await
         }
     }
+}
+
+fn status_section<T, E>(exit: &mut ExitCode, section: &str, result: Result<T, E>) -> Option<T> {
+    result
+        .map_err(|_| {
+            *exit = ExitCode::FAILURE;
+            eprintln!("incomplete status: could not read {section}");
+        })
+        .ok()
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cluster_status<S: arca_lake_metadata::KvStore>(meta: &S, now: u64) -> ExitCode {
+    use arca_lake_metadata::ops::{
+        bg_cursor, cluster, group_domain, leader, membership, repair_status, reservation,
+    };
+    let mut exit = ExitCode::SUCCESS;
+    let nodes = cluster::list_nodes(meta).await;
+    let groups = cluster::list_groups(meta).await;
+    let leader = leader::current(meta).await;
+    match (nodes, groups, leader) {
+        (Ok(nodes), Ok(groups), Ok(leader)) => {
+            for n in nodes {
+                println!(
+                    "node {} {} labels {:?} last_seen_ms {}",
+                    n.id, n.address, n.labels, n.last_seen_ms
+                );
+            }
+            for g in &groups {
+                println!(
+                    "group {} tier {} {} {}+{} epoch {} {:?} members {:?}",
+                    g.id,
+                    g.tier,
+                    g.scheme,
+                    g.data_shards,
+                    g.parity_shards,
+                    g.epoch,
+                    g.state,
+                    g.members.iter().map(|m| m.node_id).collect::<Vec<_>>()
+                );
+            }
+            // A line of its own (scripts parse the group lines).
+            if let Some(domains) =
+                status_section(&mut exit, "failure domains", group_domain::list(meta).await)
+            {
+                for d in domains.values() {
+                    println!(
+                        "failure_domain group {} label {} source {} set_ms {}",
+                        d.group,
+                        d.label,
+                        d.source.as_str(),
+                        d.set_ms
+                    );
+                }
+            }
+            // ADR-0038 (R-119): groups that break or lack their
+            // failure domain.
+            if let Some(a) = status_section(
+                &mut exit,
+                "failure domain audit",
+                arca_lake_controller::failure_domain::audit(meta, None, now).await,
+            ) {
+                println!("{}", a.enforcement());
+                for f in &a.findings {
+                    println!("failure domain: {f}");
+                }
+                if !a.at_risk.is_empty() {
+                    println!("{}", a.at_risk_line());
+                }
+            }
+            match leader {
+                Some(l) => println!(
+                    "leader {} token {} lease_until_ms {}",
+                    l.holder, l.token, l.lease_until_ms
+                ),
+                None => println!("leader: none"),
+            }
+            if let Some(states) = status_section(
+                &mut exit,
+                "node lifecycle",
+                membership::node_states(meta).await,
+            ) {
+                for r in states {
+                    println!(
+                        "node {} lifecycle {:?} blocked {:?}",
+                        r.node_id, r.state, r.blocked
+                    );
+                }
+            }
+            if let Some(reqs) = status_section(
+                &mut exit,
+                "replacement requests",
+                membership::replace_requests(meta).await,
+            ) {
+                for r in reqs {
+                    println!(
+                        "replace group {} member {} from node {} to {:?} requested_ms {} last_error {:?}",
+                        r.group, r.index, r.from_node, r.to_node, r.requested_ms, r.last_error
+                    );
+                }
+            }
+            // Phase 3.13 (R-104): why each rebuilding group is
+            // where it is.
+            if let Some(statuses) =
+                status_section(&mut exit, "repair status", repair_status::list(meta).await)
+            {
+                for s in statuses {
+                    println!(
+                        "repair group {} member {} target {} epoch {} status {} since_ms {} last_progress_ms {} stalled_s {} failures {} retargets {} next_attempt_ms {} former {:?} detail {:?}",
+                        s.group,
+                        s.index,
+                        s.target,
+                        s.epoch,
+                        s.reason.as_str(),
+                        s.since_ms,
+                        s.last_progress_ms,
+                        now.saturating_sub(s.last_progress_ms.max(s.since_ms)) / 1000,
+                        s.failures,
+                        s.retargets,
+                        s.next_attempt_ms,
+                        s.former,
+                        s.detail
+                    );
+                    // Phase 3.14: what the operator can do.
+                    if let Some(action) = repair_action(s.reason) {
+                        println!("  group {}: {action}", s.group);
+                    }
+                }
+            }
+            // Phase 3.14 (ADR-0032): room reserved by member moves.
+            if let Some(resv) = status_section(
+                &mut exit,
+                "capacity reservations",
+                reservation::list(meta).await,
+            ) {
+                for r in resv {
+                    println!(
+                        "reservation node {} group {} member {} epoch {} kind {} bytes {} written {} remaining {} holds {}",
+                        r.node,
+                        r.group,
+                        r.index,
+                        r.epoch,
+                        r.kind.as_str(),
+                        r.bytes,
+                        r.written,
+                        r.remaining(),
+                        groups.iter().any(|g| r.holds(g))
+                    );
+                }
+            }
+            // Phase 3.14: background sweeps' cursors.
+            if let Some(cursors) =
+                status_section(&mut exit, "background cursors", bg_cursor::list(meta).await)
+            {
+                for (name, c) in cursors {
+                    println!(
+                        "sweep {name} sweeps {} last_sweep_ms {} sweep_started_ms {} last_pass_ms {} last_pass_items {} last_pass_errors {} at_start {}",
+                        c.sweeps,
+                        c.last_sweep_ms,
+                        c.sweep_started_ms,
+                        c.last_pass_ms,
+                        c.last_pass_items,
+                        c.last_pass_errors,
+                        c.after.is_empty()
+                    );
+                }
+            }
+            exit
+        }
+        (n, g, l) => fail(
+            n.err()
+                .or(g.err())
+                .or(l.err())
+                .map_or_else(|| "unknown".to_string(), |e| e.to_string()),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn status_must_not_report_unreadable_sections_as_empty() {
+    use arca_lake_metadata::{KvStore, Txn, keys, mem::MemKv};
+    let meta = MemKv::default();
+    assert_eq!(cluster_status(&meta, 1).await, ExitCode::SUCCESS);
+    for key in [
+        keys::repair_status(1),
+        keys::replace_request(1),
+        keys::node_state(1),
+        keys::group_domain(1),
+        keys::capacity_reservation(1, 1),
+        keys::bg_cursor("tiering"),
+        keys::node_retirement(1),
+    ] {
+        let mut tx = meta.begin().await.unwrap();
+        tx.set(&key, b"bad");
+        tx.commit().await.unwrap();
+        assert_eq!(cluster_status(&meta, 2).await, ExitCode::FAILURE);
+        let mut tx = meta.begin().await.unwrap();
+        tx.clear(&key);
+        tx.commit().await.unwrap();
+    }
+    assert_eq!(cluster_status(&meta, 3).await, ExitCode::SUCCESS);
 }
 
 /// What an operator can do about a repair waiting for `reason` (Phase
@@ -5740,6 +5793,21 @@ fn render_integrity_stats(
     }
 }
 
+fn render_get_stats(out: &mut String, g: &arca_lake_gateway::cluster::GetStatsSnapshot) {
+    out.push_str("# TYPE arca_gateway_get_phase_seconds histogram\n");
+    for (phase, h) in [
+        ("describe", &g.describe),
+        ("map", &g.map),
+        ("chunk", &g.chunk),
+    ] {
+        h.render_prometheus(
+            out,
+            "arca_gateway_get_phase_seconds",
+            &format!("phase=\"{phase}\""),
+        );
+    }
+}
+
 fn render_put_stats(out: &mut String, p: &arca_lake_gateway::cluster::PutStatsSnapshot) {
     use std::fmt::Write as _;
     let _ = writeln!(
@@ -5752,6 +5820,15 @@ fn render_put_stats(out: &mut String, p: &arca_lake_gateway::cluster::PutStatsSn
         "# TYPE arca_gateway_refused_write_settle_timeouts_total counter\narca_gateway_refused_write_settle_timeouts_total {}",
         p.settle_timeouts
     );
+    let _ = writeln!(
+        out,
+        "# TYPE arca_gateway_begin_put_commit_seconds histogram"
+    );
+    p.begin_commit
+        .render_prometheus(out, "arca_gateway_begin_put_commit_seconds", "");
+    let _ = writeln!(out, "# TYPE arca_gateway_append_commit_seconds histogram");
+    p.append_commit
+        .render_prometheus(out, "arca_gateway_append_commit_seconds", "");
     let phases = [
         ("begin_put", &p.begin_put),
         ("body_read", &p.body_read),
@@ -6363,6 +6440,7 @@ mod metrics_registry {
     fn gateway_text(tls_on: bool) -> String {
         let mut out = render_cache_stats(&Default::default(), &Default::default());
         render_put_stats(&mut out, &Default::default());
+        render_get_stats(&mut out, &Default::default());
         render_queue_and_txn_stats(&mut out, &Default::default());
         render_integrity_stats(&mut out, &Default::default());
         render_admission_stats(&mut out, &Default::default());

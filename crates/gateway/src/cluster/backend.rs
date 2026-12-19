@@ -152,6 +152,8 @@ pub struct ClusterBackend<S> {
     /// Reads recorded for tiering, flushed in batches (ADR-0034).
     pub(super) access: Arc<super::access::AccessTable>,
     pub(super) put_stats: Arc<PutStats>,
+    pub(super) get_stats: Arc<GetStats>,
+    pub(super) get_bucket: Arc<object::GetBucketHint>,
     pub(super) pop_queue: Arc<PopulationQueue>,
     pub(super) integrity: Arc<IntegrityState>,
     /// Turns of commits to one key (ADR-0041).
@@ -515,12 +517,32 @@ impl IntegrityState {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct GetStats {
+    pub describe: Histogram,
+    pub map: Histogram,
+    pub chunk: Histogram,
+}
+
+/// Timings of completed GetObject phases, including returned errors.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GetStatsSnapshot {
+    /// Manifest resolution, conditions and part selection.
+    pub describe: HistogramSnapshot,
+    /// Routing version check and any refresh.
+    pub map: HistogramSnapshot,
+    /// One chunk read, including fallback, integrity checks and retries.
+    pub chunk: HistogramSnapshot,
+}
+
 /// Where a PUT spends its time in this gateway (R-48 profiling). Chunk
 /// phases are observed per chunk, `commit` and `total` per object.
 #[derive(Debug, Default)]
 pub struct PutStats {
     /// Metadata transaction opening a generation, including returned errors.
     pub begin_put: Histogram,
+    /// Commit calls inside begin_put, accumulated over all attempts.
+    pub begin_commit: Histogram,
     /// Waiting for the client's body bytes of one chunk.
     pub body_read: Histogram,
     /// Erasure coding and checksum of one chunk.
@@ -529,6 +551,8 @@ pub struct PutStats {
     pub shard_write: Histogram,
     /// One `append_chunks` metadata transaction batch.
     pub append: Histogram,
+    /// Commit calls inside each successful append, including retries.
+    pub append_commit: Histogram,
     /// One lease renewal transaction.
     pub lease_renew: Histogram,
     /// The commit transaction (including precondition resolution).
@@ -547,6 +571,8 @@ pub struct PutStats {
 pub struct PutStatsSnapshot {
     /// See [`PutStats::begin_put`].
     pub begin_put: HistogramSnapshot,
+    /// See [`PutStats::begin_commit`].
+    pub begin_commit: HistogramSnapshot,
     /// See [`PutStats::body_read`].
     pub body_read: HistogramSnapshot,
     /// See [`PutStats::encode`].
@@ -555,6 +581,8 @@ pub struct PutStatsSnapshot {
     pub shard_write: HistogramSnapshot,
     /// See [`PutStats::append`].
     pub append: HistogramSnapshot,
+    /// See [`PutStats::append_commit`].
+    pub append_commit: HistogramSnapshot,
     /// See [`PutStats::lease_renew`].
     pub lease_renew: HistogramSnapshot,
     /// See [`PutStats::commit`].
@@ -573,10 +601,12 @@ impl PutStats {
     pub fn snapshot(&self) -> PutStatsSnapshot {
         PutStatsSnapshot {
             begin_put: self.begin_put.snapshot(),
+            begin_commit: self.begin_commit.snapshot(),
             body_read: self.body_read.snapshot(),
             encode: self.encode.snapshot(),
             shard_write: self.shard_write.snapshot(),
             append: self.append.snapshot(),
+            append_commit: self.append_commit.snapshot(),
             lease_renew: self.lease_renew.snapshot(),
             commit: self.commit.snapshot(),
             total: self.total.snapshot(),
@@ -692,68 +722,69 @@ impl CacheStats {
     }
 }
 
-/// A copy of [`CacheStats`].
+/// Per-gateway cache counters. Fields are sampled independently, so a
+/// concurrent read or fill can update them between observations.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStatsSnapshot {
-    /// See [`CacheStats::get_cache_bytes`].
+    /// Whole validated chunk bytes read from cache for GETs.
     pub get_cache_bytes: u64,
-    /// See [`CacheStats::get_durable_bytes`].
+    /// Whole chunk bytes read from durable storage for GETs.
     pub get_durable_bytes: u64,
-    /// See [`CacheStats::get_streamed_bytes`].
+    /// Bytes accepted by the GET response channel after range clipping.
     pub get_streamed_bytes: u64,
-    /// See [`CacheStats::hits`].
+    /// Chunks served from validated cache copies.
     pub hits: u64,
-    /// See [`CacheStats::misses`].
+    /// Chunks with no cache placement.
     pub misses: u64,
-    /// See [`CacheStats::fallbacks`].
+    /// Chunks with a recorded but unusable copy.
     pub fallbacks: u64,
-    /// See [`CacheStats::invalidations`].
+    /// Placements removed after a failed cache read.
     pub invalidations: u64,
-    /// See [`CacheStats::populated`].
+    /// Successful asynchronous populations.
     pub populated: u64,
-    /// See [`CacheStats::sync_inserted_bytes`].
+    /// Logical bytes inserted by synchronous fills, including partial passes.
     pub sync_inserted_bytes: u64,
-    /// See [`CacheStats::sync_rejected_capacity`].
+    /// Synchronous chunk fills refused by the tier capacity check.
     pub sync_rejected_capacity: u64,
-    /// See [`CacheStats::population_failures`].
+    /// Populations that failed on a node or metadata error.
     pub population_failures: u64,
-    /// See [`CacheStats::populations_deduplicated`].
+    /// Populations skipped because another was already in flight here.
     pub populations_deduplicated: u64,
-    /// See [`CacheStats::admissions_rejected`].
+    /// Chunks refused by the cache admission policy.
     pub admissions_rejected: u64,
-    /// See [`CacheStats::degraded_hits`].
+    /// Hits served despite missing shards.
     pub degraded_hits: u64,
-    /// See [`CacheStats::shards_repaired`].
+    /// Cache shards rewritten after degraded hits.
     pub shards_repaired: u64,
-    /// See [`CacheStats::shard_repair_failures`].
+    /// Failed read-triggered repairs.
     pub shard_repair_failures: u64,
-    /// See [`CacheStats::shard_repairs_skipped`].
+    /// Read-triggered repairs skipped for lack of a permit.
     pub shard_repairs_skipped: u64,
-    /// See [`CacheStats::populations_skipped`].
+    /// Populations skipped at the concurrency limit.
     pub populations_skipped: u64,
-    /// See [`CacheStats::lookup_hits`].
+    /// Chunks with a cache placement, counted before reading the copy.
     pub lookup_hits: u64,
-    /// See [`CacheStats::fallback_unreadable`].
+    /// Fallbacks with fewer than `k` readable shards.
     pub fallback_unreadable: u64,
-    /// See [`CacheStats::fallback_corrupt`].
+    /// Fallbacks after length or CRC verification failed.
     pub fallback_corrupt: u64,
-    /// See [`CacheStats::fallback_node`].
+    /// Fallbacks after a node or transport error reading a raw copy.
     pub fallback_node: u64,
-    /// See [`CacheStats::fallback_unknown_group`].
+    /// Fallbacks because the placement group was missing from the map.
     pub fallback_unknown_group: u64,
-    /// See [`CacheStats::admission_rejected_size`].
+    /// Chunks exceeding `max_cacheable_bytes`.
     pub admission_rejected_size: u64,
-    /// See [`CacheStats::admission_rejected_threshold`].
+    /// Admissions deferred until `admit_after_misses`.
     pub admission_rejected_threshold: u64,
-    /// See [`CacheStats::admission_rejected_capacity`].
+    /// Populations refused at the tier capacity limit.
     pub admission_rejected_capacity: u64,
-    /// See [`CacheStats::admission_rejected_generation`].
+    /// Populations refused because the generation retired.
     pub admission_rejected_generation: u64,
-    /// See [`CacheStats::population_failures_node`].
+    /// Population failures due to node or transport errors.
     pub population_failures_node: u64,
-    /// See [`CacheStats::population_failures_meta`].
+    /// Population failures due to metadata errors.
     pub population_failures_meta: u64,
-    /// See [`CacheStats::population_failures_corrupt`].
+    /// Population failures because a node stored different bytes.
     pub population_failures_corrupt: u64,
 }
 
@@ -862,6 +893,8 @@ impl<S> Clone for ClusterBackend<S> {
     fn clone(&self) -> Self {
         Self {
             put_stats: Arc::clone(&self.put_stats),
+            get_stats: Arc::clone(&self.get_stats),
+            get_bucket: Arc::clone(&self.get_bucket),
             pop_queue: Arc::clone(&self.pop_queue),
             commit_queue: Arc::clone(&self.commit_queue),
             integrity: Arc::clone(&self.integrity),
@@ -928,8 +961,25 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
     /// # Errors
     ///
     /// Metadata errors or an invalid profile.
-    #[allow(clippy::too_many_lines)]
     pub async fn new(meta: Arc<S>, cfg: ClusterConfig) -> Result<Self, MetaError> {
+        Self::start(meta, cfg, compat::Stamp::FreshOnly).await
+    }
+
+    /// Open an existing cluster for a short-lived operator task.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`], also refusing an uninitialized store.
+    pub async fn open_existing(meta: Arc<S>, cfg: ClusterConfig) -> Result<Self, MetaError> {
+        Self::start(meta, cfg, compat::Stamp::ExistingOnly).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn start(
+        meta: Arc<S>,
+        cfg: ClusterConfig,
+        stamp: compat::Stamp,
+    ) -> Result<Self, MetaError> {
         cfg.profile
             .validate()
             .map_err(|e| MetaError::InvalidArgument(e.to_string()))?;
@@ -938,7 +988,7 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
         let gate = compat::check_startup(
             meta.as_ref(),
             &crate::capabilities(),
-            compat::Stamp::FreshOnly,
+            stamp,
             &cfg.process_id,
             now_ms(),
         )
@@ -993,25 +1043,33 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
         // Shard writes count only on nodes of schema_write's release once
         // it is 5 or later (ADR-0039); refreshed with the cluster state.
         clients.set_required_node_schema(compat::required_node_schema(gate.schema_write));
-        // The delete fence (ADR-0023): a gateway deletes (its own partial
-        // copies) only under the generation open now; refreshed with the
-        // cluster state.
-        let fence = arca_lake_metadata::ops::delete_fence::current(meta.inner().as_ref()).await?;
-        clients.set_delete_fence(fence.open.then_some(fence.generation));
-        // The admission record before the first request, not at the first
-        // refresh: a gateway restarted while new data is refused for
-        // capacity refuses it from its first request (Phase 3.9, S12).
-        cluster.admission.observe(
-            arca_lake_metadata::ops::admission::current(meta.inner().as_ref()).await?,
-            std::time::Instant::now(),
-        );
+        note_node_ids(&clients, &map);
+        // Identities need the address map, but not the admission decision
+        // or delete fence. Finish both before the first refresh can race
+        // startup. Only the identity scan is best effort (R-100).
+        let store = meta.inner().as_ref();
+        tokio::try_join!(
+            async {
+                let (admission, fence) =
+                    arca_lake_metadata::ops::admission::current_with_delete_fence(store).await?;
+                clients.set_delete_fence(fence.open.then_some(fence.generation));
+                // Start aging the decision as soon as it arrives, even
+                // when the identity scan is still in flight (S12).
+                cluster
+                    .admission
+                    .observe(admission, std::time::Instant::now());
+                Ok::<_, MetaError>(())
+            },
+            async {
+                note_identities(store, &clients).await;
+                Ok(())
+            }
+        )?;
         Self::spawn_cluster_refresh(
             Arc::clone(meta.inner()),
             Arc::downgrade(&cluster),
             clients.clone(),
         );
-        note_node_ids(&clients, &map);
-        note_identities(meta.inner().as_ref(), &clients).await;
         let access_table = Arc::new(super::access::AccessTable::new(cfg.access.clone()));
         if cfg.record_access && !cfg.access.legacy {
             super::access::spawn_flusher(Arc::clone(&meta), &access_table);
@@ -1045,6 +1103,8 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
             cache_stats: Arc::new(CacheStats::default()),
             integrity: Arc::new(IntegrityState::default()),
             put_stats: Arc::new(PutStats::default()),
+            get_stats: Arc::new(GetStats::default()),
+            get_bucket: Arc::default(),
             cache_state: Arc::new(CacheState::with_population_permits(permits)),
             access: access_table,
             commit_queue: Arc::new(super::commit_queue::CommitQueue::new(cfg_commit_queue)),
@@ -1219,7 +1279,7 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
 
     /// Read the identities the nodes acknowledged now and stamp this
     /// gateway's deletes with them, as the cluster state refresh does
-    /// every [`CLUSTER_REFRESH`].
+    /// every `CLUSTER_REFRESH`.
     pub async fn refresh_node_identities(&self) {
         note_identities(self.meta.inner().as_ref(), &self.clients).await;
     }
@@ -1251,6 +1311,17 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
     #[must_use]
     pub fn cache_stats(&self) -> CacheStatsSnapshot {
         self.cache_stats.snapshot()
+    }
+
+    /// GET phase timings: description and routing per request, reads per
+    /// chunk. Parallel chunk durations may overlap.
+    #[must_use]
+    pub fn get_stats(&self) -> GetStatsSnapshot {
+        GetStatsSnapshot {
+            describe: self.get_stats.describe.snapshot(),
+            map: self.get_stats.map.snapshot(),
+            chunk: self.get_stats.chunk.snapshot(),
+        }
     }
 
     /// PUT phase timings of this gateway.
@@ -2235,13 +2306,10 @@ impl<S: KvStore + 'static> S3 for ClusterBackend<S> {
         };
         let map = self.map_up_to_date().await.map_err(meta_err)?;
         self.note_access(src_manifest.pointer.generation);
-        let body = self.stream_range(
-            map,
-            &src_manifest,
-            0,
-            src_manifest.header.size,
-            super::read::ReadPurpose::Copy,
-        );
+        let copy_source_version_id = (src_manifest.pointer.version_id != "null")
+            .then(|| src_manifest.pointer.version_id.clone());
+        let size = src_manifest.header.size;
+        let body = self.stream_range(map, src_manifest, 0, size, super::read::ReadPurpose::Copy)?;
         let committed = self
             .write_object(
                 &input.bucket,
@@ -2268,8 +2336,7 @@ impl<S: KvStore + 'static> S3 for ClusterBackend<S> {
                 ..Default::default()
             }),
             version_id: (committed.version_id != "null").then_some(committed.version_id),
-            copy_source_version_id: (src_manifest.pointer.version_id != "null")
-                .then(|| src_manifest.pointer.version_id.clone()),
+            copy_source_version_id,
             ..Default::default()
         }))
     }
@@ -2593,7 +2660,9 @@ impl<S: KvStore + 'static> S3 for ClusterBackend<S> {
             content_md5: None,
         };
         let map = self.map_up_to_date().await.map_err(meta_err)?;
-        let body = self.stream_range(map, &m, start, end, super::read::ReadPurpose::Copy);
+        let copy_source_version_id =
+            (m.pointer.version_id != "null").then(|| m.pointer.version_id.clone());
+        let body = self.stream_range(map, m, start, end, super::read::ReadPurpose::Copy)?;
         let sealed = self
             .write_part(
                 &input.bucket,
@@ -2616,8 +2685,7 @@ impl<S: KvStore + 'static> S3 for ClusterBackend<S> {
                 checksum_sha256: sha256,
                 ..Default::default()
             }),
-            copy_source_version_id: (m.pointer.version_id != "null")
-                .then(|| m.pointer.version_id.clone()),
+            copy_source_version_id,
             ..Default::default()
         }))
     }

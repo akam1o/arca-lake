@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use arca_lake_metadata::KvStore;
 use arca_lake_metadata::ops::dataset::Retained;
@@ -10,13 +11,106 @@ use arca_lake_metadata::records::GenId;
 use s3s::{S3Error, s3_error};
 
 use super::ClusterBackend;
-use super::backend::{meta_err, now_ms};
+use super::backend::now_ms;
+
+/// Operator-facing staging failure, independent of RPC and metadata text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagingFailure {
+    /// No placement was recorded at verification time.
+    MissingCopy,
+    /// The placement belongs to another cache tier.
+    OtherTier,
+    /// The placement or group changed, or the group cannot serve the copy.
+    TargetChanged,
+    /// A recorded copy failed shard read-back or integrity checks.
+    ReadBack,
+    /// The durable source could not be read after following placement changes.
+    SourceRead,
+    /// A cache shard write failed before placement publication.
+    CacheWrite,
+    /// A cache node refused a shard for lack of resources, independent
+    /// of the metadata tier budget.
+    NodeCapacity,
+    /// Placement publication exhausted the metadata conflict retry budget.
+    PlacementConflict,
+    /// Placement metadata could not be read or committed.
+    PlacementMetadata,
+    /// The store is locked, possibly for restore.
+    MetadataLocked,
+    /// The cluster phase or incarnation no longer permits publication.
+    ClusterChanged,
+    /// The version binding no longer exists.
+    VersionGone,
+    /// A malformed cluster, bucket or version record prevented confirmation.
+    BindingUnreadable,
+    /// Traversal found inconsistent records but the root is still bound.
+    RetainedMetadata,
+    /// The tier usage counter could not be read or decoded.
+    UsageUnavailable,
+    /// The protected payload would exceed the tier budget.
+    Capacity,
+    /// A missing chunk exceeds the configured per-chunk limit.
+    ChunkLimit,
+    /// Retained versions exceed the batch's logical byte budget.
+    ByteBudget,
+    /// Retained versions exceed the batch's traversal budget.
+    ChunkBudget,
+}
+
+impl StagingFailure {
+    pub(super) fn tag(self, mut error: S3Error) -> S3Error {
+        error.set_source(Box::new(self));
+        error
+    }
+
+    /// Extract only a known classification, never the underlying message.
+    #[must_use]
+    pub fn from_error(error: &S3Error) -> Option<Self> {
+        error.source()?.downcast_ref::<Self>().copied()
+    }
+}
+
+impl std::fmt::Display for StagingFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for StagingFailure {}
+
+pub(super) type StopCheck<'a> = Option<&'a mut (dyn FnMut() -> bool + Send)>;
+
+/// Disjoint elapsed times for completed staging attempts, including failures.
+/// Excludes preflight, pacing and waiting for the shared writer lock.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StagingTimings {
+    /// Read and validate retained chunk records and root bindings.
+    pub records: Duration,
+    /// Populate missing chunks, including admission, I/O and publication.
+    pub fill: Duration,
+    /// Read and verify cache shards, including coding and integrity checks.
+    pub readback: Duration,
+    /// Remaining verification work: placement, map and final binding checks.
+    pub verification_checks: Duration,
+}
+
+pub(super) fn checkpoint(stop: &mut StopCheck<'_>) -> Result<(), S3Error> {
+    if stop.as_mut().is_some_and(|check| check()) {
+        return Err(s3_error!(OperationAborted, "staging cancelled"));
+    }
+    Ok(())
+}
 
 /// Whether this pass may write missing copies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StagingMode {
-    /// Populate missing placements and read back the cache.
+    /// Populate missing placements and read back the cache. With a
+    /// nonzero tier limit, publication checks usage and version binding
+    /// in the same transaction, without requiring controller admission.
     Fill,
+    /// As `Fill`, but require fresh controller admission before each
+    /// entry and on both sides of each missing chunk's durable read.
+    AdmittedFill,
     /// Only inspect the cache. A missing copy fails the step.
     Verify,
 }
@@ -61,22 +155,56 @@ struct Entry<'a> {
     reader_inserted: u64,
 }
 
+fn chunk_budget_error() -> S3Error {
+    StagingFailure::ChunkBudget.tag(s3_error!(InvalidArgument, "dataset chunk limit exceeded"))
+}
+
+async fn preflight_result<S: KvStore, T>(
+    store: &S,
+    binding: &Retained,
+    result: Result<Option<T>, arca_lake_metadata::MetaError>,
+) -> Result<T, S3Error> {
+    // The only caller-supplied limit on a retained traversal is its
+    // remaining chunk budget. A multipart part can exhaust it mid-walk.
+    match result {
+        Err(arca_lake_metadata::MetaError::InvalidArgument(_)) => Err(chunk_budget_error()),
+        other => super::read::retained_result(store, binding, other).await,
+    }
+}
+
 async fn preflight<'a, S: KvStore>(
     store: &S,
     binding: &'a Retained,
     budget: usize,
+    fill: Option<&arca_lake_tiering::cache::CacheTierConfig>,
 ) -> Result<Entry<'a>, S3Error> {
-    let mut remaining = budget;
-    if !binding
-        .visit_chunks(store, &mut remaining, |_| {})
-        .await
-        .map_err(meta_err)?
+    let Some(cache) = fill else {
+        let result = binding.verify_preflight(store, budget).await;
+        let chunks = preflight_result(store, binding, result).await?;
+        return Ok(Entry {
+            binding,
+            chunks,
+            reader_inserted: 0,
+        });
+    };
+    let result = binding.fill_preflight(store, budget, &cache.tier).await;
+    let summary = preflight_result(store, binding, result).await?;
+    // The placement key is shared across tiers. A fill cannot replace
+    // a copy owned by another tier.
+    if summary.other_tier {
+        return Err(
+            StagingFailure::OtherTier.tag(s3_error!(InvalidArgument, "copy on another cache tier"))
+        );
+    }
+    if cache.max_cacheable_bytes != 0
+        && u64::from(summary.largest_missing) > cache.max_cacheable_bytes
     {
-        return Err(s3_error!(NoSuchVersion));
+        return Err(StagingFailure::ChunkLimit
+            .tag(s3_error!(InvalidArgument, "chunk exceeds cache size limit")));
     }
     Ok(Entry {
         binding,
-        chunks: budget - remaining,
+        chunks: summary.chunks,
         reader_inserted: 0,
     })
 }
@@ -243,7 +371,9 @@ impl<'a, S: KvStore + 'static> StagingPool<'a, S> {
 pub struct StagingBatch<'a, S> {
     backend: &'a ClusterBackend<S>,
     entries: Vec<Entry<'a>>,
+    preflight_parallelism: usize,
     progress: StagingProgress,
+    timings: StagingTimings,
     pool: Option<&'a Mutex<Active>>,
 }
 
@@ -303,21 +433,53 @@ impl<'a, S: KvStore + 'static> StagingBatch<'a, S> {
         max_bytes: u64,
         mode: StagingMode,
     ) -> Result<Self, S3Error> {
-        if backend.cfg.cache.is_none() {
-            return Err(s3_error!(InvalidArgument, "no cache tier configured"));
+        Self::with_preflight_parallelism(backend, bindings, max_chunks, max_bytes, mode, 8).await
+    }
+
+    /// Like [`Self::new`], limiting concurrent ordinary version traversals.
+    /// Budget windows and multipart serialization are independent of this cap.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::new`], or if `parallelism` is outside 1–8.
+    pub async fn with_preflight_parallelism(
+        backend: &'a ClusterBackend<S>,
+        bindings: &[&'a Retained],
+        max_chunks: usize,
+        max_bytes: u64,
+        mode: StagingMode,
+        parallelism: usize,
+    ) -> Result<Self, S3Error> {
+        use futures::StreamExt;
+        if !(1..=8).contains(&parallelism) {
+            return Err(s3_error!(
+                InvalidArgument,
+                "expected preflight parallelism 1 to 8"
+            ));
         }
+        let Some(cache) = backend.cfg.cache.as_ref() else {
+            return Err(s3_error!(InvalidArgument, "no cache tier configured"));
+        };
+        let fill = (mode != StagingMode::Verify).then_some(cache);
         if !(1..=10_000).contains(&bindings.len()) {
             return Err(s3_error!(InvalidArgument, "expected 1 to 10000 entries"));
         }
         let mut seen = HashSet::new();
         let mut bytes = max_bytes;
+        let mut declared_budget = max_chunks;
         for binding in bindings {
             if !seen.insert(binding.version().generation) {
                 return Err(s3_error!(InvalidArgument, "duplicate dataset generation"));
             }
-            bytes = bytes
-                .checked_sub(binding.version().size)
-                .ok_or_else(|| s3_error!(InvalidArgument, "dataset byte limit exceeded"))?;
+            bytes = bytes.checked_sub(binding.version().size).ok_or_else(|| {
+                StagingFailure::ByteBudget
+                    .tag(s3_error!(InvalidArgument, "dataset byte limit exceeded"))
+            })?;
+            // Ordinary counts alone can rule out the whole batch before
+            // any traversal. Multipart totals still need the actual walk.
+            declared_budget = declared_budget
+                .checked_sub(binding.declared_chunks().unwrap_or(0))
+                .ok_or_else(chunk_budget_error)?;
         }
         let mut remaining = max_chunks;
         let mut entries = Vec::with_capacity(bindings.len());
@@ -332,7 +494,7 @@ impl<'a, S: KvStore + 'static> StagingBatch<'a, S> {
                 .collect::<Option<Vec<_>>>()
             else {
                 for &binding in window {
-                    let entry = preflight(store, binding, remaining).await?;
+                    let entry = preflight(store, binding, remaining, fill).await?;
                     remaining -= entry.chunks;
                     entries.push(entry);
                 }
@@ -342,18 +504,21 @@ impl<'a, S: KvStore + 'static> StagingBatch<'a, S> {
             for (&binding, chunks) in window.iter().zip(counts) {
                 remaining = remaining
                     .checked_sub(chunks)
-                    .ok_or_else(|| s3_error!(InvalidArgument, "dataset chunk limit exceeded"))?;
-                reads.push(preflight(store, binding, chunks));
+                    .ok_or_else(chunk_budget_error)?;
+                reads.push(preflight(store, binding, chunks, fill));
             }
             // Preserve manifest order even if a later read completes first.
-            for result in futures::future::join_all(reads).await {
+            let mut pending = futures::stream::iter(reads).buffered(parallelism);
+            while let Some(result) = pending.next().await {
                 entries.push(result?);
             }
         }
         Ok(Self {
             backend,
             entries,
+            preflight_parallelism: parallelism,
             progress: StagingProgress::empty(mode, bindings.len()),
+            timings: StagingTimings::default(),
             pool: None,
         })
     }
@@ -364,9 +529,46 @@ impl<'a, S: KvStore + 'static> StagingBatch<'a, S> {
         self.progress
     }
 
-    /// Start a new pass over the same bindings. No coverage carries over.
-    pub fn restart(&mut self, mode: StagingMode) {
+    /// Time spent in the current pass, including unsuccessful retries.
+    #[must_use]
+    pub fn timings(&self) -> StagingTimings {
+        self.timings
+    }
+
+    /// Start a new pass over the same bindings. Verify resets immediately.
+    /// Both fill modes repeat the whole preflight before allowing writes.
+    /// Failure or cancellation preserves the previous pass and pool charges.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::new`], or if a generation's chunk count changed.
+    pub async fn restart(&mut self, mode: StagingMode) -> Result<(), S3Error> {
+        if mode != StagingMode::Verify {
+            // Reuse the original scan rules, including serial multipart
+            // windows. The temporary pass never claims a second pool slot.
+            let bindings: Vec<_> = self.entries.iter().map(|e| e.binding).collect();
+            let fresh = Self::with_preflight_parallelism(
+                self.backend,
+                &bindings,
+                self.entries.iter().map(|e| e.chunks).sum(),
+                bindings.iter().map(|b| b.version().size).sum(),
+                mode,
+                self.preflight_parallelism,
+            )
+            .await?;
+            if self
+                .entries
+                .iter()
+                .zip(&fresh.entries)
+                .any(|(a, b)| a.chunks != b.chunks)
+            {
+                return Err(StagingFailure::RetainedMetadata
+                    .tag(s3_error!(InternalError, "retained chunk count changed")));
+            }
+        }
+        self.timings = StagingTimings::default();
         self.progress = StagingProgress::empty(mode, self.entries.len());
+        Ok(())
     }
 
     /// Verify one input, returning `false` only at the end. There is no
@@ -377,11 +579,35 @@ impl<'a, S: KvStore + 'static> StagingBatch<'a, S> {
     /// Source or cache loss, admission refusal, or read failure. The cursor
     /// stays on that input. Partial writes can remain as evictable copies.
     pub async fn advance(&mut self) -> Result<bool, S3Error> {
+        self.advance_one(None).await
+    }
+
+    /// Like [`Self::advance`], but check `stop` before processing the entry,
+    /// while queued for a shared writer (every 50 ms), between chunk
+    /// operations and before starting a cache write. A write that has
+    /// started runs through publication or cleanup.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::advance`], or `OperationAborted` if `stop` returned
+    /// true. The interrupted entry is not credited. Retry it in full.
+    pub async fn advance_interruptible(
+        &mut self,
+        mut stop: impl FnMut() -> bool + Send,
+    ) -> Result<bool, S3Error> {
+        self.advance_one(Some(&mut stop)).await
+    }
+
+    async fn advance_one(&mut self, mut stop: StopCheck<'_>) -> Result<bool, S3Error> {
         let Some(entry) = self.entries.get(self.progress.checked) else {
             return Ok(false);
         };
+        checkpoint(&mut stop)?;
         let size = entry.binding.version().size;
-        let (chunks, inserted, _) = self.check_entry(entry).await?;
+        let mut timings = self.timings;
+        let result = self.check_entry(entry, &mut stop, &mut timings).await;
+        self.timings = timings;
+        let (chunks, inserted, _) = result?;
         self.progress.checked += 1;
         self.progress.chunks += chunks;
         self.progress.bytes += size;
@@ -393,8 +619,10 @@ impl<'a, S: KvStore + 'static> StagingBatch<'a, S> {
     async fn check_entry(
         &self,
         entry: &Entry<'_>,
+        stop: &mut StopCheck<'_>,
+        timings: &mut StagingTimings,
     ) -> Result<(usize, u64, std::time::Duration), S3Error> {
-        let fill = self.progress.mode == StagingMode::Fill;
+        let fill = self.progress.mode != StagingMode::Verify;
         let version = entry.binding.version();
         let gate = self.pool.filter(|_| fill).map(|pool| {
             let mut active = pool.lock().unwrap_or_else(PoisonError::into_inner);
@@ -407,10 +635,11 @@ impl<'a, S: KvStore + 'static> StagingBatch<'a, S> {
         self.backend
             .check_retained(
                 entry.binding,
-                entry.chunks,
-                version.size,
-                fill,
+                (entry.chunks, version.size),
+                self.progress.mode,
                 gate.as_deref(),
+                stop,
+                timings,
             )
             .await
     }
@@ -550,8 +779,9 @@ impl<S: KvStore + 'static> ReaderWindow<'_, S> {
     }
 
     /// Like [`Self::follow_after_first`], but retain accounting if speculation
-    /// stops early. Outstanding inserts are abandoned at follower exit, even
-    /// if the consumer subsequently reads those copies without sending hints.
+    /// stops early. On step failure, apply the latest valid consumer
+    /// prefix before counting outstanding inserts as abandoned. A late
+    /// hint cannot replace the staging error or change its original index.
     pub async fn follow_after_first_report(
         mut self,
         mut prefixes: tokio::sync::watch::Receiver<usize>,
@@ -613,11 +843,11 @@ impl<S: KvStore + 'static> ReaderWindow<'_, S> {
     ) -> Result<(), S3Error> {
         let epoch = self.epoch;
         let mut shutdown = prefixes.clone();
-        tokio::select! {
+        let outcome = tokio::select! {
             biased;
             // Observe shutdown independently, without cancelling a storage
             // operation for every update or stealing its next notification.
-            () = async { while shutdown.changed().await.is_ok() {} } => {}
+            () = async { while shutdown.changed().await.is_ok() {} } => Ok(()),
             result = async {
                 loop {
                     let consumed = *prefixes.borrow_and_update();
@@ -632,9 +862,13 @@ impl<S: KvStore + 'static> ReaderWindow<'_, S> {
                         return Ok::<(), S3Error>(());
                     }
                 }
-            } => result?,
-        }
-        self.acknowledge(epoch, *prefixes.borrow())?;
+            } => result,
+        };
+        // Updates coalesce during I/O. Settle previously verified inserts
+        // even if the in-flight step failed, preserving its error priority.
+        let final_prefix = self.acknowledge(epoch, *prefixes.borrow());
+        outcome?;
+        final_prefix?;
         Ok(())
     }
 
@@ -660,7 +894,10 @@ impl<S: KvStore + 'static> ReaderWindow<'_, S> {
         if size > self.max_ahead_bytes - self.ahead_bytes {
             return Ok(None);
         }
-        let (_, inserted, waited) = self.batch.check_entry(entry).await?;
+        let (_, inserted, waited) = self
+            .batch
+            .check_entry(entry, &mut None, &mut StagingTimings::default())
+            .await?;
         self.stats.fill_wait += waited;
         self.next += 1;
         self.ahead_bytes += size;

@@ -15,7 +15,7 @@
 use std::sync::OnceLock;
 
 use foundationdb::api::NetworkAutoStop;
-use foundationdb::{Database, FdbError, KeySelector, RangeOption, Transaction};
+use foundationdb::{Database, FdbError, RangeOption, Transaction};
 
 use crate::kv::{Key, KeyRange, KvError, KvStore, Limits, Txn, Value};
 
@@ -174,6 +174,7 @@ pub fn ensure_network() {
 /// A FoundationDB-backed store.
 pub struct FdbKv {
     db: Database,
+    background: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for FdbKv {
@@ -218,7 +219,36 @@ impl FdbKv {
             timeout_ms,
         ))
         .map_err(map_err)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            background: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Run this handle's later transactions as background work: batch
+    /// priority, low storage read priority and no storage server caching
+    /// of the blocks they read. For operator jobs sharing the cluster with
+    /// latency-sensitive traffic. Batch transactions are throttled first
+    /// under load and can stall entirely while the cluster is degraded;
+    /// the per-transaction timeout still applies.
+    pub fn set_background_priority(&self, background: bool) {
+        self.background
+            .store(background, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn create(&self) -> Result<Transaction, KvError> {
+        let trx = self.db.create_trx().map_err(map_err)?;
+        if self.background.load(std::sync::atomic::Ordering::Relaxed) {
+            use foundationdb::options::TransactionOption as O;
+            for option in [
+                O::PriorityBatch,
+                O::ReadPriorityLow,
+                O::ReadServerSideCacheDisable,
+            ] {
+                trx.set_option(option).map_err(map_err)?;
+            }
+        }
+        Ok(trx)
     }
 
     /// Delete every key in `range` outside the transaction abstraction.
@@ -239,12 +269,7 @@ impl KvStore for FdbKv {
     type Tx = FdbTx;
 
     fn begin(&self) -> impl std::future::Future<Output = Result<FdbTx, KvError>> + Send {
-        std::future::ready(
-            self.db
-                .create_trx()
-                .map(|trx| FdbTx { trx })
-                .map_err(map_err),
-        )
+        std::future::ready(self.create().map(|trx| FdbTx { trx }))
     }
 
     fn limits(&self) -> Limits {
@@ -258,7 +283,31 @@ pub struct FdbTx {
     trx: Transaction,
 }
 
+// Both selectors borrow the caller's half-open bounds. Only a continuation
+// needs a new key, which RangeOption::next_range owns.
+fn range_options(range: &KeyRange, limit: usize, reverse: bool) -> RangeOption<'_> {
+    RangeOption {
+        limit: Some(limit.min(i32::MAX as usize)),
+        reverse,
+        ..RangeOption::from((range.begin.as_slice(), range.end.as_slice()))
+    }
+}
+
 impl FdbTx {
+    async fn read_many(&self, keys: &[Key]) -> Result<Vec<Option<Value>>, KvError> {
+        // A staging manifest often requests just one version per key.
+        // Its history hit needs one header, not a join and a second
+        // result vector. Keep the same conflict-bearing read.
+        if let [key] = keys {
+            let value = self.trx.get(key, false).await.map_err(map_err)?;
+            return Ok(vec![value.map(|s| s.to_vec())]);
+        }
+        let values = futures::future::try_join_all(keys.iter().map(|k| self.trx.get(k, false)))
+            .await
+            .map_err(map_err)?;
+        Ok(values.into_iter().map(|v| v.map(|s| s.to_vec())).collect())
+    }
+
     async fn read_range(
         &self,
         range: &KeyRange,
@@ -269,13 +318,7 @@ impl FdbTx {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        let mut opt = RangeOption {
-            begin: KeySelector::first_greater_or_equal(range.begin.clone()),
-            end: KeySelector::first_greater_or_equal(range.end.clone()),
-            limit: Some(limit.min(i32::MAX as usize)),
-            reverse,
-            ..RangeOption::default()
-        };
+        let mut opt = range_options(range, limit, reverse);
         let mut iteration = 1;
         loop {
             let values = self
@@ -283,6 +326,8 @@ impl FdbTx {
                 .get_range(&opt, iteration, false)
                 .await
                 .map_err(map_err)?;
+            // Reserve for actual rows, never for an unbounded scan limit.
+            out.reserve(values.len());
             for kv in &values {
                 out.push((kv.key().to_vec(), kv.value().to_vec()));
                 if out.len() >= limit {
@@ -352,11 +397,39 @@ impl Txn for FdbTx {
     }
 
     async fn get_many(&mut self, keys: &[Key]) -> Result<Vec<Option<Value>>, KvError> {
-        let trx = &self.trx;
-        let values = futures::future::try_join_all(keys.iter().map(|k| trx.get(k, false)))
-            .await
-            .map_err(map_err)?;
-        Ok(values.into_iter().map(|v| v.map(|s| s.to_vec())).collect())
+        self.read_many(keys).await
+    }
+
+    async fn get_many_with_presence(
+        &mut self,
+        keys: &[Key],
+        range: &KeyRange,
+    ) -> Result<(Vec<Option<Value>>, bool), KvError> {
+        let present = async {
+            if range.is_empty() {
+                return Ok(false);
+            }
+            let opt = range_options(range, 1, false);
+            let rows = self.trx.get_range(&opt, 1, false).await.map_err(map_err)?;
+            Ok(!rows.is_empty())
+        };
+        futures::future::try_join(self.read_many(keys), present).await
+    }
+
+    async fn get_range_pair_with_values(
+        &mut self,
+        left: &KeyRange,
+        right: &KeyRange,
+        limit: usize,
+        keys: &[Key],
+    ) -> Result<crate::kv::RangePairWithValues, KvError> {
+        let (a, b, values) = futures::future::try_join3(
+            self.read_range(left, limit, false),
+            self.read_range(right, limit, false),
+            self.read_many(keys),
+        )
+        .await?;
+        Ok(([a, b], values))
     }
 
     async fn get_first_many(
@@ -368,12 +441,7 @@ impl Txn for FdbTx {
             if r.is_empty() {
                 return Ok(None);
             }
-            let opt = RangeOption {
-                begin: KeySelector::first_greater_or_equal(r.begin.clone()),
-                end: KeySelector::first_greater_or_equal(r.end.clone()),
-                limit: Some(1),
-                ..RangeOption::default()
-            };
+            let opt = range_options(r, 1, false);
             let values = trx.get_range(&opt, 1, false).await?;
             Ok::<_, FdbError>(
                 values

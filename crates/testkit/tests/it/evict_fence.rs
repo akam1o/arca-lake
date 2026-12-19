@@ -778,6 +778,122 @@ async fn cached_cluster(keys: &[&str]) -> (TestCluster, CacheTierConfig) {
 
 const KEYS: [&str; 4] = ["a", "b", "c", "d"];
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eviction_accounts_for_a_population_during_the_pass() {
+    let (c, mut cfg) = cached_cluster(&["a", "b"]).await;
+    cfg.high_watermark = 0.75;
+    cfg.low_watermark = 0.5;
+    let body = payload(200 << 10, 42);
+    s3::put(
+        &c.backend,
+        BUCKET,
+        "late",
+        body.clone(),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    let map = c.backend.map();
+    let addr = |id| map.node_addr(id).map(str::to_string);
+    let pool = own_pool(&c);
+    let count = AtomicU64::new(0);
+    let observe = |step| {
+        if step == EvictStep::Removed && count.fetch_add(1, Ordering::SeqCst) == 0 {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    assert_eq!(s3::get(&c.backend, BUCKET, "late").await.unwrap().0, body);
+                    c.wait_cached(BUCKET, "late", 1, Duration::from_secs(10))
+                        .await;
+                });
+            });
+        }
+    };
+    let report = evict_tier_observed(c.meta.as_ref(), &pool, &cfg, &map.groups, &addr, &observe)
+        .await
+        .unwrap();
+    assert_eq!(report.evicted, 2, "{report:?}");
+    assert_eq!(report.usage_after, cfg.low_bytes());
+    assert!(!report.over_watermark);
+    assert_eq!(c.cache_placements(BUCKET, "late").await.len(), 1);
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eviction_continues_past_a_full_page_of_pins_in_one_millisecond() {
+    use arca_lake_metadata::ops::cache;
+    let names: Vec<_> = (0..65).map(|i| format!("same-ms-{i}")).collect();
+    let keys: Vec<_> = names.iter().map(String::as_str).collect();
+    let (c, cfg) = cached_cluster(&keys).await;
+    let store = c.meta.as_ref();
+    for key in &keys {
+        let generation = c.manifest(BUCKET, key).await.pointer.generation;
+        cache::touch(store, &generation, 0, u64::MAX - 1)
+            .await
+            .unwrap();
+    }
+    let pinned = cache::lru_candidates(store, CACHE_TIER, 0, 64)
+        .await
+        .unwrap();
+    assert_eq!(pinned.len(), 64);
+    for (generation, _, _) in &pinned {
+        cache::set_pinned(store, generation, true).await.unwrap();
+    }
+    let map = c.backend.map();
+    let addr = |id| map.node_addr(id).map(str::to_string);
+    let pool = own_pool(&c);
+    let report = evict_tier(store, &pool, &cfg, &map.groups, &addr)
+        .await
+        .unwrap();
+    assert_eq!(report.skipped_pinned, 64);
+    assert_eq!(report.evicted, 1, "{report:?}");
+    assert_eq!(cached_state(&c, &keys).await, (64, 64));
+    for (generation, _, _) in &pinned {
+        cache::set_pinned(store, generation, false).await.unwrap();
+    }
+    let report = evict_tier(store, &pool, &cfg, &map.groups, &addr)
+        .await
+        .unwrap();
+    assert_eq!(report.evicted, 64);
+    assert_eq!(report.usage_after, 0);
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pin_after_lru_scan_preserves_placement_and_shards() {
+    use arca_lake_metadata::ops::cache;
+    let (c, cfg) = cached_cluster(&["a"]).await;
+    let before = cached_state(&c, &["a"]).await;
+    let generation = c.manifest(BUCKET, "a").await.pointer.generation;
+    let map = c.backend.map();
+    let addr = |id| map.node_addr(id).map(str::to_string);
+    let pool = own_pool(&c);
+    let observe = |step| {
+        if step == EvictStep::Checked {
+            let changed = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(cache::set_pinned(c.meta.as_ref(), &generation, true))
+                    .unwrap()
+            });
+            assert_eq!(changed, 1);
+        }
+    };
+    let report = evict_tier_observed(c.meta.as_ref(), &pool, &cfg, &map.groups, &addr, &observe)
+        .await
+        .unwrap();
+    assert_eq!(report.evicted, 0, "{report:?}");
+    assert_eq!(report.usage_after, cfg.capacity_bytes);
+    assert_eq!(cached_state(&c, &["a"]).await, before);
+    cache::set_pinned(c.meta.as_ref(), &generation, false)
+        .await
+        .unwrap();
+    let report = evict_tier(c.meta.as_ref(), &pool, &cfg, &map.groups, &addr)
+        .await
+        .unwrap();
+    assert_eq!(report.evicted, 1);
+    assert_eq!(cached_state(&c, &["a"]).await, (0, 0));
+    c.shutdown().await;
+}
+
 /// E2: this process's fence closes during an eviction pass, after its
 /// first eviction (here: when that eviction's delete is sent). No further
 /// placement is removed: the rest of the tier stays placed with its

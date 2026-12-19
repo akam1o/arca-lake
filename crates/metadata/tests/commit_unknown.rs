@@ -60,6 +60,110 @@ fn is_object_current(written: &[Vec<u8>]) -> bool {
 }
 
 #[test]
+fn drain_completion_after_a_lost_reply_or_request_is_observable_once() {
+    use arca_lake_metadata::ops::{cluster, membership, node_lifecycle};
+    for (fault, applied) in [
+        (CommitFault::UnknownAfterApply, true),
+        (CommitFault::UnknownWithoutApply, false),
+    ] {
+        let kv = store();
+        run(async {
+            let node = cluster::register_node(&kv, "spare", vec![], vec![0], 1)
+                .await
+                .unwrap();
+            let drain = membership::drain_node(&kv, node.id, "op", 2).await.unwrap();
+            let version = cluster::map_version(&kv).await.unwrap();
+            kv.inject_on_key(keys::node_state(node.id), fault, 1);
+            assert!(matches!(
+                membership::finish_drain(&kv, &drain, version, 3).await,
+                Err(MetaError::Kv(KvError::CommitUnknown(_)))
+            ));
+            let state = node_lifecycle::state(&kv, node.id).await.unwrap();
+            assert_eq!(state == node_lifecycle::State::Decommissioned, applied);
+            assert_eq!(
+                membership::finish_drain(&kv, &drain, version, 4)
+                    .await
+                    .unwrap(),
+                !applied
+            );
+            let record = membership::node_states(&kv).await.unwrap().remove(0);
+            assert_eq!(
+                record.state,
+                membership::NodeLifecycle::Decommissioned {
+                    since_ms: 2,
+                    at_ms: if applied { 3 } else { 4 }
+                }
+            );
+        });
+    }
+}
+
+#[test]
+fn unknown_replacement_completion_cannot_clear_the_next_request() {
+    use arca_lake_metadata::ops::{cluster, membership};
+    use arca_lake_metadata::records::{GroupMember, GroupRecord, GroupRole, GroupState};
+    for (fault, applied) in [
+        (CommitFault::UnknownAfterApply, true),
+        (CommitFault::UnknownWithoutApply, false),
+    ] {
+        let kv = store();
+        run(async {
+            let g = cluster::create_group(
+                &kv,
+                GroupRecord {
+                    id: 0,
+                    profile: "p".into(),
+                    tier: "t".into(),
+                    scheme: "rs-gf8-v1".into(),
+                    data_shards: 2,
+                    parity_shards: 1,
+                    members: (1..=3)
+                        .map(|node_id| GroupMember {
+                            node_id,
+                            device_id: 0,
+                        })
+                        .collect(),
+                    epoch: 1,
+                    state: GroupState::Active,
+                    repair_cursor: None,
+                    role: GroupRole::Durable,
+                },
+            )
+            .await
+            .unwrap();
+            let first = membership::request_replace(&kv, g.id, 0, None, "op", 1)
+                .await
+                .unwrap();
+            cluster::update_group(&kv, g.id, |g| {
+                g.members[0].node_id = 4;
+                g.epoch += 1;
+                true
+            })
+            .await
+            .unwrap();
+            kv.inject_on_key(keys::replace_request(g.id), fault, 1);
+            assert!(matches!(
+                membership::finish_replace(&kv, &first).await,
+                Err(MetaError::Kv(KvError::CommitUnknown(_)))
+            ));
+            assert_eq!(
+                membership::replace_requests(&kv).await.unwrap().is_empty(),
+                applied
+            );
+            if !applied {
+                assert!(membership::finish_replace(&kv, &first).await.unwrap());
+            }
+            let next = membership::request_replace(&kv, g.id, 0, None, "op", 2)
+                .await
+                .unwrap();
+            assert_eq!(next.from_node, 4);
+            assert!(!membership::finish_replace(&kv, &first).await.unwrap());
+            assert_eq!(membership::replace_requests(&kv).await.unwrap(), vec![next]);
+        });
+    }
+}
+
+#[test]
 fn lost_reply_after_apply_resolves_to_committed_and_abort_is_refused() {
     let kv = store();
     run(async {
@@ -225,8 +329,43 @@ fn expiry_and_commit_exclude_each_other() {
 }
 
 #[test]
-fn begin_and_append_retry_unknown_outcomes_idempotently() {
+fn delayed_begin_cannot_reopen_a_published_generation() {
     let kv = store();
+    run(async {
+        kv.inject(|_| true, CommitFault::TimeoutDelayed, 1);
+        let p = begin_put(&kv, "b", "k", 1, LEASE).await.unwrap();
+        append_chunks(&kv, &p.generation, &[chunk(0)], 2)
+            .await
+            .unwrap();
+        commit_put(
+            &kv,
+            &p.generation,
+            &info("published"),
+            &Precondition::default(),
+            3,
+        )
+        .await
+        .unwrap();
+        let before = get_generation(&kv, &p.generation).await.unwrap();
+        assert_eq!(before.state, GenState::Committed);
+        let late = kv.apply_delayed().await;
+        assert_eq!(get_generation(&kv, &p.generation).await.unwrap(), before);
+        assert!(matches!(late.as_slice(), [Err(KvError::Conflict)]));
+        assert!(matches!(
+            append_chunks(&kv, &p.generation, &[chunk(1)], 4).await,
+            Err(MetaError::WrongGenerationState(..))
+        ));
+    });
+}
+
+#[test]
+fn begin_and_append_retry_unknown_outcomes_idempotently() {
+    use arca_lake_metadata::kv::Limits;
+    let kv = FaultKv::new(MemKv::new(Limits {
+        max_transaction_bytes: 1024,
+        ..Limits::FOUNDATIONDB
+    }));
+    run(bucket::create_bucket(&kv, "b", Versioning::Disabled, 1)).unwrap();
     run(async {
         let is_gen_only = |written: &[Vec<u8>]| {
             written.iter().any(|k| keys::gen_from_gen_key(k).is_some())
@@ -234,11 +373,41 @@ fn begin_and_append_retry_unknown_outcomes_idempotently() {
         };
         kv.inject(is_gen_only, CommitFault::UnknownAfterApply, 1);
         kv.inject(is_gen_only, CommitFault::UnknownWithoutApply, 1);
-        let p = begin_put(&kv, "b", "k", 1, LEASE).await.unwrap();
-        append_chunks(&kv, &p.generation, &[chunk(0), chunk(1)], 1)
-            .await
-            .unwrap();
-        assert_eq!(kv.fired().len(), 2, "both faults were exercised");
+        // The first, applied attempt must remain in the opening commit
+        // timer even though only the third attempt returns success.
+        let delay = std::time::Duration::from_millis(2);
+        kv.interleave_next(move || std::thread::sleep(delay));
+        let start = std::time::Instant::now();
+        let (result, commits) =
+            arca_lake_metadata::ops::object::begin_put_timed(&kv, "b", "k", 1, LEASE).await;
+        assert!(commits >= delay && commits <= start.elapsed());
+        let p = result.unwrap();
+        // Force two flushes. The timer must include the first flush's
+        // lost reply even after its retry and the final flush succeed.
+        let first = keys::gen_chunk(&p.generation, 0);
+        let second = keys::gen_chunk(&p.generation, 1);
+        kv.inject(
+            move |keys| keys.contains(&first) && !keys.contains(&second),
+            CommitFault::UnknownAfterApply,
+            1,
+        );
+        kv.interleave_next(move || std::thread::sleep(delay));
+        let start = std::time::Instant::now();
+        let elapsed = arca_lake_metadata::ops::object::append_chunks_renewing_timed(
+            &kv,
+            &p.generation,
+            &[chunk(0), chunk(1)],
+            1,
+            LEASE,
+        )
+        .await
+        .unwrap();
+        assert!(elapsed >= delay && elapsed <= start.elapsed());
+        assert_eq!(
+            kv.fired().len(),
+            3,
+            "two opening faults and one append fault"
+        );
         commit_put(&kv, &p.generation, &info("e"), &Precondition::default(), 2)
             .await
             .unwrap();
@@ -524,7 +693,9 @@ fn a_pending_chunk_without_a_record_may_be_in_any_group() {
         for g in [1, 2] {
             assert!(gc::chunk_may_be_in_group(&kv, &prefix, 0, g).await.unwrap());
         }
-        append_chunks(&kv, &p.generation, &[chunk(0)], 1)
+        let mut recorded = chunk(0);
+        recorded.1.chunk_id = arca_lake_common::chunk_id(&p.generation, 0);
+        append_chunks(&kv, &p.generation, &[recorded], 1)
             .await
             .unwrap();
         assert!(gc::chunk_may_be_in_group(&kv, &prefix, 0, 1).await.unwrap());

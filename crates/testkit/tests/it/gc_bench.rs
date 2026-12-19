@@ -296,13 +296,11 @@ async fn multipart_overwrite<S: KvStore + 'static>(
 }
 
 /// A chunk record placed in a real group (no shard data is written).
-fn fake_chunk(group: u64, epoch: u64) -> (u32, ChunkRecord) {
-    let mut chunk_id = [0u8; 16];
-    chunk_id[..8].copy_from_slice(&rand_u64().to_le_bytes());
+fn fake_chunk(generation: &[u8; 16], group: u64, epoch: u64) -> (u32, ChunkRecord) {
     (
         0,
         ChunkRecord {
-            chunk_id,
+            chunk_id: arca_lake_common::chunk_id(generation, 0),
             offset: 0,
             len: u32::try_from(MIB).unwrap(),
             scheme: "rs-gf8-v1".into(),
@@ -315,12 +313,6 @@ fn fake_chunk(group: u64, epoch: u64) -> (u32, ChunkRecord) {
             },
         },
     )
-}
-
-/// 64 bits mixed from a fresh id (its low bytes alone start with the UUID
-/// v7 counter, consecutive values within one millisecond).
-fn rand_u64() -> u64 {
-    arca_lake_placement::id_salt(&new_gen_id())
 }
 
 /// Metadata-only upload of `parts` parts; returns its id.
@@ -339,9 +331,14 @@ async fn meta_upload<S: KvStore>(
         let p = multipart::begin_part(meta, BUCKET, key, &uid, n, now, 600_000)
             .await
             .unwrap();
-        object::append_chunks(meta, &p.generation, &[fake_chunk(group.0, group.1)], now)
-            .await
-            .unwrap();
+        object::append_chunks(
+            meta,
+            &p.generation,
+            &[fake_chunk(&p.generation, group.0, group.1)],
+            now,
+        )
+        .await
+        .unwrap();
         let etag = format!("{n:032x}");
         multipart::seal_part(
             meta,

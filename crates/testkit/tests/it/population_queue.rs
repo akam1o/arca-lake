@@ -81,10 +81,11 @@ async fn full_queue_drops_populations_and_gets_still_succeed() {
         q.dropped_full,
         "every drop is a skipped population"
     );
-    // The chunks that did get queued populate; nothing is stuck.
+    // A worker waiting for read priority or node permits is neither
+    // queued nor running. Wait for every accepted job to finish.
     wait_until("queue drained", Duration::from_secs(10), async || {
         let q = c.backend.population_queue_stats();
-        q.queued == 0 && q.running == 0
+        q.completed == q.enqueued && q.queued == 0 && q.running == 0
     })
     .await;
     c.backend.node_clients().set_fault_hook(None);
@@ -273,6 +274,13 @@ async fn node_errors_are_retried() {
     assert!(q.retries >= 1, "{q:?}");
     assert_eq!(c.backend.cache_stats().population_failures_node, 0);
     c.backend.node_clients().set_fault_hook(None);
+    // Both the aligned and the padded tail must be readable from the
+    // cache after the worker retries, without durable fallback.
+    let before = c.backend.cache_stats();
+    assert_eq!(s3::get(&c.backend, BUCKET, "o").await.unwrap().0, data);
+    let after = c.backend.cache_stats();
+    assert_eq!(after.hits - before.hits, 2);
+    assert_eq!(after.get_durable_bytes, before.get_durable_bytes);
     c.shutdown().await;
 }
 

@@ -63,7 +63,10 @@ async fn begin_put_counts_metadata_errors_before_streaming() {
     assert_eq!(err.code().as_str(), "NoSuchBucket");
     let failed = c.backend.put_stats();
     assert_eq!(failed.begin_put.count, 1);
+    assert_eq!(failed.begin_commit.count, 1);
+    assert_eq!(failed.begin_commit.sum_ns, 0);
     assert_eq!(failed.shard_write.count, 0);
+    assert_eq!(failed.append_commit.count, 0);
     assert_eq!(failed.in_flight, 0);
     s3::create_bucket(&c.backend, "missing").await.unwrap();
     s3::put(&c.backend, "missing", "k", data, &opts)
@@ -71,7 +74,11 @@ async fn begin_put_counts_metadata_errors_before_streaming() {
         .unwrap();
     let completed = c.backend.put_stats();
     assert_eq!(completed.begin_put.count, 2);
+    assert_eq!(completed.begin_commit.count, 2);
+    assert!(completed.begin_commit.sum_ns <= completed.begin_put.sum_ns - failed.begin_put.sum_ns);
     assert_eq!(completed.commit.count, 1);
+    assert_eq!(completed.append_commit.count, 1);
+    assert!(completed.append_commit.sum_ns <= completed.append.sum_ns);
     c.shutdown().await;
 }
 

@@ -123,8 +123,12 @@ pub trait Record: DeserializeOwned {
 ///
 /// Returns [`MetaError::Codec`] if serialization fails.
 pub fn encode<T: Serialize>(v: &T) -> Result<Value, MetaError> {
-    postcard::to_extend(v, vec![schema_write_version()])
-        .map_err(|e| MetaError::Codec(e.to_string()))
+    // Avoid growing from a one-byte allocation for each mutation. The
+    // in-memory size is only a bounded hint: strings and varints can make
+    // the encoded record longer or shorter. Charge actual bytes as before.
+    let mut bytes = Vec::with_capacity(size_of::<T>().clamp(1, 128));
+    bytes.push(schema_write_version());
+    postcard::to_extend(v, bytes).map_err(|e| MetaError::Codec(e.to_string()))
 }
 
 /// Decode a record of the current or the previous encoding version.
@@ -761,8 +765,8 @@ pub struct CacheShardToken {
 /// `("al","g",generation,"xt",index)`: the delete tokens of a cache copy
 /// (Phase 3.6, R-73), next to its placement and removed with it, so that
 /// a delete removes only the shards this copy wrote and never a newer
-/// copy under the same key. A placement without tokens (written before)
-/// is deleted unconditionally, as before.
+/// copy under the same key. Without a usable token the shard is left
+/// for reconciliation rather than deleted unconditionally.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheCopyTokens {
     /// Group the tokens belong to.

@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::kv::{KeyRange, KvStore, Txn};
-use crate::ops::{read, write};
+use crate::ops::{cluster::read_group, write};
 use crate::records::{GroupMember, GroupRecord, Record, decode};
 use crate::{MetaError, keys, transact};
 
@@ -50,6 +50,24 @@ pub struct EpochIntent {
 
 impl Record for EpochIntent {}
 
+fn checked_intent(key: &[u8], raw: &[u8]) -> Result<EpochIntent> {
+    let intent = decode::<EpochIntent>(raw)?;
+    if key != keys::epoch_intent(intent.group) {
+        return Err(MetaError::Codec(
+            "inconsistent epoch intent group ID".into(),
+        ));
+    }
+    Ok(intent)
+}
+
+pub(super) async fn read_intent<X: Txn>(tx: &mut X, group: u64) -> Result<Option<EpochIntent>> {
+    let key = keys::epoch_intent(group);
+    tx.get(&key)
+        .await?
+        .map(|raw| checked_intent(&key, &raw))
+        .transpose()
+}
+
 /// What [`begin`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Begin {
@@ -66,6 +84,17 @@ pub enum Begin {
     },
 }
 
+/// Epoch to publish and fence on the storage nodes.
+///
+/// # Errors
+///
+/// [`MetaError::Codec`] when the current epoch cannot be advanced.
+pub fn next_epoch(current: u64) -> Result<u64> {
+    current
+        .checked_add(1)
+        .ok_or_else(|| MetaError::Codec("group epoch exhausted".into()))
+}
+
 /// Record the intent to raise `intent.group` from `intent.from_epoch`.
 ///
 /// # Errors
@@ -74,13 +103,12 @@ pub enum Begin {
 pub async fn begin<S: KvStore>(store: &S, intent: &EpochIntent) -> Result<Begin> {
     transact(store, intent.clone(), |tx, intent| {
         Box::pin(async move {
-            let g: GroupRecord = read(tx, &keys::group(intent.group))
-                .await?
-                .ok_or(MetaError::NoSuchGroup(intent.group))?;
+            let g = read_group(tx, intent.group).await?;
             if g.epoch != intent.from_epoch {
                 return Ok(Begin::Stale { found: g.epoch });
             }
-            let cur: Option<EpochIntent> = read(tx, &keys::epoch_intent(intent.group)).await?;
+            next_epoch(g.epoch)?;
+            let cur = read_intent(tx, intent.group).await?;
             match cur {
                 Some(c) if c.from_epoch == g.epoch => {
                     if c.index == intent.index && c.replacement == intent.replacement {
@@ -104,21 +132,25 @@ pub async fn begin<S: KvStore>(store: &S, intent: &EpochIntent) -> Result<Begin>
 /// `from_epoch`, with the intent open), set its epoch to `from_epoch + 1`,
 /// and remove the intent, in one transaction. Returns the group as it is
 /// afterwards; a group already past `from_epoch` is returned unchanged
-/// (the caller compares).
+/// (the caller compares). Any membership change must match the open
+/// intent's slot and replacement. Use [`commit_member`] for the
+/// controller's failure-domain check.
 ///
 /// # Errors
 ///
-/// [`MetaError::NoSuchGroup`]; backend errors.
+/// [`MetaError::NoSuchGroup`], [`MetaError::Codec`] for inconsistent
+/// records, [`MetaError::InvalidArgument`] for an unrelated membership
+/// or group ID change, or backend errors.
 pub async fn commit<S, F>(store: &S, group: u64, from_epoch: u64, change: F) -> Result<GroupRecord>
 where
     S: KvStore,
     F: Fn(&mut GroupRecord) + Send + Sync,
 {
-    commit_inner(store, group, from_epoch, None, change).await
+    commit_inner(store, group, from_epoch, Completion::Generic, change).await
 }
 
 /// [`commit`] of a member move: in the same transaction, the move of slot
-/// `index` to `replacement` must keep the group's recorded failure domain
+/// `index` to `replacement` must target an active node and keep the group's recorded failure domain
 /// (ADR-0038; a group without one refuses). A refusal leaves the intent
 /// open: the next leader pass re-validates it and settles it.
 ///
@@ -138,35 +170,80 @@ where
     S: KvStore,
     F: Fn(&mut GroupRecord) + Send + Sync,
 {
-    commit_inner(store, group, from_epoch, Some((index, replacement)), change).await
+    commit_inner(
+        store,
+        group,
+        from_epoch,
+        Completion::Replace(index, replacement),
+        change,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum Completion {
+    Generic,
+    Replace(usize, GroupMember),
+    Settle(usize, GroupMember),
 }
 
 async fn commit_inner<S, F>(
     store: &S,
     group: u64,
     from_epoch: u64,
-    check: Option<(usize, GroupMember)>,
+    check: Completion,
     change: F,
 ) -> Result<GroupRecord>
 where
     S: KvStore,
     F: Fn(&mut GroupRecord) + Send + Sync,
 {
-    transact(store, (group, from_epoch, &check, &change), |tx, env| {
+    transact(store, (group, from_epoch, check, &change), |tx, env| {
         Box::pin(async move {
             let (group, from_epoch, check, change) = *env;
-            let mut g: GroupRecord = read(tx, &keys::group(group))
-                .await?
-                .ok_or(MetaError::NoSuchGroup(group))?;
-            let cur: Option<EpochIntent> = read(tx, &keys::epoch_intent(group)).await?;
-            if g.epoch != from_epoch || cur.as_ref().is_none_or(|c| c.from_epoch != from_epoch) {
+            let mut g = read_group(tx, group).await?;
+            let Some(cur) = read_intent(tx, group).await? else {
+                return Ok(g);
+            };
+            if g.epoch != from_epoch || cur.from_epoch != from_epoch {
                 return Ok(g);
             }
-            if let Some((index, replacement)) = check {
-                crate::ops::group_domain::check_member_in_tx(tx, &g, *index, *replacement).await?;
+            if let Completion::Replace(index, replacement)
+            | Completion::Settle(index, replacement) = check
+                && (index != usize::from(cur.index) || replacement != cur.replacement)
+            {
+                return Err(MetaError::Codec("conflicting epoch intent".into()));
             }
+            if let Completion::Replace(index, replacement) = check {
+                if index >= g.members.len() {
+                    return Err(MetaError::Codec("invalid epoch intent index".into()));
+                }
+                // Fencing involves RPCs. The candidate may have started
+                // draining or been quarantined since it was selected.
+                let state = super::node_lifecycle::state_in_tx(tx, replacement.node_id).await?;
+                if state != super::node_lifecycle::State::Active {
+                    return Err(MetaError::InvalidArgument(format!(
+                        "replacement node {} is {}", replacement.node_id, state.name()
+                    )));
+                }
+                crate::ops::group_domain::check_member_in_tx(tx, &g, index, replacement).await?;
+            }
+            let next = next_epoch(from_epoch)?;
+            let previous = g.members.clone();
             change(&mut g);
-            g.epoch = from_epoch + 1;
+            if g.id != group {
+                return Err(MetaError::InvalidArgument("cannot change group ID".into()));
+            }
+            if previous != g.members || matches!(check, Completion::Replace(..)) {
+                let mut expected = previous;
+                let slot = expected.get_mut(usize::from(cur.index))
+                    .ok_or_else(|| MetaError::Codec("invalid epoch intent index".into()))?;
+                *slot = cur.replacement;
+                if g.members != expected {
+                    return Err(MetaError::InvalidArgument("membership differs from epoch intent".into()));
+                }
+            }
+            g.epoch = next;
             write(tx, &keys::group(group), &g)?;
             tx.clear(&keys::epoch_intent(group));
             crate::ops::cluster::bump_map_version_in_tx(tx).await?;
@@ -185,7 +262,14 @@ where
 ///
 /// [`MetaError::NoSuchGroup`]; backend errors.
 pub async fn settle<S: KvStore>(store: &S, intent: &EpochIntent) -> Result<GroupRecord> {
-    commit(store, intent.group, intent.from_epoch, |_| {}).await
+    commit_inner(
+        store,
+        intent.group,
+        intent.from_epoch,
+        Completion::Settle(usize::from(intent.index), intent.replacement),
+        |_| {},
+    )
+    .await
 }
 
 /// Remove an intent the group has moved past (finished, or overtaken).
@@ -197,11 +281,12 @@ pub async fn settle<S: KvStore>(store: &S, intent: &EpochIntent) -> Result<Group
 pub async fn discard<S: KvStore>(store: &S, group: u64) -> Result<bool> {
     transact(store, group, |tx, group| {
         Box::pin(async move {
-            let cur: Option<EpochIntent> = read(tx, &keys::epoch_intent(*group)).await?;
+            let cur = read_intent(tx, *group).await?;
             let Some(c) = cur else { return Ok(false) };
-            let g: Option<GroupRecord> = read(tx, &keys::group(*group)).await?;
-            if g.is_some_and(|g| g.epoch == c.from_epoch) {
-                return Ok(false);
+            match read_group(tx, *group).await {
+                Ok(g) if g.epoch == c.from_epoch => return Ok(false),
+                Ok(_) | Err(MetaError::NoSuchGroup(_)) => {}
+                Err(e) => return Err(e),
             }
             tx.clear(&keys::epoch_intent(*group));
             Ok(true)
@@ -225,7 +310,7 @@ pub async fn open<S: KvStore>(store: &S) -> Result<Vec<EpochIntent>> {
             )
             .await?
             .into_iter()
-            .map(|(_, v)| decode::<EpochIntent>(&v))
+            .map(|(key, v)| checked_intent(&key, &v))
             .collect()
         })
     })
@@ -264,6 +349,210 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[test]
+    fn member_commit_cannot_borrow_another_groups_or_nodes_domain() {
+        use crate::ops::{
+            cluster,
+            group_domain::{self, DomainSource, GroupDomain},
+        };
+        use crate::records::NodeRecord;
+        futures::executor::block_on(async {
+            let kv = MemKv::default();
+            let g = group(&kv).await;
+            let intent = EpochIntent {
+                group: g.id,
+                from_epoch: g.epoch,
+                index: 0,
+                replacement: member(4),
+                since_ms: 1,
+            };
+            begin(&kv, &intent).await.unwrap();
+            let version = cluster::map_version(&kv).await.unwrap();
+            for bad in [Some(0), Some(2), Some(4), None] {
+                let mut tx = kv.begin().await.unwrap();
+                let domain = GroupDomain {
+                    group: if bad == Some(0) { g.id + 1 } else { g.id },
+                    label: "host".into(),
+                    source: DomainSource::Created,
+                    set_ms: 1,
+                };
+                write(&mut tx, &keys::group_domain(g.id), &domain).unwrap();
+                for id in 2..=4 {
+                    let owner = if bad == Some(id) { 9 } else { id };
+                    write(
+                        &mut tx,
+                        &keys::node(id),
+                        &NodeRecord {
+                            id: owner,
+                            address: format!("n{owner}"),
+                            labels: vec![("host".into(), format!("h{owner}"))],
+                            devices: vec![0],
+                            registered_ms: 0,
+                            last_seen_ms: 0,
+                        },
+                    )
+                    .unwrap();
+                }
+                tx.commit().await.unwrap();
+                let result = commit_member(&kv, g.id, g.epoch, 0, member(4), |g| {
+                    g.members[0] = member(4);
+                })
+                .await;
+                if bad.is_none() {
+                    assert_eq!(result.unwrap().members[0], member(4));
+                    assert_eq!(open(&kv).await.unwrap(), Vec::new());
+                    break;
+                }
+                assert!(
+                    matches!(result, Err(MetaError::Codec(_))),
+                    "{bad:?}: {result:?}"
+                );
+                if bad == Some(0) {
+                    assert!(matches!(
+                        group_domain::get(&kv, g.id).await,
+                        Err(MetaError::Codec(_))
+                    ));
+                    assert!(matches!(
+                        group_domain::list(&kv).await,
+                        Err(MetaError::Codec(_))
+                    ));
+                    assert!(matches!(
+                        group_domain::set(&kv, g.id, "rack", true, 2).await,
+                        Err(MetaError::Codec(_))
+                    ));
+                }
+                assert_eq!(cluster::get_group(&kv, g.id).await.unwrap(), g);
+                assert_eq!(cluster::map_version(&kv).await.unwrap(), version);
+                assert_eq!(open(&kv).await.unwrap(), vec![intent.clone()]);
+            }
+        });
+    }
+
+    #[test]
+    fn a_different_move_at_the_same_epoch_cannot_consume_the_intent() {
+        futures::executor::block_on(async {
+            let kv = MemKv::default();
+            let g = group(&kv).await;
+            let intent = EpochIntent {
+                group: g.id,
+                from_epoch: g.epoch,
+                index: 0,
+                replacement: member(4),
+                since_ms: 1,
+            };
+            begin(&kv, &intent).await.unwrap();
+            let version = crate::ops::cluster::map_version(&kv).await.unwrap();
+            for other in [
+                EpochIntent {
+                    index: 1,
+                    ..intent.clone()
+                },
+                EpochIntent {
+                    replacement: member(5),
+                    ..intent.clone()
+                },
+            ] {
+                assert!(matches!(
+                    settle(&kv, &other).await,
+                    Err(MetaError::Codec(_))
+                ));
+                let result = commit_member(
+                    &kv,
+                    g.id,
+                    g.epoch,
+                    usize::from(other.index),
+                    other.replacement,
+                    |_| panic!("wrong move"),
+                )
+                .await;
+                assert!(matches!(result, Err(MetaError::Codec(_))));
+            }
+            let wrong = commit(&kv, g.id, g.epoch, |g| g.members[1] = member(4)).await;
+            assert!(matches!(wrong, Err(MetaError::InvalidArgument(_))));
+            assert_eq!(open(&kv).await.unwrap(), vec![intent.clone()]);
+            assert_eq!(
+                crate::ops::cluster::map_version(&kv).await.unwrap(),
+                version
+            );
+            assert_eq!(crate::ops::cluster::get_group(&kv, g.id).await.unwrap(), g);
+            settle(&kv, &intent).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn miskeyed_epoch_intent_cannot_be_resumed_or_discarded() {
+        futures::executor::block_on(async {
+            let kv = MemKv::default();
+            let g = group(&kv).await;
+            let intent = EpochIntent {
+                group: g.id + 1,
+                from_epoch: g.epoch + 1,
+                index: 0,
+                replacement: member(4),
+                since_ms: 1,
+            };
+            let key = keys::epoch_intent(g.id);
+            let mut tx = kv.begin().await.unwrap();
+            let raw = crate::records::encode(&intent).unwrap();
+            tx.set(&key, &raw);
+            tx.commit().await.unwrap();
+            assert!(matches!(open(&kv).await, Err(MetaError::Codec(_))));
+            assert!(matches!(discard(&kv, g.id).await, Err(MetaError::Codec(_))));
+            let local = EpochIntent {
+                group: g.id,
+                from_epoch: g.epoch,
+                ..intent
+            };
+            assert!(matches!(begin(&kv, &local).await, Err(MetaError::Codec(_))));
+            assert!(matches!(
+                settle(&kv, &local).await,
+                Err(MetaError::Codec(_))
+            ));
+            assert_eq!(
+                kv.begin().await.unwrap().get(&key).await.unwrap(),
+                Some(raw)
+            );
+        });
+    }
+
+    #[test]
+    fn exhausted_epoch_never_opens_or_settles_an_intent() {
+        futures::executor::block_on(async {
+            let kv = MemKv::default();
+            let g = group(&kv).await;
+            let g = crate::ops::cluster::update_group(&kv, g.id, |g| {
+                g.epoch = u64::MAX;
+                true
+            })
+            .await
+            .unwrap();
+            let intent = EpochIntent {
+                group: g.id,
+                from_epoch: g.epoch,
+                index: 0,
+                replacement: member(4),
+                since_ms: 1,
+            };
+            assert!(matches!(
+                begin(&kv, &intent).await,
+                Err(MetaError::Codec(_))
+            ));
+            assert_eq!(open(&kv).await.unwrap(), Vec::new());
+            // Simulate an intent left by an earlier build.
+            transact(&kv, intent.clone(), |tx, i| {
+                Box::pin(async move { write(tx, &keys::epoch_intent(i.group), i) })
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                settle(&kv, &intent).await,
+                Err(MetaError::Codec(_))
+            ));
+            assert_eq!(open(&kv).await.unwrap(), vec![intent]);
+            assert_eq!(crate::ops::cluster::get_group(&kv, g.id).await.unwrap(), g);
+        });
     }
 
     #[test]

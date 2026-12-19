@@ -25,6 +25,7 @@ use bytes::{Bytes, BytesMut};
 use futures::TryStreamExt;
 use s3s::crypto::{Checksum as _, Md5};
 use s3s::dto::StreamingBlob;
+use s3s::stream::ByteStream;
 use s3s::{S3Error, s3_error};
 
 use super::backend::{ClusterBackend, FaultPoint, meta_err, now_ms};
@@ -129,10 +130,74 @@ struct Placed {
     record: ChunkRecord,
 }
 
+// Unpadded replicas share the entire immutable chunk. Slice identity
+// checks both address and length, unlike a data-pointer comparison that
+// would also match the first data shard of a split stripe.
+fn shared_shard_crc(chunk: &[u8], shards: &[Bytes], crc: u32) -> Option<u32> {
+    shards
+        .iter()
+        .all(|shard| std::ptr::eq(chunk, shard.as_ref()))
+        .then_some(crc)
+}
+
+#[test]
+fn replica_checksum_requires_the_whole_chunk_on_every_member() {
+    let allocation = Bytes::from_static(b"abcde\0");
+    let chunk = allocation.slice(..5);
+    let crc = arca_lake_storage::format::crc32c(&chunk);
+    let mut shards = vec![chunk.clone(); 3];
+    assert_eq!(shared_shard_crc(&chunk, &shards, crc), Some(crc));
+    // A prefix and a padded copy start at the same address. A shifted
+    // slice has the same length. None can use the logical checksum.
+    for other in [chunk.slice(..3), allocation.clone(), allocation.slice(1..)] {
+        shards[2] = other;
+        assert_eq!(shared_shard_crc(&chunk, &shards, crc), None);
+    }
+}
+
 /// Chunk placements in flight: `(index, started, task)` in chunk order.
 /// Dropped (on an early return, or with the request's future), each is
 /// aborted, and a cancelled shard stream stores nothing (ADR-0011).
 type Pipeline = std::collections::VecDeque<(u32, std::time::Instant, Placement)>;
+
+/// Keep the latest body frame intact until we know a second frame is
+/// needed. A frame crossing the chunk boundary supplies the next prefix.
+#[derive(Default)]
+struct ChunkInput {
+    joined: BytesMut,
+    frame: Bytes,
+}
+
+impl ChunkInput {
+    fn len(&self) -> usize {
+        self.joined.len() + self.frame.len()
+    }
+
+    fn push(&mut self, next: Bytes, capacity: usize) {
+        if next.is_empty() {
+            return;
+        }
+        if !self.frame.is_empty() {
+            if self.joined.is_empty() {
+                self.joined.reserve(capacity);
+            }
+            self.joined.extend_from_slice(&self.frame);
+        }
+        self.frame = next;
+    }
+
+    fn take(&mut self, limit: usize) -> Bytes {
+        // Only the last frame can straddle the boundary: push is called
+        // only while the assembled prefix is shorter than one chunk.
+        let n = self.frame.len().min(limit - self.joined.len());
+        let last = self.frame.split_to(n);
+        if self.joined.is_empty() {
+            return last;
+        }
+        self.joined.extend_from_slice(&last);
+        self.joined.split().freeze()
+    }
+}
 
 /// A chunk placement task, aborted when dropped, also while it is being
 /// awaited (a dropped `JoinHandle` would detach the task and let it keep
@@ -157,7 +222,7 @@ impl Future for Placement {
 }
 
 /// The longest a failed write waits for its placements in flight before
-/// it aborts them and answers (see [`ClusterBackend::stream_generation`]).
+/// it aborts them and answers (see `ClusterBackend::stream_generation`).
 pub const FAILED_WRITE_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Decrements a gauge when dropped (PUTs in flight).
@@ -200,6 +265,105 @@ fn verify_checksum(
     }))
 }
 
+fn choose_group<'a>(
+    map: &'a ClusterMap,
+    tier: &str,
+    scheme: &str,
+    (k, m): (u16, u16),
+    exclude: &[u64],
+    salt: u64,
+    group_room: impl FnOnce() -> HashMap<u64, u64>,
+) -> Option<&'a GroupRecord> {
+    use arca_lake_metadata::records::GroupState;
+
+    let mut groups = map.groups.values().filter(|g| {
+        matches!(g.state, GroupState::Active | GroupState::Repairing)
+            && g.scheme == scheme
+            && g.data_shards == k
+            && g.parity_shards == m
+            && g.tier == tier
+            && !exclude.contains(&g.id)
+    });
+    // Room ranks candidates, it never disqualifies the sole survivor.
+    let first = groups.next()?;
+    let Some(second) = groups.next() else {
+        return Some(first);
+    };
+    let room = group_room();
+    let mut candidates: Vec<_> = [first, second]
+        .into_iter()
+        .chain(groups)
+        .map(|g| WritableGroup {
+            id: g.id,
+            min_free_bytes: room.get(&g.id).copied().unwrap_or(u64::MAX),
+        })
+        .collect();
+    // Keep salted rotation independent of the map's iteration order.
+    candidates.sort_unstable_by_key(|g| g.id);
+    let id = arca_lake_placement::pick_group_for_write(&candidates, salt)?;
+    map.groups.get(&id)
+}
+
+#[test]
+fn write_rotation_filters_before_ranking_and_retries() {
+    use arca_lake_metadata::records::{GroupMember, GroupRole, GroupState};
+
+    fn group(id: u64) -> GroupRecord {
+        GroupRecord {
+            id,
+            profile: "small".into(),
+            tier: "durable".into(),
+            scheme: "replication-v1".into(),
+            data_shards: 1,
+            parity_shards: 2,
+            epoch: 1,
+            state: GroupState::Active,
+            members: (1..=3)
+                .map(|node_id| GroupMember {
+                    node_id,
+                    device_id: 0,
+                })
+                .collect(),
+            repair_cursor: None,
+            role: GroupRole::Durable,
+        }
+    }
+
+    let mut map = ClusterMap::default();
+    for id in (1..=9).rev() {
+        let mut g = group(id);
+        match id {
+            1 => g.state = GroupState::Sealed,
+            2 => g.state = GroupState::Degraded,
+            3 => g.tier = "other".into(),
+            4 => g.scheme = "other".into(),
+            5 => g.data_shards = 2,
+            6 => g.parity_shards = 1,
+            8 => g.state = GroupState::Repairing,
+            _ => {}
+        }
+        map.groups.insert(id, g);
+    }
+    let pick = |exclude: &[u64], salt| {
+        choose_group(
+            &map,
+            "durable",
+            "replication-v1",
+            (1, 2),
+            exclude,
+            salt,
+            || HashMap::from([(7, 89), (8, 90), (9, 100)]),
+        )
+        .map(|g| g.id)
+    };
+    assert_eq!(pick(&[], 0), Some(8));
+    assert_eq!(pick(&[], 1), Some(9));
+    assert_eq!(pick(&[9], 0), Some(7));
+    assert_eq!(pick(&[9], 1), Some(8));
+    assert_eq!(pick(&[8, 9], u64::MAX), Some(7));
+    assert_eq!(pick(&[7, 8, 9], 0), None);
+}
+
 impl<S: KvStore + 'static> ClusterBackend<S> {
     /// Full PUT: begin a generation, stream the body into chunks, erasure
     /// code and place each chunk, append manifest entries, commit.
@@ -222,8 +386,10 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
         let _in_flight = InFlightGuard(&self.put_stats.in_flight);
         let lease_ms = u64::try_from(self.cfg.lease.as_millis()).unwrap_or(u64::MAX);
         let begin = std::time::Instant::now();
-        let pending = object::begin_put(self.meta.as_ref(), bucket, key, now, lease_ms).await;
+        let (pending, commit) =
+            object::begin_put_timed(self.meta.as_ref(), bucket, key, now, lease_ms).await;
         self.put_stats.begin_put.observe(begin.elapsed());
+        self.put_stats.begin_commit.observe(commit);
         let pending = pending.map_err(meta_err)?;
         let generation = pending.generation;
 
@@ -255,7 +421,7 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
             // Held until the outcome is decided; a refusal comes before any
             // commit attempt, and the generation is aborted (ADR-0041).
             let turn = self.commit_turn(bucket, key).await?;
-            let version_id = self.commit_resolving(generation, &info, pre).await?;
+            let version_id = self.commit_resolving(pending, key, &info, pre).await?;
             drop(turn);
             self.put_stats.commit.observe(t.elapsed());
             if self.take_fault(FaultPoint::AfterCommit) {
@@ -275,6 +441,10 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
         .await;
         match result {
             Ok(c) => {
+                if c.size <= 4 << 20 {
+                    self.get_bucket
+                        .note_put(bucket, key, pending, &c.version_id);
+                }
                 self.put_stats.total.observe(put_started.elapsed());
                 Ok(c)
             }
@@ -374,19 +544,22 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
     /// the version id published.
     async fn commit_resolving(
         &self,
-        generation: GenId,
+        pending: object::PendingGeneration,
+        key: &str,
         info: &CommitInfo,
         pre: &Precondition,
     ) -> Result<String, WriteFailure> {
         const MAX_COMMIT_ATTEMPTS: usize = 4;
+        let generation = pending.generation;
         let meta = self.meta.as_ref();
         let backoff = self.commit_queue.backoff();
         let mut reason = String::new();
         let mut unknown = false;
         for attempt in 1..=MAX_COMMIT_ATTEMPTS {
-            match object::commit_put_with(
+            match object::commit_pending_put(
                 meta,
-                &generation,
+                &pending,
+                key,
                 info,
                 pre,
                 now_ms(),
@@ -661,16 +834,24 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
         let mut index = 0u32;
         let lease_ms = u64::try_from(self.cfg.lease.as_millis()).unwrap_or(u64::MAX);
         let mut batch: Vec<(u32, ChunkRecord)> = Vec::new();
-        let mut buf = BytesMut::with_capacity(max_chunk.min(8 << 20));
+        // The hint sizes a possible multi-frame allocation only. Never
+        // infer EOF, admission charges or the object size from it.
+        let capacity = body
+            .remaining_length()
+            .exact()
+            .unwrap_or(max_chunk)
+            .min(max_chunk)
+            .min(8 << 20);
+        let mut input = ChunkInput::default();
         let mut finished = false;
 
         // Read the first chunk to learn whether this is a small object.
         let mut first = true;
         let mut last_renewal = std::time::Instant::now();
         while !finished {
-            // Fill `buf` up to max_chunk or end of body.
+            // Read until a whole chunk or end of body.
             let body_started = std::time::Instant::now();
-            while buf.len() < max_chunk {
+            while input.len() < max_chunk {
                 let next = body
                     .try_next()
                     .await
@@ -679,18 +860,14 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
                     finished = true;
                     break;
                 };
-                buf.extend_from_slice(&b);
+                input.push(b, capacity);
                 // Bytes from the client are progress: keep the generation
                 // alive on a slow client link (R-47).
                 self.renew_if_due(generation, lease_ms, &mut last_renewal)
                     .await?;
             }
             self.put_stats.body_read.observe(body_started.elapsed());
-            let chunk = if buf.len() > max_chunk {
-                buf.split_to(max_chunk).freeze()
-            } else {
-                buf.split().freeze()
-            };
+            let chunk = input.take(max_chunk);
             if chunk.is_empty() && !first {
                 break;
             }
@@ -748,17 +925,7 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
                 .await?;
             }
             if batch.len() >= self.cfg.chunk_batch {
-                let t = std::time::Instant::now();
-                object::append_chunks_renewing(
-                    self.meta.as_ref(),
-                    &generation,
-                    &batch,
-                    now_ms(),
-                    lease_ms,
-                )
-                .await
-                .map_err(meta_err)?;
-                self.put_stats.append.observe(t.elapsed());
+                self.append_batch(&generation, &batch, lease_ms).await?;
                 batch.clear();
             }
             if chunk_len < max_chunk {
@@ -776,17 +943,7 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
             .await?;
         }
         if !batch.is_empty() {
-            let t = std::time::Instant::now();
-            object::append_chunks_renewing(
-                self.meta.as_ref(),
-                &generation,
-                &batch,
-                now_ms(),
-                lease_ms,
-            )
-            .await
-            .map_err(meta_err)?;
-            self.put_stats.append.observe(t.elapsed());
+            self.append_batch(&generation, &batch, lease_ms).await?;
         }
         Ok(Streamed {
             size,
@@ -794,6 +951,27 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
             chunk_count: index,
             checksum: hasher.map(|h| (h.algorithm(), h.finalize())),
         })
+    }
+
+    async fn append_batch(
+        &self,
+        generation: &GenId,
+        batch: &[(u32, ChunkRecord)],
+        lease_ms: u64,
+    ) -> Result<(), WriteFailure> {
+        let started = std::time::Instant::now();
+        let commit = object::append_chunks_renewing_timed(
+            self.meta.as_ref(),
+            generation,
+            batch,
+            now_ms(),
+            lease_ms,
+        )
+        .await
+        .map_err(meta_err)?;
+        self.put_stats.append.observe(started.elapsed());
+        self.put_stats.append_commit.observe(commit);
+        Ok(())
     }
 
     /// Renew the pending generation's lease if a third of it has passed
@@ -899,11 +1077,11 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
             .get(&scheme, k, m)
             .map_err(|e| s3_error!(InternalError, "{e}"))?;
         let encode_started = std::time::Instant::now();
-        let (_, shards) =
-            arca_lake_tiering::durable::encode_chunk(coder.as_ref(), usize::from(k), &chunk)
-                .map_err(|e| s3_error!(InternalError, "{e}"))?;
+        let shards = arca_lake_tiering::durable::encode_bytes(coder.as_ref(), &chunk)
+            .map_err(|e| s3_error!(InternalError, "{e}"))?;
         let cid = chunk_id(&generation, index);
         let crc = arca_lake_storage::format::crc32c(&chunk);
+        let shared_crc = shared_shard_crc(&chunk, &shards, crc);
         self.put_stats.encode.observe(encode_started.elapsed());
 
         // Groups the controller left out of placement for capacity (Phase
@@ -915,16 +1093,17 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
         let mut all_capacity = true;
         let mut map = self.map_up_to_date().await.map_err(meta_err)?;
         for attempt in 0..4u32 {
-            let Some(group) = self.choose_group(
+            let Some(group) = choose_group(
                 &map,
+                &self.cfg.tier,
                 &scheme,
-                k,
-                m,
+                (k, m),
                 &tried,
                 // Spread by the chunk id (random bits of the generation id),
                 // not by the chunk index: index 0 of every object would
                 // otherwise always land in the same group.
                 arca_lake_placement::id_salt(&cid).wrapping_add(u64::from(attempt)),
+                || self.cluster.admission.group_room(),
             ) else {
                 if all_capacity && (last_reason.is_some() || excluded > 0) {
                     return Err(self.capacity_exhausted(index, last_reason.as_deref()));
@@ -940,7 +1119,10 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
                     ),
                 });
             };
-            match self.write_shards(&map, &group, cid, &shards).await {
+            match self
+                .write_shards(&map, group, cid, &shards, shared_crc)
+                .await
+            {
                 Ok(()) => {
                     return Ok(Placed {
                         index,
@@ -991,43 +1173,6 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn choose_group(
-        &self,
-        map: &ClusterMap,
-        scheme: &str,
-        k: u16,
-        m: u16,
-        exclude: &[u64],
-        salt: u64,
-    ) -> Option<GroupRecord> {
-        let mut groups: Vec<&GroupRecord> = map.groups.values().collect();
-        // A stable order: the map's iteration order differs per process.
-        groups.sort_by_key(|g| g.id);
-        // Capacity-aware choice (Phase 3.7, R-82): the groups with the most
-        // room left (their fullest member's, as the controller last heard)
-        // take new chunks; unknown room counts as plenty.
-        let room = self.cluster.admission.group_room();
-        let candidates: Vec<WritableGroup> = groups
-            .into_iter()
-            .filter(|g| {
-                matches!(
-                    g.state,
-                    arca_lake_metadata::records::GroupState::Active
-                        | arca_lake_metadata::records::GroupState::Repairing
-                )
-            })
-            .filter(|g| g.scheme == scheme && g.data_shards == k && g.parity_shards == m)
-            .filter(|g| g.tier == self.cfg.tier && !exclude.contains(&g.id))
-            .map(|g| WritableGroup {
-                id: g.id,
-                min_free_bytes: room.get(&g.id).copied().unwrap_or(u64::MAX),
-            })
-            .collect();
-        let id = arca_lake_placement::pick_group_for_write(&candidates, salt)?;
-        map.groups.get(&id).cloned()
-    }
-
     /// The error of a chunk no group could take for capacity: retryable
     /// `SlowDown` (space comes back as GC and compaction run).
     fn capacity_exhausted(&self, index: u32, reason: Option<&str>) -> S3Error {
@@ -1053,6 +1198,7 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
         group: &GroupRecord,
         cid: [u8; 16],
         shards: &[Bytes],
+        shared_crc: Option<u32>,
     ) -> Result<(), WriteError> {
         if group.members.len() != shards.len() {
             return Err(WriteError::Failed(format!(
@@ -1081,7 +1227,8 @@ impl<S: KvStore + 'static> ClusterBackend<S> {
                         member.node_id
                     )));
                 };
-                let expected_crc = arca_lake_storage::format::crc32c(&data);
+                let expected_crc =
+                    shared_crc.unwrap_or_else(|| arca_lake_storage::format::crc32c(&data));
                 // Named for the member: another node at its address
                 // refuses it (ADR-0037).
                 match clients

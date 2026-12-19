@@ -13,7 +13,7 @@
 //! A member whose node record is gone, or that lacks the label, has an
 //! unknown domain: no replacement is admitted (missing information never
 //! skips the check). The membership commit of a member move checks it
-//! again in its own transaction ([`check_member_in_tx`]).
+//! again in its own transaction (`check_member_in_tx`).
 
 use std::collections::BTreeMap;
 
@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::kv::{KeyRange, KvStore, Txn};
-use crate::ops::{read, write};
+use crate::ops::{
+    cluster::{read_group, read_node},
+    write,
+};
 use crate::records::{GroupMember, GroupRecord, NodeRecord, Record, decode};
 use crate::{MetaError, keys, transact};
 
@@ -157,6 +160,24 @@ pub(crate) fn put_in_tx<X: Txn>(tx: &mut X, rec: &GroupDomain) -> Result<()> {
     write(tx, &keys::group_domain(rec.group), rec)
 }
 
+fn checked_domain(key: &[u8], raw: &[u8]) -> Result<GroupDomain> {
+    let domain = decode::<GroupDomain>(raw)?;
+    if key != keys::group_domain(domain.group) {
+        return Err(MetaError::Codec(
+            "inconsistent failure domain group ID".into(),
+        ));
+    }
+    Ok(domain)
+}
+
+async fn read_domain<X: Txn>(tx: &mut X, group: u64) -> Result<Option<GroupDomain>> {
+    let key = keys::group_domain(group);
+    tx.get(&key)
+        .await?
+        .map(|raw| checked_domain(&key, &raw))
+        .transpose()
+}
+
 /// The recorded domain of `group`, if any.
 ///
 /// # Errors
@@ -164,7 +185,7 @@ pub(crate) fn put_in_tx<X: Txn>(tx: &mut X, rec: &GroupDomain) -> Result<()> {
 /// Backend errors.
 pub async fn get<S: KvStore>(store: &S, group: u64) -> Result<Option<GroupDomain>> {
     transact(store, group, |tx, group| {
-        Box::pin(async move { read(tx, &keys::group_domain(*group)).await })
+        Box::pin(async move { read_domain(tx, *group).await })
     })
     .await
 }
@@ -189,7 +210,7 @@ pub(crate) async fn list_in_tx<X: Txn>(tx: &mut X) -> Result<BTreeMap<u64, Group
     )
     .await?
     .into_iter()
-    .map(|(_, v)| decode::<GroupDomain>(&v).map(|d| (d.group, d)))
+    .map(|(key, v)| checked_domain(&key, &v).map(|d| (d.group, d)))
     .collect()
 }
 
@@ -230,10 +251,8 @@ pub async fn set<S: KvStore>(
     transact(store, (group, label, change, now_ms), |tx, env| {
         Box::pin(async move {
             let (group, label, change, now_ms) = *env;
-            let _: GroupRecord = read(tx, &keys::group(group))
-                .await?
-                .ok_or(MetaError::NoSuchGroup(group))?;
-            let cur: Option<GroupDomain> = read(tx, &keys::group_domain(group)).await?;
+            read_group(tx, group).await?;
+            let cur = read_domain(tx, group).await?;
             match cur {
                 Some(c) if c.label == label => return Ok(Set::Unchanged),
                 Some(c) if !change => {
@@ -285,24 +304,31 @@ pub(crate) async fn check_member_in_tx<X: Txn>(
     index: usize,
     replacement: GroupMember,
 ) -> Result<()> {
-    if g.members.len() <= 1 {
-        return Ok(());
-    }
-    let Some(rec): Option<GroupDomain> = read(tx, &keys::group_domain(g.id)).await? else {
-        return Err(MetaError::InvalidArgument(unrecorded_reason(g.id)));
-    };
-    let label = rec.label;
-    let Some(incoming): Option<NodeRecord> = read(tx, &keys::node(replacement.node_id)).await?
-    else {
+    let Some(incoming) = read_node(tx, replacement.node_id).await? else {
         return Err(MetaError::InvalidArgument(format!(
             "failure domain of group {}: node {} has no node record",
             g.id, replacement.node_id
         )));
     };
+    // A restart can withdraw a failed device while the move is fenced.
+    // This applies even to a one-member cache with no domain constraint.
+    if !incoming.devices.contains(&replacement.device_id) {
+        return Err(MetaError::InvalidArgument(format!(
+            "replacement node {} no longer lists device {}",
+            replacement.node_id, replacement.device_id
+        )));
+    }
+    if g.members.len() <= 1 {
+        return Ok(());
+    }
+    let Some(rec) = read_domain(tx, g.id).await? else {
+        return Err(MetaError::InvalidArgument(unrecorded_reason(g.id)));
+    };
+    let label = rec.label;
     let mut others = Vec::new();
     for (i, m) in g.members.iter().enumerate() {
         if i != index {
-            let n: Option<NodeRecord> = read(tx, &keys::node(m.node_id)).await?;
+            let n = read_node(tx, m.node_id).await?;
             others.push((m.node_id, n));
         }
     }

@@ -134,18 +134,13 @@ pub async fn read_coded_with(
             group.members.len()
         )));
     }
-    let layout = StripeLayout::new(
-        usize::try_from(len).unwrap_or(0),
-        k,
-        coder.shard_alignment(),
-    );
+    let chunk_len = usize::try_from(len).unwrap_or(0);
+    let layout = StripeLayout::new(chunk_len, k, coder.shard_alignment());
     let fetch = |i: usize| {
-        let clients = clients.clone();
-        let mut addrs: Vec<String> = addr_of(group.members[i].node_id).into_iter().collect();
-        addrs.extend(
+        let addrs = addr_of(group.members[i].node_id).into_iter().chain(
             alternates
                 .iter()
-                .filter(|(idx, _)| *idx == i)
+                .filter(move |(idx, _)| *idx == i)
                 .filter_map(|(_, node)| addr_of(*node)),
         );
         let shard = ShardRef {
@@ -164,18 +159,25 @@ pub async fn read_coded_with(
             (i, None)
         }
     };
+    // A healthy unpadded replica already is the entire chunk. Keep the
+    // transport's frame vector and avoid scheduling a one-element join.
+    let single = k == 1 && layout.shard_len() == chunk_len;
+    if single && let (_, Some(parts)) = fetch(0).await {
+        return checked_read(parts, Vec::new(), chunk_len, crc32c);
+    }
     let mut shards: Vec<Option<Vec<Bytes>>> = vec![None; total];
     let mut missing = Vec::new();
-    let mut have = 0usize;
-    for (i, f) in futures::future::join_all((0..k).map(fetch)).await {
-        match f {
-            Some(f) => {
-                shards[i] = Some(f);
-                have += 1;
+    if single {
+        missing.push(0);
+    } else {
+        for (i, f) in futures::future::join_all((0..k).map(fetch)).await {
+            if f.is_none() {
+                missing.push(i);
             }
-            None => missing.push(i),
+            shards[i] = f;
         }
     }
+    let mut have = k - missing.len();
     if have < k {
         for (i, f) in futures::future::join_all((k..total).map(fetch)).await {
             match f {
@@ -190,7 +192,6 @@ pub async fn read_coded_with(
     if have < k {
         return Err(TierError::Unreadable { have, need: k });
     }
-    let chunk_len = usize::try_from(len).unwrap_or(0);
     let parts: Vec<Bytes> = if shards[..k].iter().all(Option::is_some) {
         // Fast path: the data shards are the chunk in order; hand their
         // frames through, trimming the padding of the last shard, with
@@ -225,13 +226,22 @@ pub async fn read_coded_with(
             .collect();
         vec![Bytes::from(layout.join(&data))]
     };
+    missing.sort_unstable();
+    checked_read(parts, missing, chunk_len, crc32c)
+}
+
+fn checked_read(
+    parts: Vec<Bytes>,
+    missing: Vec<usize>,
+    chunk_len: usize,
+    crc32c: u32,
+) -> Result<CodedRead, TierError> {
     if frames_len(&parts) != chunk_len || arca_lake_storage::format::crc32c_parts(&parts) != crc32c
     {
         return Err(TierError::Corrupt(
             "chunk checksum mismatch after assembly".into(),
         ));
     }
-    missing.sort_unstable();
     Ok(CodedRead { parts, missing })
 }
 
@@ -318,7 +328,46 @@ pub fn encode_chunk(
 ) -> Result<(StripeLayout, Vec<Bytes>), TierError> {
     let layout = StripeLayout::new(chunk.len(), k, coder.shard_alignment());
     let data = layout.split(chunk);
-    let refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+    let parity = encode_parity(coder, layout, &data)?;
+    Ok((
+        layout,
+        data.into_iter().chain(parity).map(Bytes::from).collect(),
+    ))
+}
+
+/// Encode an immutable chunk, sharing complete data shards with the input.
+/// Replicas share one payload; each still has its own write and receipt.
+///
+/// # Errors
+///
+/// Encoder errors.
+pub fn encode_bytes(coder: &dyn ErasureCoder, chunk: &Bytes) -> Result<Vec<Bytes>, TierError> {
+    let params = coder.params();
+    let layout = StripeLayout::new(chunk.len(), params.data, coder.shard_alignment());
+    // Empty objects also have a padded shard. Keep the canonical split
+    // whenever it must supply bytes not present in the input.
+    if layout.padding() != 0 {
+        return Ok(encode_chunk(coder, params.data, chunk)?.1);
+    }
+    if coder.scheme() == SchemeId::ReplicationV1 {
+        return Ok(vec![chunk.clone(); params.total()]);
+    }
+    let len = layout.shard_len();
+    let mut data = Vec::with_capacity(params.total());
+    for i in 0..params.data {
+        data.push(chunk.slice(i * len..(i + 1) * len));
+    }
+    let parity = encode_parity(coder, layout, &data)?;
+    data.extend(parity.into_iter().map(Bytes::from));
+    Ok(data)
+}
+
+fn encode_parity(
+    coder: &dyn ErasureCoder,
+    layout: StripeLayout,
+    data: &[impl AsRef<[u8]>],
+) -> Result<Vec<Vec<u8>>, TierError> {
+    let refs: Vec<&[u8]> = data.iter().map(AsRef::as_ref).collect();
     let mut parity = vec![vec![0u8; layout.shard_len()]; coder.params().parity];
     {
         let mut pr: Vec<&mut [u8]> = parity.iter_mut().map(Vec::as_mut_slice).collect();
@@ -326,10 +375,7 @@ pub fn encode_chunk(
             .encode(&refs, &mut pr)
             .map_err(|e| TierError::Other(format!("encode: {e}")))?;
     }
-    Ok((
-        layout,
-        data.into_iter().chain(parity).map(Bytes::from).collect(),
-    ))
+    Ok(parity)
 }
 
 /// Write `shards` of `chunk_id` to the members of `group` with the group's
@@ -450,11 +496,18 @@ async fn delete_written(
     // stamp, R-100) or another failure (a transport error) leaves the
     // shard to reconciliation too: counted, as refused or failed, and
     // logged.
-    for (addr, shard, token) in written.iter().filter(|(_, _, t)| t.is_some()) {
+    let mut left = false;
+    for (addr, shard, token) in written {
+        if !token.is_some() {
+            left = true;
+            continue;
+        }
         match clients.delete_shard_if(addr, *shard, epoch, *token).await {
             Ok(()) => {}
-            Err(s) if s.code() == tonic::Code::NotFound || NodeClients::is_changed(&s) => {}
+            Err(s) if s.code() == tonic::Code::NotFound => {}
+            Err(s) if NodeClients::is_changed(&s) => left = true,
             Err(s) => {
+                left = true;
                 clients.note_cleanup_error(&s);
                 tracing::warn!(
                     node = %addr,
@@ -465,5 +518,10 @@ async fn delete_written(
                 );
             }
         }
+    }
+    // Match complete-copy cleanup: one count per population, even when
+    // multiple shard deletes failed or a newer writer replaced a shard.
+    if left {
+        clients.note_cleanup_left();
     }
 }

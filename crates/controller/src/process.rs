@@ -1120,6 +1120,12 @@ async fn gc_pass<S: KvStore>(
                 "retired queue names referenced generations (invariant violation)"
             );
         }
+        if report.stale_entries > 0 {
+            warn!(
+                stale = report.stale_entries,
+                "removed retired queue entries with no matching generation"
+            );
+        }
         info!(?report, "gc pass");
         // Parts a multipart root retired are due at once (retired as of
         // the root): another batch collects them in this pass.
@@ -2035,12 +2041,11 @@ async fn repair_pass<S: KvStore>(
         return Ok(());
     }
     crate::integrity::refresh_required_node_schema(meta, clients).await?;
-    let nodes: HashMap<u64, NodeRecord> = cluster::list_nodes(meta)
-        .await?
-        .into_iter()
-        .map(|n| (n.id, n))
-        .collect();
-    let all_groups = cluster::list_groups(meta).await?;
+    let snapshot = cluster::map_snapshot(meta).await?;
+    let nodes = snapshot.nodes;
+    let mut all_groups: Vec<_> = snapshot.groups.into_values().collect();
+    // Preserve the group scan order used for repair scheduling.
+    all_groups.sort_unstable_by_key(|g| g.id);
     metrics.groups_repairing.store(
         all_groups
             .iter()
@@ -2117,7 +2122,7 @@ async fn repair_pass<S: KvStore>(
         reservations
             .iter()
             .map(CapacityReservation::remaining)
-            .sum(),
+            .fold(0, u64::saturating_add),
         Ordering::Relaxed,
     );
     let planned_reserved: BTreeSet<u64> = reservations
@@ -2198,18 +2203,27 @@ async fn repair_pass<S: KvStore>(
         let rebuilding = g.state == GroupState::Repairing
             && g.repair_cursor.is_some_and(|c| c.member == intent.index);
         let leaving = |m: &GroupMember| {
-            rebuilding
-                || !healthy(m.node_id)
-                || intents.draining.contains(&m.node_id)
-                || intents
-                    .requests
-                    .get(&g.id)
-                    .is_some_and(|r| r.index == intent.index)
+            if rebuilding || !healthy(m.node_id) {
+                return true;
+            }
+            // For a healthy slot an explicit request takes precedence
+            // over a drain, as it does when choosing a fresh move.
+            if let Some(r) = intents
+                .requests
+                .get(&g.id)
+                .filter(|r| r.index == intent.index)
+            {
+                return r.from_node == m.node_id && r.to_node.is_none_or(|n| n == target);
+            }
+            intents.draining.contains_key(&m.node_id)
         };
         // A resume that keeps failing is settled after ten minutes.
         let wanted = now.saturating_sub(intent.since_ms) < 600_000
             && healthy(target)
             && intents.may_host(target)
+            && nodes
+                .get(&target)
+                .is_some_and(|n| n.devices.contains(&intent.replacement.device_id))
             && g.members
                 .get(usize::from(intent.index))
                 .is_some_and(|m| *m != intent.replacement && leaving(m));
@@ -2280,11 +2294,10 @@ async fn repair_pass<S: KvStore>(
                 }
             }
         } else {
+            let next_epoch = epoch_intent::next_epoch(intent.from_epoch)?;
             for m in &g.members {
                 if let Some(n) = nodes.get(&m.node_id) {
-                    let _ = clients
-                        .update_epoch(&n.address, g.id, intent.from_epoch + 1)
-                        .await;
+                    let _ = clients.update_epoch(&n.address, g.id, next_epoch).await;
                 }
             }
             let after = epoch_intent::settle(meta, &intent).await?;
@@ -2302,7 +2315,7 @@ async fn repair_pass<S: KvStore>(
         return Ok(());
     }
     intents
-        .complete_drains(meta, clients, &nodes, &all_groups, now)
+        .complete_drains(meta, clients, &nodes, &all_groups, snapshot.version, now)
         .await?;
     // Groups rebuilding a member without the node it left answering: their
     // reads and repairs have one shard fewer than the profile promises
@@ -2316,7 +2329,7 @@ async fn repair_pass<S: KvStore>(
                 .get(&g.id)
                 .map(|r| r.from_node)
                 .into_iter()
-                .chain(intents.draining.iter().copied())
+                .chain(intents.draining.keys().copied())
                 .any(|n| healthy(n) && !g.members.iter().any(|m| m.node_id == n))
         })
         .inspect(|g| warn!(group = g.id, "rebuilding a member without its former node: redundancy reduced until the rebuild completes"))
@@ -2336,7 +2349,7 @@ async fn repair_pass<S: KvStore>(
             .get(&g.id)
             .map(|r| r.from_node)
             .into_iter()
-            .chain(intents.draining.iter().copied())
+            .chain(intents.draining.keys().copied())
             .collect();
         // Only a move this group's own intent names: an operator's
         // replacement request, or (not yet started) a drain of one of its
@@ -2355,7 +2368,7 @@ async fn repair_pass<S: KvStore>(
             || (g.state == GroupState::Active
                 && g.members
                     .iter()
-                    .any(|m| intents.draining.contains(&m.node_id)));
+                    .any(|m| intents.draining.contains_key(&m.node_id)));
         moving
             && leaving.iter().all(|&n| healthy(n))
             && g.members
@@ -2518,7 +2531,7 @@ fn note_failure_domains(
 /// a repair pass.
 struct Intents {
     active: bool,
-    draining: BTreeSet<u64>,
+    draining: BTreeMap<u64, membership::NodeStateRecord>,
     retired: BTreeSet<u64>,
     requests: HashMap<u64, membership::ReplaceRequest>,
     /// The groups' recorded failure domains (ADR-0038): every member move
@@ -2537,13 +2550,17 @@ impl Intents {
         let active = compat::cluster_state(meta)
             .await?
             .is_some_and(|c| c.state == arca_lake_metadata::records::ClusterPhase::Active);
-        let mut draining = BTreeSet::new();
+        let mut draining = BTreeMap::new();
         let mut retired = BTreeSet::new();
         for r in membership::node_states(meta).await? {
             match r.state {
-                membership::NodeLifecycle::Draining { .. } => draining.insert(r.node_id),
-                membership::NodeLifecycle::Decommissioned { .. } => retired.insert(r.node_id),
-            };
+                membership::NodeLifecycle::Draining { .. } => {
+                    draining.insert(r.node_id, r);
+                }
+                membership::NodeLifecycle::Decommissioned { .. } => {
+                    retired.insert(r.node_id);
+                }
+            }
         }
         for r in node_lifecycle::retirements(meta).await? {
             retired.insert(r.node_id);
@@ -2552,14 +2569,13 @@ impl Intents {
         for r in membership::replace_requests(meta).await? {
             // Satisfied: another node holds the index and the group is
             // Active again (the replacement passed its completeness check).
-            let done = groups.iter().find(|g| g.id == r.group).is_none_or(|g| {
-                g.state == GroupState::Active
-                    && g.members
-                        .get(usize::from(r.index))
-                        .is_none_or(|m| m.node_id != r.from_node)
-            });
-            if done {
-                membership::clear_replace(meta, r.group).await?;
+            let Some(group) = groups.iter().find(|g| g.id == r.group) else {
+                continue;
+            };
+            if r.satisfied_by(group) {
+                if !membership::finish_replace(meta, &r).await? {
+                    continue;
+                }
                 info!(
                     group = r.group,
                     index = r.index,
@@ -2580,7 +2596,7 @@ impl Intents {
 
     /// Whether `node` may receive a new member.
     fn may_host(&self, node: u64) -> bool {
-        !self.draining.contains(&node) && !self.retired.contains(&node)
+        !self.draining.contains_key(&node) && !self.retired.contains(&node)
     }
 
     /// A draining node is decommissioned once no group lists it and it
@@ -2595,21 +2611,21 @@ impl Intents {
         clients: &NodeClients,
         nodes: &HashMap<u64, NodeRecord>,
         groups: &[GroupRecord],
+        map_version: u64,
         now: u64,
     ) -> Result<(), ControlError> {
         let repairing: Vec<&GroupRecord> = groups
             .iter()
             .filter(|g| g.state == GroupState::Repairing)
             .collect();
-        for &n in &self.draining {
+        for (&n, drain) in &self.draining {
+            let Some(node) = nodes.get(&n) else { continue };
             let member_of = groups
                 .iter()
                 .filter(|g| g.members.iter().any(|m| m.node_id == n))
                 .count();
             let mut waits = None;
-            if member_of == 0
-                && let Some(node) = nodes.get(&n)
-            {
+            if member_of == 0 {
                 for g in &repairing {
                     match clients.list_shards_page(&node.address, g.id, None, 1).await {
                         Ok(p) if p.entries.is_empty() && p.next.is_none() => {}
@@ -2632,8 +2648,9 @@ impl Intents {
                 }
             }
             if member_of == 0 && waits.is_none() {
-                membership::update_drain(meta, n, Some(now), None).await?;
-                info!(node = n, "node decommissioned: no group lists it");
+                if membership::finish_drain(meta, drain, map_version, now).await? {
+                    info!(node = n, "node decommissioned: no group lists it");
+                }
             } else if member_of == 0 {
                 membership::update_drain(meta, n, None, waits).await?;
             } else if !self.active {
@@ -2732,7 +2749,7 @@ async fn repair_one<S: KvStore>(
                 .get(&g.id)
                 .map(|r| r.from_node)
                 .into_iter()
-                .chain(intents.draining.iter().copied())
+                .chain(intents.draining.keys().copied())
                 .filter(|&n| healthy(n) && !g.members.iter().any(|m| m.node_id == n))
                 .filter(|n| trust_all || !current.untrusted.contains(n))
                 .collect();
@@ -2896,7 +2913,7 @@ async fn repair_one<S: KvStore>(
                                     .iter()
                                     .chain(current.excluded.iter())
                                     .chain(intents.requests.get(&g.id).map(|r| &r.from_node))
-                                    .chain(intents.draining.iter())
+                                    .chain(intents.draining.keys())
                                     .copied()
                                     .filter(|&n| healthy(n))
                                     .collect::<Vec<u64>>(),
@@ -3014,7 +3031,7 @@ async fn repair_one<S: KvStore>(
             let drained = g
                 .members
                 .iter()
-                .position(|m| intents.draining.contains(&m.node_id));
+                .position(|m| intents.draining.contains_key(&m.node_id));
             let (index, why, to_node) = match (unhealthy, request, drained) {
                 (Some(i), _, _) => (i, "auto repair", None),
                 (None, Some(r), _) if intents.active => {
@@ -3209,11 +3226,12 @@ async fn start_move<S: KvStore>(
     // transaction against every reservation there (two moves never take
     // one room); written before the move begins, at its epoch: if it never
     // begins, the reservation does not hold and is released.
+    let next_epoch = epoch_intent::next_epoch(g.epoch)?;
     if !g.is_cache() && need > 0 {
         let r = CapacityReservation {
             node: replacement.node_id,
             group: g.id,
-            epoch: g.epoch + 1,
+            epoch: next_epoch,
             index: u16::try_from(index).unwrap_or(u16::MAX),
             kind,
             bytes: need,
@@ -3262,7 +3280,7 @@ async fn start_move<S: KvStore>(
     let started = repair_liveness::started(
         prior,
         g.id,
-        g.epoch + 1,
+        next_epoch,
         u16::try_from(index).unwrap_or(u16::MAX),
         replacement.node_id,
         leaving,
@@ -3312,7 +3330,10 @@ pub(crate) async fn reserved_on<S: KvStore>(
             && (groups.iter().any(|g| r.holds(g))
                 || intents.get(&r.group).is_some_and(|i| r.pending(i)))
         {
-            *out.entry(r.node).or_default() += r.remaining();
+            let held = out.entry(r.node).or_default();
+            *held = held.checked_add(r.remaining()).ok_or_else(|| {
+                arca_lake_metadata::MetaError::Codec("capacity reservation total overflow".into())
+            })?;
         }
     }
     Ok(out)
@@ -3974,6 +3995,119 @@ async fn tiering_pass<S: KvStore>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_drain_requires_a_current_map_and_a_known_node() {
+        let meta = arca_lake_metadata::mem::MemKv::default();
+        let clients = NodeClients::new(Duration::from_secs(1));
+        let n = cluster::register_node(&meta, "n1", vec![], vec![0], 1)
+            .await
+            .unwrap();
+        let drain = membership::drain_node(&meta, n.id, "test", 2)
+            .await
+            .unwrap();
+        let intents = Intents::load(&meta, &[]).await.unwrap();
+        let map = cluster::map_snapshot(&meta).await.unwrap();
+        intents
+            .complete_drains(&meta, &clients, &HashMap::new(), &[], map.version, 3)
+            .await
+            .unwrap();
+        assert_eq!(membership::node_states(&meta).await.unwrap(), vec![drain]);
+        cluster::register_node(&meta, "n2", vec![], vec![0], 4)
+            .await
+            .unwrap();
+        intents
+            .complete_drains(&meta, &clients, &map.nodes, &[], map.version, 5)
+            .await
+            .unwrap();
+        assert!(membership::cancel_drain(&meta, n.id).await.unwrap());
+        let next = membership::drain_node(&meta, n.id, "again", 6)
+            .await
+            .unwrap();
+        let map = cluster::map_snapshot(&meta).await.unwrap();
+        intents
+            .complete_drains(&meta, &clients, &map.nodes, &[], map.version, 7)
+            .await
+            .unwrap();
+        assert_eq!(membership::node_states(&meta).await.unwrap(), vec![next]);
+        Intents::load(&meta, &[])
+            .await
+            .unwrap()
+            .complete_drains(&meta, &clients, &map.nodes, &[], map.version, 8)
+            .await
+            .unwrap();
+        assert_eq!(
+            node_lifecycle::state(&meta, n.id).await.unwrap(),
+            node_lifecycle::State::Decommissioned
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_map_cannot_complete_a_new_replacement_request() {
+        let meta = arca_lake_metadata::mem::MemKv::default();
+        let old = cluster::create_group(
+            &meta,
+            GroupRecord {
+                id: 0,
+                profile: "p".into(),
+                tier: "default".into(),
+                scheme: "rs".into(),
+                data_shards: 2,
+                parity_shards: 1,
+                members: (1..=3)
+                    .map(|node_id| GroupMember {
+                        node_id,
+                        device_id: 0,
+                    })
+                    .collect(),
+                epoch: 1,
+                state: GroupState::Active,
+                repair_cursor: None,
+                role: arca_lake_metadata::records::GroupRole::Durable,
+            },
+        )
+        .await
+        .unwrap();
+        let current = cluster::update_group(&meta, old.id, |g| {
+            g.members[0].node_id = 4;
+            g.epoch += 1;
+            true
+        })
+        .await
+        .unwrap();
+        let request = membership::request_replace(&meta, old.id, 0, None, "test", 1)
+            .await
+            .unwrap();
+        assert_eq!(request.from_node, 4);
+        for stale in [std::slice::from_ref(&old), &[]] {
+            Intents::load(&meta, stale).await.unwrap();
+            assert_eq!(
+                membership::replace_requests(&meta).await.unwrap(),
+                vec![request.clone()]
+            );
+        }
+        let loaded = Intents::load(&meta, &[current]).await.unwrap();
+        assert_eq!(loaded.requests.get(&old.id), Some(&request));
+        let done = cluster::update_group(&meta, old.id, |g| {
+            g.members[0].node_id = 5;
+            g.epoch += 1;
+            true
+        })
+        .await
+        .unwrap();
+        let mut stale = request.clone();
+        stale.requested_ms = 0;
+        assert!(!membership::finish_replace(&meta, &stale).await.unwrap());
+        assert_eq!(
+            membership::replace_requests(&meta).await.unwrap(),
+            vec![request]
+        );
+        Intents::load(&meta, &[done]).await.unwrap();
+        assert_eq!(
+            membership::replace_requests(&meta).await.unwrap(),
+            Vec::new()
+        );
+    }
 
     /// The schema from which nodes refuse unproven shard writes (ADR-0037)
     /// is the schema 0.2.0 initialises at and finalizes to (ADR-0039): the

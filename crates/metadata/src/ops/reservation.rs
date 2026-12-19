@@ -25,10 +25,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::kv::{KeyRange, KvStore, Txn as _};
-use crate::ops::{read, write};
+use crate::kv::{KeyRange, KvStore, Txn};
+use crate::ops::{cluster::read_group, epoch_intent::read_intent, write};
 use crate::records::{GroupRecord, GroupState, Record, decode};
-use crate::{keys, transact};
+use crate::{MetaError, keys, transact};
 
 /// What the move is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -108,7 +108,7 @@ impl CapacityReservation {
     #[must_use]
     pub fn pending(&self, intent: &crate::ops::epoch_intent::EpochIntent) -> bool {
         intent.group == self.group
-            && intent.from_epoch + 1 == self.epoch
+            && intent.from_epoch.checked_add(1) == Some(self.epoch)
             && intent.index == self.index
             && intent.replacement.node_id == self.node
     }
@@ -132,7 +132,28 @@ pub enum Reserved {
     },
 }
 
-async fn valid_on<X: crate::kv::Txn>(tx: &mut X, node: u64) -> Result<Vec<CapacityReservation>> {
+fn checked_reservation(key: &[u8], raw: &[u8]) -> Result<CapacityReservation> {
+    let r = decode::<CapacityReservation>(raw)?;
+    if key != keys::capacity_reservation(r.node, r.group) || r.written > r.bytes {
+        return Err(MetaError::Codec("inconsistent capacity reservation".into()));
+    }
+    Ok(r)
+}
+
+async fn read_reservation<X: Txn>(tx: &mut X, key: &[u8]) -> Result<Option<CapacityReservation>> {
+    tx.get(key)
+        .await?
+        .map(|raw| checked_reservation(key, &raw))
+        .transpose()
+}
+
+fn total(mut reservations: impl Iterator<Item = u64>) -> Result<u64> {
+    reservations
+        .try_fold(0, u64::checked_add)
+        .ok_or_else(|| MetaError::Codec("capacity reservation total overflow".into()))
+}
+
+async fn valid_on<X: Txn>(tx: &mut X, node: u64) -> Result<Vec<CapacityReservation>> {
     let rows = tx
         .get_range(
             &KeyRange::prefix(&keys::capacity_reservations_of(node)),
@@ -141,8 +162,8 @@ async fn valid_on<X: crate::kv::Txn>(tx: &mut X, node: u64) -> Result<Vec<Capaci
         )
         .await?;
     let mut out = Vec::new();
-    for (_, v) in rows {
-        let r: CapacityReservation = decode(&v)?;
+    for (key, v) in rows {
+        let r = checked_reservation(&key, &v)?;
         if counts(tx, &r).await? {
             out.push(r);
         }
@@ -151,13 +172,13 @@ async fn valid_on<X: crate::kv::Txn>(tx: &mut X, node: u64) -> Result<Vec<Capaci
 }
 
 /// Whether `r` holds or is pending, read in `tx`.
-async fn counts<X: crate::kv::Txn>(tx: &mut X, r: &CapacityReservation) -> Result<bool> {
-    let g: Option<GroupRecord> = read(tx, &keys::group(r.group)).await?;
-    if g.is_some_and(|g| r.holds(&g)) {
-        return Ok(true);
+async fn counts<X: Txn>(tx: &mut X, r: &CapacityReservation) -> Result<bool> {
+    match read_group(tx, r.group).await {
+        Ok(g) if r.holds(&g) => return Ok(true),
+        Ok(_) | Err(MetaError::NoSuchGroup(_)) => {}
+        Err(e) => return Err(e),
     }
-    let i: Option<crate::ops::epoch_intent::EpochIntent> =
-        read(tx, &keys::epoch_intent(r.group)).await?;
+    let i = read_intent(tx, r.group).await?;
     Ok(i.is_some_and(|i| r.pending(&i)))
 }
 
@@ -170,11 +191,12 @@ async fn counts<X: crate::kv::Txn>(tx: &mut X, r: &CapacityReservation) -> Resul
 pub async fn held_on<S: KvStore>(store: &S, node: u64) -> Result<u64> {
     transact(store, node, |tx, node| {
         Box::pin(async move {
-            Ok(valid_on(tx, *node)
-                .await?
-                .iter()
-                .map(CapacityReservation::remaining)
-                .sum())
+            total(
+                valid_on(tx, *node)
+                    .await?
+                    .iter()
+                    .map(CapacityReservation::remaining),
+            )
         })
     })
     .await
@@ -187,21 +209,32 @@ pub async fn held_on<S: KvStore>(store: &S, node: u64) -> Result<u64> {
 ///
 /// # Errors
 ///
-/// Backend errors; `Fenced` for a former leader.
+/// `InvalidArgument` for a written count larger than the reservation,
+/// `Codec` for inconsistent records or an overflowing held total,
+/// backend errors; `Fenced` for a former leader.
 pub async fn reserve<S: KvStore>(
     store: &S,
     r: &CapacityReservation,
     room: u64,
 ) -> Result<Reserved> {
+    if r.written > r.bytes {
+        return Err(MetaError::InvalidArgument(
+            "written bytes exceed reservation".into(),
+        ));
+    }
     transact(store, (r, room), |tx, (r, room)| {
         Box::pin(async move {
-            let held: u64 = valid_on(tx, r.node)
-                .await?
-                .iter()
-                .filter(|o| o.group != r.group && o.counts_against(r.kind))
-                .map(CapacityReservation::remaining)
-                .sum();
-            if held.saturating_add(r.bytes) > *room {
+            let held = total(
+                valid_on(tx, r.node)
+                    .await?
+                    .iter()
+                    .filter(|o| o.group != r.group && o.counts_against(r.kind))
+                    .map(CapacityReservation::remaining),
+            )?;
+            if held
+                .checked_add(r.bytes)
+                .is_none_or(|needed| needed > *room)
+            {
                 return Ok(Reserved::No { held });
             }
             write(tx, &keys::capacity_reservation(r.node, r.group), *r)?;
@@ -228,7 +261,7 @@ pub async fn note_written<S: KvStore>(
         let (node, group, epoch, written) = *a;
         Box::pin(async move {
             let key = keys::capacity_reservation(node, group);
-            let Some(mut r) = read::<CapacityReservation, _>(tx, &key).await? else {
+            let Some(mut r) = read_reservation(tx, &key).await? else {
                 return Ok(());
             };
             if r.epoch > epoch {
@@ -250,7 +283,10 @@ pub async fn clear<S: KvStore>(store: &S, node: u64, group: u64) -> Result<()> {
     transact(store, (node, group), |tx, a| {
         let (node, group) = *a;
         Box::pin(async move {
-            tx.clear(&keys::capacity_reservation(node, group));
+            let key = keys::capacity_reservation(node, group);
+            if read_reservation(tx, &key).await?.is_some() {
+                tx.clear(&key);
+            }
             Ok(())
         })
     })
@@ -272,7 +308,7 @@ pub async fn list<S: KvStore>(store: &S) -> Result<Vec<CapacityReservation>> {
             )
             .await?
             .into_iter()
-            .map(|(_, v)| decode::<CapacityReservation>(&v))
+            .map(|(key, v)| checked_reservation(&key, &v))
             .collect()
         })
     })
@@ -292,7 +328,7 @@ pub async fn sweep<S: KvStore>(store: &S) -> Result<usize> {
         let gone = transact(store, &r, |tx, r| {
             Box::pin(async move {
                 let key = keys::capacity_reservation(r.node, r.group);
-                let Some(now) = read::<CapacityReservation, _>(tx, &key).await? else {
+                let Some(now) = read_reservation(tx, &key).await? else {
                     return Ok(false);
                 };
                 if counts(tx, &now).await? {
@@ -306,4 +342,116 @@ pub async fn sweep<S: KvStore>(store: &S) -> Result<usize> {
         removed += usize::from(gone);
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mem::MemKv;
+    use crate::ops::epoch_intent::EpochIntent;
+    use crate::records::GroupMember;
+
+    fn pending(group: u64, bytes: u64) -> CapacityReservation {
+        CapacityReservation {
+            node: 7,
+            group,
+            epoch: 2,
+            bytes,
+            ..Default::default()
+        }
+    }
+
+    async fn seed(kv: &MemKv, r: &CapacityReservation, owner: u64) {
+        let mut tx = kv.begin().await.unwrap();
+        write(&mut tx, &keys::capacity_reservation(r.node, r.group), r).unwrap();
+        write(
+            &mut tx,
+            &keys::epoch_intent(r.group),
+            &EpochIntent {
+                group: owner,
+                from_epoch: 1,
+                index: 0,
+                replacement: GroupMember {
+                    node_id: r.node,
+                    device_id: 0,
+                },
+                since_ms: 1,
+            },
+        )
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    #[test]
+    fn wrong_intent_owner_cannot_release_reserved_space() {
+        futures::executor::block_on(async {
+            let kv = MemKv::default();
+            let r = pending(1, 3);
+            seed(&kv, &r, 2).await;
+            assert!(matches!(sweep(&kv).await, Err(MetaError::Codec(_))));
+            assert_eq!(list(&kv).await.unwrap(), vec![r]);
+        });
+    }
+
+    #[test]
+    fn wrong_reservation_owner_blocks_accounting_and_mutation() {
+        futures::executor::block_on(async {
+            let kv = MemKv::default();
+            let key = keys::capacity_reservation(7, 1);
+            let raw = crate::records::encode(&pending(2, 3)).unwrap();
+            let mut tx = kv.begin().await.unwrap();
+            tx.set(&key, &raw);
+            tx.commit().await.unwrap();
+            assert!(matches!(held_on(&kv, 7).await, Err(MetaError::Codec(_))));
+            assert!(matches!(
+                reserve(&kv, &pending(1, 3), 3).await,
+                Err(MetaError::Codec(_))
+            ));
+            assert!(matches!(sweep(&kv).await, Err(MetaError::Codec(_))));
+            assert!(matches!(
+                note_written(&kv, 7, 1, 2, 1).await,
+                Err(MetaError::Codec(_))
+            ));
+            assert!(matches!(clear(&kv, 7, 1).await, Err(MetaError::Codec(_))));
+            assert_eq!(
+                kv.begin().await.unwrap().get(&key).await.unwrap(),
+                Some(raw)
+            );
+        });
+    }
+
+    #[test]
+    fn excess_written_bytes_cannot_make_a_reservation_look_empty() {
+        futures::executor::block_on(async {
+            let kv = MemKv::default();
+            let mut r = pending(1, 3);
+            r.written = 4;
+            assert!(matches!(
+                reserve(&kv, &r, 3).await,
+                Err(MetaError::InvalidArgument(_))
+            ));
+            assert_eq!(list(&kv).await.unwrap(), Vec::new());
+            seed(&kv, &r, 1).await;
+            assert!(matches!(held_on(&kv, 7).await, Err(MetaError::Codec(_))));
+            assert!(matches!(sweep(&kv).await, Err(MetaError::Codec(_))));
+        });
+    }
+
+    #[test]
+    fn full_node_cannot_admit_one_more_byte() {
+        futures::executor::block_on(async {
+            let kv = MemKv::default();
+            seed(&kv, &pending(1, u64::MAX), 1).await;
+            assert_eq!(
+                reserve(&kv, &pending(2, 1), u64::MAX).await.unwrap(),
+                Reserved::No { held: u64::MAX }
+            );
+            seed(&kv, &pending(2, 1), 2).await;
+            assert!(matches!(held_on(&kv, 7).await, Err(MetaError::Codec(_))));
+            assert!(matches!(
+                reserve(&kv, &pending(3, 1), u64::MAX).await,
+                Err(MetaError::Codec(_))
+            ));
+        });
+    }
 }

@@ -386,7 +386,7 @@ pub async fn replace_member_with<S: KvStore>(
             }
         }
     } else {
-        let new_epoch = group.epoch + 1;
+        let new_epoch = epoch_intent::next_epoch(group.epoch)?;
         let expected_epoch = group.epoch;
         // The intent first (Phase 3.11, M2): a crash once a node holds the
         // new epoch leaves a record any leader resumes or settles.
@@ -433,7 +433,7 @@ pub async fn replace_member_with<S: KvStore>(
                 });
             })
             .await?;
-        if updated.epoch != new_epoch || updated.members[index] != replacement {
+        if updated.epoch != new_epoch || updated.members.get(index) != Some(&replacement) {
             return Err(ControlError::EpochChanged {
                 group: group_id,
                 expected: expected_epoch,

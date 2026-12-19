@@ -28,6 +28,35 @@ fn info() -> CommitInfo {
 }
 
 #[test]
+fn stale_pending_head_does_not_starve_expired_writes_or_shorten_a_lease() {
+    use arca_lake_metadata::{KvStore, Txn, keys};
+    run(async {
+        let kv = MemKv::default();
+        bucket::create_bucket(&kv, "b", Versioning::Disabled, 1)
+            .await
+            .unwrap();
+        let live = begin_put(&kv, "b", "live", 1, LEASE).await.unwrap();
+        let due = begin_put(&kv, "b", "due", 1, 9).await.unwrap();
+        let mut tx = kv.begin().await.unwrap();
+        tx.clear(&keys::pending(live.lease_until_ms, &live.generation));
+        tx.set(&keys::pending(2, &live.generation), &[]);
+        tx.commit().await.unwrap();
+        let none: [arca_lake_metadata::records::GenId; 0] = [];
+        assert_eq!(gc::expire_pending(&kv, 10, 1).await.unwrap(), none);
+        assert_eq!(
+            gc::expire_pending(&kv, 10, 1).await.unwrap(),
+            [due.generation]
+        );
+        assert_eq!(gc::expire_pending(&kv, LEASE, 1).await.unwrap(), none);
+        assert_eq!(
+            gc::expire_pending(&kv, LEASE + 1, 1).await.unwrap(),
+            [live.generation]
+        );
+        assert_eq!(gc::queue_counts(&kv, 10, 1000).await.unwrap().pending, 0);
+    });
+}
+
+#[test]
 fn pending_and_retired_generations_are_counted_apart_and_capped() {
     let kv = MemKv::default();
     run(bucket::create_bucket(&kv, "b", Versioning::Disabled, 1)).unwrap();

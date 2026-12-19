@@ -17,15 +17,16 @@ use arca_lake_common::{chunk_id, split_chunk_id};
 use arca_lake_ec::{ErasureCoder, StripeLayout};
 use arca_lake_metadata::KvStore;
 use arca_lake_metadata::ops::cache as meta_cache;
+pub use arca_lake_metadata::ops::cache::CapacityCheck;
 use arca_lake_metadata::ops::gc as meta_gc;
 use arca_lake_metadata::records::{
     CacheCopyTokens, CachePlacement, CacheShardToken, ChunkRecord, GenId, GroupRecord, GroupState,
 };
-use arca_lake_protocol::client::{NodeClients, RecordToken, ShardRef, frames_len};
+use arca_lake_protocol::client::{NodeClients, RecordToken, ShardRef, concat_frames, frames_len};
 use bytes::Bytes;
 
 use crate::TierError;
-use crate::durable::{AddrOf, Coders, encode_chunk, read_coded, write_coded};
+use crate::durable::{AddrOf, Coders, encode_bytes, read_coded, write_coded};
 
 /// Scheme identifier of unprotected cache groups: one member, the whole
 /// chunk as shard 0, no coder.
@@ -168,9 +169,33 @@ pub enum PopulateOutcome {
     Inserted,
     /// A record already existed (another gateway or an earlier attempt).
     AlreadyPresent,
-    /// Not recorded: the generation is gone or the tier is over capacity;
+    /// Not recorded: generation gone, group changed, over capacity or invalid usage;
     /// the copy was deleted (best effort).
-    Rejected(&'static str),
+    Rejected(PopulateRejection),
+}
+
+/// A definitive placement rejection, after best-effort shard cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopulateRejection {
+    /// The generation is no longer committed.
+    GenerationGone,
+    /// The selected cache group changed before publication.
+    GroupChanged,
+    /// Protected usage would exceed the configured or representable limit.
+    OverCapacity,
+    /// The usage counter cannot be interpreted safely.
+    InvalidUsage,
+}
+
+impl std::fmt::Display for PopulateRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::GenerationGone => "generation gone",
+            Self::GroupChanged => "cache group changed",
+            Self::OverCapacity => "over capacity",
+            Self::InvalidUsage => "invalid usage",
+        })
+    }
 }
 
 /// Write the whole chunk `index` of `generation` to `group` (one raw copy,
@@ -198,6 +223,42 @@ pub async fn populate<S: KvStore>(
     bytes: Bytes,
     now_ms: u64,
 ) -> Result<PopulateOutcome, TierError> {
+    populate_with_limit(
+        meta,
+        clients,
+        coders,
+        &cfg.tier,
+        CapacityCheck::Snapshot(cfg.capacity_bytes),
+        group,
+        addr_of,
+        generation,
+        index,
+        bytes,
+        now_ms,
+    )
+    .await
+}
+
+/// Like [`populate`], with an explicit usage check for the placement
+/// transaction. This does not reserve physical space before the writes.
+///
+/// # Errors
+///
+/// As for [`populate`].
+#[allow(clippy::too_many_arguments)]
+pub async fn populate_with_limit<S: KvStore>(
+    meta: &S,
+    clients: &NodeClients,
+    coders: &Coders,
+    tier: &str,
+    capacity: CapacityCheck<'_>,
+    group: &GroupRecord,
+    addr_of: AddrOf<'_>,
+    generation: &GenId,
+    index: u32,
+    bytes: Bytes,
+    now_ms: u64,
+) -> Result<PopulateOutcome, TierError> {
     let cid = chunk_id(generation, index);
     let (stored, written) = if is_raw(group) {
         let len = bytes.len() as u64;
@@ -207,7 +268,7 @@ pub async fn populate<S: KvStore>(
         )
     } else {
         let coder = coders.for_group(group)?;
-        let (_, shards) = encode_chunk(coder.as_ref(), usize::from(group.data_shards), &bytes)?;
+        let shards = encode_bytes(coder.as_ref(), &bytes)?;
         let stored = shards.iter().map(|s| s.len() as u64).sum();
         (
             stored,
@@ -219,7 +280,7 @@ pub async fn populate<S: KvStore>(
         shards: tokens_of(&written),
     };
     let placement = CachePlacement {
-        tier: cfg.tier.clone(),
+        tier: tier.to_owned(),
         group_id: group.id,
         epoch: group.epoch,
         bytes: stored,
@@ -230,27 +291,30 @@ pub async fn populate<S: KvStore>(
     // A copy that is not recorded is deleted again, by its own tokens: a
     // concurrent population that rewrote the same keys and recorded its
     // copy keeps it (R-73, INT-1).
-    match meta_cache::insert_with_tokens(
-        meta,
-        generation,
-        index,
-        &placement,
-        &tokens,
-        cfg.capacity_bytes,
+    let reason = match meta_cache::insert_for_group(
+        meta, generation, index, &placement, &tokens, capacity, group,
     )
-    .await?
-    {
-        meta_cache::InsertOutcome::Inserted => Ok(PopulateOutcome::Inserted),
-        meta_cache::InsertOutcome::AlreadyPresent => Ok(PopulateOutcome::AlreadyPresent),
-        meta_cache::InsertOutcome::GenerationGone => {
-            delete_copy(clients, group, addr_of, cid, group.epoch, &tokens).await;
-            Ok(PopulateOutcome::Rejected("generation gone"))
+    .await
+    .inspect_err(|error| {
+        // Metadata may be locked or replaced. Leave the copy to a fresh
+        // reference check, never send deletes based on a failed transaction.
+        // An unknown commit may itself own the copy, not a failed cleanup.
+        if !matches!(
+            error,
+            arca_lake_metadata::MetaError::Kv(arca_lake_metadata::KvError::CommitUnknown(_))
+        ) {
+            clients.note_cleanup_left();
         }
-        meta_cache::InsertOutcome::OverCapacity => {
-            delete_copy(clients, group, addr_of, cid, group.epoch, &tokens).await;
-            Ok(PopulateOutcome::Rejected("over capacity"))
-        }
-    }
+    })? {
+        meta_cache::InsertOutcome::Inserted => return Ok(PopulateOutcome::Inserted),
+        meta_cache::InsertOutcome::AlreadyPresent => return Ok(PopulateOutcome::AlreadyPresent),
+        meta_cache::InsertOutcome::InvalidUsage => PopulateRejection::InvalidUsage,
+        meta_cache::InsertOutcome::GroupChanged => PopulateRejection::GroupChanged,
+        meta_cache::InsertOutcome::GenerationGone => PopulateRejection::GenerationGone,
+        meta_cache::InsertOutcome::OverCapacity => PopulateRejection::OverCapacity,
+    };
+    delete_copy(clients, group, addr_of, cid, group.epoch, &tokens).await;
+    Ok(PopulateOutcome::Rejected(reason))
 }
 
 /// The tokens of the shards a write returned (members without one, older
@@ -504,25 +568,87 @@ pub async fn verify_cached(
                 shard_index: u16::try_from(i)
                     .map_err(|_| TierError::Other("invalid shard index".into()))?,
             };
-            let bytes = clients
-                .get_shard(&addr, shard, 0, 0)
+            let frames = clients
+                .get_shard_frames(&addr, shard, 0, 0)
                 .await
                 .map_err(|status| TierError::Node { addr, status })?;
-            if bytes.len() != layout.shard_len() {
+            if frames_len(&frames) != layout.shard_len() {
                 return Err(TierError::Corrupt(format!(
                     "cached chunk {index} shard {i} length mismatch"
                 )));
             }
-            Ok(bytes)
+            Ok(frames)
         }
     };
-    let shards = futures::future::try_join_all((0..group.members.len()).map(fetch)).await?;
-    if !stripe_matches(coder.as_ref(), layout, &shards, chunk.crc32c)? {
+    let reads = (0..group.members.len()).map(fetch);
+    let matches =
+        if coder.scheme() == arca_lake_ec::SchemeId::ReplicationV1 && layout.shard_len() == len {
+            let copies = futures::future::try_join_all(reads).await?;
+            arca_lake_storage::format::crc32c_parts(&copies[0]) == chunk.crc32c
+                && copies[1..]
+                    .iter()
+                    .all(|copy| same_payload(&copies[0], copy))
+        } else {
+            let shards = futures::future::try_join_all(
+                reads.map(|read| async move { read.await.map(concat_frames) }),
+            )
+            .await?;
+            stripe_matches(coder.as_ref(), layout, &shards, chunk.crc32c)?
+        };
+    if !matches {
         return Err(TierError::Corrupt(format!(
             "cached chunk {index} stripe mismatch"
         )));
     }
     Ok(())
+}
+
+// Frame boundaries are transport details, not part of the replica.
+fn same_payload(left: &[Bytes], right: &[Bytes]) -> bool {
+    let mut rest = right.iter().filter(|frame| !frame.is_empty());
+    let mut current: &[u8] = &[];
+    for frame in left {
+        let mut input = frame.as_ref();
+        while !input.is_empty() {
+            if current.is_empty() {
+                let Some(next) = rest.next() else {
+                    return false;
+                };
+                current = next;
+            }
+            let n = input.len().min(current.len());
+            if input[..n] != current[..n] {
+                return false;
+            }
+            input = &input[n..];
+            current = &current[n..];
+        }
+    }
+    current.is_empty() && rest.next().is_none()
+}
+
+#[test]
+fn replica_comparison_ignores_only_framing() {
+    let data = Bytes::from_static(b"abcdef");
+    for i in 0..=data.len() {
+        let frames = [data.slice(..i), Bytes::new(), data.slice(i..)];
+        for other in [
+            b"abcdef".as_slice(),
+            b"abcd",
+            b"abcdefg",
+            b"xbcdef",
+            b"abcdex",
+        ] {
+            for j in 0..=other.len() {
+                let parts = [
+                    Bytes::from_static(&other[..j]),
+                    Bytes::from_static(&other[j..]),
+                ];
+                assert_eq!(same_payload(&frames, &parts), data == other);
+                assert_eq!(same_payload(&parts, &frames), data == other);
+            }
+        }
+    }
 }
 
 // Caller has checked all shard lengths and member counts. Borrow the data
@@ -547,6 +673,10 @@ fn stripe_matches(
     if arca_lake_storage::format::crc32c_parts(&logical) != checksum {
         return Ok(false);
     }
+    // Replication-v1 parity is the entire data shard, including padding.
+    if coder.scheme() == arca_lake_ec::SchemeId::ReplicationV1 {
+        return Ok(parity.iter().all(|replica| replica == &data[0]));
+    }
     let refs: Vec<&[u8]> = data.iter().map(AsRef::as_ref).collect();
     let mut expected = vec![vec![0; layout.shard_len()]; parity.len()];
     let mut output: Vec<_> = expected.iter_mut().map(Vec::as_mut_slice).collect();
@@ -557,6 +687,42 @@ fn stripe_matches(
         .iter()
         .zip(parity)
         .all(|(a, b)| a.as_slice() == b.as_ref()))
+}
+
+#[test]
+fn shared_stripes_match_canonical_encoding_and_check_each_replica() {
+    let coders = Coders::default();
+    for scheme in arca_lake_ec::available_schemes() {
+        let replicated = scheme == arca_lake_ec::SchemeId::ReplicationV1;
+        let k = if replicated { 1 } else { 4 };
+        let coder = coders.get(scheme.as_str(), k, 2).unwrap();
+        let coder = coder.as_ref();
+        let width = coder.shard_alignment() * usize::from(k);
+        let buffer = Bytes::from(
+            (0..=2 * width + 1)
+                .map(|i| i.to_le_bytes()[0])
+                .collect::<Vec<_>>(),
+        );
+        for len in [0, 1, width - 1, width, width + 1, 2 * width] {
+            // Start inside the allocation, not necessarily at an aligned address.
+            let bytes = buffer.slice(1..=len);
+            let (layout, expected) =
+                crate::durable::encode_chunk(coder, usize::from(k), &bytes).unwrap();
+            let shards = encode_bytes(coder, &bytes).unwrap();
+            assert_eq!(shards, expected, "{scheme} length {len}");
+            let checksum = arca_lake_storage::format::crc32c(&bytes);
+            assert!(stripe_matches(coder, layout, &shards, checksum).unwrap());
+            if replicated {
+                for i in 0..shards.len() {
+                    let mut changed = shards.clone();
+                    let mut damaged = changed[i].to_vec();
+                    damaged[0] ^= 1;
+                    changed[i] = Bytes::from(damaged);
+                    assert!(!stripe_matches(coder, layout, &changed, checksum).unwrap());
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -571,7 +737,8 @@ fn stripe_verification_checks_redundancy_padding_and_checksum() {
         let coder = coders.get(scheme.as_str(), k, 1).unwrap();
         let data = b"abcde";
         let checksum = arca_lake_storage::format::crc32c(data);
-        let (layout, shards) = encode_chunk(coder.as_ref(), usize::from(k), data).unwrap();
+        let (layout, shards) =
+            crate::durable::encode_chunk(coder.as_ref(), usize::from(k), data).unwrap();
         assert!(stripe_matches(coder.as_ref(), layout, &shards, checksum).unwrap());
         assert!(!stripe_matches(coder.as_ref(), layout, &shards, checksum ^ 1).unwrap());
         for i in 0..shards.len() {
@@ -612,7 +779,7 @@ pub async fn repair_shards<S: KvStore>(
         vec![bytes.clone()]
     } else {
         let coder = coders.for_group(group)?;
-        encode_chunk(coder.as_ref(), usize::from(group.data_shards), bytes)?.1
+        encode_bytes(coder.as_ref(), bytes)?
     };
     let written = write_coded(clients, group, addr_of, cid, &shards, Some(missing)).await?;
     // The rewritten shards' tokens, so that an eviction deletes them too
@@ -704,6 +871,10 @@ pub struct EvictReport {
 /// (`cleanup_left`) and left to reconciliation, as one whose
 /// delete failed, and eviction goes on.
 ///
+/// When the estimated usage reaches the low watermark, check actual usage
+/// once and continue from the same cursor if concurrent fills added bytes.
+/// The final usage can still exceed the target under sustained writes.
+///
 /// The fence is checked again before each eviction (follow-up E2): once
 /// the pass sees it closed, or reopened under a generation not yet pushed
 /// to every node, it removes no further placement, ends, and
@@ -785,17 +956,16 @@ pub async fn evict_tier_observed<S: KvStore>(
         report.over_watermark = report.usage_after > target;
         return Ok(report);
     }
-    let mut after_ms = 0u64;
+    let mut scan = meta_cache::LruScan::new(&cfg.tier);
+    let mut caught_up = false;
     'pass: loop {
         if report.usage_after <= target {
             break;
         }
-        let batch = meta_cache::lru_candidates(meta, &cfg.tier, after_ms, 64).await?;
-        if batch.is_empty() {
+        let Some(batch) = scan.next_page(meta).await? else {
             break;
-        }
+        };
         for (generation, index, p) in &batch {
-            after_ms = p.last_access_ms;
             if report.usage_after <= target {
                 break;
             }
@@ -813,7 +983,7 @@ pub async fn evict_tier_observed<S: KvStore>(
             }
             observe(EvictStep::Checked);
             if let Some((removed, tokens)) =
-                meta_cache::remove_with_tokens(meta, generation, *index).await?
+                meta_cache::evict_candidate(meta, generation, *index, p).await?
             {
                 observe(EvictStep::Removed);
                 report.evicted += 1;
@@ -826,11 +996,18 @@ pub async fn evict_tier_observed<S: KvStore>(
                     report.delete_failures += 1;
                     note_copy_left(clients, removed.group_id, &cid);
                 }
+                // The estimate subtracts only our own removals. Reuse the
+                // normal final read on a quiet tier. Allow one correction
+                // rather than chasing new populations indefinitely.
+                if report.usage_after <= target && !caught_up {
+                    report.usage_after = meta_cache::usage(meta, &cfg.tier).await?;
+                    if report.usage_after <= target {
+                        return Ok(report);
+                    }
+                    caught_up = true;
+                }
             }
         }
-        // Continue after the last recency key seen (entries with the same
-        // millisecond are re-read; `remove` makes that harmless).
-        after_ms = after_ms.saturating_add(1);
     }
     report.usage_after = meta_cache::usage(meta, &cfg.tier).await?;
     report.over_watermark = report.usage_after > target;

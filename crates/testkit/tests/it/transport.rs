@@ -455,6 +455,67 @@ async fn too_slow_shard_stream_hits_the_absolute_deadline() {
     c.shutdown().await;
 }
 
+#[tokio::test]
+async fn single_placement_panic_keeps_previous_version() {
+    let c = cluster(1).await;
+    let old = payload(11, 42);
+    let opts = PutOptions::default();
+    s3::put(&c.backend, BUCKET, "single", old.clone(), &opts)
+        .await
+        .unwrap();
+    c.backend.node_clients().set_fault_hook(Some(hook(|ctx| {
+        assert_ne!(ctx.rpc, Rpc::PutShard, "injected placement panic");
+        FaultAction::None
+    })));
+    let err = s3::put(&c.backend, BUCKET, "single", payload(11, 43), &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), &S3ErrorCode::InternalError);
+    c.backend.node_clients().set_fault_hook(None);
+    let stats = c.backend.put_stats();
+    assert_eq!(stats.in_flight, 0);
+    assert_eq!(stats.append.count, 1);
+    assert_eq!(stats.commit.count, 1);
+    assert_eq!(s3::get(&c.backend, BUCKET, "single").await.unwrap().0, old);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn short_put_renews_during_single_placement() {
+    let c = TestCluster::start(ClusterOptions {
+        groups: 1,
+        lease: Duration::from_secs(1),
+        ..ClusterOptions::rs(3, 2, 1, MIB, 64 << 10)
+    })
+    .await;
+    s3::create_bucket(&c.backend, BUCKET).await.unwrap();
+    c.backend.node_clients().set_fault_hook(Some(hook(|ctx| {
+        if ctx.rpc == Rpc::PutShard && ctx.shard.is_some_and(|s| s.shard_index == 0) {
+            FaultAction::DelayBefore(Duration::from_millis(1300))
+        } else {
+            FaultAction::None
+        }
+    })));
+    let data = payload(11, 41);
+    s3::put(
+        &c.backend,
+        BUCKET,
+        "single",
+        data.clone(),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    c.backend.node_clients().set_fault_hook(None);
+    let stats = c.backend.put_stats();
+    assert!(stats.lease_renew.count > 0);
+    assert_eq!(stats.shard_write.count, 1);
+    assert_eq!(stats.append.count, 1);
+    assert_eq!(c.gc(now_ms() + 60_000, 0).await.collected, 0);
+    assert_eq!(s3::get(&c.backend, BUCKET, "single").await.unwrap().0, data);
+    c.shutdown().await;
+}
+
 /// An upload slower than the pending-generation lease keeps its generation
 /// because every chunk append renews the lease; the object commits and is
 /// readable, and nothing is collected by GC meanwhile.

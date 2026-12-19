@@ -30,17 +30,11 @@ impl ClusterMap {
     ///
     /// Metadata errors.
     pub async fn load<S: KvStore>(meta: &S) -> Result<Self, arca_lake_metadata::MetaError> {
-        let version = cluster::map_version(meta).await?;
-        let nodes = cluster::list_nodes(meta)
-            .await?
-            .into_iter()
-            .map(|n| (n.id, n))
-            .collect();
-        let groups = cluster::list_groups(meta)
-            .await?
-            .into_iter()
-            .map(|g| (g.id, g))
-            .collect();
+        let cluster::MapSnapshot {
+            version,
+            nodes,
+            groups,
+        } = cluster::map_snapshot(meta).await?;
         let alternates = alternates(meta, &groups).await?;
         Ok(Self {
             version,

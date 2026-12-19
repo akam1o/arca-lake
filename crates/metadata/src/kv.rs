@@ -170,11 +170,32 @@ pub trait KvStore: Send + Sync {
     fn limits(&self) -> Limits;
 }
 
+/// Two ordered scans and point values in request order, at one read version.
+pub type RangePairWithValues = ([Vec<(Key, Value)>; 2], Vec<Option<Value>>);
+
 /// One transaction. Reads see the snapshot plus this transaction's own
 /// writes. Nothing is visible to others until [`Txn::commit`] succeeds.
 pub trait Txn: Send {
     /// Read one key.
     fn get(&mut self, key: &[u8]) -> impl Future<Output = Result<Option<Value>, KvError>> + Send;
+
+    /// Ordinary conflicting read in a transaction expected to write.
+    /// A guard can overlap its own check with this read. This hint neither
+    /// requires a subsequent write nor grants permission to commit one.
+    fn get_for_write(
+        &mut self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Option<Value>, KvError>> + Send {
+        self.get(key)
+    }
+
+    /// Conflicting batch read with the same guard hint as [`Txn::get_for_write`].
+    fn get_many_for_write(
+        &mut self,
+        keys: Vec<Key>,
+    ) -> impl Future<Output = Result<Vec<Option<Value>>, KvError>> + Send {
+        async move { self.get_many(&keys).await }
+    }
 
     /// Read up to `limit` key-value pairs in `range`, in key order (or
     /// reverse order from the end if `reverse`).
@@ -184,6 +205,19 @@ pub trait Txn: Send {
         limit: usize,
         reverse: bool,
     ) -> impl Future<Output = Result<Vec<(Key, Value)>, KvError>> + Send;
+
+    /// Read point keys and test whether the range has any rows, with
+    /// ordinary conflict tracking at the same read version.
+    fn get_many_with_presence(
+        &mut self,
+        keys: &[Key],
+        range: &KeyRange,
+    ) -> impl Future<Output = Result<(Vec<Option<Value>>, bool), KvError>> + Send {
+        async move {
+            let values = self.get_many(keys).await?;
+            Ok((values, !self.get_range(range, 1, false).await?.is_empty()))
+        }
+    }
 
     /// Two ordered forward scans at the same read version. Each has its
     /// own `limit`; backends may issue the two reads concurrently.
@@ -198,6 +232,21 @@ pub trait Txn: Send {
                 self.get_range(left, limit, false).await?,
                 self.get_range(right, limit, false).await?,
             ])
+        }
+    }
+
+    /// Like `get_range_pair` and `get_many`, with independent scan limits
+    /// and ordinary conflict tracking. Backends may overlap all reads.
+    fn get_range_pair_with_values(
+        &mut self,
+        left: &KeyRange,
+        right: &KeyRange,
+        limit: usize,
+        keys: &[Key],
+    ) -> impl Future<Output = Result<RangePairWithValues, KvError>> + Send {
+        async move {
+            let scans = self.get_range_pair(left, right, limit).await?;
+            Ok((scans, self.get_many(keys).await?))
         }
     }
 
@@ -305,7 +354,7 @@ where
     D: Send + Sync,
     F: for<'a> FnMut(&'a mut S::Tx, &'a D) -> TxFuture<'a, T>,
 {
-    transact_inner(store, env, body, false, None).await
+    transact_inner(store, env, body, false, None, None).await
 }
 
 /// What a transaction loop does between a conflict and its next attempt
@@ -335,7 +384,7 @@ where
     D: Send + Sync,
     F: for<'a> FnMut(&'a mut S::Tx, &'a D) -> TxFuture<'a, T>,
 {
-    transact_inner(store, env, body, false, backoff).await
+    transact_inner(store, env, body, false, backoff, None).await
 }
 
 /// Unknown-outcome retries allowed by [`transact_idempotent`].
@@ -359,7 +408,23 @@ where
     D: Send + Sync,
     F: for<'a> FnMut(&'a mut S::Tx, &'a D) -> TxFuture<'a, T>,
 {
-    transact_inner(store, env, body, true, None).await
+    transact_idempotent_timed(store, env, body, None).await
+}
+
+/// Same retry contract as `transact_idempotent`. Optionally accumulate
+/// elapsed time only while awaiting each commit, including failed attempts.
+pub(crate) async fn transact_idempotent_timed<S, D, T, F>(
+    store: &S,
+    env: D,
+    body: F,
+    commit_time: Option<&mut std::time::Duration>,
+) -> Result<T, MetaError>
+where
+    S: KvStore,
+    D: Send + Sync,
+    F: for<'a> FnMut(&'a mut S::Tx, &'a D) -> TxFuture<'a, T>,
+{
+    transact_inner(store, env, body, true, None, commit_time).await
 }
 
 /// [`transact_idempotent`], waiting on `backoff` (if any) between a
@@ -379,7 +444,7 @@ where
     D: Send + Sync,
     F: for<'a> FnMut(&'a mut S::Tx, &'a D) -> TxFuture<'a, T>,
 {
-    transact_inner(store, env, body, true, backoff).await
+    transact_inner(store, env, body, true, backoff, None).await
 }
 
 /// Process-wide counters of [`transact`] outcomes (hot-key analysis).
@@ -459,6 +524,7 @@ async fn transact_inner<S, D, T, F>(
     mut body: F,
     retry_unknown: bool,
     backoff: Option<&dyn ConflictBackoff>,
+    mut commit_time: Option<&mut std::time::Duration>,
 ) -> Result<T, MetaError>
 where
     S: KvStore,
@@ -474,20 +540,30 @@ where
         record_request(|s| s.attempts += 1);
         let mut tx = store.begin().await?;
         let conflicted = match body(&mut tx, &env).await {
-            Ok(value) => match tx.commit().await {
-                Ok(_) => return Ok(value),
-                Err(KvError::Conflict) => true,
-                Err(KvError::CommitUnknown(_))
-                    if retry_unknown && unknown < MAX_UNKNOWN_RETRIES =>
-                {
-                    unknown += 1;
-                    TRANSACT_STATS.unknown_retries.fetch_add(1, Relaxed);
-                    #[cfg(feature = "request-stats")]
-                    record_request(|s| s.unknown_retries += 1);
-                    false
+            Ok(value) => {
+                let outcome = if let Some(total) = commit_time.as_deref_mut() {
+                    let started = std::time::Instant::now();
+                    let result = tx.commit().await;
+                    *total += started.elapsed();
+                    result
+                } else {
+                    tx.commit().await
+                };
+                match outcome {
+                    Ok(_) => return Ok(value),
+                    Err(KvError::Conflict) => true,
+                    Err(KvError::CommitUnknown(_))
+                        if retry_unknown && unknown < MAX_UNKNOWN_RETRIES =>
+                    {
+                        unknown += 1;
+                        TRANSACT_STATS.unknown_retries.fetch_add(1, Relaxed);
+                        #[cfg(feature = "request-stats")]
+                        record_request(|s| s.unknown_retries += 1);
+                        false
+                    }
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) => return Err(e.into()),
-            },
+            }
             Err(MetaError::Kv(KvError::Conflict)) => true,
             Err(e) => return Err(e),
         };

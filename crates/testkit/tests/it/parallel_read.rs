@@ -39,7 +39,7 @@ fn payload(chunks: u64, seed: u64) -> Bytes {
 async fn range_bytes_without_cache_count_whole_chunks_and_clipped_output() {
     const SIZE: u64 = 4 << 20;
     const SAMPLE: u64 = 64 << 10;
-    let c = TestCluster::start(ClusterOptions::rs(3, 2, 1, SIZE, 0)).await;
+    let mut c = TestCluster::start(ClusterOptions::rs(3, 2, 1, SIZE, 0)).await;
     s3::create_bucket(&c.backend, BUCKET).await.unwrap();
     let data = Bytes::from(random_bytes(8 << 20, 42));
     s3::put(
@@ -51,11 +51,18 @@ async fn range_bytes_without_cache_count_whole_chunks_and_clipped_output() {
     )
     .await
     .unwrap();
-    for (start, assembled) in [(SAMPLE, SIZE), (SIZE - SAMPLE / 2, 2 * SIZE)] {
+    let spare = c.add_node().await;
+    let id = c.nodes[spare].id;
+    assert!(!c.backend.map().nodes.contains_key(&id));
+    // First GET reloads the changed routing table. The next GET needs
+    // only the manifest transaction, even across a chunk boundary.
+    for (start, assembled, attempts) in [(SAMPLE, SIZE, 2), (SIZE - SAMPLE / 2, 2 * SIZE, 1)] {
         let before = c.backend.cache_stats();
-        let bytes = s3::get_range(&c.backend, BUCKET, "ranges", start, start + SAMPLE - 1)
-            .await
-            .unwrap();
+        let phases = c.backend.get_stats();
+        let read = s3::get_range(&c.backend, BUCKET, "ranges", start, start + SAMPLE - 1);
+        let (bytes, stats) = arca_lake_metadata::kv::measure_transactions(read).await;
+        let bytes = bytes.unwrap();
+        assert_eq!(stats.attempts, attempts);
         let offset = usize::try_from(start).unwrap();
         assert_eq!(&bytes[..], &data[offset..offset + (64 << 10)]);
         let after = c.backend.cache_stats();
@@ -65,6 +72,11 @@ async fn range_bytes_without_cache_count_whole_chunks_and_clipped_output() {
             assembled
         );
         assert_eq!(after.get_streamed_bytes - before.get_streamed_bytes, SAMPLE);
+        let current = c.backend.get_stats();
+        assert_eq!(current.describe.count - phases.describe.count, 1);
+        assert_eq!(current.map.count - phases.map.count, 1);
+        assert_eq!(current.chunk.count - phases.chunk.count, assembled / SIZE);
+        assert!(c.backend.map().nodes.contains_key(&id));
     }
     c.shutdown().await;
 }
@@ -172,11 +184,93 @@ async fn unreadable_chunk_behind_prefetched_ones_ends_the_stream_with_an_error()
     let collected = s3::collect(out.body).await;
     assert!(collected.is_err(), "the stream must end with an error");
     assert_eq!(c.backend.cache_stats().get_streamed_bytes, 4 * CHUNK);
+    // A request for just the faulty chunk has no other workers. The
+    // body must signal a failure rather than a clean, empty EOF.
+    assert!(
+        s3::get_range(&c.backend, BUCKET, "o", 4 * CHUNK, 4 * CHUNK + 1)
+            .await
+            .is_err()
+    );
+    assert_eq!(c.backend.cache_stats().get_streamed_bytes, 4 * CHUNK);
     // The chunks before the unreadable one are still served correctly.
     let r = s3::get_range(&c.backend, BUCKET, "o", 0, 4 * CHUNK - 1)
         .await
         .unwrap();
     assert_eq!(&r[..], &data[..usize::try_from(4 * CHUNK).unwrap()]);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropping_unpolled_body_releases_blocked_chunk_reads() {
+    use arca_lake_protocol::client::{FaultAction, Rpc};
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    let c = cluster(4).await;
+    for chunks in [1, 4] {
+        let data = payload(chunks, 63);
+        s3::put(
+            &c.backend,
+            BUCKET,
+            "held",
+            data.clone(),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+        let held = Arc::new(Semaphore::new(0));
+        let barrier = held.clone();
+        let started = Arc::new(Semaphore::new(0));
+        let signal = started.clone();
+        c.backend
+            .node_clients()
+            .set_fault_hook(Some(Arc::new(move |ctx| {
+                if ctx.rpc == Rpc::GetShard {
+                    let action = FaultAction::Hold(barrier.clone());
+                    signal.add_permits(1);
+                    return action;
+                }
+                FaultAction::None
+            })));
+        let before = c.backend.cache_stats();
+        let out = c
+            .backend
+            .get_object(s3::request(GetObjectInput {
+                bucket: BUCKET.into(),
+                key: "held".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .output;
+        // RS 2+1: hold both data members of every in-flight chunk.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            started.acquire_many((2 * chunks).try_into().unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+        let clients = c.backend.node_clients();
+        assert_eq!(clients.reads_in_flight_total(), 2 * chunks);
+        drop(out);
+        // No RPC can return on its own. Cancellation must drop the held
+        // actions, including the head task the producer was awaiting.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while Arc::strong_count(&held) != 2 || clients.reads_in_flight_total() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("abandoned GET still holds shard reads");
+        c.backend.node_clients().set_fault_hook(None);
+        let after = c.backend.cache_stats();
+        assert_eq!(after.get_durable_bytes, before.get_durable_bytes);
+        assert_eq!(after.get_streamed_bytes, before.get_streamed_bytes);
+        assert_eq!(s3::get(&c.backend, BUCKET, "held").await.unwrap().0, data);
+        assert_eq!(clients.reads_in_flight_total(), 0);
+    }
     c.shutdown().await;
 }
 

@@ -12,7 +12,7 @@ use arca_lake_metadata::ops::recovery::{
     AffectedObject, MAX_AFFECTED, RecoveryPhase, RestoreCounts, RestoreCursor, RestoreReport,
 };
 use arca_lake_metadata::ops::{cluster, compat, gc, multipart, recovery};
-use arca_lake_metadata::records::{ClusterPhase, GenId, GroupRecord, NodeRecord};
+use arca_lake_metadata::records::{ChunkRecord, ClusterPhase, GenId, GroupRecord, NodeRecord};
 use arca_lake_metadata::{KvStore, MetaError};
 use arca_lake_protocol::client::{NodeClients, ShardRef, ShardStatus};
 use tracing::{info, warn};
@@ -207,7 +207,16 @@ pub async fn recovery_pass<S: KvStore>(
     // ---- VerificationPending: the verification pass, `pages_per_pass`
     // pages at a time.
     let durable: Vec<&GroupRecord> = groups.iter().filter(|g| !g.is_cache()).collect();
-    let cache_groups: Vec<&GroupRecord> = groups.iter().filter(|g| g.is_cache()).collect();
+    // A duplicated node is not a repair destination. Check once per
+    // group per pass, before counting any stripe as recoverable.
+    let duplicate_members: HashSet<_> = durable
+        .iter()
+        .filter(|g| {
+            let mut seen = HashSet::new();
+            g.members.iter().any(|m| !seen.insert(m.node_id))
+        })
+        .map(|g| g.id)
+        .collect();
     let mut pages = 0usize;
     while pages < opts.pages_per_pass && !crate::integrity::is_cancelled(cancel) {
         match cursor.phase.clone() {
@@ -232,16 +241,24 @@ pub async fn recovery_pass<S: KvStore>(
                     continue;
                 };
                 let Some(m) = g.members.get(usize::from(member)) else {
-                    cursor.phase = RecoveryPhase::Shards {
-                        group: g.id + 1,
-                        member: 0,
-                        after: None,
+                    cursor.phase = match g.id.checked_add(1) {
+                        Some(group) => RecoveryPhase::Shards {
+                            group,
+                            member: 0,
+                            after: None,
+                        },
+                        None => RecoveryPhase::Presence {
+                            group: 0,
+                            after: None,
+                        },
                     };
                     continue;
                 };
                 let next_member = RecoveryPhase::Shards {
                     group: g.id,
-                    member: member + 1,
+                    member: member
+                        .checked_add(1)
+                        .ok_or_else(|| MetaError::Codec("too many restore group members".into()))?,
                     after: None,
                 };
                 let Some(node) = nodes.get(&m.node_id) else {
@@ -297,9 +314,13 @@ pub async fn recovery_pass<S: KvStore>(
                     continue;
                 };
                 pages += 1;
-                let done =
+                let done = if duplicate_members.contains(&g.id) {
+                    // The records pass reports each affected live chunk.
+                    None
+                } else {
                     presence_page(meta, clients, &nodes, g, after, opts, &mut cursor, &mut rep)
-                        .await?;
+                        .await?
+                };
                 cursor.phase = if let Some(last) = done {
                     RecoveryPhase::Presence {
                         group: g.id,
@@ -309,9 +330,9 @@ pub async fn recovery_pass<S: KvStore>(
                     // Former members: shards of this group on nodes that
                     // are not members (never deleted here).
                     former_member_shards(clients, &nodes, g, opts.page, &mut rep).await;
-                    RecoveryPhase::Presence {
-                        group: g.id + 1,
-                        after: None,
+                    match g.id.checked_add(1) {
+                        Some(group) => RecoveryPhase::Presence { group, after: None },
+                        None => RecoveryPhase::Records { after: None },
                     }
                 };
             }
@@ -321,20 +342,46 @@ pub async fn recovery_pass<S: KvStore>(
                     gc::live_chunks_page(meta, after, opts.page.max(1) as usize).await?;
                 for (generation, chunks) in &page {
                     for ch in chunks {
-                        let Some(g) = durable.iter().find(|g| g.id == ch.placement.group_id) else {
-                            continue;
-                        };
-                        absent_chunk(
-                            meta,
-                            clients,
-                            &nodes,
-                            g,
-                            *generation,
-                            ch,
-                            &mut cursor,
-                            &mut rep,
-                        )
-                        .await?;
+                        let group = durable.iter().find(|g| g.id == ch.placement.group_id);
+                        if let Some(g) = group.filter(|g| {
+                            !duplicate_members.contains(&g.id) && matches_profile(g, ch)
+                        }) {
+                            absent_chunk(
+                                meta,
+                                clients,
+                                &nodes,
+                                g,
+                                *generation,
+                                ch,
+                                &mut cursor,
+                                &mut rep,
+                            )
+                            .await?;
+                        } else {
+                            // Presence cannot establish readability without
+                            // a matching group. Count this once, even when
+                            // the affected-object sample is full.
+                            rep.counts.unreadable_chunks += 1;
+                            let (bucket, key) = resolve_object(meta, generation).await;
+                            push_affected(
+                                &mut rep,
+                                AffectedObject {
+                                    bucket,
+                                    key,
+                                    generation: *generation,
+                                    chunk_index: split_chunk_id(&ch.chunk_id).1,
+                                    group: ch.placement.group_id,
+                                    have: 0,
+                                    need: ch.data_shards,
+                                    why: if group.is_some() {
+                                        "profile-mismatch"
+                                    } else {
+                                        "no-durable-group"
+                                    }
+                                    .into(),
+                                },
+                            );
+                        }
                     }
                 }
                 cursor.phase = match next {
@@ -374,7 +421,6 @@ pub async fn recovery_pass<S: KvStore>(
         cursor.updated_ms = now_ms;
         recovery::set_progress(meta, &cursor, &rep).await?;
     }
-    let _ = &cache_groups;
     report.pages = pages;
     if cursor.phase == RecoveryPhase::Done {
         // Finish the report once; the transition below is re-run by every
@@ -514,7 +560,7 @@ async fn catch_up_group<S: KvStore>(
             Err(_) => note_unanswered(cursor, m.node_id),
         }
     }
-    let new_epoch = group.epoch.max(max_member) + 1;
+    let new_epoch = arca_lake_metadata::ops::epoch_intent::next_epoch(group.epoch.max(max_member))?;
     let id = group.id;
     cluster::update_group(meta, id, move |g| {
         if g.epoch < new_epoch {
@@ -592,6 +638,14 @@ fn classify_orphan(prefix: &[u8; 12], restore_point_ms: u64, rep: &mut RestoreRe
     }
 }
 
+fn matches_profile(group: &GroupRecord, chunk: &ChunkRecord) -> bool {
+    group.data_shards > 0
+        && group.scheme == chunk.scheme
+        && group.data_shards == chunk.data_shards
+        && group.parity_shards == chunk.parity_shards
+        && group.members.len() == usize::from(group.data_shards) + usize::from(group.parity_shards)
+}
+
 /// One page of the presence walk of a group: missing shards, degraded and
 /// unreadable chunks (durable groups); copies without a placement (cache
 /// groups). Returns the last chunk id when more pages follow.
@@ -606,12 +660,17 @@ async fn presence_page<S: KvStore>(
     cursor: &mut RestoreCursor,
     rep: &mut RestoreReport,
 ) -> Result<Option<[u8; 16]>, ControlError> {
-    let mut walker = GroupWalker::new(clients, nodes, group, after, opts.page);
+    let limit = opts.page.max(1);
+    let mut walker = GroupWalker::new(clients, nodes, group, after, limit);
     let k = usize::from(group.data_shards);
     let n = group.members.len();
     let mut seen = 0u32;
     let mut last = None;
-    while let Some(chunk) = walker.next().await? {
+    // Charge every yielded chunk, including unreferenced durable shards.
+    while seen < limit {
+        let Some(chunk) = walker.next().await? else {
+            break;
+        };
         last = Some(chunk.chunk_id);
         seen += 1;
         let (prefix, index) = split_chunk_id(&chunk.chunk_id);
@@ -619,14 +678,16 @@ async fn presence_page<S: KvStore>(
             if !gc::cache_placement_in_group(meta, &prefix, index, group.id).await? {
                 rep.counts.cache_mismatch += 1;
             }
-            if seen >= opts.page {
-                break;
-            }
             continue;
         }
-        let Some(_record) = gc::chunk_record_in_group(meta, &prefix, index, group.id).await? else {
+        let Some(record) = gc::chunk_record_in_group(meta, &prefix, index, group.id).await? else {
             continue;
         };
+        // The records pass reports profile conflicts even when no shard
+        // exists. Never enqueue a repair using an inconsistent profile.
+        if !matches_profile(group, &record) {
+            continue;
+        }
         let holders: Vec<usize> = chunk.holders().collect();
         let unreachable = walker.unavailable();
         let missing: Vec<u16> = (0..n)
@@ -673,16 +734,13 @@ async fn presence_page<S: KvStore>(
             )
             .await?;
         }
-        if seen >= opts.page {
-            break;
-        }
     }
     for i in walker.unavailable() {
         if let Some(m) = group.members.get(i) {
             note_unanswered(cursor, m.node_id);
         }
     }
-    Ok(if seen >= opts.page { last } else { None })
+    Ok(if seen == limit { last } else { None })
 }
 
 /// The predecessor of a chunk id (big-endian), for an exclusive `after`.
@@ -713,17 +771,32 @@ async fn absent_chunk<S: KvStore>(
     cursor: &mut RestoreCursor,
     rep: &mut RestoreReport,
 ) -> Result<(), ControlError> {
-    let after = chunk_pred(&chunk.chunk_id).map(|c| ShardRef {
-        group_id: group.id,
-        chunk_id: c,
-        shard_index: u16::MAX,
-    });
     let mut good = 0usize;
     let mut absent: Vec<u16> = Vec::new();
     for (i, m) in group.members.iter().enumerate() {
         let Some(node) = nodes.get(&m.node_id) else {
             note_unanswered(cursor, m.node_id);
             return Ok(());
+        };
+        // Seek immediately before this member's own index. Foreign
+        // indices neither count as live shards nor consume the page
+        // before a valid record (GroupWalker uses the same ownership).
+        let index = u16::try_from(i).unwrap_or(u16::MAX);
+        let expected = ShardRef {
+            group_id: group.id,
+            chunk_id: chunk.chunk_id,
+            shard_index: index,
+        };
+        let after = match index.checked_sub(1) {
+            Some(prev) => Some(ShardRef {
+                shard_index: prev,
+                ..expected
+            }),
+            None => chunk_pred(&chunk.chunk_id).map(|id| ShardRef {
+                chunk_id: id,
+                shard_index: u16::MAX,
+                ..expected
+            }),
         };
         let Ok(p) = clients
             .list_shards_page_with(&node.address, group.id, after, 8, true)
@@ -732,15 +805,12 @@ async fn absent_chunk<S: KvStore>(
             note_unanswered(cursor, m.node_id);
             return Ok(());
         };
-        let live = p.entries.iter().any(|(e, _)| e.chunk_id == chunk.chunk_id);
-        let quarantined = p
-            .quarantined
-            .iter()
-            .any(|(q, _)| q.chunk_id == chunk.chunk_id);
+        let live = p.entries.iter().any(|(e, _)| *e == expected);
+        let quarantined = p.quarantined.iter().any(|(q, _)| *q == expected);
         if live {
             good += 1;
         } else if !quarantined {
-            absent.push(u16::try_from(i).unwrap_or(u16::MAX));
+            absent.push(index);
         }
     }
     if good > 0 {
