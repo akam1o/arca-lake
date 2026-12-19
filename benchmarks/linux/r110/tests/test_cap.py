@@ -1453,6 +1453,46 @@ class LiveRefusalFirst(td.EngineBase):
         self.c.wait_step = lambda n, deadline: {"attempts": 100, "counts": {"hold-live-limit": 2}}
         self.assertEqual(self.run4(True)["hold_live_limit"], 2)
 
+    def test_the_hold_ledger_must_show_every_tick(self):
+        tl = self.run4(True)
+        self.assertTrue(tl["hold_ledger_complete"])
+        records = self.c.led.records
+        holds = [r for r in records if r.get("stage") == "4" and str(r.get("key")).startswith("h")]
+        intents = [r for r in holds if r["type"] == "intent"]
+        result = {"attempts": len(intents), "counts": {}}
+        for r in records:
+            if r.get("type") == "outcome" and any(r["op_id"] == i["op_id"] for i in intents):
+                k = f"op-PUT-{r['result']}"
+                result["counts"][k] = result["counts"].get(k, 0) + 1
+        sent = intents[0]["wall_ms"]
+
+        def check(recs=records, res=result):
+            return driver.hold_ledger_complete(recs, res, sent)
+
+        self.assertTrue(check())
+        fill_op = next(r["op_id"] for r in records if r.get("type") == "intent" and r.get("key", "").startswith("p"))
+        for change in (dict(attempt=2), dict(key="h999999"), dict(op_id=fill_op), dict(wall_ms=sent + 5000)):
+            with self.subTest(change=change), patch.dict(intents[1], change):
+                self.assertFalse(check())
+        self.assertFalse(check(res=dict(result, attempts=len(intents) + 1)))
+        self.assertFalse(check(res=dict(result, counts=dict(result["counts"], **{"hold-live-limit": 1}))))
+        self.assertFalse(check(res=dict(result, counts={"op-PUT-unknown": len(intents)})))
+        self.assertFalse(driver.hold_ledger_complete(records, result, sent + 1))
+        lost = [r for r in records if not (r.get("type") == "outcome" and r["op_id"] == intents[-1]["op_id"])]
+        self.assertFalse(check(recs=lost))
+
+    def test_a_hold_ledger_missing_a_tick_leaves_the_count_unknown(self):
+        done = self.c.step_done
+
+        def omit_last(n):
+            done(n)
+            self.c.led.records = self.c.led.records[:-2]
+
+        self.c.step_done = omit_last
+        tl = self.run4(True)
+        self.assertFalse(tl["hold_ledger_complete"])
+        self.assertIsNone(tl["hold_live_limit"])
+
     def test_only_a_configuration_naming_the_order_dispatches_it(self):
         self.assertEqual(self.engine.bodies()["4"], self.engine.s4)
         self.engine.cfg["stage4_order"] = cap.REFUSAL_FIRST

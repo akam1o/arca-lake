@@ -295,8 +295,20 @@ attempts fit its 3,600 allowance.
    Not yet covered: an end-to-end run of the live driver's timeline
    through `cap.analyse` (the simulated cluster lacks the GC snapshot
    families).
-3. Still to do before S: C1a and C1b of a refusal-first timeline on
-   `accounting.Bound` in `judge.py` (S then needs the accounting revision
-   too), and a per-tick check of the live hold's ledger slice.
+3. Tools for S's judgement of the new order (offline only, as above):
+   - `judge.c1a_refusal_first` and `c1b_refusal_first`, used by
+     `judge.judge` for a timeline marked `order: refusal-first` (every
+     other timeline keeps `c1a` and `c1b`): C1a is P1R's progress witness
+     (§4.5), Failed on a reclaim refusal or error rising inside the
+     bracket, or on no witness after a refusal lasting past D1's chain;
+     C1b is the quiet point's window and samples as before, joined to
+     P1R's drain witness read by two intervals after it. Both need the
+     cohort accounting revision, so S of the new campaign needs it too
+     (`tests/test_cap_accounting.py` `RefusalFirstJudge`);
+   - `driver.hold_ledger_complete`: the live hold's ledger, tick by tick
+     (one never-retried PUT per slot of the load's schedule anchored at the
+     first tick, fresh operations, an ACK or a refusal for each, the counts
+     equal to the result's); an incomplete ledger leaves the hold's
+     skipped-tick count unknown, so C1a is never Passed.
 4. A plan for the new campaign (M, CAP on the new order, S), its values
    and its approval. Only then a run.

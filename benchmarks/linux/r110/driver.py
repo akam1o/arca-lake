@@ -602,6 +602,55 @@ def rehearsal_hold_complete(records, result, start, stop, observed, interval_s=1
     return all(result["counts"].get(f"op-PUT-{k}", 0) == v for k, v in counts.items())
 
 
+def hold_ledger_complete(records, result, sent_ms, interval_s=1, prefix="h"):
+    """The live hold's ledger against its result (the refusal-first order):
+    one never-retried PUT intent per tick, key ``prefix`` + the tick, a
+    fresh operation, at or after the step was sent, each tick dispatched in
+    its slot of the load's fixed schedule (from the first tick, within
+    ``accounting.DELTA_MS`` of clock slew, never before the previous
+    outcome) and its outcome an ACK or a refusal; the counts equal the
+    result's. The load's schedule starts on its own clock, so the slots are
+    anchored at the first intent, not at the driver's send."""
+    if not isinstance(result, dict) or result.get("error") or not isinstance(result.get("counts"), dict):
+        return False
+    n = result.get("attempts")
+    if type(n) is not int or n < 1 or result["counts"].get("hold-live-limit", 0):
+        return False
+    def held(r):
+        return r.get("stage") == "4" and str(r.get("key") or "").startswith(prefix)
+
+    intents = [r for r in records if r.get("type") == "intent" and held(r)]
+    # Operations of every other step: a hold tick never reuses one.
+    prior = {r.get("op_id") for r in records if r.get("type") == "intent" and not held(r)}
+    if len(intents) != n:
+        return False
+    outcomes = {}
+    for r in records:
+        if r.get("type") == "outcome":
+            outcomes.setdefault((r.get("op_id"), r.get("attempt")), []).append(r)
+    interval, slew = interval_s * 1000, accounting.DELTA_MS
+    counts, seen, previous = {"ack": 0, "refused": 0}, set(), None
+    intents.sort(key=lambda r: (r.get("wall_ms") if type(r.get("wall_ms")) is int else -1))
+    t0 = intents[0].get("wall_ms")
+    for tick, intent in enumerate(intents):
+        op, t = intent.get("op_id"), intent.get("wall_ms")
+        out = outcomes.get((op, 1), [])
+        if (intent.get("kind") != "op" or intent.get("op") != "PUT" or intent.get("key") != f"{prefix}{tick:06d}"
+                or intent.get("attempt") != 1 or type(op) is not int or op in seen or op in prior
+                or type(t) is not int or t < sent_ms or len(out) != 1 or out[0].get("result") not in counts
+                or type(out[0].get("wall_ms")) is not int or out[0]["wall_ms"] < t):
+            return False
+        due = t0 + tick * interval
+        if not due - slew <= t < due + interval + slew or (previous is not None and t < previous):
+            return False
+        previous = out[0]["wall_ms"]
+        seen.add(op)
+        counts[out[0]["result"]] += 1
+    reported = {k: v for k, v in result["counts"].items() if k.startswith("op-PUT-")}
+    return set(reported) <= {"op-PUT-ack", "op-PUT-refused"} and \
+        all(reported.get(f"op-PUT-{k}", 0) == v for k, v in counts.items())
+
+
 def churn_end(result, planned_seconds, rate):
     """The churn step's end as the load reported it: its reason, iterations
     and seconds, and ``done`` only when it ran its planned schedule
@@ -1505,6 +1554,7 @@ class Run:
         active = first > start and observing(self.c.samples())
         pending = None
         if active:
+            sent = self.host_ms()
             pending = self.c.send_step(dict(hold, stage="4", max_seconds=limit - self.clock.monotonic()))
 
         def quiet(samples):
@@ -1532,8 +1582,14 @@ class Run:
                                           else "D1's chain over" if "d1_quiet_ms" in tl else "stage end")
                 self.c.step_done(pending)
             if pending is not None:
-                # The hold's ticks skipped for a full live set (C1a, judge.ticks_sent).
-                tl["hold_live_limit"] = live_limit(self.c.wait_step(pending, deadline), "hold")
+                # The hold's ticks skipped for a full live set (C1a, judge.ticks_sent);
+                # unknown when its ledger does not show every tick.
+                result = self.c.wait_step(pending, deadline)
+                tl["hold_live_limit"] = live_limit(result, "hold")
+                tl["hold_ledger_complete"] = hold_ledger_complete(self.c.ledger_records(), result, sent,
+                                                                  hold["interval"], hold["prefix"])
+                if tl["hold_live_limit"] == 0 and not tl["hold_ledger_complete"]:
+                    tl["hold_live_limit"] = None
         return "d1_quiet_ms" in tl
 
     def s4(self, st, deadline):
@@ -2003,8 +2059,13 @@ class Run:
                                         tuple(self.c.nodes()), tuple(self.c.gateways()),
                                         accounting.read_smoke(self.ev.dir) if cap.accounted(self.cfg) else None)
         else:
+            # A refusal-first stage 4's C1a and C1b read the cohort accounting.
+            rf = judge.refusal_first(self.tl)
             self.result = judge.judge(parts["samples"] or [], parts["ledger"] or [], self.tl, self.stop,
-                                      self.cfg["judgement"], tuple(self.c.nodes()), tuple(self.c.gateways()))
+                                      self.cfg["judgement"], tuple(self.c.nodes()), tuple(self.c.gateways()),
+                                      cfg=self.cfg if rf else None,
+                                      smoke=accounting.read_smoke(self.ev.dir) if rf and cap.accounted(self.cfg)
+                                      else None)
         if self.ev.failures:
             self.result["evidence_failures"] = list(self.ev.failures)
             if self.result["outcome"] == judge.PASSED:

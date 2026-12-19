@@ -99,7 +99,7 @@ class Phase(unittest.TestCase):
 GC = "arca_controller_gc_collected_total"
 
 
-def refused(start_s=ta.T_S - 30, stop_s=ta.T_S + 1500, extra=None):
+def refused(start_s=ta.T_S - 30, stop_s=ta.T_S + 1500, extra=None, until=ta.T_S + 2600):
     """The fill's refusal from ``start_s`` to ``stop_s`` with D1 (200
     deletes at 1/s from T_S) inside it and the hold refused once a second;
     the model's GC count filled in. ``(model, timeline)``."""
@@ -109,7 +109,7 @@ def refused(start_s=ta.T_S - 30, stop_s=ta.T_S + 1500, extra=None):
         if extra:
             extra(model)
 
-    m = ta.scenario(rate=1, extra=hold)
+    m = ta.scenario(rate=1, extra=hold, until=until)
     start, stop = am.ms(start_s), am.ms(stop_s)
     for sample in m.samples:
         t = sample["ended_wall_ms"]
@@ -294,6 +294,81 @@ class RefusalFirstP1(unittest.TestCase):
         p = p1r(m, t, cfg(False))
         self.assertFalse(p["evaluable"])
         self.assertTrue(any("accounting revision" in x for x in p["problems"]), p["problems"])
+
+
+def judged(m, t, c=None, quiet=True):
+    """C1a and C1b of a refusal-first timeline (``judge.c1*_refusal_first``),
+    with D1's last acknowledgement and a quiet point at the first controller
+    read started after the chain's floor."""
+    _, _, _, ack = cap._deletes(m.ledgers[0], {"4"})
+    t["4"]["d1_done_ms"] = ack
+    if quiet:
+        floor = ack + driver.CHAIN_S * 1000
+        t["4"]["d1_quiet_ms"] = min(s["ended_wall_ms"] for s in m.samples if s["target"] == cap.CONTROLLER
+                                    and s["started_wall_ms"] >= floor)
+    args = (m.samples, m.ledgers[0], t, judge.VALUES, am.NODES, c or cfg(), [m.ledgers[1], m.ledgers[2], m.ledgers[3]])
+    return judge.c1a_refusal_first(*args), judge.c1b_refusal_first(*args)
+
+
+class RefusalFirstJudge(unittest.TestCase):
+    """S's C1a and C1b of a refusal-first stage 4 (r110-refusal-first-p1.md
+    §4.5, §4.6): P1R's witnesses, the old rules for every other timeline."""
+
+    def test_clean_refusal_passes_both(self):
+        m, t = refused()
+        a, b = judged(m, t)
+        self.assertEqual((a["outcome"], b["outcome"]), (judge.PASSED, judge.PASSED), (a, b))
+        self.assertGreaterEqual(a["evidence"]["d1_reclaimed_at_least"], 60)
+        self.assertLessEqual(b["evidence"]["drain_ms"], t["4"]["d1_quiet_ms"] + 2 * ta.IV)
+        # The whole judgement takes this path only for a marked timeline.
+        self.assertTrue(judge.refusal_first(t))
+        self.assertFalse(judge.refusal_first({"4": {}}))
+
+    def test_early_recovery_is_inconclusive_not_failed(self):
+        m, t = refused(stop_s=ta.T_S + 1100)
+        a, b = judged(m, t)
+        self.assertEqual(a["outcome"], judge.INCONCLUSIVE)
+        self.assertTrue(any("before D1's reclaim was due" in x for x in a["reasons"]), a["reasons"])
+        self.assertEqual(b["outcome"], judge.PASSED, b)
+
+    def test_a_reclaim_error_inside_the_refusal_fails_c1a(self):
+        m, t = refused()
+        lo = am.ms(ta.T_S + 600)
+        for s in m.samples:
+            if s["target"] == cap.CONTROLLER and s["ended_wall_ms"] >= lo:
+                s["values"]["arca_controller_reclaim_errors_total"]["value"] = 1
+        a, b = judged(m, t)
+        self.assertEqual(a["outcome"], judge.FAILED)
+        self.assertEqual(b["outcome"], judge.FAILED)
+
+    def test_quiet_points_outside_the_window(self):
+        m, t = refused(until=ta.T_S + 3400)
+        a, b = judged(m, t, quiet=False)
+        self.assertEqual(b["outcome"], judge.INCONCLUSIVE)
+        t["4"]["end_ms"] = t["4"]["d1_done_ms"] + 3_000_001
+        _, b = judged(m, t, quiet=False)
+        self.assertEqual(b["outcome"], judge.FAILED)
+        judged(m, t)
+        t["4"].pop("end_ms")
+        t["4"]["d1_quiet_ms"] = t["4"]["d1_done_ms"] + 1_000_000
+        _, b = judged(m, t, quiet=False)
+        self.assertEqual(b["outcome"], judge.INCONCLUSIVE)
+        t["4"]["d1_quiet_ms"] = t["4"]["d1_done_ms"] + 3_000_001
+        _, b = judged(m, t, quiet=False)
+        self.assertEqual(b["outcome"], judge.FAILED)
+
+    def test_without_the_accounting_revision_inconclusive(self):
+        m, t = refused()
+        a, b = judged(m, t, cfg(False))
+        self.assertEqual((a["outcome"], b["outcome"]), (judge.INCONCLUSIVE, judge.INCONCLUSIVE))
+
+    def test_the_whole_judgement_routes_by_the_mark(self):
+        m, t = refused()
+        judged(m, t)
+        res = {r["criterion"]: r for r in judge.judge(m.samples, m.ledgers[0], t, nodes=am.NODES, cfg=cfg(),
+                                                     smoke=[m.ledgers[1], m.ledgers[2], m.ledgers[3]])["criteria"]}
+        self.assertEqual(res["C1b"]["outcome"], judge.PASSED, res["C1b"])
+        self.assertIn("bracket_ms", res["C1a"]["evidence"])
 
 
 class Campaigns(unittest.TestCase):

@@ -322,6 +322,120 @@ def _c1a(samples, records, tl, v, nodes):
     return verdict("C1a", FAILED if reasons else PASSED, reasons, **ev)
 
 
+def refusal_first(tl):
+    """Whether stage 4 ran in the refusal-first order (docs/verification/
+    r110-refusal-first-p1.md): C1a and C1b then read P1R's witnesses."""
+    return ((tl or {}).get("4") or {}).get("order") == "refusal-first"
+
+
+def _p1r(samples, records, tl, v, nodes, cfg, smoke):
+    """P1R of a refusal-first stage 4 (``cap.phase``), or ``(None, why)``."""
+    from . import cap  # cap imports this module
+    if not cap.accounted(cfg):
+        return None, "the refusal-first order needs the cohort accounting revision"
+    p = cap.phase(cap.Index(samples), samples, records, tl, cfg, nodes, ("gateway0",), "P1", ("4",), v, smoke)
+    return p, None
+
+
+def c1a_refusal_first(samples, records, tl, v, nodes, cfg, smoke):
+    """C1a of a refusal-first stage 4 (r110-refusal-first-p1.md §4.5): the
+    progress witness inside the refusal's bracket; reclaim refusals or
+    errors rising inside it fail it; no witness fails it only when the
+    refusal lasted past D1's chain, else it is Inconclusive."""
+    d1, s4 = _d1(records, tl)
+    if not s4:
+        return verdict("C1a", NOT_RUN)
+    p, why = _p1r(samples, records, tl, v, nodes, cfg, smoke)
+    if why:
+        return verdict("C1a", INCONCLUSIVE, [why])
+    ev = {"d1": d1, "refusal_ended_by": s4.get("refusal_ended_by"), "bracket_ms": p.get("refusal_bracket_ms")}
+    if "progress" not in p:
+        return verdict("C1a", INCONCLUSIVE, p["problems"][:5] or ["no refusal bracket"], **ev)
+    lo, hi = p["refusal_bracket_ms"]
+    iv, gap = v["interval_s"] * 1000, v["max_gap_factor"]
+    reasons = []
+    for k in ("arca_controller_reclaim_refused_total", "arca_controller_reclaim_errors_total"):
+        inc = _increase(samples, "controller", k, lo, hi, iv, gap)
+        if inc is not None and inc > 0:
+            reasons.append(f"{k} rose during the refusal")
+    if reasons:
+        return verdict("C1a", FAILED, reasons, **ev)
+    pr = p["progress"]
+    ev.update(d1_reclaimed_at_least=pr.get("lower_bound", pr.get("last_inside_lower_bound")),
+              d1_reclaimed_needed=pr["needed"], refusal_s=p["refusal_bracket_s"])
+    if not pr["evaluable"]:
+        return verdict("C1a", INCONCLUSIVE, pr["problems"][:5], **ev)
+    if pr["found"]:
+        return verdict("C1a", PASSED, [], **ev)
+    t_d = s4.get("d1_done_ms")
+    if t_d is None or hi < t_d + v["d1_chain_s"] * 1000:
+        return verdict("C1a", INCONCLUSIVE, ["the refusal ended before D1's reclaim was due, with no progress "
+                                             "shown"], **ev)
+    return verdict("C1a", FAILED, [f"at least {ev['d1_reclaimed_at_least']} of D1's records reclaimed during the "
+                                   f"refusal, {pr['needed']:.0f} needed"], **ev)
+
+
+def c1b_refusal_first(samples, records, tl, v, nodes, cfg, smoke):
+    """C1b of a refusal-first stage 4: the quiet point between D1's chain
+    and its deadline from D1's last acknowledgement, confirmed by the
+    samples, reclaim refusals and errors unchanged from that
+    acknowledgement to it, and P1R's drain witness (the bound reaching all
+    of D1's records) read by two intervals after it."""
+    d1, s4 = _d1(records, tl)
+    if not s4:
+        return verdict("C1b", NOT_RUN)
+    t_d = s4.get("d1_done_ms")
+    if t_d is None or d1 == 0:
+        return verdict("C1b", INCONCLUSIVE, ["D1's deletes not recorded"])
+    deadline = t_d + v["c1b_deadline_s"] * 1000
+    t_q, end = s4.get("d1_quiet_ms"), s4.get("end_ms")
+    iv, gap = v["interval_s"] * 1000, v["max_gap_factor"]
+    ev = {"d1": d1, "deadline_ms": deadline, "quiet_ms": t_q}
+    reasons, unsampled = [], []
+    for k in ("arca_controller_reclaim_refused_total", "arca_controller_reclaim_errors_total"):
+        inc = _increase(samples, "controller", k, t_d, min(t_q or end or deadline, deadline), iv, gap)
+        if inc is None:
+            unsampled.append(k)
+        elif inc > 0:
+            reasons.append(f"{k} rose after D1")
+    if reasons:
+        return verdict("C1b", FAILED, reasons, **ev)
+    if unsampled:  # never read as unchanged
+        return verdict("C1b", INCONCLUSIVE, [f"{k} not sampled after D1" for k in unsampled], **ev)
+    if t_q is None:
+        if end is not None and end >= deadline:
+            return verdict("C1b", FAILED, ["D1 not fully reclaimed by the deadline"], **ev)
+        return verdict("C1b", INCONCLUSIVE, ["stage 4 ended before D1's chain was over or the deadline"], **ev)
+    if deadline < t_q:
+        return verdict("C1b", FAILED, [f"D1's chain over at {t_q}, after the deadline {deadline}"], **ev)
+    if t_q < t_d + v["d1_chain_s"] * 1000:
+        return verdict("C1b", INCONCLUSIVE, ["the quiet point recorded before D1's chain time"], **ev)
+    gc = at_or_before(series(samples, "controller", "arca_controller_gc_backlog"), t_q, iv)
+    pend = {n: at_or_before(series(samples, n, "arca_node_reclaim_pending_records"), t_q, iv) for n in nodes}
+    if gc is None or any(p is None for p in pend.values()):
+        return verdict("C1b", INCONCLUSIVE, ["GC backlog or pending records not sampled at the quiet point"], **ev)
+    if gc != 0 or any(p != 0 for p in pend.values()):
+        return verdict("C1b", INCONCLUSIVE, ["the quiet point not confirmed by the samples"], **ev)
+    p, why = _p1r(samples, records, tl, v, nodes, cfg, smoke)
+    if why:
+        return verdict("C1b", INCONCLUSIVE, [why], **ev)
+    need = v["c1_records_per_object"] * d1
+    ev.update(d1_reclaimed_needed=need, drain_ms=p.get("end_ms"), d1_reclaimed_at_least=p.get("cohort_lower_bound"))
+    if p.get("end_ms") is not None and p["end_ms"] <= t_q + 2 * iv:
+        if not p["evaluable"]:
+            return verdict("C1b", INCONCLUSIVE, p["problems"][:5], **ev)
+        return verdict("C1b", PASSED, [], **ev)
+    if "base_reclaimed" not in p:
+        return verdict("C1b", INCONCLUSIVE, p["problems"][:5] or ["D1's bound not known"], **ev)
+    raw = at_or_before(series(samples, "controller", "arca_controller_reclaimed_total"), t_q + 2 * iv, 2 * iv)
+    if raw is not None and raw - p["base_reclaimed"] < need:
+        # Nothing pending, nothing in the GC backlog, and fewer reclaims than
+        # D1's records: retirements lost or never made.
+        return verdict("C1b", FAILED, [f"{raw - p['base_reclaimed']} records reclaimed since the base by the quiet "
+                                       f"point, {need} needed"], **ev)
+    return verdict("C1b", INCONCLUSIVE, ["D1's reclaim not attributable by the quiet point"], **ev)
+
+
 def c1b(samples, records, tl, v, nodes):
     """C1b, plan v2: D1 is fully reclaimed within ``c1b_deadline_s`` of
     D1's last delete, whether the refusal held or admission recovered: at
@@ -976,16 +1090,22 @@ def binary_unverified(tl):
 
 
 def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1", "node2", "node3"),
-          gateways=("gateway0",)):
-    """Every criterion and the run's outcome (see the module's order)."""
+          gateways=("gateway0",), cfg=None, smoke=None):
+    """Every criterion and the run's outcome (see the module's order).
+    ``cfg`` and ``smoke`` (the smoke loads' ledgers): read only for a
+    refusal-first stage 4, whose C1a and C1b use the cohort accounting."""
     if tl.get("kind") == "cap":
         # CAP1 (r110-next-plan.md §15 "CAP1") is never judged for R-110.
         raise ValueError("a CAP run is never judged against C1 to C5 (cap.judge_cap)")
     v = dict(VALUES, **(values or {}))
-    res = [c1a(samples, records, tl, v, nodes), c1b(samples, records, tl, v, nodes),
-           c2(samples, records, tl, v, nodes),
-           c3a(samples, records, tl, v, gateways), c3b(samples, records, tl, v, gateways),
-           c4(samples, records, tl, v, nodes, gateways), c5(tl)]
+    if refusal_first(tl):
+        c1 = [ticks_sent(c1a_refusal_first(samples, records, tl, v, nodes, cfg, smoke), tl),
+              c1b_refusal_first(samples, records, tl, v, nodes, cfg, smoke)]
+    else:
+        c1 = [c1a(samples, records, tl, v, nodes), c1b(samples, records, tl, v, nodes)]
+    res = c1 + [c2(samples, records, tl, v, nodes),
+                c3a(samples, records, tl, v, gateways), c3b(samples, records, tl, v, gateways),
+                c4(samples, records, tl, v, nodes, gateways), c5(tl)]
     forbidden, unwatched = [], []
     watch = [("controller", "arca_controller_gc_skipped_referenced_total")] + \
             [(n, "arca_node_reclaim_damaged") for n in nodes]
