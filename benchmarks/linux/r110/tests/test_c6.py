@@ -17,6 +17,8 @@ from r110.tests import test_c5 as t5
 from r110.tests import test_gate as tg
 
 R_B = t5.R_B
+# arca-lake-0.4.0-x86_64-unknown-linux-gnu.tar.gz (r110-c6-plan.md §2, D15a).
+V040_ARCHIVE = "8677a633102f3b453baf6c781217460626df2740fb10001adf0268ad1bdbd312"
 
 
 def c6_id(lb, day=1):
@@ -99,6 +101,19 @@ class Configuration(Base):
             self.bad(lb, lambda c: c.pop("cohort_accounting"), "cohort_accounting")
         for lb in ("m1", "m2"):
             self.bad(lb, lambda c: c.update(cohort_accounting=copy.deepcopy(c3.ACCT_REVISION)), "cohort_accounting")
+
+    def test_the_published_v0_4_0_archive_validates(self):
+        # D15a: the release archive as r110-c3's runs took theirs.
+        for lb in ("m1", "cap1", "s1"):
+            cfg = self.raw(lb)
+            cfg["binary"] = {"kind": "published-archive", "commit": "ec27c6e5" + "0" * 32, "features": ["fdb"],
+                             "sha256": "1" * 64, "archive_sha256": V040_ARCHIVE}
+            cfg["remote"]["archive_path"] = "/home/ubuntu/r110-dev/r110-c6-bin/arca-lake-0.4.0.tar.gz"
+            with self.subTest(lb=lb):
+                driver.validate(cfg)
+            cfg["binary"].pop("archive_sha256")
+            with self.subTest(lb=lb), self.assertRaisesRegex(driver.ConfigError, "archive_sha256"):
+                driver.validate(cfg)
 
     def test_other_campaigns_fields_refused(self):
         self.bad("cap1", lambda c: c.update(campaign_revision=copy.deepcopy(c3.REVISION)), "campaign_revision")

@@ -49,17 +49,22 @@ exported at 0.4.0 (`arca_controller_gc_snapshot_*`,
 `arca_gateway_meta_txn_exhausted_total`,
 `arca_gateway_refused_write_settle_timeouts_total`).
 
-- **D15a (recommended): the published 0.4.0 source** (tag `v0.4.0`,
-  `ec27c6e5`), built on HOST_B with the pinned toolchain into its own
-  directory, with a build record like H′'s (kind `unpublished-candidate`
-  is wrong here: kind `release-source`, the tag and its archive's sha256
-  `8677a633…bd312` named). A Passed S then speaks for the code users can
+**Decided 2026-12-20: D15a** (the maintainer's answer to D15).
+
+- **D15a (decided): v0.4.0.** The binary under test is the published
+  release archive itself, `arca-lake-0.4.0-x86_64-unknown-linux-gnu.tar.gz`
+  (sha256 `8677a633102f3b453baf6c781217460626df2740fb10001adf0268ad1bdbd312`,
+  tag `v0.4.0`, `ec27c6e5`), built by `deploy/release/package.sh` with
+  `--features fdb`, the build the tools run. The tools already take it:
+  binary kind `published-archive`, the approval's `candidate: "final"` and
+  `archive_sha256`, as r110-c3's runs did; no candidate build on HOST_B and
+  no new build record kind. A Passed S then speaks for the binary users
   download. The new M measures R_b again (H′'s 105,876 is a planning value
   only, as in r110-c5 §3).
-- **D15b: H′ again, inheriting r110-c5's M1** (as r110-c4 inherited
-  r110-c3's M2). Saves one M (about 2 h) but verifies code two releases
-  old, and the inheritance rules (`inherited_m`) were written for r110-c4
-  only: a further tools change.
+- D15b (not chosen): H′ again, inheriting r110-c5's M1 (as r110-c4
+  inherited r110-c3's M2). It would have saved one M (about 2 h) but
+  verified code two releases old, and the inheritance rules
+  (`inherited_m`) were written for r110-c4 only.
 
 ## 3. Values at the planning R_b
 
@@ -133,8 +138,8 @@ after D1: about 7,300 s against CAP1's 6,286 s):
   2026-12-20 (read only), against about 21 GB per CAP or S run. The three
   VMs share one virtualisation host: one outage stops a run (Incomplete,
   slot used).
-- **Cost:** no cloud resource; host time only. The candidate's build
-  (D15a) takes HOST_B about 30 min (**E**).
+- **Cost:** no cloud resource; host time only. No candidate build (D15a:
+  the published archive).
 
 ## 7. Missing data, faults, operator and evidence
 
@@ -145,7 +150,7 @@ and the driver still waits for D1's quiet point.
 
 ## 8. Before any host contact
 
-1. This plan approved by the maintainer, with D15 decided; the approval
+1. This plan approved by the maintainer (D15 decided: D15a); the approval
    recorded in r110-next-plan.md §15 before any host contact.
 2. PR #235 (refusal-first design and tools) merged.
 3. **The campaign's tools change**, reviewed and merged like r110-c5's
@@ -165,8 +170,8 @@ and the driver still waits for D1's quiet point.
    - the gate's CAP row requiring row 13a PASS; S1's claim computing it
      again;
    - the configuration and approval naming this plan's §15 record.
-4. The candidate built and pinned (D15), its build record apart from H's
-   and H′'s; the tools pinned (`tools_sha256`) at a merged commit with CI
+4. The v0.4.0 archive pinned by its sha256 (D15a) and checked on HOST_B
+   against the release's `.sha256`; the tools pinned (`tools_sha256`) at a merged commit with CI
    passing.
 5. The campaign's ledger initialised in its own directory; each run's
    configuration and approval written and checked offline; a formal
