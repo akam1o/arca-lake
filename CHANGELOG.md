@@ -1,6 +1,8 @@
 # Changelog
 
-0.4.0 is an experimental pre-release for evaluation and development.
+[0.4.0](https://github.com/akam1o/arca-lake/releases/tag/v0.4.0) was
+published on 2026-12-19 as an experimental pre-release for evaluation and
+development; its entry and archive name the planned date, 2026-12-20.
 [0.3.0](https://github.com/akam1o/arca-lake/releases/tag/v0.3.0) was
 published on 2026-12-15 as an experimental pre-release.
 0.2.1, a maintenance release of the experimental 0.2 line, was
