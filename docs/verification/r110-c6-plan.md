@@ -55,7 +55,15 @@ exported at 0.4.0 (`arca_controller_gc_snapshot_*`,
   release archive itself, `arca-lake-0.4.0-x86_64-unknown-linux-gnu.tar.gz`
   (sha256 `8677a633102f3b453baf6c781217460626df2740fb10001adf0268ad1bdbd312`,
   tag `v0.4.0`, `ec27c6e5`), built by `deploy/release/package.sh` with
-  `--features fdb`, the build the tools run. The tools already take it:
+  `--features fdb`, the build the tools run. Checked on the operator's
+  machine on 2026-12-20: the archive matches the release's `.sha256`; its
+  `BUILD-INFO.txt` names source commit
+  `ec27c6e578304913933375c957ae3b49b20dd2f2` (tree clean) and binary sha256
+  `81f9a528e95672063998918b5ee2982d19129e076b677f172de06c6ac395a948`, which
+  the extracted `arca-lake` has; it needs GLIBC_2.39 (HOST_B: 2.43). The
+  configuration's `binary` is that commit and sha256 with the archive's
+  `archive_sha256`; the preflight extracts the archive on HOST_B and checks
+  both (`remote._archive`). The tools already take it:
   binary kind `published-archive`, the approval's `candidate: "final"` and
   `archive_sha256`, as r110-c3's runs did; no candidate build on HOST_B and
   no new build record kind. A Passed S then speaks for the binary users
