@@ -3767,3 +3767,43 @@ campaign yet. r110-c3, r110-c4 and r110-c5 stay closed.
    campaign's ledger on HOST_C; M1's configuration and approval written
    and checked offline. The maintainer confirms again before M1's
    preflight.
+
+### 2026-12-20, before r110-c6 M1: the archive, the tools pin, the ledger, M1's configuration and approval (no run)
+
+No run, claim, preflight or rehearsal; the ledger holds its `init` line
+only. r110-c3, r110-c4 and r110-c5 stay closed.
+
+1. **#236 merged** (main `194e8a15`, CI passed on all 6 jobs that run;
+   the two upgrade jobs skipped as usual).
+2. **The candidate (D15a)** on HOST_B under `~/r110-dev/r110-c6-bin`, apart
+   from H's and H′'s: the release archive
+   `arca-lake-0.4.0-x86_64-unknown-linux-gnu.tar.gz` (downloaded from the
+   v0.4.0 release, checked against its `.sha256`; sha256
+   `8677a633102f3b453baf6c781217460626df2740fb10001adf0268ad1bdbd312`, read
+   again on HOST_B) and the binary extracted from it as
+   `arca-lake-0.4.0-ec27c6e578304913933375c957ae3b49b20dd2f2` (sha256
+   `81f9a528e95672063998918b5ee2982d19129e076b677f172de06c6ac395a948`, as
+   `BUILD-INFO.txt` names; `--version` prints `arca-lake 0.4.0`; every
+   library resolved), both read-only. The preflight extracts the archive
+   again and checks both (`remote._archive`).
+3. **Tools** pinned at `194e8a15`: `tools_sha256`
+   `677f891adcabbde5358b0a0895d1cf3f3ac8faddbe957bc4204391d5d25d35e1`, from
+   a `git archive` of the commit in HOST_C's
+   `~/r110-dev/r110-c6-operator/tools-194e8a15`, read there again by the
+   operator's wrapper `run-driver-194e8a15.sh`.
+4. **The ledger** `~/r110-dev/r110-c6-operator/ledger/attempts.jsonl` on
+   HOST_C (`init`, campaign r110-c6; anchor seq 1, sha256
+   `5433c0c5…fadd3`).
+5. **M1's configuration** `r110-c6-m1-20261219T173428Z` (sha256
+   `05ae260c07015b0865508992145b1aee49f5d352459e8fdcd04fd47fca888111`):
+   r110-c5 M1's settings, limits and caps, the archive's binary,
+   `retained_record` empty on every host (no `p41-*` left on any host,
+   read 2026-12-20; boot IDs unchanged since r110-c5). The driver's
+   `check` passed (no contact).
+6. **M1's approval** (slot 1; window 2026-12-19T17:34:58Z to
+   2026-12-20T16:34:58Z; `candidate` "final" with the archive's sha256;
+   plan commit `194e8a15`) passed the driver's approval checks for the
+   preflight and the run, offline on HOST_C (no claim). It names the
+   user's plan approval; the user confirms again before the preflight.
+7. **Next:** with the user's confirmation, M1's formal preflight, then
+   M1 (about 2 h; every test process on HOST_B).
