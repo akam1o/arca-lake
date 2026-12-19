@@ -144,6 +144,14 @@ cannot be ruled out as occurring during refusal. The exercise withholds
 credit for that ambiguity, flat GC, a closed fence or missing coverage
 even when the D1 lower bound is sufficient.
 
+For the two reclaim counters the rehearsal inspects the original records
+including partial scrapes. A rise with a missing start followed by a reset
+could otherwise disappear when selecting complete reads within the gap
+budget. Between the outside witnesses it rejects missing or reversed read
+bounds, overlapping reads, duplicate end times and values other than
+nonnegative integral counters below 2^64. This check applies only to
+the candidate order; historical campaign judgments use their original rules.
+
 The same model now includes 1,300 admission-refused hold PUTs, one per
 second after D1. The shared `rehearsal_hold_complete` check compares the driver's aggregate against
 the synthetic hold ledger: each scheduled key needs a distinct operation,
@@ -172,6 +180,29 @@ the earlier progress witness. The first read starting at or after quiet
 must still show the same count; a later increase is outside this check.
 The post-poll read closes the counter interval only. It cannot supply
 missing zero-backlog or pending-record observations at the poll.
+
+`cap.rehearsal_window_clean` now applies the same per-metric coverage,
+restart, leadership and fence checks independently to each interval.
+In the synthetic hold case, dropping two consecutive node fence readings
+or observing loss of controller leadership after recovery invalidates the
+drain evidence even with a quiet final poll. The earlier refusal-progress
+witness remains valid. This check is outside historical CAP judgements.
+The rehearsal also requires the controller and every node to report
+the same positive fence generation. A node can report a constant but
+different generation for the entire interval; per-process restart checks
+alone would miss that disagreement. Zero indicates no adopted fence.
+
+Validate node, controller and process reads before indexing by end time.
+Previously a node fence or process CPU sample with no start could count
+toward coverage. Within each target the rehearsal rejects missing or
+reversed bounds, duplicate ends and overlaps. Different targets may be
+sampled concurrently. Fence and count values must be unsigned integers;
+CPU and pass durations can be fractional. A boolean is not a numeric
+observation, even when it compares equal to the required state.
+The admission check also distinguishes an absent metric in a partial
+scrape from a malformed values container. The former consumes the gap
+budget; the latter invalidates the witness. A boolean cannot mark recovery
+and close an otherwise long enough refusal interval.
 
 ## Conditions for a live implementation
 

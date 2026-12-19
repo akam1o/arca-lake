@@ -16,6 +16,127 @@ break compatibility).
 
 ## [Unreleased]
 
+### Added
+
+- Experimental [`admin dataset-stage`](docs/guide/tiering.md#stage-or-verify-a-retained-dataset)
+  checks cached copies of explicit retained versions on an existing
+  cluster. The default `verify` reads all shards. Explicit `--mode fill`
+  can populate gaps subject to admission and capacity checks. The command
+  requires admin access and bypasses S3 policy checks. After interruption,
+  rerun the original manifest with the full budgets. A successful pass
+  does not pin copies or guarantee simultaneous residency.
+- `admin dataset-stage --metadata-priority background` runs the job's
+  FoundationDB transactions at batch priority with low read priority.
+- Gateway histograms for GET phases and time spent committing transactions
+  within PUT initiation and chunk append. The commit times are included
+  in the corresponding phase durations.
+
+### Changed
+
+- **Gateway library API:** replace `batch.restart(mode);` with
+  `batch.restart(mode).await?;`. Both fill modes repeat preflight on
+  the original versions. If preflight fails or is cancelled, the previous
+  pass retains its progress and budget allocation.
+- **Rust callers:** [update exhaustive matches and PUT timing struct
+  literals](docs/release/0.4.0-release-notes.md#updating-rust-callers)
+  for the new staging mode, cache insertion outcomes, startup policy
+  and commit timings.
+
+### Fixed
+
+- Restore verification counts orphan shards toward the presence scan's
+  page limit and rejects stripes with only wrong-index shards.
+- A stale durable migration could overwrite and then delete the winning
+  migration's shards. The controller now checks the committed source
+  record when claiming the move, before writing to the target.
+- Repair and restore verification reject chunk IDs that disagree with
+  metadata keys. An invalid first generation key no longer counts as
+  an empty shard prefix or the end of a restore scan.
+- Restore verification no longer treats a missing durable group, a
+  conflicting coding profile or repeated node IDs as a readable stripe.
+  Node and group listings reject records stored under another ID.
+- A damaged or reset node or group ID counter can no longer cause
+  registration to overwrite a live routing record. Restore and member
+  replacement reject exhausted epochs rather than wrapping to zero.
+- Completing an interrupted member replacement checks the recorded
+  slot and target. Repair accounting rejects misfiled reservations
+  and byte totals that overflow.
+- A decommission or quarantine record filed under another node's ID
+  can no longer authorize removing that node.
+- A controller with an old group map no longer clears a newer
+  replacement request as completed. It rechecks the request and the
+  active member together.
+- The controller defers decommissioning when its map lacks the node,
+  or when the map or drain record changed during the checks.
+- Member replacement rejects targets that started draining, left
+  service or lost the selected device after selection. An interrupted
+  move of a healthy member cannot use a request for a different target
+  to resume.
+- Recovery and upgrade refuse malformed incarnation and version
+  counters instead of overwriting them. The maximum schema value can
+  be reported without overflow.
+- `admin replace-member --cancel` checks the requested member index
+  and any supplied target node before withdrawing a pending request.
+- Repair status must belong to the group named by its key. `admin
+  status` reports unreadable sections and exits unsuccessfully.
+- Versioned publication rejects counter overflow and a rolled-back
+  ordinal that could overwrite retained history.
+- Version deletion rejects noncanonical history keys that could
+  otherwise direct a delete to another version's record.
+- Deleting a version or replacing a suspended null version stops if
+  another version of the key still references the data to be retired.
+- Deleting the current version checks the previous version before
+  making it current. Ambiguous history or inconsistent object metadata
+  aborts the deletion.
+- The restored version must also sit below the deleted current version
+  in the history order. A write in a suspended bucket stops if damaged
+  metadata would queue the version being published for GC.
+- The metadata API no longer returns a versioned bucket to `Disabled`.
+  Writes in an unversioned bucket do not read history, so retained
+  versions could have been retired. S3 requests could not set this state.
+- GC removes a retired-queue entry left without a matching retiring
+  generation and reports it as `stale_entries`, not as collected. Such an
+  entry was previously counted again on every pass.
+- With a nonzero cache limit, a retained reader's `Fill` rechecks
+  usage and version binding when publishing a copy. Ordinary read-through
+  population can still exceed the limit under concurrent writes.
+- GC checks every retired chunk ID against its generation and index
+  before deleting any shards of that generation. A misplaced record
+  could previously redirect deletion to a live overwrite.
+- Garbage collection checks the retirement time in the generation header
+  before removing multipart references or deleting shards. A stale queue
+  timestamp can no longer bypass the grace period.
+- Multipart cleanup checks current and historical references to a
+  retiring root before draining its parts. A missing part reference
+  alone no longer permits cleanup when a version still names that root.
+- PUT and UploadPart reject pending lease deadlines that overflow the
+  timestamp range. Queue scans include the last representable millisecond.
+- A stale early lease index entry no longer blocks expiry of other
+  pending writes behind it. GC restores the deadline from the header.
+- LRU eviction rechecks the scanned cache placement in the removal
+  transaction. A newly pinned, touched or replaced placement is skipped.
+  Inconsistent tier or timestamp indexes stop the scan.
+- Eviction continues across page boundaries within one millisecond
+  and accounts for concurrent fills once before finishing a pass.
+- Eviction and generation cleanup reject malformed cache usage or a
+  counter smaller than the bytes being removed from that tier. Cleanup
+  checks the combined charge for all of the generation's copies per tier.
+- Delayed retries of PUT and multipart initiation can no longer reset
+  a committed generation or reopen a completed or aborted upload.
+- Reads, copies and cleanup reject inconsistent object and multipart
+  ownership. Manifest scans detect missing chunks and malformed index
+  keys even across page boundaries.
+- Multipart expiry scans reject upload records that point to another
+  upload. A zero sweep limit returns no candidates, and abort cleanup
+  with a zero batch size now terminates.
+- Completed multipart cleanup checks root ownership before retiring
+  parts. A missing or misdirected root stops cleanup instead of making
+  live parts appear unused. Cleanup also distinguishes missing references
+  in an incomplete manifest from parts omitted at completion.
+- Staging distinguishes an unreadable binding from a confirmed missing
+  version during read-back. A failed entry does not advance the verified
+  prefix.
+
 ## [0.3.0] - 2026-12-15
 
 Experimental pre-release. See the [release notes](docs/release/0.3.0-release-notes.md)

@@ -269,6 +269,19 @@ debug test process, including setup, the four pairs, writer and client
 library, excluding the database server. This short burst does not
 establish sustained update throughput or a per-key conflict rate.
 
+The extended fixture then adds 64 newer versions each to `shard-0`
+through `shard-7`, forcing the requested originals onto the next history
+page. Four consecutive plans run with a round-robin writer on these
+eight keys. Each must overlap at least one commit and finish before the
+writer exhausts its 2,048-commit limit. `overlap` counts commits visible
+to the test when the plan returns; `written` includes the in-flight
+commit allowed to finish. A final plan with the writer stopped checks
+the accumulated history cost. The attempt lower bound is three global
+transactions, three per key and one per full page of 64 newer versions
+before each requested original. Every plan checks the original byte and
+placement totals under the same write guard. The regular in-memory test
+uses 32 keys and the same history and overlap checks.
+
 To reproduce the pairs and update test, point `ARCA_DATASET_TEST_CLUSTER_FILE` at a **dedicated,
 empty** FoundationDB database. The ignored test initializes metadata
 and leaves the fixture in place. It checks for existing user keys first.
@@ -276,6 +289,76 @@ and leaves the fixture in place. It checks for existing user keys first.
 ```sh
 cargo test --locked -p arca-lake --features fdb --bin arca-lake \
   retained_shards_on_private_fdb -- --ignored --nocapture
+```
+
+### Remote history growth
+
+On 2026-12-15, run the same test with `--release` on a second Linux VM
+against a fresh single-process FoundationDB on the first VM. Both VMs
+share a physical host. In the [initial run](../../benchmarks/linux/results/t4-history/initial.txt)
+the database reported available with issues immediately after setup.
+The [repeat](../../benchmarks/linux/results/t4-history/healthy.txt)
+waited for both database and data health in `fdbcli status json`.
+The [before](../../benchmarks/linux/results/t4-history/before.txt) and
+[after](../../benchmarks/linux/results/t4-history/after.txt) samples
+were healthy. These are boundary samples, not continuous monitoring.
+
+| Run | Median time ratio, window 8 / 1 before updates | Overlapping commits by plan | Total commits including in-flight | Plan times during updates (s) | Planner attempts |
+| --- | ---: | --- | ---: | --- | --- |
+| Initial | 0.603 | 225, 221, 220, 237 | 907 | 1.496, 1.363, 1.397, 1.526 | 3083, 3083, 3087, 3091 |
+| Healthy repeat | 0.619 | 230, 101, 42, 202 | 579 | 1.443, 1.279, 1.268, 1.403 | 3083, 3083, 3083, 3083 |
+
+All eight concurrent plans resolved all 1,024 original chunks, with
+512 recorded copies and 4 MiB each of recorded and additional payload.
+Neither planner triggered the write guard. The settled plans each used
+3,091 attempts, exactly the 3,075 baseline plus two extra pages per hot
+key. Concurrent attempts depend on when each key is visited. The writer
+rate varied, so the plan times are not a fixed-rate comparison. These
+metadata-only fixtures do not measure S3 body transfer or training waits.
+
+### Paced updates at the manifest limit
+
+Two more release-mode tests on 2026-12-15 used the same two-VM layout,
+each with a new empty database. Both waited for healthy database and
+data status and checked again at the end. Each key has one original
+4 KiB chunk and half have recorded 8 KiB cache copies. A baseline plan
+precedes 64 overwrites per hot key. During each of four window-8 plans,
+one writer schedules an overwrite every 100 ms, starting at time zero.
+It skips expired slots instead of sending a burst. The settled pass runs
+after the final outstanding write completes.
+
+| Entries and logs | Baseline (s) | Concurrent plans (s) | Median (s) | Slots / missed | Commits during plans | Settled (s) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| [4,096](../../benchmarks/linux/results/t4-history/4096/) | 4.058 | 5.226, 4.870, 4.468, 4.919 | 4.895 | 197 / 0 | 197 | 4.704 |
+| [10,000](../../benchmarks/linux/results/t4-history/10000/) | 13.290 | 13.006, 14.710, 12.714, 11.580 | 12.860 | 523 / 0 | 522 | 12.071 |
+
+Every plan retained the original versions and byte accounting. The
+10,000-key plans reported 40,960,000 bytes recorded and another
+40,960,000 needed. One commit finished after the first timed pass.
+The maximum dispatch lag was 4.581 ms. Planner attempts rose from
+30,003 at baseline to 30,011 during each pass and 30,019 after all
+523 updates. Peak RSS was 37,944 KiB for the entire 10,000-key test
+binary (`/usr/bin/time`), including fixture creation, writer and FDB
+client, excluding the server. These measurements do not bound memory
+for large multipart entries or the separate chunk-observation limit.
+
+A 2026-12-17 repeat on a private three-process database per fixture
+kept all requested versions. At ten scheduled overwrites per second,
+the four 4,096-entry passes took 4.050–4.357 s (median 4.204 s) and
+the four 10,000-entry passes took 10.180–10.905 s (median 10.459 s).
+The writers completed 170 and 422 updates with no skipped slots.
+One of the 422 finished after its reader. Each 10,000-entry pass
+used 30,011 attempts, including the final check after writes stopped.
+The shorter elapsed times are observations from separate runs, not
+a controlled comparison of planner implementations.
+
+To reproduce, set `ARCA_DATASET_TEST_CLUSTER_FILE` to a **different
+dedicated empty database for each test**. Use `paced_history_on_private_fdb`
+for 4,096 entries and `full_manifest_paced_on_private_fdb` for 10,000:
+
+```sh
+cargo test --release --locked -p arca-lake --features fdb --bin arca-lake \
+  "$test_name" -- --ignored --nocapture
 ```
 
 ### Multipart lookup cost
@@ -287,6 +370,38 @@ resolution: two part-reference pages, 65 part reads and one binding
 check. Reading each header separately would require 65 more transactions.
 The saving is in transaction starts, not the number of metadata records
 read or a measured FoundationDB latency improvement.
+
+On 2026-12-15, a [remote FoundationDB comparison](../../benchmarks/linux/results/t4-history/layouts/)
+used equal logical inputs: 4,225 chunks of 4 KiB each in one ordinary
+object or 65 parts of 65 chunks each. The fixture records two-way
+replication on every 65th chunk. Both layouts reported 532,480 bytes
+recorded and 34,078,720 additional bytes. The multipart fixture uses
+a test-only minimum part size. This measures metadata, not S3 uploads.
+
+| Layout | Transaction attempts | First pair (ms) | Reverse pair (ms) |
+| --- | ---: | ---: | ---: |
+| Ordinary | 72 | 74.742 | 73.384 |
+| Multipart | 137 | 154.910 | 151.070 |
+
+The ordinary layout requires 67 chunk pages. Multipart requires two
+part-reference pages and 130 chunk pages, because each part starts a
+new index space. Both include five more transactions for global checks,
+resolution and the final binding. The two elapsed ratios (2.07 and 2.06)
+apply to this page-boundary case. To repeat, use `equal_layouts_on_private_fdb`
+with the release command and empty database above.
+
+The 2026-12-17 repeat returned the same byte totals and transaction
+counts in both orders. The ordinary runs took 54.182 and 54.373 ms;
+the multipart runs took 103.161 and 95.776 ms. To run all four
+planning fixtures on a disposable Linux host, the
+[private database driver](../../benchmarks/linux/staging-fdb.sh)
+can create and stop a separate database for each:
+
+```sh
+bash benchmarks/linux/staging-fdb.sh retained_shards_on_private_fdb \
+  equal_layouts_on_private_fdb paced_history_on_private_fdb \
+  full_manifest_paced_on_private_fdb
+```
 
 ## 10. Open questions
 
@@ -305,6 +420,15 @@ Compare estimated protected bytes with actual cache charges on a test
 cluster. Check that metadata and cache state do not change.
 
 ### Prototype evidence (2026-12-14–15)
+
+`estimated_additional_bytes_match_version_bound_cache_fills` in the
+[CLI suite](../../crates/cli/src/dataset.rs) compares the estimate with
+cache usage after actual gateway fills on an in-process cluster. Two
+versions of one key span five chunks with odd-sized tails. One manifest
+entry repeats the older version. Before either fill, after filling the
+old version, and after filling both, recorded usage plus the estimated
+additional bytes equals the final charge for raw copies, two replicas
+and RS 2+1. The estimate itself does not change cache usage.
 
 The [FoundationDB integration tests](../../crates/metadata/tests/fdb.rs)
 exercise committed metadata as well as buffered range reads. On a private
