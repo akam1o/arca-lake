@@ -138,9 +138,9 @@ does not populate, pin, verify or authorize reads.
 
 ## Stage or verify a retained dataset
 
-`admin dataset-stage` is an experimental, foreground operator command
-in the 0.4.0 development tree. The 0.3.0 archive provides `dataset-plan`
-but does not include `dataset-stage`.
+`admin dataset-stage` is an experimental, foreground operator command,
+available since 0.4.0. The 0.3.0 archive provides `dataset-plan` but
+does not include `dataset-stage`.
 Use the same trusted manifest and bucket scope as for `dataset-plan`.
 Configure FoundationDB transport and the **admin** node RPC certificate
 as for integrity checks. The command bypasses S3 policy checks. Use

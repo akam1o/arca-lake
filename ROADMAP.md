@@ -4,14 +4,14 @@ arca-lake is a general-purpose S3-compatible distributed object store.
 Our goal is to give frequently used data the speed of fast storage
 without paying to keep the entire collection there.
 
-## Development priorities (2026-12-17)
+## Development priorities (2026-12-19)
 
-The latest experimental pre-release, [0.3.0](docs/release/0.3.0-release-notes.md),
-includes read-only `admin dataset-plan`. The **0.4.0 development target**
-is [one-shot staging](docs/release/0.4.0-release-notes.md) of retained
-versions. The operator can verify existing cache copies or explicitly
-fill gaps. We have tested recovery across three VMs, but foreground
-GET and PUT p95 still exceed the 5% limit. In the latest fixed
+The experimental pre-release [0.4.0](docs/release/0.4.0-release-notes.md)
+adds [one-shot staging](docs/guide/tiering.md#stage-or-verify-a-retained-dataset)
+of retained versions to the read-only `admin dataset-plan` of 0.3.0.
+The operator can verify existing cache copies or explicitly fill gaps.
+We have tested recovery across three VMs, but foreground GET and PUT
+p95 still exceed the 5% limit; 0.4.0 discloses this as unmet. In the latest fixed
 comparison on the third VM, all 2,880 pairs met their deadlines but
 neither execution order passed on either disk. Seven of eight failed
 GET or PUT comparisons had too many slow requests entirely outside

@@ -5,8 +5,8 @@ written in Rust. It combines stateless S3 gateways, FoundationDB metadata,
 an append-only storage engine, erasure coding or replication, and native
 multi-tier storage.
 
-> **Status: experimental, not production-ready.** 0.3.0 is an experimental
-> pre-release ([release notes](docs/release/0.3.0-release-notes.md);
+> **Status: experimental, not production-ready.** 0.4.0 is an experimental
+> pre-release ([release notes](docs/release/0.4.0-release-notes.md);
 > [releases](https://github.com/akam1o/arca-lake/releases)), for evaluation
 > and development. The code is under active development; it has been verified by
 > automated tests and short, dense load and fault-injection runs on
@@ -22,7 +22,7 @@ multi-tier storage.
 | S3 access | Core bucket and object operations, multipart uploads, versioning, conditional requests, checksums, and SigV4 authentication; see the [compatibility matrix](docs/guide/s3-compatibility.md) for the supported subset and differences from AWS S3 |
 | Distributed storage | FoundationDB transactions for metadata, failure-domain-aware placement, per-profile erasure coding or replication, and storage nodes with an append-only engine |
 | Storage tiers | Durable tiers, read-through cache tiers that do not carry durability, explicit migration, prefetch, pinning, and automatic tiering |
-| Dataset planning | [Read-only cache estimates](docs/guide/tiering.md#estimate-cache-space-for-a-retained-dataset) for a manifest of retained object versions |
+| Dataset planning and staging | [Read-only cache estimates](docs/guide/tiering.md#estimate-cache-space-for-a-retained-dataset) and experimental [one-shot verification or fill](docs/guide/tiering.md#stage-or-verify-a-retained-dataset) of cache copies for a manifest of retained object versions |
 | Integrity and recovery | Scrubbing, repair, garbage collection, node lifecycle management, and metadata recovery with explicit [restore conditions](docs/guide/backup-restore.md) |
 | Capacity control | Node admission and controller-published backpressure; refused writes return `503 SlowDown` with `Retry-After` |
 

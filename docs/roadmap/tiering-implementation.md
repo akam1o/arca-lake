@@ -21,7 +21,7 @@ control](../../benchmarks/reports/2026-12-15-repeatability.md) also found
 substantial variation in concurrent PUT p99. T4 has an experimental
 [read-only planner](../guide/tiering.md#estimate-cache-space-for-a-retained-dataset);
 RFC review and live scale testing remain open. T5 and the in-process
-batch cursor from T6 support the [0.4.0 development CLI](../guide/tiering.md#stage-or-verify-a-retained-dataset).
+batch cursor from T6 support the [0.4.0 staging CLI](../guide/tiering.md#stage-or-verify-a-retained-dataset).
 Recovery starts a fresh pass over the original manifest. T7 has a local work budget.
 T8 has a single-reader prototype. Persistent jobs, physical reservations
 and automatic reader integration remain proposals.

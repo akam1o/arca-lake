@@ -24,6 +24,7 @@ All 0.x releases are experimental.
 
 | Version | Status |
 | --- | --- |
+| 0.4.x | Experimental: security fixes on a best-effort basis, no guaranteed timeline |
 | 0.3.x | Experimental: security fixes on a best-effort basis, no guaranteed timeline |
 | 0.2.x | Experimental: security fixes on a best-effort basis, no guaranteed timeline |
 | 0.1.x | Experimental: security fixes on a best-effort basis, no guaranteed timeline |

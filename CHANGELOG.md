@@ -1,7 +1,8 @@
 # Changelog
 
+0.4.0 is an experimental pre-release for evaluation and development.
 [0.3.0](https://github.com/akam1o/arca-lake/releases/tag/v0.3.0) was
-published on 2026-12-15 as an experimental pre-release for evaluation and development.
+published on 2026-12-15 as an experimental pre-release.
 0.2.1, a maintenance release of the experimental 0.2 line, was
 published as a pre-release on 2026-11-30 (2026-11-29 23:15 UTC): fixes
 on 0.2.0 with no format, protocol or schema change. 0.2.0, the second
@@ -15,6 +16,14 @@ and operators. Detailed implementation history is preserved in the
 break compatibility).
 
 ## [Unreleased]
+
+## [0.4.0] - 2026-12-20
+
+Experimental pre-release. See the [release notes](docs/release/0.4.0-release-notes.md)
+for the staging workflow, compatibility notes and verification limits.
+Staging still raises foreground GET and PUT p95 beyond the 5% target on
+the test VMs. Long-duration operation and space recovery under
+sustained admission refusal (R-110) remain unverified.
 
 ### Added
 
