@@ -362,6 +362,33 @@ class Release020(unittest.TestCase):
             self.assertEqual(f["archive_commit"], drv.V010_COMMIT)
             self.assertIsNone(f["v020_sha256"])
 
+    def test_prev_release_selects_the_published_pins(self):
+        os.environ["PREV_RELEASE"] = "0.3.0"
+        try:
+            d = load("three_host_validate_030", "three-host-validate.py")
+        finally:
+            del os.environ["PREV_RELEASE"]
+        self.assertEqual(d.V020_COMMIT[:8], "9cfd24b0")
+        self.assertIn(d.V020_SHA256, d.INSTALL_V020)
+        self.assertTrue(d.V020_URL.endswith("/v0.3.0/arca-lake-0.3.0-x86_64-unknown-linux-gnu.tar.gz"))
+        self.assertTrue(d.BIN_V020.endswith("/bin/arca-lake-0.3.0"))
+        self.assertEqual(d.UPGRADE020_STEPS[:2], ["V0-setup-0.3.0", "V1-data-0.3.0"])
+        self.assertEqual([n for n, _ in d.UPGRADE020], d.UPGRADE020_STEPS[1:])
+        f = facts()
+        for h in "abc":
+            f[h].update({"v020_version": "arca-lake 0.3.0", "v020_sha256": d.V020_SHA256,
+                         "v020_archive_sha256": d.V020_ARCHIVE_SHA256, "v020_archive_commit": d.V020_COMMIT,
+                         "v020_archive_binary_sha256": d.V020_SHA256})
+        self.assertEqual(d.preflight_problems(f, "upgrade-020", True, "arca-lake 0.2.0", SOURCE, None), [])
+        f["b"]["v020_version"] = "arca-lake 0.2.0"
+        self.assertEqual(len(d.preflight_problems(f, "upgrade-020", True, "arca-lake 0.2.0", SOURCE, None)), 1)
+        os.environ["PREV_RELEASE"] = "0.2.9"
+        try:
+            with self.assertRaises(SystemExit):
+                load("three_host_validate_029", "three-host-validate.py")
+        finally:
+            del os.environ["PREV_RELEASE"]
+
     def test_the_scenarios_steps(self):
         self.assertEqual([n for n, _ in drv.UPGRADE020], drv.UPGRADE020_STEPS[1:])
         self.assertEqual([n for n, _ in drv.MAIN][-2:], ["11-f4-cleanup-metrics", "12-f2-repair-error-redaction"])

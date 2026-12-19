@@ -24,7 +24,9 @@ requests SigV4-signed with keys from a credentials file.
 `run` is the main scenario (steps 0 to 12; 11 and 12 added for 0.2.1),
 `upgrade` the upgrade from the published 0.1.0 (steps U0 to U9),
 `upgrade-020` the upgrade from the published 0.2.0 (steps V0 to V9; plan:
-docs/verification/0.2.1-three-host-validation.md; needs `fetch-v020`). A judged run sets JUDGED=1 and
+docs/verification/0.2.1-three-host-validation.md; needs `fetch-v020`), or
+from the published release PREV_RELEASE names (0.2.0, 0.2.1 or 0.3.0; plan:
+docs/verification/0.4.0-three-host-validation.md). A judged run sets JUDGED=1 and
 SOURCE_SHA and the binary installed by `install-candidate` from the release
 candidate archive (deploy/release/package.sh; `build` is for rehearsals
 only); it refuses to start if CONTINUE_ON_FAIL or STOP_AFTER is set
@@ -66,7 +68,10 @@ R = f"{ROOT}/run-{RUN_ID}"
 TAG = f"{ROOT}/run-{RUN_ID}/"
 BIN = f"{ROOT}/bin/arca-lake"
 BIN_V010 = f"{ROOT}/bin/arca-lake-0.1.0"
-BIN_V020 = f"{ROOT}/bin/arca-lake-0.2.0"
+# The published release the `upgrade-020` scenario starts from (PREV_RELEASE,
+# default 0.2.0; one of PREV_RELEASES below).
+PREV = os.environ.get("PREV_RELEASE", "0.2.0")
+BIN_V020 = f"{ROOT}/bin/arca-lake-{PREV}"
 OUT = Path(os.environ.get("OUT", str(HERE / "results" / f"v3h020-{RUN_ID}")))
 MARKER = "0.2.0 three-host validation"
 TD = "v3h.arca-lake.invalid"
@@ -105,7 +110,7 @@ MAIN_STEPS = ["0-setup", "1-placement", "1b-schema5-domains", "1c-transport-secu
 UPGRADE_STEPS = ["U0-setup-0.1.0", "U1-data-0.1.0", "U2-storage-nodes", "U3-controllers",
                  "U4-record-failure-domains", "U5-gateways", "U6-rollback-before-finalize",
                  "U7-finalize", "U8-after-finalize", "U9-final"]
-UPGRADE020_STEPS = ["V0-setup-0.2.0", "V1-data-0.2.0", "V2-storage-nodes", "V3-controllers", "V4-gateways",
+UPGRADE020_STEPS = [f"V0-setup-{PREV}", f"V1-data-{PREV}", "V2-storage-nodes", "V3-controllers", "V4-gateways",
                     "V5-after-upgrade", "V6-rollback-and-forward", "V7-final", "V8-f4-cleanup-metrics",
                     "V9-f2-repair-error-redaction"]
 STEP_ORDER = MAIN_STEPS + UPGRADE_STEPS + UPGRADE020_STEPS
@@ -2401,12 +2406,12 @@ def v1():
     v = verify("v1-verify")
     vv = client_sync("versions-verify", "v1-vv", timeout=600)
     ok = not bad and dels > 0 and mp["ok"] and vr["ok"] and v["ok"] and vv["ok"]
-    return result("V1-data-0.2.0", "PASS" if ok else "FAIL",
+    return result(f"V1-data-{PREV}", "PASS" if ok else "FAIL",
                   {"ops": counts(recs), "bad_samples": samples(bad), "deletes_acked": dels,
                    "multipart_failed": mp["failed"], "versioned_failed": vr["failed"],
                    "versions": {"kept": vv["versions"], "markers": vv["markers"], "failed": vv["failed"]},
                    "client": c, "verify": v},
-                  "on 0.2.0: 400-op covering load with deletes, 0 errors, 0 violations; a multipart upload with a "
+                  f"on {PREV}: 400-op covering load with deletes, 0 errors, 0 violations; a multipart upload with a "
                   "replaced part exact; versioned bucket: 8 versions, a delete marker, a permanently deleted version, "
                   "all read back as recorded; verify clean")
 
@@ -2482,7 +2487,7 @@ def v3():
                    "group_check": chk.splitlines(), "verify": v},
                   "follower then leader on the binary under test; after each restart a controller holds a running "
                   "lease within 20 s (windows 25 s); 0 client errors; group check exit 0 (every group recorded since "
-                  "0.2.0 created it); verify clean")
+                  f"{PREV} created it); verify clean")
 
 
 def v4():
@@ -2585,11 +2590,11 @@ def v6():
         start(CONTROLLERS[lead], lead, ctl_cmd(lead))
         ev["rolled_back_controller_leads_after_s"] = led
         # F2 samples while 0.2.0 leads: what it writes is never judged.
-        sample_tasks("V6 0.2.0 leads")
+        sample_tasks(f"V6 {PREV} leads")
         time.sleep(40)  # 0.2.0 leads its passes (health, GC, reconcile) on what 0.2.1 wrote
-        sample_tasks("V6 0.2.0 leads")
+        sample_tasks(f"V6 {PREV} leads")
         ev["leader_at_end"] = status()["leader"]["holder"]
-        ev["alive_on_0.2.0"] = {name: alive(h, name) for h, name, _ in back}
+        ev[f"alive_on_{PREV}"] = {name: alive(h, name) for h, name, _ in back}
         ev["versions"] = versions_lines(versions())
         t_end = ts("c")
     recs = ledger(phase)
@@ -2598,11 +2603,11 @@ def v6():
     # What 0.2.1 wrote, read by 0.2.0: every key and version through gw-c
     # (0.2.0) alone, with c1 (0.2.0) serving its shards; 0.2.0's admin on the
     # metadata.
-    v_old = verify("v6-verify-0.2.0", spec=single_spec("gw-c"))
-    vv_old = client_sync("versions-verify", "v6-vv-0.2.0", timeout=600, spec=single_spec("gw-c"))
+    v_old = verify(f"v6-verify-{PREV}", spec=single_spec("gw-c"))
+    vv_old = client_sync("versions-verify", f"v6-vv-{PREV}", timeout=600, spec=single_spec("gw-c"))
     rc_s, so, se = admin("status", bin=BIN_V020)
     rc_g, go, ge = admin("group check", bin=BIN_V020)
-    ev["admin_0.2.0"] = {"status_rc": rc_s, "group_check_rc": rc_g,
+    ev[f"admin_{PREV}"] = {"status_rc": rc_s, "group_check_rc": rc_g,
                          "group_check": [l for l in redact(go + ge).strip().splitlines() if not l.startswith("20")]}
     sc = scrub(sorted(status()["groups"]))
     for h, name, fn in back:
@@ -2615,28 +2620,28 @@ def v6():
     ev["versions_raw_after_forward"] = vs.splitlines()
     v = verify("v6-verify")
     vv = client_sync("versions-verify", "v6-vv", timeout=600)
-    old_lines = [l for l in ev["versions"] if "software 0.2.0 " in l]
+    old_lines = [l for l in ev["versions"] if f"software {PREV} " in l]
     want_old = {("node", str(IDS["c1"])), ("Controller", follower), ("Gateway", f"gateway@<host-c>:{GW_PORT}")}
-    ev["on_0.2.0"] = sorted(on_version(ev["versions"], "0.2.0"))
-    ok = (all(ev["alive_on_0.2.0"].values()) and led is not None and ev["leader_at_end"] == follower
-          and not viol and gwc_puts > 0 and on_version(ev["versions"], "0.2.0") == want_old
+    ev[f"on_{PREV}"] = sorted(on_version(ev["versions"], PREV))
+    ok = (all(ev[f"alive_on_{PREV}"].values()) and led is not None and ev["leader_at_end"] == follower
+          and not viol and gwc_puts > 0 and on_version(ev["versions"], PREV) == want_old
           and not [l for l in ev["versions"] if l.endswith("below-schema-5")]
           and v_old["ok"] and vv_old["ok"] and rc_s == 0 and rc_g == 0
           and all("findings" in r and r["errors"] == 0 and (r.get("held") or {}).get("unclassified", 1) == 0
                   and not any(x for k, x in r["findings"].items() if k != "UnexpectedShard") for r in sc.values())
           and fwd_ok and v["ok"] and vv["ok"])
     ev.update({"window_s": round(t_end - t, 1), "ops": counts(recs), "violations": len(viol),
-               "gw_c_puts_acked_on_0.2.0": gwc_puts, "lines_on_0.2.0": old_lines,
-               "verify_through_0.2.0_gateway": v_old,
-               "versions_through_0.2.0_gateway": {"kept": vv_old["versions"], "markers": vv_old["markers"],
+               f"gw_c_puts_acked_on_{PREV}": gwc_puts, f"lines_on_{PREV}": old_lines,
+               f"verify_through_{PREV}_gateway": v_old,
+               f"versions_through_{PREV}_gateway": {"kept": vv_old["versions"], "markers": vv_old["markers"],
                                                   "failed": vv_old["failed"]},
                "scrub_mixed": sc, "versions_after_forward": versions_lines(vs), "verify": v,
                "versions_after": {"kept": vv["versions"], "failed": vv["failed"]}})
     return result("V6-rollback-and-forward", "PASS" if ok else "FAIL", ev,
-                  "c1, the follower controller and gw-c back on 0.2.0 serve (PUTs acked through gw-c, 0 violations), "
-                  "the 0.2.0 controller takes the lease within 40 s and still leads 40 s later; status --versions shows "
-                  "exactly c1, that controller and gw-c on 0.2.0 (nothing else), none below schema 5; through gw-c alone every acked object and every recorded "
-                  "version reads back; 0.2.0's admin status and group check exit 0; a scrub: 0 errors, 0 unclassified, "
+                  f"c1, the follower controller and gw-c back on {PREV} serve (PUTs acked through gw-c, 0 violations), "
+                  f"the {PREV} controller takes the lease within 40 s and still leads 40 s later; status --versions shows "
+                  f"exactly c1, that controller and gw-c on {PREV} (nothing else), none below schema 5; through gw-c alone every acked object and every recorded "
+                  f"version reads back; {PREV}'s admin status and group check exit 0; a scrub: 0 errors, 0 unclassified, "
                   "no damage; forward again: every process on the binary under test, verify and versions clean")
 
 
@@ -2652,7 +2657,7 @@ def v7():
     return final_check("V7-final", rule)
 
 
-UPGRADE020 = [("V1-data-0.2.0", v1), ("V2-storage-nodes", v2), ("V3-controllers", v3), ("V4-gateways", v4),
+UPGRADE020 = [(f"V1-data-{PREV}", v1), ("V2-storage-nodes", v2), ("V3-controllers", v3), ("V4-gateways", v4),
               ("V5-after-upgrade", v5), ("V6-rollback-and-forward", v6), ("V7-final", v7),
               ("V8-f4-cleanup-metrics", lambda: step_f4("V8-f4-cleanup-metrics")),
               ("V9-f2-repair-error-redaction", lambda: step_f2("V9-f2-repair-error-redaction"))]
@@ -2706,12 +2711,24 @@ V010_ARCHIVE = "arca-lake-0.1.0-x86_64-unknown-linux-gnu.tar.gz"
 V010_ARCHIVE_SHA256 = "975c036c6fa0a479b2bd0a0e6c313fd0dc5d83bcfb29ed9a2f730f2611c8de83"
 V010_URL = f"https://github.com/akam1o/arca-lake/releases/download/v0.1.0/{V010_ARCHIVE}"
 V010_COMMIT = "5601018a92b2eb9eb4c9106b43a637545056963c"
-# The published v0.2.0 (scenario upgrade-020).
-V020_ARCHIVE = "arca-lake-0.2.0-x86_64-unknown-linux-gnu.tar.gz"
-V020_ARCHIVE_SHA256 = "ac5e93836f9261bcba75a65f94943f617f3da6418afd135e734283f4dc05e7ef"
-V020_SHA256 = "d2d1dc6d280724b87e459b716a73f0e3676c5d97b9a3bb0f59bbbbbb73ea696f"
-V020_URL = f"https://github.com/akam1o/arca-lake/releases/download/v0.2.0/{V020_ARCHIVE}"
-V020_COMMIT = "d3d013c14671f52a6bdc5391b2f95cf62927fb06"
+# Published releases scenario upgrade-020 can start from: archive SHA-256,
+# binary SHA-256 and source commit (each release's readiness record).
+PREV_RELEASES = {
+    "0.2.0": ("ac5e93836f9261bcba75a65f94943f617f3da6418afd135e734283f4dc05e7ef",
+              "d2d1dc6d280724b87e459b716a73f0e3676c5d97b9a3bb0f59bbbbbb73ea696f",
+              "d3d013c14671f52a6bdc5391b2f95cf62927fb06"),
+    "0.2.1": ("b5acf8eebb5358d4f0d0b404c572c735a77d92f31361c608fbdae322540a2429",
+              "d0dd35c2964d1174a00d0b09acc5e4539eaf7848b8a9439651dc7c3dc73feb5a",
+              "868f7bd35b40efaa843f7fd0f5288bbd27b8cc6c"),
+    "0.3.0": ("a949c564c2f97522b304d0d2f943273932c89129aff1474c6ab6c74c67da8d95",
+              "5a164249029d64b70cf4457fdcd6606a8f54bf4f885317348cd8e3428b90b634",
+              "9cfd24b06461f7562e38dc9c0dde4d6e2d91618e"),
+}
+if PREV not in PREV_RELEASES:
+    sys.exit(f"PREV_RELEASE {PREV} is not one of {sorted(PREV_RELEASES)}")
+V020_ARCHIVE = f"arca-lake-{PREV}-x86_64-unknown-linux-gnu.tar.gz"
+V020_ARCHIVE_SHA256, V020_SHA256, V020_COMMIT = PREV_RELEASES[PREV]
+V020_URL = f"https://github.com/akam1o/arca-lake/releases/download/v{PREV}/{V020_ARCHIVE}"
 FREE_MARGIN = 5 << 30  # free space required beyond the put budget, bytes
 
 # Run on each host with `python3 -I -` (the archive is untrusted data: it is
@@ -2769,7 +2786,7 @@ def binary_facts():
     facts = {}
     for h in "abc":
         _, out, err = ssh(h, f"python3 -I - {ROOT} {BIN} {BIN_V010} {ROOT}/v010-dl/{V010_ARCHIVE} "
-                             f"{BIN_V020} {ROOT}/v020-dl/{V020_ARCHIVE}", input=FACTS_SCRIPT)
+                             f"{BIN_V020} {ROOT}/v{PREV.replace('.', '')}-dl/{V020_ARCHIVE}", input=FACTS_SCRIPT)
         try:
             facts[h] = json.loads(out.strip().splitlines()[-1])
         except (ValueError, IndexError):
@@ -2815,11 +2832,11 @@ def preflight_problems(facts, scenario, judged, expect_version, source_sha="", b
         if scenario == "upgrade-020":
             if (f.get("v020_archive_sha256") != V020_ARCHIVE_SHA256 or f.get("v020_archive_commit") != V020_COMMIT
                     or f.get("v020_archive_binary_sha256") != V020_SHA256):
-                why.append(f"host {h}: the 0.2.0 archive is missing or not the published one "
+                why.append(f"host {h}: the {PREV} archive is missing or not the published one "
                            f"({str(f.get('v020_archive_sha256'))[:16]}, commit {f.get('v020_archive_commit')}): "
                            "run fetch-v020")
-            if f.get("v020_sha256") != V020_SHA256 or f.get("v020_version") != "arca-lake 0.2.0":
-                why.append(f"host {h}: the 0.2.0 binary is not the published one ({f.get('v020_version')}, "
+            if f.get("v020_sha256") != V020_SHA256 or f.get("v020_version") != f"arca-lake {PREV}":
+                why.append(f"host {h}: the {PREV} binary is not the published one ({f.get('v020_version')}, "
                            f"{str(f.get('v020_sha256'))[:16]})")
         if budget_mib is not None:
             need = int(budget_mib * (1 << 20)) + FREE_MARGIN
@@ -2873,7 +2890,7 @@ def run(scenario):
         sys.exit("refused: " + "; ".join(problems))
     stopped = None  # the step whose FAIL stopped the sequence
     first, steps = {"run": ("0-setup", MAIN), "upgrade": ("U0-setup-0.1.0", UPGRADE),
-                    "upgrade-020": ("V0-setup-0.2.0", UPGRADE020)}[scenario]
+                    "upgrade-020": (f"V0-setup-{PREV}", UPGRADE020)}[scenario]
     BIN_VERSION["a"] = meta["binaries"]["a"].get("version") or ""
     # F2 sampling from the start; each sample records the leader's binary
     # (upgrade-020: only what a leader on the binary under test wrote is judged).
@@ -2922,8 +2939,8 @@ def fetch_v010():
 
 
 def fetch_v020():
-    """As `fetch_v010` for the published v0.2.0 (BIN_V020)."""
-    fetch_release("0.2.0", f"{ROOT}/v020-dl", V020_ARCHIVE, V020_URL, V020_ARCHIVE_SHA256, INSTALL_V020, BIN_V020)
+    """As `fetch_v010` for the published PREV_RELEASE (BIN_V020)."""
+    fetch_release(PREV, f"{ROOT}/v{PREV.replace('.', '')}-dl", V020_ARCHIVE, V020_URL, V020_ARCHIVE_SHA256, INSTALL_V020, BIN_V020)
 
 
 def fetch_release(version, dl, archive, url, archive_sha256, install, dest):
