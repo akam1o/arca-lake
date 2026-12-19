@@ -102,7 +102,8 @@ break compatibility).
   population can still exceed the limit under concurrent writes.
 - GC checks every retired chunk ID against its generation and index
   before deleting any shards of that generation. A misplaced record
-  could previously redirect deletion to a live overwrite.
+  could previously redirect deletion to a live overwrite. Such a
+  generation is left in place and counted as `skipped_referenced`.
 - Garbage collection checks the retirement time in the generation header
   before removing multipart references or deleting shards. A stale queue
   timestamp can no longer bypass the grace period.

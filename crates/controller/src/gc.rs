@@ -119,17 +119,17 @@ pub struct GcReport {
     pub collected: usize,
     /// Shard deletions issued.
     pub shards_deleted: usize,
-    /// Generations in the retired queue that turned out to be referenced or
-    /// not retiring; left untouched. Any non-zero value is an invariant
-    /// violation worth investigating.
+    /// Generations in the retired queue that turned out to be referenced,
+    /// not retiring or to have inconsistent chunk records; left untouched.
+    /// Any non-zero value is an invariant violation worth investigating.
     pub skipped_referenced: usize,
     /// Generations skipped because a member was unreachable or a metadata
     /// outcome was unknown (retried next pass).
     pub deferred: usize,
     /// The batch read a full page of the queue: more follows it.
     pub more: bool,
-    /// Queue entries removed because no retiring generation claimed them
-    /// (header gone or retired at another time). Not counted as collected.
+    /// Queue entries removed because their generation's header is gone.
+    /// Not counted as collected.
     pub stale_entries: usize,
 }
 
@@ -347,6 +347,12 @@ async fn collect_one_inner<S: KvStore>(
     let (chunks, cached) = match verified {
         Ok(Verification::Ready(chunks, cached)) => (chunks, cached),
         Ok(Verification::Referenced) => return Ok(Outcome::Referenced),
+        Ok(Verification::Inconsistent(why)) => {
+            // Leave it to an operator without stopping the rest of the batch.
+            let g = arca_lake_metadata::ops::compat::hex(generation);
+            tracing::warn!(generation = %g, why, "gc: retired generation left untouched");
+            return Ok(Outcome::Referenced);
+        }
         Ok(Verification::NotDue) => return Ok(Outcome::Deferred),
         Ok(Verification::Missing) => return Ok(Outcome::Stale),
         Err(e) if is_deferrable(&e) => return Ok(Outcome::Deferred),
@@ -527,6 +533,7 @@ fn is_deferrable(e: &MetaError) -> bool {
 enum Verification {
     Ready(Vec<ChunkRecord>, Vec<(u32, CachePlacement)>),
     Referenced,
+    Inconsistent(&'static str),
     NotDue,
     Missing,
 }
@@ -595,10 +602,11 @@ async fn verify_unreferenced<S: KvStore>(
                 // different generation. Validate the whole batch first;
                 // aborted writes can have sparse indices.
                 let chunk: ChunkRecord = decode(&v)?;
-                let index = keys::chunk_index_from(&key)
-                    .ok_or_else(|| MetaError::Codec("invalid retired chunk key".into()))?;
+                let Some(index) = keys::chunk_index_from(&key) else {
+                    return Ok(Verification::Inconsistent("invalid retired chunk key"));
+                };
                 if chunk.chunk_id != arca_lake_common::chunk_id(generation, index) {
-                    return Err(MetaError::Codec("misplaced retired chunk".into()));
+                    return Ok(Verification::Inconsistent("misplaced retired chunk"));
                 }
                 out.push(chunk);
             }

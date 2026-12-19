@@ -94,9 +94,6 @@ async fn pending_generation_is_never_collected_before_its_lease_whatever_the_gra
 
 #[tokio::test]
 async fn retired_chunk_cannot_redirect_gc_to_the_live_overwrite() {
-    use arca_lake_controller::ControlError;
-    use arca_lake_metadata::MetaError;
-
     let c = cluster(1).await;
     let opts = PutOptions::default();
     s3::put(&c.backend, BUCKET, "obj", payload(2 << 20, 1), &opts)
@@ -117,22 +114,21 @@ async fn retired_chunk_cannot_redirect_gc_to_the_live_overwrite() {
     tx.commit().await.unwrap();
 
     let due = now_ms() + 120_000;
-    let result = gc::run_once(c.meta.as_ref(), &c.clients, due, 0, 10).await;
+    let report = gc::run_once(c.meta.as_ref(), &c.clients, due, 0, 10)
+        .await
+        .unwrap();
     assert_eq!(c.total_shards().await, baseline);
-    assert!(matches!(
-        result,
-        Err(ControlError::Meta(MetaError::Codec(_)))
-    ));
+    assert_eq!((report.collected, report.skipped_referenced), (0, 1));
     assert_eq!(s3::get(&c.backend, BUCKET, "obj").await.unwrap().0, data);
     let mut tx = c.meta.begin().await.unwrap();
     assert_eq!(tx.get(&last).await.unwrap().unwrap(), foreign);
     let first = tx.get(&keys::gen_chunk(&old, 0)).await.unwrap().unwrap();
     tx.set(&last, &first);
     tx.commit().await.unwrap();
-    assert!(matches!(
-        gc::run_once(c.meta.as_ref(), &c.clients, due, 0, 10).await,
-        Err(ControlError::Meta(MetaError::Codec(_)))
-    ));
+    let report = gc::run_once(c.meta.as_ref(), &c.clients, due, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!((report.collected, report.skipped_referenced), (0, 1));
     assert_eq!(c.total_shards().await, baseline);
     let mut tx = c.meta.begin().await.unwrap();
     tx.set(&last, &saved);
@@ -140,10 +136,10 @@ async fn retired_chunk_cannot_redirect_gc_to_the_live_overwrite() {
     malformed.push(0);
     tx.set(&malformed, &saved);
     tx.commit().await.unwrap();
-    assert!(matches!(
-        gc::run_once(c.meta.as_ref(), &c.clients, due, 0, 10).await,
-        Err(ControlError::Meta(MetaError::Codec(_)))
-    ));
+    let report = gc::run_once(c.meta.as_ref(), &c.clients, due, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!((report.collected, report.skipped_referenced), (0, 1));
     assert_eq!(c.total_shards().await, baseline);
     let mut tx = c.meta.begin().await.unwrap();
     tx.clear(&malformed);
@@ -153,6 +149,50 @@ async fn retired_chunk_cannot_redirect_gc_to_the_live_overwrite() {
     assert_eq!(report.shards_deleted, 6);
     assert_eq!(c.total_shards().await, 3);
     assert_eq!(s3::get(&c.backend, BUCKET, "obj").await.unwrap().0, data);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_misplaced_retired_chunk_does_not_stop_the_rest_of_the_batch() {
+    let c = cluster(1).await;
+    let opts = PutOptions::default();
+    let mut old = Vec::new();
+    for (i, key) in ["bad", "good"].into_iter().enumerate() {
+        s3::put(&c.backend, BUCKET, key, payload(200 << 10, 1), &opts)
+            .await
+            .unwrap();
+        old.push(c.manifest(BUCKET, key).await.pointer.generation);
+        s3::put(
+            &c.backend,
+            BUCKET,
+            key,
+            payload(200 << 10, 2 + i as u64),
+            &opts,
+        )
+        .await
+        .unwrap();
+    }
+    let live = c.manifest(BUCKET, "bad").await.pointer.generation;
+    let mut tx = c.meta.begin().await.unwrap();
+    let foreign = tx.get(&keys::gen_chunk(&live, 0)).await.unwrap().unwrap();
+    tx.set(&keys::gen_chunk(&old[0], 0), &foreign);
+    tx.commit().await.unwrap();
+    let baseline = c.total_shards().await;
+
+    let due = now_ms() + 120_000;
+    let report = gc::run_once(c.meta.as_ref(), &c.clients, due, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!((report.collected, report.skipped_referenced), (1, 1));
+    assert_eq!(c.total_shards().await, baseline - report.shards_deleted);
+    let mut tx = c.meta.begin().await.unwrap();
+    assert!(tx.get(&keys::gen_header(&old[0])).await.unwrap().is_some());
+    assert!(tx.get(&keys::gen_header(&old[1])).await.unwrap().is_none());
+    drop(tx);
+    assert_eq!(
+        s3::get(&c.backend, BUCKET, "bad").await.unwrap().0,
+        payload(200 << 10, 2)
+    );
     c.shutdown().await;
 }
 
