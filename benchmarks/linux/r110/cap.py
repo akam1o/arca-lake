@@ -122,6 +122,12 @@ base's node reads), P1's refusal rule (R5a, the scenario) and R6 to R9 are
 kept; P2's admission course is recorded (a refusal adds no record the bound
 does not count). P3 keeps the rules above. A run without the revision
 keeps them all; a replay of one under it is diagnostic only.
+
+A stage 4 run in the refusal-first order (its timeline's ``order``,
+docs/verification/r110-refusal-first-p1.md) has P1R in place of P1: the
+fill's refusal before D1, the refusal's bracket, a progress witness inside
+it (the gate's row 13a) and the drain witness above without R5a's
+refusal-free rule. Every other timeline keeps P1.
 """
 
 import bisect
@@ -156,6 +162,9 @@ PHASES = {"P1": ("4",), "P2": ("5",), "P3": ("5-tail", "6")}
 REFUSAL_FREE = ("P1",)
 # The phases the cohort accounting revision measures by its bound.
 ACCT_PHASES = ("P1", "P2")
+# Stage 4's refusal-first order (docs/verification/r110-refusal-first-p1.md):
+# its timeline's mark. P1 of such a timeline is P1R (``phase_refusal_first``).
+REFUSAL_FIRST = "refusal-first"
 ADMISSION = "arca_gateway_admission_state"
 
 CONTROLLER = "controller"
@@ -412,6 +421,11 @@ def accounted(cfg):
     return (cfg or {}).get("cohort_accounting") == c3.ACCT_REVISION
 
 
+def refusal_first(tl):
+    """Whether stage 4 ran in the refusal-first order (its timeline's mark)."""
+    return ((tl or {}).get("4") or {}).get("order") == REFUSAL_FIRST
+
+
 def cohort_ops(records, stages):
     """The op_ids of the phase's cohort (``_deletes``'s operations)."""
     intents, outcomes = {}, {}
@@ -426,13 +440,21 @@ def cohort_ops(records, stages):
                        and o["result"] in ("refused", "not-sent") for i in its)}
 
 
-def phase_accounted(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v, smoke, out, n, t_s, t_last):
+def cohort_bound(samples, records, cfg, nodes, stages, smoke, t_s, v):
+    """The cohort accounting's bound of the phase's deletes."""
+    return accounting.Bound(samples, [records] + (list(smoke) if smoke is not None else [None]),
+                            cohort_ops(records, stages), t_s, cfg, nodes, v["interval_s"] * 1000,
+                            v["max_gap_factor"])
+
+
+def phase_accounted(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v, smoke, out, n, t_s, t_last,
+                    b=None):
     """P1 or P2 under the cohort accounting revision (the module's text)."""
     iv, gap = v["interval_s"] * 1000, v["max_gap_factor"]
     floor_s = GC_GRACE_S + cfg["settings"]["reclaim_retention_secs"]
     need = RECORDS_PER_OBJECT * n
-    b = accounting.Bound(samples, [records] + (list(smoke) if smoke is not None else [None]),
-                         cohort_ops(records, stages), t_s, cfg, nodes, iv, gap)
+    if b is None:
+        b = cohort_bound(samples, records, cfg, nodes, stages, smoke, t_s, v)
     if b.problems:
         out["problems"] += [f"the cohort's bound: {x}" for x in b.problems]
         return out
@@ -488,6 +510,124 @@ def phase_accounted(ix, samples, records, tl, cfg, nodes, gateways, name, stages
     return out
 
 
+def _refused(x):
+    return type(x) in (int, float) and x >= 3
+
+
+def refusal_onset(samples, t0, t1):
+    """The refusal in force at ``t1``: ``(onset, earlier)``, the end of
+    gateway0's first rejecting read (admission state 3 or more) after its
+    last read in [t0, t1] that did not reject, and the number of earlier
+    refusals in [t0, t1] that ended; onset None when the last read in
+    [t0, t1] does not reject."""
+    pts = judge.series(samples, "gateway0", ADMISSION, t0, t1)
+    if not pts or not _refused(pts[-1][1]):
+        return None, None
+    k = max((i for i, (_, x) in enumerate(pts) if not _refused(x)), default=-1)
+    earlier = sum(1 for i in range(1, k + 1) if _refused(pts[i - 1][1]) and not _refused(pts[i][1]))
+    return pts[k + 1][0], earlier
+
+
+def refusal_first_progress(samples, ix, b, nodes, window, need, base_ms, v):
+    """P1R's progress witness (r110-refusal-first-p1.md §4.5): the earliest
+    controller read wholly inside the refusal bracket whose bound reaches
+    ``c1a_min_fraction`` of ``need``, with GC collecting inside the bracket,
+    the bracket clean (``rehearsal_window_clean``: per-metric coverage,
+    restarts, leadership, fences, reclaim refusals and errors unchanged
+    across it from outside) and R5's window checks from the base to the
+    read. ``evaluable`` False: unknown, never "no progress"."""
+    iv, gap = v["interval_s"] * 1000, v["max_gap_factor"]
+    lo, hi = window
+    want = v["c1a_min_fraction"] * need
+    out = {"needed": want, "found": False, "problems": []}
+    last_why = "no controller read inside the refusal"
+    for began, t, vals in b.ctl.rows:
+        if began < lo or t > hi or RECLAIMED not in vals:
+            continue
+        lb, parts, last_why = b.at(t, vals[RECLAIMED]["value"])
+        if last_why is not None:
+            continue
+        out["last_inside_ms"], out["last_inside_lower_bound"] = t, lb
+        if lb >= want:
+            out.update(found=True, ms=t, lower_bound=lb, accounting=parts)
+            break
+    if not out["found"]:
+        # No progress is a finding only when the bound is known at a read
+        # ending within one interval of the bracket's end.
+        if last_why is not None:
+            out["problems"].append(f"the bound not known at the last controller read inside the refusal: {last_why}")
+        elif hi - out["last_inside_ms"] > iv:
+            out["problems"].append(f"the last controller read with a known bound ended "
+                                   f"{(hi - out['last_inside_ms']) / 1000:.0f} s before the refusal's bracket ended")
+    if not rehearsal_window_clean(samples, nodes, lo, hi, iv, gap):
+        out["problems"].append("the refusal's bracket not clean (coverage, a restart, leadership, a fence, or "
+                               "reclaim refusals or errors across it)")
+    gc = "arca_controller_gc_collected_total"
+    pts = [(t, vals[gc]["value"]) for began, t, vals in b.ctl.rows if lo <= began and t <= hi and gc in vals]
+    if not judge.covered(pts, lo, hi, iv, gap) or pts[-1][1] <= pts[0][1]:
+        out["problems"].append("no GC collection shown inside the refusal")
+    if out["found"]:
+        out["problems"] += [f"to the progress read: {x}" for x in window_problems(ix, nodes, base_ms, out["ms"], iv,
+                                                                                   gap)]
+    out["evaluable"] = not out["problems"]
+    return out
+
+
+def phase_refusal_first(ix, samples, records, tl, cfg, nodes, gateways, v, smoke, out, n, t_s, t_last, t_ack):
+    """P1R, P1 of a refusal-first stage 4 (r110-refusal-first-p1.md §4):
+    the refusal's first rejecting read before D1's first request, its
+    bracket (``refusal_first_window``), the progress witness
+    (``refusal_first_progress``) and the drain witness (``phase_accounted``
+    without R5a's refusal-free rule). A later refusal is recorded
+    (``later_refusal``), never joined to the bracket."""
+    iv, gap = v["interval_s"] * 1000, v["max_gap_factor"]
+    out["order"] = REFUSAL_FIRST
+    s4 = tl.get("4") or {}
+    if not accounted(cfg):
+        out["problems"].append("P1R needs the cohort accounting revision")
+        return out
+    if tuple(gateways) != ("gateway0",):
+        out["problems"].append(f"P1R: one gateway only, not {list(gateways)}")
+        return out
+    start, fill = s4.get("refusal_start_ms"), s4.get("fill_start_ms")
+    seen, earlier = (None, None) if fill is None else refusal_onset(samples, fill, t_s - 1)
+    out["fill_refusals_ended"] = earlier
+    if seen is None:
+        out["problems"].append("the refusal's first rejecting read did not end before D1's first request")
+        return out
+    if start != seen:
+        out["problems"].append(f"stage 4's recorded refusal start {start} is not the onset of the refusal in force "
+                               f"at D1's first request ({seen})")
+        return out
+    stop = s4.get("refusal_end_ms") or s4.get("end_ms")
+    window = None if stop is None else refusal_first_window(samples, start, stop, t_s, v)
+    if window is None:
+        out["problems"].append(f"no continuous refusal of at least {v['c1a_min_refusal_s']} s bracketing D1's first "
+                               "request")
+        return out
+    out.update(refusal_bracket_ms=list(window), refusal_bracket_s=(window[1] - window[0]) / 1000)
+    out["early_reclaim_possible"] = t_ack is not None and t_ack - t_s >= \
+        (GC_GRACE_S + accounting.earliest_reclaim_s(cfg)) * 1000 - accounting.DELTA_MS
+    b = cohort_bound(samples, records, cfg, nodes, ("4",), smoke, t_s, v)
+    out = phase_accounted(ix, samples, records, tl, cfg, nodes, gateways, "P1R", ("4",), v, smoke, out, n, t_s,
+                          t_last, b=b)
+    if b.problems:
+        return out
+    out["bracket_passes"] = [p["records"] for p in _passes(ix, nodes, window[0], window[1])]
+    out["progress"] = refusal_first_progress(samples, ix, b, nodes, window, RECORDS_PER_OBJECT * n, out["base_ms"], v)
+    # A later refusal adds no record to reclaim (the gateway refuses before
+    # any shard exists): recorded for the drain, never joined to the bracket.
+    until = max(s4.get("end_ms") or 0, out.get("end_ms") or 0)
+    pts = ix.series("gateway0", ADMISSION, window[1], until)
+    out["admission_course"] = {"gateway0": [p for i, p in enumerate(pts) if i == 0 or p[1] != pts[i - 1][1]]}
+    k = next((i for i, (_, x) in enumerate(pts) if not _refused(x)), len(pts))
+    # None: not known (no end recorded, or the state not sampled to it).
+    out["later_refusal"] = any(_refused(x) for _, x in pts[k:]) if until > window[1] and \
+        judge.covered(pts, window[1], until, iv, gap) else None
+    out["evaluable"] = not out["problems"]
+    return out
+
+
 def phase(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v, smoke=None):
     """One cohort's drain by R1 to R6 (``evaluable`` and its ``problems``)."""
     iv, gap = v["interval_s"] * 1000, v["max_gap_factor"]
@@ -500,6 +640,9 @@ def phase(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v, smoke
         return out
     need = RECORDS_PER_OBJECT * n
     out["records_expected"] = need
+    if name == "P1" and refusal_first(tl):
+        return phase_refusal_first(ix, samples, records, tl, cfg, nodes, gateways, v, smoke, out, n, t_s, t_last,
+                                   t_ack)
     if accounted(cfg) and name in ACCT_PHASES:
         return phase_accounted(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v, smoke, out, n,
                                t_s, t_last)
@@ -633,6 +776,18 @@ def gate(analysis, tl, cfg):
         out["14"] = _verdict(None if t14 is None else t14 <= LIMITS["14"], t14_s=t14, limit_s=LIMITS["14"])
     else:
         out["13"] = out["14"] = _verdict(None, reason="P1 not evaluable", problems=p1.get("problems"))
+    if refusal_first(tl):
+        # 13a: D1's progress inside the refusal (P1R's progress witness).
+        pr = p1.get("progress") or {}
+        if not p1.get("evaluable") or not pr.get("evaluable"):
+            out["13a"] = _verdict(None, reason="P1R or its progress witness not evaluable",
+                                  problems=(p1.get("problems") or []) + (pr.get("problems") or []),
+                                  progress_found=pr.get("found"), lower_bound=pr.get("lower_bound"))
+        else:
+            lb = pr.get("lower_bound") if pr["found"] else pr.get("last_inside_lower_bound")
+            out["13a"] = _verdict(pr["found"], bracket_s=p1["refusal_bracket_s"], lower_bound=lb,
+                                  needed=pr["needed"], margin=lb / pr["needed"] if lb is not None else None,
+                                  bracket_passes=p1.get("bracket_passes"))
     stages = {}
     for st in ("1", "2", "3", "4", "5", "6", "7"):
         x = tl.get(st) or {}
