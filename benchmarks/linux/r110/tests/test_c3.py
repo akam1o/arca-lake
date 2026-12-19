@@ -12,6 +12,7 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from r110 import budget, campaign as c3, candidate, common, driver, evidence, gate, judge, remote
@@ -378,7 +379,7 @@ class Ledger(unittest.TestCase):
                "verdict": "MET", "s1_run_id": cfg["run_id"], "s1_config_sha256": "c" * 64, "cap_run_id": cap1,
                "cap_result_sha256": last.get(cap1, {}).get("result_sha256"), "m_run_id": m,
                "m_result_sha256": last.get(m, {}).get("result_sha256"),
-               "capacity_identity": {"path": ident, "sha256": hashlib.sha256(open(ident, "rb").read()).hexdigest()}}
+               "capacity_identity": {"path": ident, "sha256": hashlib.sha256(Path(ident).read_bytes()).hexdigest()}}
         rec.update(change)
         raw = json.dumps(rec).encode()
         p = os.path.join(self.tmp.name, f"gate-{hashlib.sha256(raw).hexdigest()}.json")
@@ -537,11 +538,11 @@ class Ledger(unittest.TestCase):
         with self.assertRaisesRegex(c3.Refused, "created once"):
             c3.init(self.path, "2027-01-02T00:00:00+00:00")
         # The ledger itself is never overwritten, its sidecar gone or not.
-        raw = open(self.path, "rb").read()
+        raw = Path(self.path).read_bytes()
         shutil.rmtree(c3.heads_dir(self.path))
         with self.assertRaisesRegex(c3.Refused, "created once"):
             c3.init(self.path, "2027-01-02T00:00:00+00:00")
-        self.assertEqual(open(self.path, "rb").read(), raw)
+        self.assertEqual(Path(self.path).read_bytes(), raw)
         self.assertEqual(a, {"seq": 1, "sha256": c3._sha(raw)})
         with self.assertRaisesRegex(c3.Refused, "not a directory"):
             c3.init(os.path.join(self.tmp.name, "nowhere", "x.jsonl"), "t")
@@ -550,7 +551,7 @@ class Ledger(unittest.TestCase):
         m1 = self.cfg("m1")
         self.claim(m1, "preflight")
         a = self.approval(m1)  # names the head after m1's preflight
-        raw = open(self.path, "rb").read()
+        raw = Path(self.path).read_bytes()
         lines = raw.splitlines(keepends=True)
         # Truncated (its last line removed): its sidecar says so.
         with open(self.path, "wb") as f:
@@ -581,7 +582,7 @@ class Ledger(unittest.TestCase):
         a = self.approval(m1)
         c3.claim(m1, "run", a, self.tools, ZERO, "t", self.root)
         self.finish(m1, c3.INCOMPLETE)
-        lines = open(self.path, "rb").read().splitlines(keepends=True)
+        lines = Path(self.path).read_bytes().splitlines(keepends=True)
         with open(self.path, "wb") as f:
             f.write(lines[0])
         other = os.path.join(self.tmp.name, "evidence-2")
@@ -641,13 +642,13 @@ class Ledger(unittest.TestCase):
     def test_an_orphan_sidecar_wedges_and_its_repair_clears_it(self):
         m1 = self.cfg("m1")
         self.claim(m1, "preflight")
-        before = open(self.path, "rb").read()
+        before = Path(self.path).read_bytes()
         self.crash_after_the_sidecar(m1, "run")
         self.refused(m1, "run", text="sidecar")  # wedged, fail closed
         rec = c3.repair_orphan_sidecar(m1)
         self.assertEqual(rec["removed"], "00000003")
         self.assertEqual(rec["ledger_head"], self.head())
-        self.assertEqual(open(self.path, "rb").read(), before)  # no line changed
+        self.assertEqual(Path(self.path).read_bytes(), before)  # no line changed
         # The failed claim spent nothing: the run is claimed as before.
         self.assertEqual(self.claim(m1, "run")["slot"], 1)
         with self.assertRaisesRegex(c3.Refused, "no repair"):
@@ -713,7 +714,7 @@ class Ledger(unittest.TestCase):
     def test_a_broken_or_torn_ledger_refuses_everything(self):
         m1 = self.cfg("m1")
         self.claim(m1)
-        raw = open(self.path, "rb").read()
+        raw = Path(self.path).read_bytes()
         with open(self.path, "wb") as f:
             f.write(raw[:-1])  # torn
         self.refused(self.cfg("m2"), text="torn")

@@ -1037,6 +1037,18 @@ class RefusalWindow(unittest.TestCase):
         rows[-1]["started_wall_ms"] = float("nan")
         self.assertIsNone(cap.refusal_first_window(rows, 15000, 690000, 16000, judge.VALUES))
 
+    def test_malformed_gateway_read_is_not_a_gap_or_a_recovery(self):
+        rows = [{"target": "gateway0", "status": "ok", "started_wall_ms": t - 1000,
+                 "ended_wall_ms": t, "values": {cap.ADMISSION: {"value": 3}}}
+                for t in range(15000, 645001, 15000)]
+        # Even the prefix is already long enough. A boolean must not act
+        # as recovery, nor a broken values container as a missing family.
+        for change in ({"values": {cap.ADMISSION: {"value": False}}},
+                       {"values": []}, {"values": None}, {"target": None}):
+            with self.subTest(change=change):
+                self.assertIsNone(cap.refusal_first_window(rows[:-1] + [rows[-1] | change],
+                                                           15000, 690000, 16000, judge.VALUES))
+
 
 class RefusalFirst(td.EngineBase):
     """D13 candidate order, never a campaign configuration."""

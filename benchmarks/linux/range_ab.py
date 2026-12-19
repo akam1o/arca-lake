@@ -1,11 +1,13 @@
 """One fresh single-tier cluster per trial. Writes disposable S3 buckets."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
 import math
 import random
+import re
 import statistics
 import subprocess
 import tempfile
@@ -25,6 +27,10 @@ ORDER = (4, 1, 1, 4, 4, 1)
 REPEATS = range(len(ORDER), 2 * len(ORDER))
 FIXED_WRITES, FIXED_READS = 256, 6144
 PHASES = ("shard_write", "append", "commit", "total")
+PRESSURE = tuple(f"arca_gateway_{name}" for name in (
+    "admission_state", "admission_record_age_seconds", "admission_rejected_total",
+    "admission_throttled_total", "node_capacity_refusals_total", "meta_txn_conflicts_total",
+    "meta_txn_exhausted_total", "node_rpc_exhausted_total"))
 
 
 def ranges(seed, count=READS):
@@ -105,8 +111,26 @@ def put_snapshot(url):
     keys = {p: [f'arca_gateway_put_phase_seconds_{field}{{phase="{p}"{label}}}'
                 for field, label in (("count", ""), ("sum", ""), ("bucket", ',le="0.05"'))]
             for p in PHASES}
-    raw = replay.scrape(url, {k for names in keys.values() for k in names}, float)
-    return {p: [raw[k] for k in names] for p, names in keys.items()}
+    raw = replay.scrape(url, {k for names in keys.values() for k in names}, float, optional=PRESSURE)
+    snapshot = {p: [raw[k] for k in names] for p, names in keys.items()}
+    snapshot["pressure"] = {k: raw[k] for k in PRESSURE if k in raw}
+    return snapshot
+
+
+@contextmanager
+def writer_diagnostics(url, before, period, phase):
+    """Preserve the client failure even when the final scrape is unavailable."""
+    try:
+        yield
+    except (ValueError, subprocess.SubprocessError) as error:
+        if before is not None:
+            try:
+                after = put_snapshot(url)["pressure"]
+            except (ValueError, OSError) as exc:
+                after = type(exc).__name__
+            error.add_note(f"seed={period.get('seed')} position={period.get('position')} phase={phase} "
+                           f"before={before['pressure']} after={after}")
+        raise
 
 
 def put_delta(before, after):
@@ -183,15 +207,20 @@ def layout_and_seed(index):
     return ORDER[index] * MIB, 1 + index // 2
 
 
-def trial(args):
+def trial(args, periods=None):
     args.node, args.controller = [], None
-    chunk, seed = layout_and_seed(args.index)
+    if periods:
+        seed = periods[0]["seed"]
+        sources = [f'{periods[0]["cluster"]}-data{layout}' for layout in (4, 1)]
+        writers = [p[k] for p in periods for k in ("control", "paired")]
+    else:
+        chunk, seed = layout_and_seed(args.index)
+        data, control, paired = (f"{args.prefix}-{name}" for name in ("data", "control", "paired"))
+        sources = [data, f"{args.prefix}-small"] if args.source_metrics else [data]
+        writers = [control, paired]
     fixed = args.source_endpoint is not None
-    writes, reads = (FIXED_WRITES, FIXED_READS) if fixed else (WRITES, READS)
     common = [args.arcabench, "--endpoint", args.endpoint]
-    data, control, paired = (f"{args.prefix}-{name}" for name in ("data", "control", "paired"))
-    sources = [data, f"{args.prefix}-small"] if args.source_metrics else [data]
-    for prefix in (*sources, control, paired):
+    for prefix in (*sources, *writers):
         subprocess.run(common + ["--bucket-prefix", prefix, "--workload", "create-buckets"],
                        stdout=subprocess.DEVNULL, timeout=30, check=True)
     options = ["--concurrency", "1", "--size", str(SIZE), "--seed", str(seed)]
@@ -203,23 +232,48 @@ def trial(args):
         check(report, "put", count, SIZE, seed)
         return report
 
-    result = dict(index=args.index, chunk_bytes=chunk, seed=seed)
+    setup = {}
     if args.source_metrics:
         put(sources[0], KEYS, args.endpoint)
         put(sources[1], KEYS, args.source_endpoint)
-        urls = (args.metrics, args.source_metrics)
-        result["equal_setup"] = verify_setup(urls)
-        data = sources[0] if chunk == 4 * MIB else sources[1]
+        setup["equal_setup"] = verify_setup((args.metrics, args.source_metrics))
     else:
         put(data, KEYS, args.source_endpoint if fixed else args.endpoint)
-    if fixed:
-        baseline = put_snapshot(args.metrics)
-    result["control"] = put(control, writes, args.endpoint)
+    if not periods:
+        if args.source_metrics and chunk == MIB:
+            data = sources[1]
+        periods = [dict(source=data, control=control, paired=paired, layout=chunk // MIB)]
+    rows = []
+    totals = (0, 0, 0, 0)
+    for period in periods:
+        row = dict(seed=seed, chunk_bytes=period["layout"] * MIB, **setup)
+        totals = run_period(args, period, row, put, common, options, totals)
+        if "cluster" in period:
+            row.update(cluster=period["cluster"], position=period["position"],
+                       source=period["source"], control_prefix=period["control"], paired_prefix=period["paired"])
+            validate_evidence(row)
+        else:
+            row["index"] = args.index
+            return row
+        rows.append(row)
+    return rows
+
+
+def run_period(args, period, result, put, common, options, totals):
+    """Use new writer keys but retain absolute gateway counters between periods."""
+    fixed = args.source_endpoint is not None
+    writes, reads = (FIXED_WRITES, FIXED_READS) if fixed else (WRITES, READS)
+    urls = (args.metrics, args.source_metrics)
+    data, control, paired = period["source"], period["control"], period["paired"]
+    seed, chunk = result["seed"], result["chunk_bytes"]
+    previous, durable, streamed, gets = totals
+    baseline = put_snapshot(args.metrics) if fixed else None
+    with writer_diagnostics(args.metrics, baseline, period, "control"):
+        result["control"] = put(control, writes, args.endpoint)
     if fixed:
         result["control_phases"] = put_delta(baseline, put_snapshot(args.metrics))
     if args.source_metrics:
-        verify_totals(urls, writes)
-    durable = streamed = gets = 0
+        verify_totals(urls, previous + writes, durable, streamed, gets)
     for name, text, count, size, expected in traces(seed, reads, chunk):
         settings = SimpleNamespace(arcabench=args.arcabench, endpoint=args.endpoint, seed=seed, size=SIZE,
                                    checkpoint_prefix=paired if name == "range" else None,
@@ -230,9 +284,9 @@ def trial(args):
             cmd = common + options + ["--bucket-prefix", data, "--workload", "get", "--objects", str(KEYS),
                             "--get-trace", str(path)]
             before, _ = replay.snapshot(args)
-            if fixed and name == "range":
-                baseline = put_snapshot(args.metrics)
-            report, checkpoint = replay.run_phase(settings, cmd, 0)
+            baseline = put_snapshot(args.metrics) if fixed and name == "range" else None
+            with writer_diagnostics(args.metrics, baseline, period, name):
+                report, checkpoint = replay.run_phase(settings, cmd, 0)
             after, _ = replay.snapshot(args)
         check(report, "get", count, size, seed)
         delta = replay.delta(before, after, count * size)
@@ -250,9 +304,9 @@ def trial(args):
             durable += expected
             streamed += count * size
             gets += count
-            verify_totals(urls, writes * (2 if checkpoint else 1), durable, streamed, gets)
+            verify_totals(urls, previous + writes * (2 if checkpoint else 1), durable, streamed, gets)
         result[name] = dict(sha256=digest(text), delta=delta, get=report, checkpoint=checkpoint)
-    return result
+    return previous + 2 * writes, durable, streamed, gets
 
 
 def validate_evidence(row):
@@ -372,11 +426,11 @@ def summarize(rows):
     return dict(trials=measurements, candidate_over_baseline=ratios, median_ratio=median, limits_met=limits)
 
 
-def crossover_plan():
-    """Offline only: each seed gets both orders on separate fresh clusters."""
+def crossover_plan(*, drift=False):
+    """Balanced crossover or two identical baseline periods per seed."""
     for seed in (1, 2, 3):
-        for order in ((4, 1), (1, 4)):
-            prefix = f"cross-{seed}-{order[0]}first"
+        for order in (((4, 4),) if drift else ((4, 1), (1, 4))):
+            prefix = f"drift-{seed}" if drift else f"cross-{seed}-{order[0]}first"
             sources = {n: f"{prefix}-data{n}" for n in (4, 1)}
             for position, layout in enumerate(order, 1):
                 writes = f"{prefix}-p{position}"
@@ -387,6 +441,82 @@ def crossover_plan():
                            assembled=sum(p[-1] for p in phases),
                            streamed=sum(count * size for _, _, count, size, _ in phases),
                            written=(2 * KEYS + position * 2 * FIXED_WRITES) * SIZE)
+
+
+def period_pairs(clusters, *, drift=False):
+    """Validate scheduled pairs before computing ratios."""
+    plan = list(crossover_plan(drift=drift))
+    if len(clusters) != len(plan) // 2:
+        raise ValueError("expected all scheduled clusters")
+    for i, rows in enumerate(clusters):
+        if not isinstance(rows, list) or len(rows) != 2:
+            raise ValueError("expected two periods per cluster")
+        values = []
+        for row, expected in zip(rows, plan[2 * i:2 * i + 2], strict=True):
+            if (not isinstance(row, dict) or "index" in row or "equal_setup" not in row or "paired_phases" not in row
+                    or any(type(row.get(k)) is not int for k in ("seed", "position", "chunk_bytes"))
+                    or any(row.get(k) != expected[k] for k in ("cluster", "seed", "position", "source"))
+                    or row.get("control_prefix") != expected["control"] or row.get("paired_prefix") != expected["paired"]
+                    or row.get("chunk_bytes") != expected["layout"] * MIB):
+                raise ValueError("wrong crossover order, setup or prefixes")
+            values.append(metrics(row))
+            if not all(0 < v < math.inf for v in values[-1].values()):
+                raise ValueError("crossover ratios require positive measurements")
+        yield rows, values[0], values[1]
+
+
+def require_normal_admission(files):
+    """Check the single default tier's startup and transitions before comparing."""
+    previous = ""
+    for index, path in enumerate(files):
+        log = path.with_name(f"admission-{index}.txt")
+        lines = log.read_text().splitlines()
+        if len(lines) != 1:
+            raise ValueError(f"{log}: expected exactly one normal admission event")
+        match = re.fullmatch(
+            r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z)\s+WARN arca_lake_controller::admission: '
+            r'write admission state changed tier=default state="normal" reason=normal(?: \(holding; [\d.]+ % usable free\))?',
+            lines[0])
+        if not match or match[1] <= previous:
+            raise ValueError(f"{log}: unexpected admission state, format or cluster order")
+        previous = match[1]
+
+
+def drift_report(clusters):
+    """Same layout both times: keep the direction of the period effect."""
+    results = []
+    for rows, first, second in period_pairs(clusters, drift=True):
+        ratios = {k: second[k] / v for k, v in first.items()}
+        phases = {}
+        for key in ("control_phases", "paired_phases"):
+            phases[key] = []
+            for row in rows:
+                phases[key].append({name: 1000 * phase["seconds"] / phase["count"]
+                                    for name, phase in row[key].items() if name in PHASES})
+        results.append(dict(cluster=rows[0]["cluster"], second_over_first=ratios, mean_ms=phases))
+    return results
+
+
+def crossover_summary(clusters):
+    """Never pool different period orders or treat a period as a fresh trial."""
+    results = []
+    for rows, first, second in period_pairs(clusters):
+        values = {row["chunk_bytes"] // MIB: m for row, m in zip(rows, (first, second), strict=True)}
+        results.append(dict(cluster=rows[0]["cluster"],
+                            candidate_over_baseline={k: values[1][k] / v for k, v in values[4].items()},
+                            control_second_over_first=second["control_p99_ms"] / first["control_p99_ms"]))
+    return results
+
+
+def crossover_report(clusters):
+    """Summarize paired ratios within each order, retaining all individual pairs."""
+    pairs = crossover_summary(clusters)
+    medians = {}
+    for offset, order in enumerate(("4_then_1", "1_then_4")):
+        group = pairs[offset::2]
+        medians[order] = {key: statistics.median(pair["candidate_over_baseline"][key] for pair in group)
+                          for key in group[0]["candidate_over_baseline"]}
+    return {"clusters": pairs, "median_candidate_over_baseline_by_order": medians}
 
 
 def rehearse_crossover(rows):
@@ -432,12 +562,22 @@ def rehearse_crossover(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(required=True, dest="command")
-    run = sub.add_parser("trial")
+    run = argparse.ArgumentParser(add_help=False)
     run.add_argument("--arcabench", default="target/release/arcabench")
     run.add_argument("--endpoint", required=True)
     run.add_argument("--source-endpoint", help="fixed 4 MiB writer protocol: upload sources via this second gateway")
     run.add_argument("--source-metrics", help="enable equal setup: second gateway metrics (1 MiB uploads)")
     run.add_argument("--metrics", required=True)
+    cross = sub.add_parser("crossover", parents=[run], help="run two periods on one fresh cluster")
+    cross.add_argument("--cluster", required=True, choices=range(6), type=int)
+    for command, count in (("crossover-summary", 6), ("drift-summary", 3)):
+        summary = sub.add_parser(command)
+        summary.add_argument("files", nargs=count, type=Path)
+        summary.add_argument("--require-normal", action="store_true",
+                             help="require sibling admission-N.txt logs with only normal startup")
+    drift = sub.add_parser("drift", parents=[run], help="repeat the 4 MiB source twice on a fresh cluster")
+    drift.add_argument("--cluster", required=True, choices=range(3), type=int)
+    run = sub.add_parser("trial", parents=[run])
     run.add_argument("--prefix", required=True, help="fresh disposable bucket prefix")
     run.add_argument("--index", type=int, choices=range(REPEATS.stop), required=True,
                      help="0–5: A/B; 6–11: identical 4 MiB A/A controls with equal setup")
@@ -459,8 +599,14 @@ def main():
                   f'get_bytes={p["streamed"]} assembled_bytes={p["assembled"]} '
                   f'full_sha256={p["hashes"][0]} range_sha256={p["hashes"][1]}')
     elif hasattr(args, "files"):
+        if getattr(args, "require_normal", False):
+            require_normal_admission(args.files)
         rows = [json.loads(p.read_text()) for p in args.files]
-        if args.command == "crossover-rehearsal":
+        if args.command == "drift-summary":
+            print(json.dumps(drift_report(rows), indent=2))
+        elif args.command == "crossover-summary":
+            print(json.dumps(crossover_report(rows), indent=2))
+        elif args.command == "crossover-rehearsal":
             finals = rehearse_crossover(rows)
             print("Simulated final writer counters only; no crossover timings.")
             for cluster, counts in finals.items():
@@ -483,13 +629,17 @@ def main():
         else:
             print(json.dumps(summarize(rows), indent=2))
     else:
-        if args.index in REPEATS and not args.source_metrics:
-            parser.error("A/A controls require equal source setup")
+        if (args.command in ("crossover", "drift") or args.index in REPEATS) and not args.source_metrics:
+            parser.error("A/A controls and crossover require equal source setup")
         if args.source_metrics is not None and (not args.source_metrics or not args.source_endpoint
                                                 or args.source_endpoint == args.endpoint
                                                 or args.source_metrics == args.metrics):
             parser.error("equal setup needs two distinct gateways and metrics URLs")
-        print(json.dumps(trial(args), sort_keys=True))
+        periods = None
+        if args.command in ("crossover", "drift"):
+            start = 2 * args.cluster
+            periods = list(crossover_plan(drift=args.command == "drift"))[start:start + 2]
+        print(json.dumps(trial(args, periods), sort_keys=True))
 
 
 if __name__ == "__main__":

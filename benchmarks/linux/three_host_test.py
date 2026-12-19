@@ -943,6 +943,30 @@ class Parsing(unittest.TestCase):
 
 
 class Client(unittest.TestCase):
+    def test_repair_inputs_preserve_prior_keys_and_cover_both_sizes(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            state = cli.State(os.path.join(d, "state.json"))
+            state.keys["prior"] = ["absent"]
+            state.put_bytes = 42
+            state.save()
+            ledger = Path(d) / "ledger.jsonl"
+            argv = ["client", "repair-inputs", state.path, str(ledger), "s7a-inputs",
+                    "gw-b=127.0.0.1:1,gw-c=127.0.0.1:2", "--creds", "unused", "--put-rate-mib", "0"]
+            with (patch.object(cli.sys, "argv", argv), patch.object(cli, "load_creds", return_value=True),
+                  patch.object(cli, "request", return_value=(200, None, 0, "http", None)),
+                  patch("builtins.print")):
+                self.assertEqual(cli.main(), 0)
+            rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+            saved = cli.State(state.path)
+            self.assertEqual(saved.keys["prior"], ["absent"])
+            self.assertEqual(saved.put_bytes, 42 + 16 * (1024 + 70000))
+            self.assertEqual(len({r["key"] for r in rows}), 32)
+            for gw in ("gw-b", "gw-c"):
+                for size in (1024, 70000):
+                    self.assertEqual(sum(r["gw"] == gw and r["size"] == size and r["outcome"] == "ack"
+                                         for r in rows), 8)
+
     def runner(self, d):
         args = argparse.Namespace(gateways="gw-x=127.0.0.1:1", state=os.path.join(d, "state.json"),
                                   ledger=os.path.join(d, "ledger.jsonl"), phase="t", put_rate_mib=0, timeout=5,

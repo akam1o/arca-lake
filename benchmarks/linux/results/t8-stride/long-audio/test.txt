@@ -1,0 +1,14 @@
+running 1 test
+test cache::trace::reader_long_audio_pairs ... pair=1 ahead=false setup_us=0 get_sum_us=722983 get_p95_us=3404 job_us=8810681 hits=0 abandoned=0 acknowledged=0 follow=true compute_us=8083151 admit_us=0 entries=257 reads=240
+pair=1 ahead=true setup_us=45571 get_sum_us=805432 get_p95_us=3814 job_us=9030860 hits=240 abandoned=262144 acknowledged=62914560 follow=true compute_us=8173869 admit_us=37369 entries=257 reads=240
+pair=2 ahead=true setup_us=53971 get_sum_us=839874 get_p95_us=3930 job_us=9073100 hits=240 abandoned=262144 acknowledged=62914560 follow=true compute_us=8173523 admit_us=45255 entries=257 reads=240
+pair=2 ahead=false setup_us=0 get_sum_us=726442 get_p95_us=3392 job_us=8861186 hits=0 abandoned=0 acknowledged=0 follow=true compute_us=8130303 admit_us=0 entries=257 reads=240
+pair=3 ahead=false setup_us=0 get_sum_us=684595 get_p95_us=3170 job_us=8800519 hits=0 abandoned=0 acknowledged=0 follow=true compute_us=8111469 admit_us=0 entries=257 reads=240
+pair=3 ahead=true setup_us=39203 get_sum_us=730306 get_p95_us=3416 job_us=8915105 hits=240 abandoned=262144 acknowledged=62914560 follow=true compute_us=8140173 admit_us=31604 entries=257 reads=240
+pair=4 ahead=true setup_us=45651 get_sum_us=744324 get_p95_us=3803 job_us=8952815 hits=240 abandoned=262144 acknowledged=62914560 follow=true compute_us=8156966 admit_us=37893 entries=257 reads=240
+pair=4 ahead=false setup_us=0 get_sum_us=701797 get_p95_us=3237 job_us=8816213 hits=0 abandoned=0 acknowledged=0 follow=true compute_us=8109660 admit_us=0 entries=257 reads=240
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 572 filtered out; finished in 98.64s
+
+peak_rss_kib=130692

@@ -1,0 +1,10 @@
+running 1 test
+layout=flat seconds=0.074742 attempts=72 chunks=4225 recorded=532480 additional=34078720
+layout=parts seconds=0.154910 attempts=137 chunks=4225 recorded=532480 additional=34078720
+layout=parts seconds=0.151070 attempts=137 chunks=4225 recorded=532480 additional=34078720
+test dataset::tests::equal_layouts_on_private_fdb ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 34 filtered out; finished in 2.02s
+
+layout=flat seconds=0.073384 attempts=72 chunks=4225 recorded=532480 additional=34078720
+peak_rss_kib=26676

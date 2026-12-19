@@ -467,7 +467,11 @@ class Replay(unittest.TestCase):
             self.assertTrue(report["get"])
             self.assertEqual(checkpoint["client_overlap_s"], 1)
             writes["total_errors"] = 1
-            with self.assertRaisesRegex(ValueError, "incomplete"):
+            writes["ops"]["put"]["errors_by_class"] = {"timeout": 1}
+            with self.assertRaisesRegex(ValueError, "incomplete.*ops=4/4 bytes=400/400 errors=1.*timeout"):
+                replay.run_phase(args, ["reader"], 1)
+            writes["ops"].clear()
+            with self.assertRaisesRegex(ValueError, "incomplete.*bytes=None/400"):
                 replay.run_phase(args, ["reader"], 1)
         with patch.object(replay, "run_client", side_effect=lambda cmd, _: (
                 (1, 2, {}) if cmd == ["reader"] else (2, 3, writes))):

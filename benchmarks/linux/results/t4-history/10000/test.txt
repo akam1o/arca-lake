@@ -1,0 +1,23 @@
+running 1 test
+test dataset::tests::full_manifest_paced_on_private_fdb has been running for over 60 seconds
+populated manifest parse and estimate (window 8): 13.290246685s
+baseline entries=10000 attempts=30003 recorded_bytes=40960000
+populated manifest parse and estimate (window 8): 13.006416082s
+history pass=1 seconds=13.006416 attempts=30011 overlap=130 written=131
+paced pass=1 slots=131 missed=0 max_lag_us=4581
+populated manifest parse and estimate (window 8): 14.70973399s
+history pass=2 seconds=14.709734 attempts=30011 overlap=148 written=148
+paced pass=2 slots=148 missed=0 max_lag_us=3217
+populated manifest parse and estimate (window 8): 12.713662516s
+history pass=3 seconds=12.713663 attempts=30011 overlap=128 written=128
+paced pass=3 slots=128 missed=0 max_lag_us=3553
+populated manifest parse and estimate (window 8): 11.579516866s
+history pass=4 seconds=11.579517 attempts=30011 overlap=116 written=116
+paced pass=4 slots=116 missed=0 max_lag_us=3203
+test dataset::tests::full_manifest_paced_on_private_fdb ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 32 filtered out; finished in 187.20s
+
+populated manifest parse and estimate (window 8): 12.070658234s
+history settled commits=523 attempts=30019 minimum=30019
+peak_rss_kib=37944

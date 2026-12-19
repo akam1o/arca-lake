@@ -1,0 +1,14 @@
+running 1 test
+test cache::trace::reader_stride_pairs ... pair=1 ahead=false setup_us=0 get_sum_us=78224 get_p95_us=3577 job_us=78723 hits=0 abandoned=0
+pair=1 ahead=true setup_us=35598 get_sum_us=69998 get_p95_us=3249 job_us=229557 hits=24 abandoned=262144
+pair=2 ahead=true setup_us=30494 get_sum_us=68386 get_p95_us=3485 job_us=235557 hits=24 abandoned=262144
+pair=2 ahead=false setup_us=0 get_sum_us=74448 get_p95_us=3307 job_us=74906 hits=0 abandoned=0
+pair=3 ahead=false setup_us=0 get_sum_us=80871 get_p95_us=3934 job_us=81435 hits=0 abandoned=0
+pair=3 ahead=true setup_us=34591 get_sum_us=72266 get_p95_us=4176 job_us=251404 hits=24 abandoned=262144
+pair=4 ahead=true setup_us=33338 get_sum_us=72227 get_p95_us=3210 job_us=232258 hits=24 abandoned=262144
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 568 filtered out; finished in 5.37s
+
+pair=4 ahead=false setup_us=0 get_sum_us=72489 get_p95_us=3469 job_us=72990 hits=0 abandoned=0
+peak_rss_kib=62160

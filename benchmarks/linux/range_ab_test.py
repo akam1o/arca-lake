@@ -14,6 +14,98 @@ spec.loader.exec_module(ab)
 
 
 class RangeAB(unittest.TestCase):
+    def test_headroom_requires_normal_logs_even_when_every_put_succeeded(self):
+        base = Path(__file__).parent / "results" / "t3-drift"
+        files = [base / "headroom" / f"drift-{i}.json" for i in range(3)]
+        ab.require_normal_admission(files)
+        pairs = ab.drift_report([json.loads(f.read_text()) for f in files])
+        self.assertAlmostEqual(pairs[2]["second_over_first"]["paired_p99_ms"], 0.4184, places=4)
+        normal = (base / "headroom" / "admission-0.txt").read_text()
+        pressure = (base / "diagnostic" / "admission.txt").read_text()
+        for log in ("", normal, pressure, pressure.splitlines()[-1], "garbage"):
+            with patch.object(Path, "read_text", return_value=log), self.assertRaises(ValueError):
+                ab.require_normal_admission(files)
+
+    def test_drift_reuses_only_the_large_source_and_preserves_direction(self):
+        root = Path(__file__).parent / "results" / "t3-repeat"
+        clusters = []
+        for i, p in enumerate(ab.crossover_plan(drift=True)):
+            if i % 2 == 0:
+                clusters.append([])
+            row = json.loads((root / f"repeat-{6+i}.json").read_text())
+            del row["index"]
+            self.assertEqual(p["source"], f'drift-{i // 2 + 1}-data4')
+            row.update(cluster=p["cluster"], position=p["position"], source=p["source"],
+                       control_prefix=p["control"], paired_prefix=p["paired"])
+            clusters[-1].append(row)
+        drift = ab.drift_report(clusters)
+        self.assertAlmostEqual(drift[0]["second_over_first"]["paired_p99_ms"], 2.0399, places=4)
+        self.assertAlmostEqual(drift[2]["second_over_first"]["control_p99_ms"], 0.7002, places=4)
+        self.assertEqual(len(drift[0]["mean_ms"]["control_phases"]), 2)
+        with patch.dict(clusters[1][1], source="drift-2-data1"), self.assertRaises(ValueError):
+            ab.drift_report(clusters)
+        with self.assertRaises(ValueError):
+            ab.crossover_summary(clusters * 2)
+
+    def test_archived_crossover_exposes_opposite_writer_effects_by_order(self):
+        root = Path(__file__).parent / "results" / "t3-cross"
+        clusters = [json.loads((root / f"cross-{i}.json").read_text()) for i in range(6)]
+        medians = ab.crossover_report(clusters)["median_candidate_over_baseline_by_order"]
+        self.assertAlmostEqual(medians["4_then_1"]["paired_p99_ms"], 0.6730, places=4)
+        self.assertAlmostEqual(medians["1_then_4"]["paired_p99_ms"], 1.8845, places=4)
+        for group in medians.values():
+            self.assertLess(group["range_p99_ms"], 1)
+        for change in ({"position": True}, {"paired_prefix": clusters[0][1]["paired_prefix"]},
+                       {"source": clusters[0][1]["source"]}):
+            with self.subTest(change=change), patch.dict(clusters[0][0], change), self.assertRaises(ValueError):
+                ab.crossover_report(clusters)
+
+    def test_crossover_live_path_preserves_counts_and_separates_writer_keys(self):
+        root = Path(__file__).parent / "results" / "t3-equal"
+        archive = [json.loads((root / f"equal-{i}.json").read_text()) for i in range(6)]
+        lookup = {(r["seed"], r["chunk_bytes"] // ab.MIB): r for r in archive}
+        args = SimpleNamespace(endpoint="writer", source_endpoint="small", metrics="a",
+                               source_metrics="b", arcabench="bench")
+        plan = list(ab.crossover_plan())
+        clusters = []
+        for start in range(0, 12, 2):
+            periods = plan[start:start+2]
+            rows = [lookup[p["seed"], p["layout"]] for p in periods]
+            phases = [r[k] for r in rows for k in ("full", "range")]
+            with (patch.object(ab.subprocess, "run") as buckets,
+                  patch.object(ab.replay, "run_client", return_value=(0, 1, {})) as puts,
+                  patch.object(ab, "verify_setup", return_value=rows[0]["equal_setup"]) as setup,
+                  patch.object(ab, "verify_totals") as totals,
+                  patch.object(ab, "put_snapshot"),
+                  patch.object(ab, "put_delta", side_effect=[r[k] for r in rows for k in ("control_phases", "paired_phases")]),
+                  patch.object(ab.replay, "snapshot", return_value=({}, None)),
+                  patch.object(ab.replay, "delta", side_effect=[p["delta"] for p in phases]),
+                  patch.object(ab.replay, "run_phase", side_effect=[(p["get"], p["checkpoint"]) for p in phases]) as gets,
+                  patch.object(ab, "check")):
+                puts.side_effect = [(0, 1, r["control"]) for r in [*rows, *rows]]
+                clusters.append(ab.trial(args, periods))
+            setup.assert_called_once()
+            self.assertEqual(len({c.args[0][4] for c in buckets.call_args_list}), 6)
+            self.assertEqual([(c.args[0][2], c.args[0][-5]) for c in puts.call_args_list],
+                             [("writer", periods[0]["cluster"] + "-data4"), ("small", periods[0]["cluster"] + "-data1"),
+                              ("writer", periods[0]["control"]), ("writer", periods[1]["control"])])
+            for i, p in enumerate(periods):
+                full, ranges = gets.call_args_list[2*i:2*i+2]
+                self.assertIn(p["source"], full.args[1])
+                self.assertIn(p["source"], ranges.args[1])
+                self.assertEqual(ranges.args[0].checkpoint_prefix, p["paired"])
+            self.assertEqual([(c.args[1], c.args[4]) for c in totals.call_args_list],
+                             [(256, 0), (256, 128), (512, 6272), (768, 6272), (768, 6400), (1024, 12544)])
+            self.assertEqual(totals.call_args.args[2:4], tuple(sum(p[k] for p in periods)
+                                                              for k in ("assembled", "streamed")))
+        results = ab.crossover_summary(clusters)
+        for a, b in zip(results[::2], results[1::2], strict=True):
+            self.assertEqual(a["candidate_over_baseline"], b["candidate_over_baseline"])
+            self.assertAlmostEqual(a["control_second_over_first"] * b["control_second_over_first"], 1)
+        clusters[0].reverse()
+        with self.assertRaisesRegex(ValueError, "order"):
+            ab.crossover_summary(clusters)
+
     def test_offline_crossover_balances_periods_and_preserves_trace_identity(self):
         with patch.object(ab.subprocess, "run", side_effect=AssertionError), \
                 patch.object(ab.replay, "scrape", side_effect=AssertionError):
@@ -283,9 +375,19 @@ class RangeAB(unittest.TestCase):
                   self.assertRaises(ValueError)):
                 ab.source_counts("fixture")
 
+    def test_writer_failure_keeps_original_error_and_pressure_samples(self):
+        before = {"pressure": {"arca_gateway_admission_rejected_total": 0}}
+        for after, expected in [({"pressure": {"arca_gateway_admission_rejected_total": 12}}, "12"),
+                                (TimeoutError(), "TimeoutError")]:
+            with patch.object(ab, "put_snapshot", side_effect=[after]), self.assertRaisesRegex(ValueError, "SlowDown") as ctx:
+                with ab.writer_diagnostics("fixture", before, dict(seed=3, position=2), "range"):
+                    raise ValueError("SlowDown")
+            self.assertIn("seed=3 position=2 phase=range", ctx.exception.__notes__[0])
+            self.assertIn(expected, ctx.exception.__notes__[0])
+
     def test_fixed_writer_histograms(self):
         def scrape(n):
-            text = ""
+            text = f"arca_gateway_admission_rejected_total {n}\n"
             for phase in ab.PHASES:
                 count = n * (2 if phase == "shard_write" else 1)
                 label = f'phase="{phase}"'
@@ -296,6 +398,7 @@ class RangeAB(unittest.TestCase):
                 return ab.put_snapshot("fixture")
 
         before, after = scrape(16), scrape(16 + ab.FIXED_WRITES)
+        self.assertEqual(before["pressure"], {"arca_gateway_admission_rejected_total": 16})
         delta = ab.put_delta(before, after)
         self.assertEqual(delta["shard_write"], dict(count=512, seconds=16, over_50ms=32))
         with self.assertRaises(ValueError):

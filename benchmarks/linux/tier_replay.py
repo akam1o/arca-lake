@@ -94,9 +94,15 @@ def run_phase(a, command, index):
     overlap = min(end, p_end) - max(start, p_start)
     if overlap <= 0:
         raise ValueError("checkpoint and GET clients did not overlap")
+    put_stats = writes["ops"].get("put", {})
+    expected_bytes = a.checkpoint_objects * a.size
     if (writes["total_ops"] != a.checkpoint_objects or writes["total_errors"]
-            or writes["integrity_violations"] or writes["ops"]["put"]["bytes"] != a.checkpoint_objects * a.size):
-        raise ValueError("incomplete checkpoint PUTs")
+            or writes["integrity_violations"] or put_stats.get("bytes") != expected_bytes):
+        raise ValueError(
+            f"incomplete checkpoint PUTs: ops={writes['total_ops']}/{a.checkpoint_objects} "
+            f"bytes={put_stats.get('bytes')}/{expected_bytes} errors={writes['total_errors']} "
+            f"integrity={writes['integrity_violations']} classes={put_stats.get('errors_by_class', {})} "
+            f"cancelled={writes.get('ops_cancelled')} rejected={writes.get('ops_rejected_whole_run')}")
     return report, {"client_overlap_s": overlap, "first": index * a.checkpoint_objects, "arcabench": writes}
 
 

@@ -20,7 +20,7 @@ import statistics
 import sys
 from collections import defaultdict
 
-PHASE_RE = re.compile(r'^(arca_(?:gateway_put|node)_phase_seconds)_(sum|count|max_seconds)\{phase="([a-z_]+)"\} ([0-9.e+-]+)')
+PHASE_RE = re.compile(r'^arca_(?:gateway_put|node)_phase_(?:seconds_(sum|count)|(max_seconds))\{phase="([a-z_]+)"\} ([0-9.eE+-]+)')
 GAUGE_RE = re.compile(r"^(arca_gateway_put_in_flight|arca_node_put_in_flight) ([0-9.e+-]+)")
 
 
@@ -40,7 +40,7 @@ def parse_metrics(path):
             continue
         m = PHASE_RE.match(line)
         if m:
-            out[cur_ts][cur_url][(m.group(3), m.group(2))] = float(m.group(4))
+            out[cur_ts][cur_url][(m.group(3), m.group(1) or m.group(2))] = float(m.group(4))
             continue
         m = GAUGE_RE.match(line)
         if m:
@@ -235,7 +235,7 @@ def main():
             gw = next((v for u, v in last.items() if ":9900/" in u), {})
             print("gateway phases over the run (mean ms per observation / max ms):", ", ".join(
                 f"{p} {gw[(p,'sum')]/max(gw[(p,'count')],1)*1000:.1f}/{gw.get((p,'max_seconds'),0)*1000:.0f}"
-                for p in ("body_read", "encode", "shard_write", "append", "lease_renew", "commit", "total") if (p, "sum") in gw))
+                for p in ("begin_put", "body_read", "encode", "shard_write", "append", "lease_renew", "commit", "total") if (p, "sum") in gw))
         for h in hosts:
             last = prof[h]["metrics"][max(prof[h]["metrics"])] if prof[h]["metrics"] else {}
             for u, v in sorted(last.items()):
@@ -246,8 +246,8 @@ def main():
                     f"{p} {v[(p,'sum')]/max(v[(p,'count')],1)*1000:.1f}/{v.get((p,'max_seconds'),0)*1000:.0f}"
                     for p in ("put_recv", "put_queue", "put_store", "store_append", "store_rollover", "store_sync_wait", "store_fsync") if (p, "sum") in v and v[(p, "count")] > 0))
         # per-second table of stall seconds
-        print("| t | MiB/s | in flight | max lat ms | gw shard_write ms | gw append ms | gw commit ms | gw body_read ms | node put_store max ms (mean) | node fsync max ms | node sync_wait max ms | idle % per host | disk await ms per host | retrans/s per host | fdb commit s | fdb log queue MB |")
-        print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        print("| t | MiB/s | in flight | max lat ms | gw begin_put ms | gw shard_write ms | gw append ms | gw commit ms | gw body_read ms | node put_store max ms (mean) | node fsync max ms | node sync_wait max ms | idle % per host | disk await ms per host | retrans/s per host | fdb commit s | fdb log queue MB |")
+        print("|" + " --- |" * 17)
 
         def signals(r):
             ts = int(r.get("epoch_ms", 0) / 1000) if r.get("epoch_ms") else None
@@ -257,7 +257,7 @@ def main():
             for h in hosts:
                 g = prof[h]["gw"].get(ts, {})
                 for (u, p), (mean, n, mx) in g.items():
-                    if p in ("shard_write", "append", "commit", "body_read", "encode") and mean is not None:
+                    if p in ("begin_put", "shard_write", "append", "commit", "body_read", "encode") and mean is not None:
                         sig[f"gw_{p}_ms"] = mean
                 nodes = prof[h]["nodes"].get(ts, {})
                 for (u, p), (mean, n, mx) in nodes.items():
@@ -287,7 +287,7 @@ def main():
             (stall_rows if r in stalls else other_rows).append(sig)
             if r in stalls:
                 per_host = lambda k: " / ".join(fmt(sig.get(f"{k}_{h}")) for h in hosts)
-                print(f"| {r['t_s']:.0f} | {sig['mib_s']:.0f} | {sig['in_flight']} | {sig['max_lat_ms']:.0f} | {fmt(sig.get('gw_shard_write_ms'))} | {fmt(sig.get('gw_append_ms'))} | {fmt(sig.get('gw_commit_ms'))} | {fmt(sig.get('gw_body_read_ms'))} | {fmt(sig.get('node_put_store_ms_max'))} | {fmt(sig.get('node_store_fsync_ms_max'))} | {fmt(sig.get('node_store_sync_wait_ms_max'))} | {per_host('idle')} | {per_host('await')} | {per_host('retrans')} | {fmt(sig.get('fdb_commit_s'), '{:.3f}')} | {fmt(sig.get('fdb_log_queue_mb'))} |")
+                print(f"| {r['t_s']:.0f} | {sig['mib_s']:.0f} | {sig['in_flight']} | {sig['max_lat_ms']:.0f} | {fmt(sig.get('gw_begin_put_ms'))} | {fmt(sig.get('gw_shard_write_ms'))} | {fmt(sig.get('gw_append_ms'))} | {fmt(sig.get('gw_commit_ms'))} | {fmt(sig.get('gw_body_read_ms'))} | {fmt(sig.get('node_put_store_ms_max'))} | {fmt(sig.get('node_store_fsync_ms_max'))} | {fmt(sig.get('node_store_sync_wait_ms_max'))} | {per_host('idle')} | {per_host('await')} | {per_host('retrans')} | {fmt(sig.get('fdb_commit_s'), '{:.3f}')} | {fmt(sig.get('fdb_log_queue_mb'))} |")
         print()
     if stall_rows:
         print("## signals: mean in stall seconds versus other seconds (all repetitions)")

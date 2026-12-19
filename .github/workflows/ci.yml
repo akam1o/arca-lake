@@ -1026,6 +1026,12 @@ jobs:
         run: |
           python3 -I benchmarks/linux/tier_replay_test.py -v
           python3 -I benchmarks/linux/range_ab_test.py -v
+      - name: dataset staging and reader diagnostics (local only, no host)
+        run: |
+          bash -n benchmarks/linux/staging-smoke.sh
+          bash -n benchmarks/linux/staging-fdb.sh
+          python3 -I benchmarks/linux/staging_load_test.py -v
+          python3 -I benchmarks/linux/reader_window_test.py -v
       - name: three-host validation driver tests (local only, no host)
         run: python3 -I benchmarks/linux/three_host_test.py -v
       - name: post-0.2.1 hardening driver tests (local only, no host)

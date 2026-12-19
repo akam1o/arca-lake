@@ -1,0 +1,1 @@
+{'available': True, 'healthy': True} {'healthy': True, 'min_replicas_remaining': 1, 'name': 'healthy'}

@@ -1,0 +1,31 @@
+running 28 tests
+test cache::staging::cancel_retry_after_capacity_refusal_preserves_other_owner_and_pin ... ok
+test cache::staging::closing_reader_interrupts_pending_verification ... ok
+test cache::staging::eviction_during_readback_invalidates_verified_coverage ... ok
+test cache::staging::interrupted_after_fill_retries_without_double_charging ... ok
+test cache::staging::shared_reader_wakes_after_interrupted_batch_fill ... ok
+test cache::staging::warm_reader_bypasses_paused_verification ... ok
+test cache_fdb::admission_rejects_over_capacity_and_large_chunks ... ok
+test cache_fdb::cache_node_failure_falls_back_and_invalidates ... ok
+test cache_fdb::cache_survives_durable_repair_gc_and_fenced_cache_epoch ... ok
+test cache_fdb::concurrent_gets_populate_each_chunk_once ... ok
+test cache_fdb::corrupt_cache_copy_falls_back_and_is_invalidated ... ok
+test cache_fdb::crash_states_are_recovered_idempotently ... ok
+test cache_fdb::eviction_respects_watermarks_lru_and_pins ... ok
+test cache_fdb::miss_then_hit_serves_from_cache ... ok
+test cache_fdb::overwrite_never_serves_a_stale_generation ... ok
+test cache_fdb::partial_hits_and_range_gets ... ok
+test cache_fdb::population_failure_never_fails_the_get ... ok
+test cache_fdb::prefetch_and_pin_populate_synchronously ... ok
+test cache_fdb::prefetch_deleted_plan ... ok
+test cache_fdb::prefetch_retained_multipart ... ok
+test cache_fdb::prefetch_retained_version ... ok
+test cache_fdb::staging_pool_overlapping_jobs ... ok
+test cache_fdb::staging_reader_capacity_fallback ... ok
+test cache_fdb::staging_reader_window ... ok
+test cache_fdb::staging_recheck_and_retry ... ok
+test cache_fdb::staging_requires_parity ... ok
+test cache_fdb::staging_requires_second_replica ... ok
+test cache_fdb::staging_shared_reader_recovery ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 563 filtered out; finished in 6.46s

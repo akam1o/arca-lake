@@ -115,6 +115,23 @@ class Load:
             c = self._local.c = self._client_factory(url)
         return c
 
+    def _close_client(self):
+        # Only the owning thread can see its keep-alive connection.
+        client = getattr(self._local, "c", None)
+        self._local.c = None
+        if hasattr(client, "close"):
+            try:
+                client.close()
+            except OSError:
+                # Closing an idle socket cannot change a recorded outcome.
+                pass
+
+    def _thread_main(self, fn, *args):
+        try:
+            fn(*args)
+        finally:
+            self._close_client()
+
     def _key_lock(self, key):
         with self._lock:
             return self._key_locks.setdefault(key, threading.Lock())
@@ -367,7 +384,7 @@ class Load:
                 else:
                     refusals = 0
 
-        threads = [threading.Thread(target=worker, daemon=True)
+        threads = [threading.Thread(target=self._thread_main, args=(worker,), daemon=True)
                    for _ in range(int(self.budget.limits["concurrency"]))]
         for t in threads:
             t.start()
@@ -728,7 +745,7 @@ class Load:
             finally:
                 self.budget.reserve_slot(False)
 
-        self._probe = threading.Thread(target=run, daemon=True)
+        self._probe = threading.Thread(target=self._thread_main, args=(run,), daemon=True)
         self._probe.start()
 
     def probe_snapshot(self):
@@ -746,6 +763,7 @@ class Load:
             return
         self._closed = True
         self.stop_probe()
+        self._close_client()
         self.ledger.close()
         self.budget.close()
 
@@ -812,7 +830,7 @@ def run(args, clock=None, client=None):
             if s.get("background"):
                 # The same Load (one budget, one ledger, one stop): a step
                 # that runs until its done file, beside the steps after it.
-                t = threading.Thread(target=execute, args=(n, s, done_path), daemon=True)
+                t = threading.Thread(target=load._thread_main, args=(execute, n, s, done_path), daemon=True)
                 background[n] = t
                 with lock:
                     running.add(n)

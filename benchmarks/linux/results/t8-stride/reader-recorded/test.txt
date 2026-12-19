@@ -1,0 +1,37 @@
+running 1 test
+test cache::trace::reader_recorded_audio_pairs ... recorded orders=[[42, 56, 24, 73, 33, 86, 36, 14, 12, 68, 81, 49, 31, 3, 76, 13, 45, 7, 51, 0, 59, 57, 10, 39, 70, 69, 60, 37, 72, 91, 89, 1, 23, 61, 54, 35, 27, 32, 83, 43, 65, 96, 58, 30, 85, 88, 82, 2, 18, 11, 87, 34, 62, 46, 80, 38, 16, 90, 5, 66, 50, 9, 26, 75, 20, 53, 25, 64, 77, 47, 48, 17, 94, 19, 79, 93, 92, 63, 28, 29, 8, 78, 52, 74, 41, 95, 40, 67, 71, 6, 44, 4, 84, 15, 55, 22, 21], [92, 50, 28, 16, 33, 0, 59, 95, 51, 81, 5, 20, 25, 11, 35, 70, 40, 24, 17, 61, 54, 68, 34, 93, 21, 22, 73, 72, 87, 62, 90, 26, 80, 44, 13, 30, 96, 46, 83, 48, 31, 60, 55, 32, 74, 19, 47, 41, 86, 15, 89, 14, 65, 45, 88, 49, 38, 57, 39, 66, 69, 36, 71, 75, 76, 53, 91, 37, 85, 10, 9, 82, 12, 79, 78, 6, 7, 18, 43, 29, 23, 52, 4, 1, 77, 56, 94, 64, 27, 2, 67, 63, 58, 42, 8, 84, 3]]
+pressure arm=1 ahead=false epoch=1 evicted=76 eviction_us=258011 peak_sample=7340032 rejected=0
+pair=1 ahead=false setup_us=0 get_sum_us=262329 get_p95_us=2996 job_us=3775104 hits=0 abandoned=0 acknowledged=0 follow=true compute_us=3253026 admit_us=0 entries=97 reads=96 staged=0 epoch=1
+pressure arm=1 ahead=false epoch=2 evicted=93 eviction_us=320362 peak_sample=7340032 rejected=0
+pair=1 ahead=false setup_us=0 get_sum_us=269409 get_p95_us=3100 job_us=3836570 hits=3 abandoned=0 acknowledged=0 follow=true compute_us=3244859 admit_us=0 entries=97 reads=96 staged=0 epoch=2
+pressure arm=1 ahead=true epoch=1 evicted=77 eviction_us=246133 peak_sample=7340032 rejected=0
+pair=1 ahead=true setup_us=11543 get_sum_us=217236 get_p95_us=2516 job_us=3734100 hits=95 abandoned=0 acknowledged=24903680 follow=true compute_us=3257494 admit_us=11542 entries=97 reads=96 staged=0 epoch=1
+pressure arm=1 ahead=true epoch=2 evicted=94 eviction_us=313684 peak_sample=7340032 rejected=0
+pair=1 ahead=true setup_us=13077 get_sum_us=221173 get_p95_us=2524 job_us=3803921 hits=95 abandoned=0 acknowledged=24379392 follow=true compute_us=3254348 admit_us=13076 entries=97 reads=96 staged=0 epoch=2
+pressure arm=2 ahead=true epoch=1 evicted=77 eviction_us=279055 peak_sample=7340032 rejected=0
+pair=2 ahead=true setup_us=12335 get_sum_us=230542 get_p95_us=3139 job_us=3799843 hits=95 abandoned=0 acknowledged=24903680 follow=true compute_us=3276136 admit_us=12334 entries=97 reads=96 staged=0 epoch=1
+pressure arm=2 ahead=true epoch=2 evicted=94 eviction_us=333686 peak_sample=7340032 rejected=0
+pair=2 ahead=true setup_us=12409 get_sum_us=240420 get_p95_us=2864 job_us=3863416 hits=95 abandoned=0 acknowledged=24379392 follow=true compute_us=3275236 admit_us=12408 entries=97 reads=96 staged=0 epoch=2
+pressure arm=2 ahead=false epoch=1 evicted=76 eviction_us=292194 peak_sample=7340032 rejected=0
+pair=2 ahead=false setup_us=0 get_sum_us=307616 get_p95_us=3620 job_us=3865478 hits=0 abandoned=0 acknowledged=0 follow=true compute_us=3263734 admit_us=0 entries=97 reads=96 staged=0 epoch=1
+pressure arm=2 ahead=false epoch=2 evicted=93 eviction_us=332220 peak_sample=7340032 rejected=0
+pair=2 ahead=false setup_us=0 get_sum_us=298044 get_p95_us=3568 job_us=3888932 hits=3 abandoned=0 acknowledged=0 follow=true compute_us=3256910 admit_us=0 entries=97 reads=96 staged=0 epoch=2
+pressure arm=3 ahead=false epoch=1 evicted=76 eviction_us=283212 peak_sample=7340032 rejected=0
+pair=3 ahead=false setup_us=0 get_sum_us=299732 get_p95_us=3489 job_us=3843756 hits=0 abandoned=0 acknowledged=0 follow=true compute_us=3259027 admit_us=0 entries=97 reads=96 staged=0 epoch=1
+pressure arm=3 ahead=false epoch=2 evicted=93 eviction_us=348421 peak_sample=7340032 rejected=0
+pair=3 ahead=false setup_us=0 get_sum_us=293422 get_p95_us=3443 job_us=3900351 hits=3 abandoned=0 acknowledged=0 follow=true compute_us=3256757 admit_us=0 entries=97 reads=96 staged=0 epoch=2
+pressure arm=3 ahead=true epoch=1 evicted=77 eviction_us=286301 peak_sample=7340032 rejected=0
+pair=3 ahead=true setup_us=11861 get_sum_us=256088 get_p95_us=3108 job_us=3841674 hits=95 abandoned=0 acknowledged=24903680 follow=true compute_us=3285595 admit_us=11860 entries=97 reads=96 staged=0 epoch=1
+pressure arm=3 ahead=true epoch=2 evicted=94 eviction_us=331117 peak_sample=7340032 rejected=0
+pair=3 ahead=true setup_us=15419 get_sum_us=232889 get_p95_us=2818 job_us=3839255 hits=95 abandoned=0 acknowledged=24379392 follow=true compute_us=3258172 admit_us=15418 entries=97 reads=96 staged=0 epoch=2
+pressure arm=4 ahead=true epoch=1 evicted=77 eviction_us=278919 peak_sample=7340032 rejected=0
+pair=4 ahead=true setup_us=15202 get_sum_us=230291 get_p95_us=2826 job_us=3794445 hits=95 abandoned=0 acknowledged=24903680 follow=true compute_us=3268241 admit_us=15202 entries=97 reads=96 staged=0 epoch=1
+pressure arm=4 ahead=true epoch=2 evicted=94 eviction_us=328714 peak_sample=7340032 rejected=0
+pair=4 ahead=true setup_us=16937 get_sum_us=238126 get_p95_us=2793 job_us=3841354 hits=95 abandoned=0 acknowledged=24379392 follow=true compute_us=3255896 admit_us=16937 entries=97 reads=96 staged=0 epoch=2
+pressure arm=4 ahead=false epoch=1 evicted=76 eviction_us=284767 peak_sample=7340032 rejected=0
+pair=4 ahead=false setup_us=0 get_sum_us=290753 get_p95_us=3369 job_us=3822814 hits=0 abandoned=0 acknowledged=0 follow=true compute_us=3245428 admit_us=0 entries=97 reads=96 staged=0 epoch=1
+pressure arm=4 ahead=false epoch=2 evicted=93 eviction_us=1057423 peak_sample=7340032 rejected=0
+pair=4 ahead=false setup_us=0 get_sum_us=266255 get_p95_us=3124 job_us=4565170 hits=3 abandoned=0 acknowledged=0 follow=true compute_us=3239679 admit_us=0 entries=97 reads=96 staged=0 epoch=2
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 593 filtered out; finished in 72.83s

@@ -1,0 +1,3 @@
+2026-12-15T00:42:13.330666Z  WARN arca_lake_controller::admission: write admission state changed tier=default state="normal" reason=normal (holding; 100.0 % usable free)
+2026-12-15T00:44:45.731637Z  WARN arca_lake_controller::admission: write admission state changed tier=default state="warning" reason=14.3 % usable free
+2026-12-15T00:44:55.967873Z  WARN arca_lake_controller::admission: write admission state changed tier=default state="throttled" reason=7.9 % usable free, below 10.0 %

@@ -1,0 +1,14 @@
+running 1 test
+test cache::trace::reader_follow_pairs ... pair=1 ahead=false setup_us=0 get_sum_us=72627 get_p95_us=3226 job_us=73153 hits=0 abandoned=0 acknowledged=0 follow=true
+pair=1 ahead=true setup_us=51904 get_sum_us=106955 get_p95_us=5303 job_us=159645 hits=1 abandoned=0 acknowledged=1310720 follow=true
+pair=2 ahead=true setup_us=49287 get_sum_us=93691 get_p95_us=4896 job_us=143611 hits=1 abandoned=0 acknowledged=1572864 follow=true
+pair=2 ahead=false setup_us=0 get_sum_us=70318 get_p95_us=3144 job_us=70841 hits=0 abandoned=0 acknowledged=0 follow=true
+pair=3 ahead=false setup_us=0 get_sum_us=72510 get_p95_us=3471 job_us=72992 hits=0 abandoned=0 acknowledged=0 follow=true
+pair=3 ahead=true setup_us=31810 get_sum_us=72687 get_p95_us=3734 job_us=105042 hits=1 abandoned=0 acknowledged=1572864 follow=true
+pair=4 ahead=true setup_us=31118 get_sum_us=75542 get_p95_us=4378 job_us=107201 hits=1 abandoned=0 acknowledged=1048576 follow=true
+pair=4 ahead=false setup_us=0 get_sum_us=74657 get_p95_us=4002 job_us=75217 hits=0 abandoned=0 acknowledged=0 follow=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 570 filtered out; finished in 5.07s
+
+peak_rss_kib=63704

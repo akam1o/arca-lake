@@ -728,6 +728,116 @@ def judge_cap(samples, records, tl, stop, cfg, nodes=("node0", "node1", "node2",
 DIAGNOSTIC = "diagnostic / non-admissible: a replay under rules the run did not run under"
 
 
+def _rehearsal_timestamp(t):
+    return type(t) is int or (type(t) is float and math.isfinite(t))
+
+
+def _rehearsal_counter_clean(samples, key, start, end, iv, gap):
+    # Rows drops missing starts. A dropped rise at the right edge followed
+    # by a reset can otherwise leave two apparently identical endpoints.
+    reads = []
+    for sample in samples:
+        if sample.get("target") != CONTROLLER or sample.get("status") not in ("ok", "partial"):
+            continue
+        metrics = sample.get("values")
+        if not isinstance(metrics, dict) or key not in metrics:
+            continue
+        ended = sample.get("ended_wall_ms")
+        if not _rehearsal_timestamp(ended):
+            return False
+        reads.append((ended, sample.get("started_wall_ms"), metrics[key]))
+    reads.sort(key=lambda r: r[0])
+    left = max((t for t, _, _ in reads if t <= start), default=None)
+    right = next((t for t, began, _ in reads if t >= end and
+                  _rehearsal_timestamp(began) and began >= end), None)
+    if left is None or right is None or start - left > iv * gap or right - end > iv * gap:
+        return False
+    points = []
+    for ended, began, metric in reads:
+        if not left <= ended <= right:
+            continue
+        if not _rehearsal_timestamp(began) or began > ended:
+            return False
+        if points and (began < points[-1][0] or ended == points[-1][0]):
+            return False
+        value = metric.get("value") if isinstance(metric, dict) else None
+        if type(value) not in (int, float) or not 0 <= value < 2**64 or int(value) != value:
+            return False
+        if points and value != points[0][1]:
+            return False
+        points.append((ended, value))
+    return judge.covered(points, left, right, iv, gap)
+
+
+def _rehearsal_index(samples, nodes, start, end):
+    """Validate reads before Index discards starts and metric wrappers."""
+    keys = {CONTROLLER: set(REQUIRED_CONTROLLER + CONTROLLER_COUNTERS)}
+    keys.update({node: set(REQUIRED_NODE + NODE_COUNTERS) for node in nodes})
+    keys.update({f"proc-{p}": {"cpu_seconds"} for p in (*PROCESSES, *nodes)})
+    reads = []
+    intervals = {}
+    for row in samples:
+        target = row.get("target")
+        if target not in keys or row.get("status") not in ("ok", "partial"):
+            continue
+        ended = row.get("ended_wall_ms")
+        if not _rehearsal_timestamp(ended):
+            return None
+        if not start <= ended <= end:
+            continue
+        began, metrics = row.get("started_wall_ms"), row.get("values")
+        if not _rehearsal_timestamp(began) or began > ended or not isinstance(metrics, dict):
+            return None
+        for key, metric in metrics.items():
+            if key not in keys[target] and not (
+                    target in nodes and any(key.startswith(f + "{") for f in NODE_COUNTER_FAMILIES)):
+                continue
+            value = metric.get("value") if isinstance(metric, dict) else None
+            if not _rehearsal_timestamp(value) or value < 0:
+                return None
+            if key not in ("cpu_seconds", PASS_RECLAIM) and (value >= 2**64 or int(value) != value):
+                return None
+        intervals.setdefault(target, []).append((ended, began))
+        reads.append(row)
+    for spans in intervals.values():
+        spans.sort()
+        if any(began < prev or ended == prev for (prev, _), (ended, began) in zip(spans, spans[1:])):
+            return None
+    return Index(reads)
+
+
+def rehearsal_window_clean(samples, nodes, start, end, iv, gap):
+    """Offline only: independently corroborate a progress or drain interval.
+
+    CAP's target-level coverage alone can miss a partial scrape dropping
+    a fence metric. For the refusal-first order require per-metric coverage
+    too, and bound counter increases using reads outside both edges.
+    """
+    if not nodes or not all(map(_rehearsal_timestamp, (start, end, iv, gap))) or start >= end or iv <= 0 or gap <= 0:
+        return False
+    if not all(_rehearsal_counter_clean(samples, key, start, end, iv, gap)
+               for key in ("arca_controller_reclaim_refused_total", "arca_controller_reclaim_errors_total")):
+        return False
+    ix = _rehearsal_index(samples, nodes, start, end)
+    if ix is None or window_problems(ix, nodes, start, end, iv, gap):
+        return False
+    # A stable but different generation on a node is not corroboration.
+    # Generation zero means the node has not adopted any fence.
+    generation = ix.series(CONTROLLER, "arca_controller_delete_fence_generation", start, end)[0][1]
+    if type(generation) not in (int, float) or not 0 < generation < 2**64 or int(generation) != generation:
+        return False
+    for target, keys in [(CONTROLLER, REQUIRED_CONTROLLER),
+                          *((node, REQUIRED_NODE) for node in nodes)]:
+        for key in keys:
+            points = ix.series(target, key, start, end)
+            if not judge.covered(points, start, end, iv, gap):
+                return False
+            if key.endswith("_delete_fence_generation") and any(
+                    type(value) not in (int, float) or value != generation for _, value in points):
+                return False
+    return True
+
+
 def refusal_first_window(samples, start, stop, first_intent, values):
     """Offline rehearsal only: bracket progress by two rejecting scrapes.
 
@@ -736,33 +846,32 @@ def refusal_first_window(samples, start, stop, first_intent, values):
     at which recovery was detected. Missing coverage gives no window.
     This is neither a CAP gate nor a change to historical verdicts.
     """
-    def timestamp(t):
-        return type(t) is int or (type(t) is float and math.isfinite(t))
-
-    if not all(map(timestamp, (start, stop, first_intent))) or not start < first_intent <= stop:
+    if not all(map(_rehearsal_timestamp, (start, stop, first_intent))) or not start < first_intent <= stop:
         return None
     # Rows normally omits scrapes without a start. Here that could hide
     # recovery between two rejecting reads exactly two intervals apart.
     rows = []
     for sample in samples:
-        target = sample.get("target", "")
-        if target.startswith("gateway") and target != "gateway0":
+        target = sample.get("target")
+        if not isinstance(target, str) or (target.startswith("gateway") and target != "gateway0"):
             return None
         if target != "gateway0" or sample.get("status") not in ("ok", "partial"):
             continue
-        metrics = sample.get("values") or {}
-        if ADMISSION not in metrics:
-            continue
         ended = sample.get("ended_wall_ms")
-        if not timestamp(ended):
+        if not _rehearsal_timestamp(ended):
             return None
         if start <= ended <= stop:
-            rows.append((ended, sample.get("started_wall_ms"), metrics[ADMISSION]))
+            metrics = sample.get("values")
+            if not isinstance(metrics, dict):
+                return None
+            if ADMISSION in metrics:
+                rows.append((ended, sample.get("started_wall_ms"), metrics[ADMISSION]))
     points = []
     last = None
     for ended, began, metric in sorted(rows, key=lambda row: row[0]):
         state = metric.get("value") if isinstance(metric, dict) else None
-        if not timestamp(began) or began > ended or state not in (0, 1, 2, 3, 4):
+        if (not _rehearsal_timestamp(began) or began > ended
+                or type(state) not in (int, float) or state not in (0, 1, 2, 3, 4)):
             return None
         if points and (began < points[-1][0] or ended == points[-1][0]):
             return None

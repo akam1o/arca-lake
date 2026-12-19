@@ -1,0 +1,42 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.13s
+     Running unittests src/main.rs (target/release/deps/arca_lake-7ec9bbe38ba572ff)
+
+running 1 test
+populated manifest parse and estimate (window 1): 2.142488065s
+transaction attempts: 3075
+populated manifest parse and estimate (window 8): 1.1096656s
+transaction attempts: 3075
+order=[1, 8], window 8/1: 0.517933
+populated manifest parse and estimate (window 8): 1.055520528s
+transaction attempts: 3075
+populated manifest parse and estimate (window 1): 1.619281945s
+transaction attempts: 3075
+order=[8, 1], window 8/1: 0.651845
+populated manifest parse and estimate (window 1): 1.597334615s
+transaction attempts: 3075
+populated manifest parse and estimate (window 8): 1.018055179s
+transaction attempts: 3075
+order=[1, 8], window 8/1: 0.637346
+populated manifest parse and estimate (window 8): 968.330968ms
+transaction attempts: 3075
+populated manifest parse and estimate (window 1): 1.611696935s
+transaction attempts: 3075
+order=[8, 1], window 8/1: 0.600815
+populated manifest parse and estimate (window 8): 1.094214416s
+overwrites completed during plan: 128; transaction attempts: 3075
+populated manifest parse and estimate (window 8): 994.104721ms
+post-overwrite transaction attempts: 3075
+populated manifest parse and estimate (window 8): 1.442516631s
+history pass=1 seconds=1.442517 attempts=3083 overlap=230 written=231
+populated manifest parse and estimate (window 8): 1.278903721s
+history pass=2 seconds=1.278904 attempts=3083 overlap=101 written=102
+populated manifest parse and estimate (window 8): 1.268021903s
+history pass=3 seconds=1.268022 attempts=3083 overlap=42 written=43
+populated manifest parse and estimate (window 8): 1.403154516s
+history pass=4 seconds=1.403155 attempts=3083 overlap=202 written=203
+test dataset::tests::retained_shards_on_private_fdb ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 30 filtered out; finished in 34.85s
+
+populated manifest parse and estimate (window 8): 1.07749581s
+history settled commits=579 attempts=3091 minimum=3091

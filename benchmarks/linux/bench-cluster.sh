@@ -8,6 +8,7 @@
 #   HOST_A=... HOST_B=... bench-cluster.sh run <label> <arcabench args...>
 #   HOST_A=... HOST_B=... bench-cluster.sh restart-gateways
 #   HOST_A=... HOST_B=... bench-cluster.sh restart-controller
+#   HOST_A=... HOST_B=... bench-cluster.sh admission-log
 #   HOST_A=... HOST_B=... bench-cluster.sh teardown
 # CLIENTS (run): generator processes [1] (client ids from CLIENT_BASE [0]:
 # key choices differ, bodies do not); NO_SAMPLER=1: no samplers (to
@@ -73,6 +74,12 @@ once() { # <host> <marker> <command>
   local h="$1" m="$2"; shift 2
   on "$h" "mkdir -p \$(dirname $m); if mkdir $m 2>/dev/null; then ( $* ); echo \$? > $m/rc; fi; for i in \$(seq 1 600); do [ -f $m/rc ] && exit \$(cat $m/rc); sleep 1; done; exit 1"
 }
+strip() { sed -E 's/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/<addr>/g'; }
+# Keep controller evidence accessible even if a gateway host is down.
+if [ "$cmd" = admission-log ]; then
+  sa "awk '/write admission state changed/' $RUN_DIR/logs/controller.log" | strip
+  exit 0
+fi
 addr_of() { ssh -o BatchMode=yes "$1" "hostname -I | awk '{print \$1}'"; }
 ADDR_A="$(addr_of "$HOST_A")"; ADDR_B="$(addr_of "$HOST_B")"; ADDR_C=""
 [ -n "${HOST_C:-}" ] && ADDR_C="$(addr_of "$HOST_C")"
@@ -81,7 +88,6 @@ addr() { case "$1" in a) echo "$ADDR_A" ;; c) echo "$ADDR_C" ;; *) echo "$ADDR_B
 if [ -n "${GW_HOSTS:-}" ]; then read -r -a GW_LIST <<< "$GW_HOSTS"; GATEWAYS=${#GW_LIST[@]}; fi
 gw_host() { if [ -n "${GW_HOSTS:-}" ]; then echo "${GW_LIST[$1]}"; else echo "$GW_HOST"; fi; }
 HOSTS="a b"; [ -n "${HOST_C:-}" ] && HOSTS="a b c"
-strip() { sed -E 's/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/<addr>/g'; }
 BIN="env ARCA_INSECURE_PLAINTEXT=1 ARCA_FDB_INSECURE_PLAINTEXT=1 $REMOTE_REPO/target/release/arca-lake"
 BENCH="$REMOTE_REPO/target/release/arcabench"
 CF="$RUN_DIR/fdb.cluster"

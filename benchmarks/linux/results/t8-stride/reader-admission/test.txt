@@ -1,0 +1,10 @@
+running 1 test
+test cache::trace::staging_admission_burst ... burst width=4 admitted=4 refused=0 admitted_attempts=776 refused_attempts=0 elapsed_us=28018
+burst width=16 admitted=4 refused=12 admitted_attempts=776 refused_attempts=0 elapsed_us=26102
+burst width=64 admitted=4 refused=60 admitted_attempts=776 refused_attempts=0 elapsed_us=27066
+burst width=64 admitted=4 refused=60 admitted_attempts=776 refused_attempts=0 elapsed_us=27501
+burst width=16 admitted=4 refused=12 admitted_attempts=776 refused_attempts=0 elapsed_us=27289
+burst width=4 admitted=4 refused=0 admitted_attempts=776 refused_attempts=0 elapsed_us=28168
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 599 filtered out; finished in 1.50s

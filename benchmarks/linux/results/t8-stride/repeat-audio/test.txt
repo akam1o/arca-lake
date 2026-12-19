@@ -1,0 +1,30 @@
+running 1 test
+test cache::trace::reader_repeat_audio_pairs ... pair=1 ahead=false setup_us=0 get_sum_us=691776 get_p95_us=3536 job_us=8837959 hits=0 abandoned=0 acknowledged=0 follow=false compute_us=8141690 admit_us=0 entries=257 reads=240 staged=0 epoch=1
+pair=1 ahead=false setup_us=0 get_sum_us=631639 get_p95_us=3027 job_us=8785066 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8149303 admit_us=0 entries=257 reads=240 staged=0 epoch=2
+pair=1 ahead=false setup_us=0 get_sum_us=602813 get_p95_us=2783 job_us=8697656 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8090736 admit_us=0 entries=257 reads=240 staged=0 epoch=3
+pair=1 ahead=true setup_us=1985793 get_sum_us=621304 get_p95_us=2989 job_us=10729930 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8118604 admit_us=38394 entries=257 reads=240 staged=62914560 epoch=1
+pair=1 ahead=true setup_us=0 get_sum_us=614300 get_p95_us=2957 job_us=8714433 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8095943 admit_us=0 entries=257 reads=240 staged=0 epoch=2
+pair=1 ahead=true setup_us=0 get_sum_us=585935 get_p95_us=2703 job_us=8689367 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8099139 admit_us=0 entries=257 reads=240 staged=0 epoch=3
+pair=2 ahead=true setup_us=1953363 get_sum_us=655579 get_p95_us=3181 job_us=10685952 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8072613 admit_us=29067 entries=257 reads=240 staged=62914560 epoch=1
+pair=2 ahead=true setup_us=0 get_sum_us=661611 get_p95_us=3155 job_us=8757437 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8091671 admit_us=0 entries=257 reads=240 staged=0 epoch=2
+pair=2 ahead=true setup_us=0 get_sum_us=582727 get_p95_us=2780 job_us=8698085 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8110978 admit_us=0 entries=257 reads=240 staged=0 epoch=3
+pair=2 ahead=false setup_us=0 get_sum_us=695606 get_p95_us=3188 job_us=8797998 hits=0 abandoned=0 acknowledged=0 follow=false compute_us=8097891 admit_us=0 entries=257 reads=240 staged=0 epoch=1
+pair=2 ahead=false setup_us=0 get_sum_us=643989 get_p95_us=3122 job_us=8735566 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8087368 admit_us=0 entries=257 reads=240 staged=0 epoch=2
+pair=2 ahead=false setup_us=0 get_sum_us=593496 get_p95_us=2850 job_us=8677963 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8080390 admit_us=0 entries=257 reads=240 staged=0 epoch=3
+pair=3 ahead=false setup_us=0 get_sum_us=713286 get_p95_us=3755 job_us=8846950 hits=0 abandoned=0 acknowledged=0 follow=false compute_us=8129114 admit_us=0 entries=257 reads=240 staged=0 epoch=1
+pair=3 ahead=false setup_us=0 get_sum_us=594354 get_p95_us=2766 job_us=8686872 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8088194 admit_us=0 entries=257 reads=240 staged=0 epoch=2
+pair=3 ahead=false setup_us=0 get_sum_us=609611 get_p95_us=2895 job_us=8675077 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8061285 admit_us=0 entries=257 reads=240 staged=0 epoch=3
+pair=3 ahead=true setup_us=2032151 get_sum_us=608424 get_p95_us=2897 job_us=10715804 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8071021 admit_us=42462 entries=257 reads=240 staged=62914560 epoch=1
+pair=3 ahead=true setup_us=0 get_sum_us=599821 get_p95_us=2839 job_us=8684842 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8080866 admit_us=0 entries=257 reads=240 staged=0 epoch=2
+pair=3 ahead=true setup_us=0 get_sum_us=606854 get_p95_us=2792 job_us=8673489 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8062354 admit_us=0 entries=257 reads=240 staged=0 epoch=3
+pair=4 ahead=true setup_us=1718712 get_sum_us=582738 get_p95_us=2987 job_us=10391206 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8085389 admit_us=42946 entries=257 reads=240 staged=62914560 epoch=1
+pair=4 ahead=true setup_us=0 get_sum_us=571460 get_p95_us=2643 job_us=8628995 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8053564 admit_us=0 entries=257 reads=240 staged=0 epoch=2
+pair=4 ahead=true setup_us=0 get_sum_us=575517 get_p95_us=2696 job_us=8644854 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8065087 admit_us=0 entries=257 reads=240 staged=0 epoch=3
+pair=4 ahead=false setup_us=0 get_sum_us=728495 get_p95_us=3442 job_us=8837870 hits=0 abandoned=0 acknowledged=0 follow=false compute_us=8104675 admit_us=0 entries=257 reads=240 staged=0 epoch=1
+pair=4 ahead=false setup_us=0 get_sum_us=664016 get_p95_us=3181 job_us=8764399 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8095961 admit_us=0 entries=257 reads=240 staged=0 epoch=2
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 574 filtered out; finished in 242.38s
+
+pair=4 ahead=false setup_us=0 get_sum_us=654126 get_p95_us=3045 job_us=8736101 hits=240 abandoned=0 acknowledged=0 follow=false compute_us=8077887 admit_us=0 entries=257 reads=240 staged=0 epoch=3
+peak_rss_kib=130092

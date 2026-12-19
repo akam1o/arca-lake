@@ -171,7 +171,7 @@ measurements. Opposite shifts cannot cancel. This measures variation
 between fresh clusters under one layout; it cannot qualify a candidate.
 `compare` rejects A/A indices and the A/B acceptance limits still apply.
 
-## Within-cluster crossover design (offline only)
+## Within-cluster crossover
 
 `python3 -I benchmarks/linux/range_ab.py crossover-plan` prints a schedule
 and byte budgets without contacting a cluster. For each seed, plan two
@@ -187,8 +187,75 @@ The second period inherits the first period's writes and cache state.
 Keep the two orders visible: compare the 1/4 MiB ratio within each
 cluster and report standalone PUT drift by period. Do not pool periods
 as independent fresh trials. A reversal by order suggests carryover or
-time drift; identical hashes alone do not rule either out. This plan
-does not run the workload or provide evidence for changing defaults.
+time drift; identical hashes alone do not rule either out.
+
+Use the [equal source setup](#equal-source-setup) for **each** cluster
+index `i` from 0 to 5 in order. Confirm headroom for **8,448 MiB** of
+logical writes per cluster plus protection and storage overhead. The
+`crossover` command creates six buckets and executes both periods without
+restarting gateways. Use a fresh cluster even when retrying a failed run.
+The caller tears down the cluster after each invocation.
+
+```bash
+python3 -I benchmarks/linux/range_ab.py crossover --cluster "$i" \
+  --endpoint "$S3" --metrics "$METRICS" --source-endpoint "$SOURCE_S3" \
+  --source-metrics "$SOURCE_METRICS" > "cross-$i.json"
+# After all six clusters:
+python3 -I benchmarks/linux/range_ab.py crossover-summary cross-{0..5}.json
+```
+
+Each output file contains two periods. The live checks carry forward
+absolute gateway counts and bytes across the period boundary. The offline
+summary validates each archived period against the schedule and trace
+geometry. It reports the **1 MiB / 4 MiB** ratios separately for every
+cluster and the standalone PUT p99 **second / first** ratio regardless of
+layout. It does not accept the independent A/B or A/A trial files.
+
+### Within-cluster drift control
+
+Repeat the crossover setup with one fresh cluster for each index `i`
+from 0 to 2. Keep the same two uploads and four distinct writer buckets,
+but read the **same 4 MiB source** in both periods. Seeds are 1, 2 and 3.
+The same 8,448 MiB logical write budget and teardown rules apply.
+
+```bash
+python3 -I benchmarks/linux/range_ab.py drift --cluster "$i" \
+  --endpoint "$S3" --metrics "$METRICS" --source-endpoint "$SOURCE_S3" \
+  --source-metrics "$SOURCE_METRICS" > "drift-$i.json"
+python3 -I benchmarks/linux/range_ab.py drift-summary drift-{0..2}.json
+```
+
+The report retains the direction of **second / first** and lists PUT
+phase means in period order. These timers can overlap. This control
+includes reuse of the first period's input, so it cannot by itself
+distinguish memory effects from elapsed time or background work.
+
+The [first drift schedule](reports/2026-12-15-drift.md) stopped on
+incomplete PUTs. Preserve stderr for refused runs. For fixed-writer
+client failures the runner includes before/after gateway pressure
+samples when available. Counters are cumulative; compare their deltas.
+Admission state and record age are instantaneous and can miss a
+transition. A failed pair is not timing evidence.
+
+Before teardown, including after a failed client, use the same harness
+environment to save the controller's admission transitions:
+
+```bash
+bash benchmarks/linux/bench-cluster.sh admission-log > "admission-$i.txt"
+```
+
+The log covers the current controller process. Capture it before any
+controller restart. The controller can throttle on projected time to full
+even when the node has not refused any shard writes.
+
+For the [headroom repeat](reports/2026-12-15-drift.md#repeat-with-headroom)
+set `NODE_CAP=12884901888` before each setup. Save each log beside the
+matching JSON file. Pass `--require-normal` to `drift-summary` or
+`crossover-summary` to require exactly one normal startup for the default
+tier per log, in increasing timestamp order. This assumes sequential
+clusters on one controller host. The check cannot detect a truncated
+log that retains only the startup event. Retain the original output and
+do not substitute a successful retry for a failed trial.
 
 ### Rehearse the counter checks
 

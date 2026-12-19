@@ -1469,6 +1469,12 @@ def live_keys():
 
 
 def step7a():
+    # Earlier workloads can overwrite or delete the last small object
+    # on this particular member. Add fresh inputs with every node up;
+    # keep all original keys in the final verification.
+    fixture = client_sync("repair-inputs", "s7a-inputs")
+    if not fixture["signed"] or len(ledger("s7a-inputs")) != 32:
+        raise RuntimeError("incomplete signed repair fixture")
     # Shards of objects that are current: chunk 0 of a few live keys,
     # located from their generation (`verify-object`) and the group of c1's
     # member that holds it.
@@ -1485,7 +1491,7 @@ def step7a():
     for r in ledger():
         if r["op"] == "PUT":
             last_put[r["key"]] = r
-    safe = {k for k, r in last_put.items() if r["phase"] in ("s2", "s2b", "s3b", "s4") and r["outcome"] == "ack"}
+    safe = {k for k, r in last_put.items() if r["phase"] == "s7a-inputs" and r["outcome"] == "ack"}
     live = [(k, z) for k, z in live_keys() if k in safe]
     cands = [(k, z) for k, z in live if z > 65536] + [(k, z) for k, z in live if z <= 65536]
     gens = {}
@@ -1531,7 +1537,7 @@ def step7a():
           and q_[0]["unrecoverable"] == 0 and q_[0]["failed"] == 0 and damage_free(sc2)
           and all(o["rc"] == 0 for o in objs.values()) and v["ok"])
     return result("7a-scrub-repair-corrupt", "PASS" if ok else "FAIL",
-                  {"victim": victim, "corrupted": corrupted, "node_log": redact(nlog).strip().splitlines(),
+                  {"victim": victim, "fixture": fixture, "corrupted": corrupted, "node_log": redact(nlog).strip().splitlines(),
                    "scrub_before_repair": sc1, "damage_findings_before_repair": found, "repair_queue": q_[0],
                    "scrub_after_repair": sc2, "verify_object_after": objs, "verify": v},
                   "one byte flipped in chunk 0 of 2 live EC objects and 1 live replicated object on c1's member "

@@ -1,0 +1,25 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.12s
+     Running unittests src/main.rs (target/release/deps/arca_lake-7ec9bbe38ba572ff)
+
+running 1 test
+populated manifest parse and estimate (window 8): 4.057684247s
+baseline entries=4096 attempts=12291 recorded_bytes=16777216
+populated manifest parse and estimate (window 8): 5.225570011s
+history pass=1 seconds=5.225570 attempts=12299 overlap=53 written=53
+paced pass=1 slots=53 missed=0 max_lag_us=1306
+test dataset::tests::paced_history_on_private_fdb has been running for over 60 seconds
+populated manifest parse and estimate (window 8): 4.870486103s
+history pass=2 seconds=4.870486 attempts=12299 overlap=49 written=49
+paced pass=2 slots=49 missed=0 max_lag_us=1277
+populated manifest parse and estimate (window 8): 4.468075654s
+history pass=3 seconds=4.468076 attempts=12299 overlap=45 written=45
+paced pass=3 slots=45 missed=0 max_lag_us=1438
+populated manifest parse and estimate (window 8): 4.919357699s
+history pass=4 seconds=4.919358 attempts=12299 overlap=50 written=50
+paced pass=4 slots=50 missed=0 max_lag_us=1394
+test dataset::tests::paced_history_on_private_fdb ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 31 filtered out; finished in 76.78s
+
+populated manifest parse and estimate (window 8): 4.704032368s
+history settled commits=197 attempts=12299 minimum=12299

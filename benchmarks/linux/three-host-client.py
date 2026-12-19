@@ -827,7 +827,7 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "mkbucket":
         return mkbucket(sys.argv[2], sys.argv[4] if len(sys.argv) > 4 and sys.argv[3] == "--creds" else None)
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["load", "verify", "auth-check", "multipart", "versioned", "versions-verify"])
+    p.add_argument("cmd", choices=["load", "repair-inputs", "verify", "auth-check", "multipart", "versioned", "versions-verify"])
     p.add_argument("--round", type=int, default=1)
     p.add_argument("state")
     p.add_argument("ledger")
@@ -851,13 +851,24 @@ def main():
     p.add_argument("--creds")
     args = p.parse_args()
     creds = load_creds(args.creds) if args.creds else None
-    if args.cmd in ("auth-check", "multipart", "versioned", "versions-verify") and not creds:
+    if args.cmd in ("repair-inputs", "auth-check", "multipart", "versioned", "versions-verify") and not creds:
         sys.exit(f"{args.cmd} needs --creds")
     r = Runner(args)
     t0 = now()
     out = {}
     if args.cmd == "load":
         r.load()
+    elif args.cmd == "repair-inputs":
+        # Separate keys survive the outage workloads. Both classes must
+        # have candidates on the selected member, not just somewhere.
+        for i in range(32):
+            size = 1024 if i % 2 == 0 else 70000
+            key = f"repair-input/{i:02d}"
+            if key in r.state.keys or r.budget_spent(size):
+                raise RuntimeError("repair fixture reused or PUT budget exhausted")
+            if r.do_put(0, r.gws[(i // 2) % len(r.gws)], key, size) != "ack":
+                raise RuntimeError("repair fixture PUT not acknowledged")
+        r.state.save()
     elif args.cmd == "verify":
         r.verify()
     elif args.cmd == "auth-check":

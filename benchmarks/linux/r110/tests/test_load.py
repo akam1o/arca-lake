@@ -47,6 +47,28 @@ class Base(unittest.TestCase):
 
 
 class RefusalPacing(Base):
+    def test_worker_sockets_close_before_the_next_step(self):
+        clock = common.FakeClock()
+        scripted = fakes.Scripted(clock, fakes.slow_down)
+        clients = []
+
+        def factory(url):
+            client = mock.Mock(request=scripted.factory(url).request)
+            clients.append(client)
+            return client
+
+        ld = self.load(scripted, clock=clock)
+        ld._client_factory = factory
+        main = ld._client()
+        ld.step({"kind": "put", "stage": "4", "keys": ["a", "b", "c"]})
+        self.assertGreater(len(clients), 1)
+        for client in clients[1:]:
+            client.close.assert_called_once_with()
+        main.close.assert_not_called()
+        ld.close()
+        ld.close()
+        main.close.assert_called_once_with()
+
     def test_rehearsal_checks_actual_hold_step_counts(self):
         clock = common.FakeClock()
         ld = self.load(fakes.Scripted(clock, fakes.slow_down), clock=clock)
@@ -509,6 +531,7 @@ class LedgerSafety(Base):
             def close(self):
                 pass
 
+        ld.ledger._f.close()
         ld.ledger._f = Broken()
         ld.step({"kind": "put", "keys": ["a", "b", "c"]})
         self.assertEqual(c.sent, [])

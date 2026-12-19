@@ -90,36 +90,15 @@ def guarded_progress(samples, window, progress):
     if not window or progress is None:
         return False
     start, end = window
-    ix = cap.Index(samples)
-    if not start <= progress <= end or cap.window_problems(ix, am.NODES, start, end, IV, GAP):
+    if not start <= progress <= end or not cap.rehearsal_window_clean(samples, am.NODES, start, end, IV, GAP):
         return False
-    for target, keys in [(cap.CONTROLLER, cap.REQUIRED_CONTROLLER),
-                         *((node, cap.REQUIRED_NODE) for node in am.NODES)]:
-        for key in keys:
-            if not judge.covered(ix.series(target, key, start, end), start, end, IV, GAP):
-                return False
     ctl = accounting.Rows(samples, cap.CONTROLLER)
     if not any(start <= began <= t == progress and cap.RECLAIMED in v for began, t, v in ctl.rows):
         return False
     gc = "arca_controller_gc_collected_total"
     # Evidence of an increase must be wholly inside the rejection bracket.
     points = [(t, v[gc]["value"]) for began, t, v in ctl.rows if start <= began <= t <= end and gc in v]
-    if not judge.covered(points, start, end, IV, GAP) or points[-1][1] <= points[0][1]:
-        return False
-    return clean_reclaim(ctl, start, end)
-
-
-def clean_reclaim(ctl, start, end):
-    """Unchanged error counters must cover both edges from outside."""
-    for key in ("arca_controller_reclaim_refused_total", "arca_controller_reclaim_errors_total"):
-        left = ctl.last_ended_by(start, key)
-        right = ctl.first_started_after(end, key, strict=False)
-        if not left or not right or start - left[1] > IV * GAP or right[1] - end > IV * GAP:
-            return False
-        values = ctl.series(key, left[1], right[1])
-        if not judge.covered(values, left[1], right[1], IV, GAP) or len({v for _, v in values}) != 1:
-            return False
-    return True
+    return judge.covered(points, start, end, IV, GAP) and points[-1][1] > points[0][1]
 
 
 def corroborated_drain(samples, last_ack, quiet, drain):
@@ -133,7 +112,7 @@ def corroborated_drain(samples, last_ack, quiet, drain):
     # Never use those later samples to backfill the driver's quiet poll.
     prefix = [s for s in samples if s["ended_wall_ms"] <= quiet]
     return (driver.rehearsal_quiet(prefix, am.NODES, floor, quiet, IV)
-            and clean_reclaim(accounting.Rows(samples, cap.CONTROLLER), last_ack, quiet))
+            and cap.rehearsal_window_clean(samples, am.NODES, last_ack, quiet, IV, GAP))
 
 
 def complete_hold(records, result, start, stop):
@@ -141,6 +120,74 @@ def complete_hold(records, result, start, stop):
 
 
 class Oracle(unittest.TestCase):
+    def test_rehearsal_rejects_ambiguous_node_and_process_evidence(self):
+        m = scenario(rate=1)
+        start, end = am.ms(T_S), am.ms(T_S + 600)
+
+        def clean():
+            return cap.rehearsal_window_clean(m.samples, am.NODES, start, end, IV, GAP)
+
+        for target, key in ((am.NODES[-1], "arca_node_delete_fence_open"),
+                            ("proc-controller", "cpu_seconds"), (cap.CONTROLLER, "arca_controller_leader")):
+            row = next(r for r in m.samples if r["target"] == target and r["ended_wall_ms"] >= start + IV)
+            for overrides in ({"started_wall_ms": None}, {"started_wall_ms": start - IV},
+                              {"started_wall_ms": row["ended_wall_ms"] + 1}, {"ended_wall_ms": None}):
+                with self.subTest(target=target, overrides=overrides), patch.dict(row, overrides):
+                    self.assertFalse(clean())
+            for metric in ({}, {"value": True}, {"value": float("nan")}, {"value": -1}):
+                with self.subTest(target=target, metric=metric), patch.dict(row["values"], {key: metric}):
+                    self.assertFalse(clean())
+            self.assertFalse(cap.rehearsal_window_clean(m.samples + [row], am.NODES, start, end, IV, GAP))
+        self.assertTrue(clean())
+
+    def test_rehearsal_counter_edges_require_unambiguous_reads(self):
+        m = scenario(rate=1)
+        start, end = am.ms(T_S), am.ms(T_S + 600)
+        def clean():
+            return cap.rehearsal_window_clean(m.samples, am.NODES, start, end, IV, GAP)
+
+        self.assertTrue(clean())
+        rows = sorted((r for r in m.samples if r["target"] == cap.CONTROLLER),
+                      key=lambda r: r["ended_wall_ms"])
+        edge = next(r for r in rows if r["started_wall_ms"] >= end)
+        for key in ("arca_controller_reclaim_refused_total", "arca_controller_reclaim_errors_total"):
+            with self.subTest(key=key), patch.dict(edge), patch.dict(edge["values"][key], value=1):
+                # The next complete read still fits within the gap budget.
+                del edge["started_wall_ms"]
+                self.assertFalse(clean())
+            for value in (False, -1, 0.5, 2**64):
+                with self.subTest(key=key, value=value), ExitStack() as changes:
+                    for row in rows:
+                        changes.enter_context(patch.dict(row["values"][key], value=value))
+                    self.assertFalse(clean())
+        for began in (edge["ended_wall_ms"] + 1, float("nan"), True):
+            with self.subTest(began=began), patch.dict(edge, started_wall_ms=began):
+                self.assertFalse(clean())
+        with patch.dict(edge, ended_wall_ms=None):
+            self.assertFalse(clean())
+        with patch.dict(edge["values"], arca_controller_reclaim_errors_total={}):
+            self.assertFalse(clean())
+        interior = next(r for r in rows if r["started_wall_ms"] >= start + IV)
+        with patch.dict(interior, started_wall_ms=start - IV):
+            self.assertFalse(clean())
+        self.assertFalse(cap.rehearsal_window_clean(m.samples + [edge], am.NODES, start, end, IV, GAP))
+        self.assertTrue(clean())
+
+    def test_rehearsal_requires_one_adopted_fence_across_the_cluster(self):
+        m = scenario(rate=1)
+        start, end = am.ms(T_S), am.ms(T_S + 600)
+        self.assertTrue(cap.rehearsal_window_clean(m.samples, am.NODES, start, end, IV, GAP))
+        for target, value in ((am.NODES[-1], 3), (cap.CONTROLLER, 3), (None, 0),
+                              (None, 1.5), (None, True), (None, 2**64)):
+            with self.subTest(target=target, value=value), ExitStack() as changes:
+                for sample in m.samples:
+                    if target is not None and sample["target"] != target:
+                        continue
+                    for key, metric in sample["values"].items():
+                        if key.endswith("_delete_fence_generation"):
+                            changes.enter_context(patch.dict(metric, value=value))
+                self.assertFalse(cap.rehearsal_window_clean(m.samples, am.NODES, start, end, IV, GAP))
+
     def test_refusal_progress_needs_covered_gc_clean_edges_and_open_fences(self):
         def hold(model):
             for tick in range(1300):
@@ -233,6 +280,19 @@ class Oracle(unittest.TestCase):
         # Zero backlog at the poll alone does not bracket the counters.
         prefix = [s for s in m.samples if s["ended_wall_ms"] <= quiet]
         self.assertFalse(corroborated_drain(prefix, last_ack, quiet, drain))
+        # Admission has reopened, but a quiet final poll cannot establish
+        # continuous leadership and open fences throughout the drain.
+        for target, key in ((cap.CONTROLLER, "arca_controller_leader"),
+                            (am.NODES[-1], "arca_node_delete_fence_open")):
+            rows = cap.Index(m.samples).rows(target, stop + IV, quiet - IV)
+            with self.subTest(closed=target), patch.dict(rows[1][1][key], value=0):
+                self.assertTrue(guarded_progress(m.samples, window, progress))
+                self.assertFalse(corroborated_drain(m.samples, last_ack, quiet, drain))
+            with self.subTest(missing=target), patch.dict(rows[1][1]), patch.dict(rows[2][1]):
+                for _, values in rows[1:3]:
+                    values.pop(key)
+                self.assertTrue(guarded_progress(m.samples, window, progress))
+                self.assertFalse(corroborated_drain(m.samples, last_ack, quiet, drain))
         for target, key in ((cap.CONTROLLER, gc), (am.NODES[0], "arca_node_delete_fence_open")):
             rows = cap.Index(m.samples).rows(target, *window)
             with patch.dict(rows[5][1][key], value=0):

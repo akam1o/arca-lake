@@ -1,0 +1,14 @@
+running 1 test
+test cache::trace::reader_audio_pairs ... pair=1 ahead=false setup_us=0 get_sum_us=79026 get_p95_us=4582 job_us=903148 hits=0 abandoned=0 acknowledged=0 follow=true compute_us=823647
+pair=1 ahead=true setup_us=43908 get_sum_us=73505 get_p95_us=3484 job_us=941485 hits=24 abandoned=262144 acknowledged=6291456 follow=true compute_us=823547
+pair=2 ahead=true setup_us=31698 get_sum_us=71844 get_p95_us=3323 job_us=928895 hits=24 abandoned=262144 acknowledged=6291456 follow=true compute_us=824727
+pair=2 ahead=false setup_us=0 get_sum_us=77019 get_p95_us=3727 job_us=901805 hits=0 abandoned=0 acknowledged=0 follow=true compute_us=824256
+pair=3 ahead=false setup_us=0 get_sum_us=95428 get_p95_us=5006 job_us=934268 hits=0 abandoned=0 acknowledged=0 follow=true compute_us=838298
+pair=3 ahead=true setup_us=52717 get_sum_us=96273 get_p95_us=4399 job_us=982893 hits=24 abandoned=262144 acknowledged=6291456 follow=true compute_us=833308
+pair=4 ahead=true setup_us=33293 get_sum_us=85607 get_p95_us=3818 job_us=947544 hits=24 abandoned=262144 acknowledged=6291456 follow=true compute_us=828042
+pair=4 ahead=false setup_us=0 get_sum_us=68851 get_p95_us=3131 job_us=893258 hits=0 abandoned=0 acknowledged=0 follow=true compute_us=823927
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 571 filtered out; finished in 11.77s
+
+peak_rss_kib=74960
