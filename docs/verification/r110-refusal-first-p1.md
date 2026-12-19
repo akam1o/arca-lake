@@ -97,7 +97,11 @@ in the 15 s samples (a short exclusion between two reads, or another
 cause: not determined). §4.7 records such a refusal; it never joins it to
 the first.
 
-## 3. Decision needed: D1's size (D14)
+## 3. D1's size (D14): decided, D14a
+
+The maintainer chose **D14a** on 2026-12-19. It binds the new campaign's
+plan only; no campaign so far changes.
+
 
 The pass size is set by the delete rate (the bucket's 20/s is a ceiling,
 `budget.CEILINGS`), not by D1. The share one pass covers is set by D1.
@@ -268,7 +272,7 @@ attempts fit its 3,600 allowance.
 
 ## 8. What changes, and in what order
 
-1. This design reviewed, and D14 decided.
+1. This design reviewed (done twice) and D14 decided (D14a, 2026-12-19).
 2. Tools for the CAP of the new order (offline only; no campaign takes
    them; `campaign.validate` refuses `stage4_order` for every campaign so
    far):
