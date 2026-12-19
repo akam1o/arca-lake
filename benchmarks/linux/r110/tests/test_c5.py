@@ -30,32 +30,40 @@ def c5_id(lb, day=1):
 
 
 class Base(unittest.TestCase):
+    # The campaign under test (r110-c6's tests reuse this base).
+    CAMP, RECORD = c3.CAMPAIGN5, c3.C5_RECORD
+
+    def run_id(self, lb, day=1):
+        return f"{self.CAMP}-{lb}-2027010{day}T000000Z"
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        top = os.path.join(self.tmp.name, "r110-c5")
+        top = os.path.join(self.tmp.name, self.CAMP)
         self.root = os.path.join(top, "evidence")
         os.makedirs(self.root)
         self.path = os.path.join(top, "attempts.jsonl")
-        c3.init(self.path, NOW, c3.CAMPAIGN5)
+        c3.init(self.path, NOW, self.CAMP)
         self.tools = evidence.tools_sha256()["tree"]
 
     def raw(self, lb, day=1):
-        rid = c5_id(lb, day)
+        rid = self.run_id(lb, day)
         cfg = t3.m_cfg(rid) if lb.startswith("m") else t3.s_cfg(rid, r_b=R_B)
-        cfg.update(campaign=c3.CAMPAIGN5, attempt_ledger=self.path, evidence_root=self.root)
-        if lb.startswith("cap"):
+        cfg.update(campaign=self.CAMP, attempt_ledger=self.path, evidence_root=self.root)
+        if c3.accounted_run(rid):
             cfg["cohort_accounting"] = copy.deepcopy(c3.ACCT_REVISION)
+        if c3.stage4_order(rid):
+            cfg["stage4_order"] = c3.stage4_order(rid)
         return cfg
 
     def cfg(self, lb, day=1):
         return driver.validate(self.raw(lb, day))
 
     def entries(self):
-        return c3.read(self.path, campaign=c3.CAMPAIGN5)[0]
+        return c3.read(self.path, campaign=self.CAMP)[0]
 
     def head(self):
-        return c3.anchor(c3.read(self.path, campaign=c3.CAMPAIGN5)[1])
+        return c3.anchor(c3.read(self.path, campaign=self.CAMP)[1])
 
     def by(self):
         return {r["label"]: k for k, r in c3.runs(self.entries()).items()}
@@ -63,15 +71,17 @@ class Base(unittest.TestCase):
     def approval(self, cfg, **extra):
         rs = c3.runs(self.entries())
         lb = c3.label(cfg["run_id"])
-        a = {"campaign": c3.CAMPAIGN5, "campaign_record": c3.C5_RECORD, "campaign_run": lb,
+        a = {"campaign": self.CAMP, "campaign_record": self.RECORD, "campaign_run": lb,
              **t3.binary_approval(cfg), "tools_sha256": self.tools, "plan_commit": t3.PLAN_COMMIT,
              "shard_bytes_per_object": cfg["judgement"]["shard_bytes_per_object"], "ledger_anchor": self.head(),
              "campaign_slot": rs[cfg["run_id"]]["slot"] if cfg["run_id"] in rs else len(rs) + 1}
         if c3.kind(cfg["run_id"]) == c3.CAP:
-            a.update(kind=c3.CAP, judged=False, cohort_accounting=copy.deepcopy(c3.ACCT_REVISION))
+            a.update(kind=c3.CAP, judged=False)
+        if c3.accounted_run(cfg["run_id"]):
+            a["cohort_accounting"] = copy.deepcopy(c3.ACCT_REVISION)
         prev = c3.PREVIOUS5.get(lb)
         if prev:
-            a["rerun"] = self.rerun(self.by().get(prev) or c5_id(prev))
+            a["rerun"] = self.rerun(self.by().get(prev) or self.run_id(prev))
         a.update(extra)
         return {k: v for k, v in a.items() if v is not None}
 
@@ -86,8 +96,8 @@ class Base(unittest.TestCase):
     def gate_extra(self, cfg):
         last = {e["run_id"]: e for e in self.entries() if e["event"] == "verdict"}
         by = self.by()
-        cap = next((by[x] for x in ("cap1", "cap2") if x in by and last.get(by[x], {}).get("outcome")
-                    == c3.COMPLETE), None)
+        done = [by[x] for x in ("cap1", "cap2") if x in by and last.get(by[x], {}).get("outcome") == c3.COMPLETE]
+        cap = (done[-1] if self.CAMP == c3.CAMPAIGN6 else done[0]) if done else None
         m = by.get("m2") or by.get("m1")
         ident = os.path.join(self.tmp.name, "identity.json")
         with open(ident, "w") as f:

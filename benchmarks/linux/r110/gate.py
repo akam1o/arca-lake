@@ -429,9 +429,9 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None
             raise ValueError(f"M is not {pin['run_id']} as pinned (campaign.INHERITED_M): its run ID, result or "
                              "evidence differs")
         caps = ("cap1", "cap2")
-    elif camp == c3.CAMPAIGN5:
-        # r110-c5 (r110-c5-plan.md): its own M, and its CAP1 or CAP2 run under
-        # the cohort accounting revision.
+    elif camp in c3.OWN_M:
+        # r110-c5 (r110-c5-plan.md), r110-c6 (r110-c6-plan.md): its own M, and
+        # its CAP1 or CAP2 run under the cohort accounting revision.
         if c3.label(m.run_id) not in ("m1", "m2") or c3.campaign_of(m.run_id) != camp:
             raise ValueError(f"the gate takes {camp}'s own M ({m.run_id})")
         if c3.campaign_of(k.run_id) == camp and not cap.accounted(k.cfg):
@@ -443,7 +443,7 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None
         caps = ("cap2",)
     if c3.label(k.run_id) not in caps or c3.campaign_of(k.run_id) != camp or c3.label(s1.get("run_id")) != "s1":
         raise ValueError(f"the gate after M and CAP2 takes an M, CAP2 and S1 (r110-c4: M2, its own CAP1 or CAP2 and "
-                         f"S1; r110-c5: its own M, CAP1 or CAP2 and S1) ({m.run_id}, {k.run_id}, {s1.get('run_id')})")
+                         f"S1; r110-c5, r110-c6: its own M, CAP1 or CAP2 and S1) ({m.run_id}, {k.run_id}, {s1.get('run_id')})")
     identity, identity_sha = load_identity(identity_path, identity_raw)
     ident = {"path": os.path.abspath(identity_path), "sha256": identity_sha}
     ss, sr = s1["settings"], s1["stop_rules"]
@@ -473,7 +473,7 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None
     sv = None
     if r_b is not None and rows[-1]["result"] == PASS:
         try:
-            sv = c3.s_values(r_b)
+            sv = c3.s_values(r_b, camp)
         except ValueError:
             # Outside the band or above a ceiling: no S values (row 3 says
             # why; every later row is not evaluable).
@@ -482,9 +482,9 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None
     # values follow from it: ``validate``); a CAP at another scale says
     # nothing of S's.
     cap_r_b = (k.cfg.get("settings") or {}).get("r_b")
-    ok4 = None if sv is None else all(ss.get(x) == sv[x] for x in c3.S_FRACTIONS) and cap_r_b == r_b
+    ok4 = None if sv is None else all(ss.get(x) == sv[x] for x in c3.s_fractions(camp)) and cap_r_b == r_b
     rows.append(row("4", "S's values by their formula, within their ceilings, S1's configuration's; the CAP's R_b M's",
-                    _ok(ok4), value={x: ss.get(x) for x in c3.S_FRACTIONS}, limit=sv, cap_r_b=cap_r_b))
+                    _ok(ok4), value={x: ss.get(x) for x in c3.s_fractions(camp)}, limit=sv, cap_r_b=cap_r_b))
     sb = (meas.get("M1") or {}).get("shard_bytes") or {}
     rows.append(row("5", "C2's unit within 1 % (M1)", _ok(sb.get("within_1pct")), value=sb.get("measured"),
                     limit=sb.get("expected")))
@@ -511,9 +511,17 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None
     kres = k.result
     valid = kres.get("outcome") == c3.COMPLETE and kres.get("kind") == c3.CAP and kres.get("judged") is False \
         and all(rep[p]["evaluable"] for p in cap.PHASES)
-    rows.append(row("CAP", "CAP2 Complete (a valid measurement), every phase evaluable", _ok(valid),
+    # A campaign whose CAP runs stage 4 refusal-first (r110-c6): its CAP in
+    # that order, and its row 13a (D1's progress inside the refusal) passed.
+    order = c3.stage4_order(k.run_id)
+    r13a = (cg.get("13a") or {}).get("result")
+    if order is not None:
+        valid = valid and k.cfg.get("stage4_order") == order and cap.refusal_first(k.tl) and r13a == PASS
+    rows.append(row("CAP", "CAP2 Complete (a valid measurement), every phase evaluable"
+                    + ("; stage 4 refusal-first, row 13a passed" if order is not None else ""), _ok(valid),
                     value=kres.get("outcome"), cap_result_sha256=k.result_sha256,
-                    problems={p: rep[p]["problems"] for p in cap.PHASES}))
+                    problems={p: rep[p]["problems"] for p in cap.PHASES},
+                    **({"row_13a": cg.get("13a")} if order is not None else {})))
 
     # 6: the private FoundationDB at S (data and traces to 15 h), x 1.5.
     md, mt = m.peak("fdb-data", "allocated_bytes"), m.peak("fdb-trace", "allocated_bytes")
@@ -692,7 +700,7 @@ def _record(m, k, s1_sha256, s1, ident, rows):
     camp = c3.campaign_of(s1["run_id"])
     out = {"campaign_record": c3.C4_RECORD, "m_manifest_sha256": m.digest(),
            "c3_ledger_head": c3.INHERITED_M["c3_ledger_head"]} if camp == c3.CAMPAIGN4 else \
-        {"campaign_record": c3.C5_RECORD} if camp == c3.CAMPAIGN5 else {}
+        {"campaign_record": c3.campaign_record(camp)} if camp in c3.OWN_M else {}
     return {**out, "gate": "after M and CAP2 (r110-next-plan.md §6.4, §15 \"after CAP1: corrected rules\")",
             "campaign": c3.campaign_of(s1["run_id"]), "m_run_id": m.run_id, "m_result_sha256": m.result_sha256,
             "cap_run_id": k.run_id, "cap_result_sha256": k.result_sha256,

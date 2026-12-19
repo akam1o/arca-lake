@@ -47,7 +47,8 @@ def s_cfg(run_id="r110-c3-s1-20270101T000000Z", r_b=106_000):
     s = cfg["settings"]
     for k in c3.M_SETTINGS:
         s.pop(k)
-    s.update(r_b=r_b, churn_seconds=5400, churn_window_s=600, **{k: v for k, v in c3.s_values(r_b).items() if k != "max_live"})
+    s.update(r_b=r_b, churn_seconds=5400, churn_window_s=600, **{k: v for k, v in c3.s_values(r_b, c3.campaign_of(run_id)).items()
+                                                                  if k != "max_live"})
     return cfg
 
 

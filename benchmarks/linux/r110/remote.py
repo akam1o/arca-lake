@@ -812,10 +812,11 @@ class SshCluster:
             ctl_fams = ctl_fams + list(LEADER_FAMILIES)
             gw_fams = gw_fams + list(FENCE_FAMILIES["gateway"])
         if self.cfg.get("cohort_accounting") == c3.ACCT_REVISION \
-                or c3.campaign_of(self.cfg["run_id"]) == c3.CAMPAIGN5:
+                or c3.campaign_of(self.cfg["run_id"]) in c3.OWN_M:
             # What the cohort accounting reads (accounting.py): the GC
             # snapshot, reconcile errors, the gateway's shard-bearing
-            # failures; every run of r110-c5 (M's points read the snapshot).
+            # failures; every run of r110-c5 and r110-c6 (M's points read the
+            # snapshot).
             ctl_fams = ctl_fams + [f for f in accounting.CONTROLLER_FAMILIES if f not in ctl_fams]
             gw_fams = gw_fams + [f for f in accounting.GATEWAY_FAMILIES if f not in gw_fams]
         t = [{"name": f"node{i}", "kind": "metrics", "url": f"http://127.0.0.1:{p['node_metrics'] + i}/metrics",
