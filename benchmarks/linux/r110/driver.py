@@ -1213,12 +1213,12 @@ class Run:
         return not missing
 
     def _snapshot_quiet(self, samples, t):
-        """r110-c5's M points (r110-c5-plan.md §9): the controller's GC
+        """r110-c5's and r110-c6's M points (r110-c5-plan.md §9): the controller's GC
         snapshot read after ``t`` (the host's time when the point's wait
         began) with nothing retired or pending and not truncated: no
         generation outstanding that the backlog gauge could miss. Other
         campaigns: no condition."""
-        if c3.campaign_of(self.cfg["run_id"]) != c3.CAMPAIGN5:
+        if c3.campaign_of(self.cfg["run_id"]) not in c3.OWN_M:
             return True
         # Every value from one sample: the newest controller sample with
         # them all, fresh as ``_fresh`` takes it.
@@ -1243,7 +1243,7 @@ class Run:
         """M1's and M2's measuring point (r110-next-plan.md §6.1): the
         host time and the live objects the ledger acknowledges."""
         p = {"label": label, "stage": stage, "ms": self.host_ms(), "live": live}
-        if c3.campaign_of(self.cfg["run_id"]) == c3.CAMPAIGN5:
+        if c3.campaign_of(self.cfg["run_id"]) in c3.OWN_M:
             # The quiet GC snapshot the point's wait ended on.
             p["gc_snapshot"] = dict(self._snapshot_at)
         self.tl.setdefault("m_points", []).append(p)

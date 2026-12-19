@@ -3733,3 +3733,37 @@ approvals and evidence are unchanged.
    (1.1 GiB) run directories stay on HOST_B's data mount (28.9 GB free;
    their evidence collected on HOST_C); removing them needs the
    maintainer's approval.
+
+### 2026-12-20, a sixth campaign r110-c6: M, CAP up to twice and S1, stage 4 refusal-first, D1 = 3/40 R_b
+
+No run, claim, preflight or rehearsal, and no host contact for the
+campaign yet. r110-c3, r110-c4 and r110-c5 stay closed.
+
+1. **Before it:** the refusal-first design and its offline tools
+   ([r110-refusal-first-p1.md](r110-refusal-first-p1.md); P1R, row 13a,
+   `driver.Run.s4_refusal_first`, S's C1a and C1b on the cohort
+   accounting) were reviewed independently twice and merged in #235
+   (main `8c3d92e6`, CI passed); decision D14a (D1 = 3/40 R_b, for the new
+   campaign only) is recorded there.
+2. **The user's decisions of 2026-12-20:** D15a, the candidate is v0.4.0:
+   the published release archive itself
+   (`arca-lake-0.4.0-x86_64-unknown-linux-gnu.tar.gz`, sha256
+   `8677a633…bd312`; source `ec27c6e5`; binary sha256 `81f9a528…a948`),
+   through the tools' `published-archive` kind; #235 merged; and
+   **[r110-c6-plan.md](r110-c6-plan.md) approved** (the text of #236). As
+   approved: five runs at most (M1, M2 only after an M1 not Complete,
+   CAP1, CAP2 only after a CAP1 not Complete or Complete with only row
+   13a missed, S1 after a Complete CAP with the gate met, row 13a
+   included); stage 4 refusal-first in CAP and S; the cohort accounting
+   in CAP and S; every test process on HOST_B, the operator and evidence
+   on HOST_C; about 65 h of host time at most.
+3. The 0.4.0 review's two minor items (the multipart sweep stopping on
+   one undecodable upload record; no recovery for a damaged cache usage
+   counter) stay as they are: both are deliberate fail-closed behaviour
+   with tests; the user chose not to change them now.
+4. **Next, before any host contact for a run:** #236 merged with CI
+   passing; the tools pinned at that commit; the archive placed on HOST_B
+   under `~/r110-dev/r110-c6-bin` and checked against its sha256; the
+   campaign's ledger on HOST_C; M1's configuration and approval written
+   and checked offline. The maintainer confirms again before M1's
+   preflight.
