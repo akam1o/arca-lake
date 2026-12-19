@@ -1359,6 +1359,131 @@ class RefusalFirst(td.EngineBase):
         self.assertIn("hold", [s["kind"] for s in self.c.steps])
 
 
+class LiveRefusalFirst(td.EngineBase):
+    """The live refusal-first stage 4 (``Run.s4_refusal_first``,
+    docs/verification/r110-refusal-first-p1.md) on the same model; no
+    campaign takes it yet."""
+
+    def setUp(self):
+        super().setUp()
+        cfg = cap_cfg()
+        cfg["local_dir"] = self.cfg["local_dir"]
+        cfg["fdb_memory"] = "3GiB"
+        cfg = driver.validate(cfg)
+        cfg["settings"].update(l0=600, d1=150, stage4_max_new=600, l1=300)
+        cfg["limits"]["max_live"] = 1200
+        self.c = SimCluster(cfg, self.clock, fill_s=5455)
+        self.c.model_stage4_ledger = True
+        ev = driver.Evidence(os.path.join(self.dir, "evidence"), cfg["run_id"])
+        self.engine = driver.Run(cfg, self.c, ev, self.clock)
+        self.stage = driver.stages(cfg)[3]
+
+    def run4(self, expected):
+        self.assertEqual(self.engine.stage(self.stage, self.engine.s4_refusal_first), expected)
+        return self.engine.tl["4"]
+
+    def test_fill_then_d1_under_the_refusal_then_the_hold_and_quiet(self):
+        tl = self.run4(True)
+        self.assertEqual(tl["order"], cap.REFUSAL_FIRST)
+        self.assertEqual([s["kind"] for s in self.c.steps], ["put-until-refused", "delete", "hold"])
+        self.assertEqual(self.c.steps[0]["max_new"], 595)
+        n, first, _, ack = cap._deletes(self.c.led.records, {"4"})
+        self.assertEqual((tl["d1_first_ms"], tl["d1_done_ms"]), (first, ack))
+        self.assertLess(tl["refusal_start_ms"], tl["d1_first_ms"])
+        self.assertEqual((tl["refusal_start_ms"], tl["fill_refusals_ended"]),
+                         cap.refusal_onset(self.c.samples(), tl["fill_start_ms"], first))
+        self.assertEqual(tl["fill_refusals_ended"], 0)
+        self.assertEqual(tl["d1_acknowledged"], tl["d1_planned"])
+        self.assertIsNotNone(cap.refusal_first_window(self.c.samples(), tl["refusal_start_ms"],
+                                                      tl["refusal_end_ms"], first, judge.VALUES))
+        self.assertTrue(ack + driver.CHAIN_S * 1000 <= tl["d1_quiet_ms"] <= ack + 3_000_000)
+        self.assertFalse(tl["early_reclaim_possible"])
+        self.assertEqual(tl["hold_live_limit"], 0)
+
+    def test_recovery_during_the_deletes_sends_no_hold_and_keeps_its_end(self):
+        original = self.c._deletes
+
+        def recover(keys, stage):
+            self.c.admission = 0
+            result = original(keys, stage, rate=4)
+            self.c.admission = 3
+            self.c._advance(30)
+            return result
+
+        self.c._deletes = recover
+        tl = self.run4(True)
+        self.assertEqual(tl["refusal_ended_by"], "natural recovery")
+        self.assertLess(tl["refusal_end_ms"], tl["d1_done_ms"])
+        self.assertNotIn("hold", [s["kind"] for s in self.c.steps])
+        self.assertIsNone(cap.refusal_first_window(self.c.samples(), tl["refusal_start_ms"], tl["refusal_end_ms"],
+                                                    tl["d1_first_ms"], judge.VALUES))
+
+    def test_a_missed_admission_sample_ends_the_hold_not_the_stage(self):
+        samples = self.c.samples
+        self.c.samples = lambda: [s for s in samples() if s["target"] != "gateway0"
+                                  or not 5600 <= (s["ended_wall_ms"] - self.engine.tl["4"]["start_ms"]) / 1000 < 5670]
+        tl = self.run4(True)
+        self.assertTrue(tl["admission_gap"])
+        self.assertEqual(tl["refusal_ended_by"], "admission gap")
+        self.assertIn("d1_quiet_ms", tl)
+        self.assertIsNone(cap.refusal_first_window(self.c.samples(), tl["refusal_start_ms"], tl["refusal_end_ms"],
+                                                    tl["d1_first_ms"], judge.VALUES))
+
+    def test_a_short_refusal_early_in_the_fill_is_counted_not_its_start(self):
+        samples = self.c.samples
+
+        def brief():
+            rows = samples()
+            t0 = self.engine.tl["4"].get("fill_start_ms")
+            for row in rows:
+                if t0 is not None and row["target"] == "gateway0" \
+                        and t0 + 600_000 <= row["ended_wall_ms"] <= t0 + 630_000:
+                    row["values"][cap.ADMISSION]["value"] = 3
+            return rows
+
+        self.c.samples = brief
+        tl = self.run4(True)
+        self.assertEqual(tl["fill_refusals_ended"], 1)
+        self.assertGreater(tl["refusal_start_ms"], tl["fill_start_ms"] + 630_000)
+        self.assertIn("hold", [s["kind"] for s in self.c.steps])
+        self.assertIsNotNone(cap.refusal_first_window(self.c.samples(), tl["refusal_start_ms"],
+                                                      tl["refusal_end_ms"], tl["d1_first_ms"], judge.VALUES))
+
+    def test_skipped_hold_ticks_are_recorded(self):
+        self.c.wait_step = lambda n, deadline: {"attempts": 100, "counts": {"hold-live-limit": 2}}
+        self.assertEqual(self.run4(True)["hold_live_limit"], 2)
+
+    def test_only_a_configuration_naming_the_order_dispatches_it(self):
+        self.assertEqual(self.engine.bodies()["4"], self.engine.s4)
+        self.engine.cfg["stage4_order"] = cap.REFUSAL_FIRST
+        self.assertEqual(self.engine.bodies()["4"], self.engine.s4_refusal_first)
+
+    def test_a_late_quiet_point_is_never_recorded(self):
+        self.c.chain.retention = 3000
+        tl = self.run4(False)
+        self.assertNotIn("d1_quiet_ms", tl)
+        self.assertEqual(tl["refusal_ended_by"], "stage end")
+
+    def test_a_lost_hold_result_is_unknown(self):
+        self.c.wait_step = lambda n, deadline: None
+        tl = self.run4(True)
+        self.assertIsNone(tl["hold_live_limit"])
+
+    def test_a_slow_d1_is_recorded_not_stopped(self):
+        deletes = self.c._deletes
+        self.c._deletes = lambda keys, stage: deletes(keys, stage, rate=0.1)
+        tl = self.run4(True)
+        self.assertTrue(tl["early_reclaim_possible"])
+        self.assertIn("d1_quiet_ms", tl)
+        self.assertIn("hold", [s["kind"] for s in self.c.steps])
+
+    def test_no_campaign_takes_the_order(self):
+        x = copy.deepcopy(cap_cfg())
+        x["stage4_order"] = cap.REFUSAL_FIRST
+        with self.assertRaisesRegex(driver.ConfigError, "stage4_order"):
+            driver.validate(x)
+
+
 class StagePaths(td.EngineBase):
     """Every stage path of S (the fill to its refusal, the hold, D1's chain,
     stage 5's probes, deletes, settle and C3a's loop, the churn's T8

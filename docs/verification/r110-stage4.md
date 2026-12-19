@@ -223,7 +223,12 @@ and close an otherwise long enough refusal interval.
    aborted writes. Verify whether D1 can start reclaiming before its last
    acknowledgement. Review the live-key and attempt budgets for a fill
    that no longer benefits from D1's freed space. A reordered list of
-   driver steps alone would invalidate the evidence.
+   driver steps alone would invalidate the evidence. Proposed in
+   [r110-refusal-first-p1.md](r110-refusal-first-p1.md) (for review). In
+   the stage-5 analogue of three CAPs the refusal ended about one reclaim
+   pass and a dwell after the deletes' records became reclaimable, with
+   the second pass read 15 s before the bracket's end in two of the three
+   runs; it asks to decide D1's size.
 4. **Extend the driver and judge rehearsal to the reviewed P1.** Include early
    recovery during deletes, a missed admission sample, an incomplete
    hold, a late quiet point, a timely drain with no overlap and a clean

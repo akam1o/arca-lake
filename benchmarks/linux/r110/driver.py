@@ -522,7 +522,8 @@ def rehearsal_fill_complete(records, step, result, start, now):
 
 
 def rehearsal_quiet(samples, nodes, floor, now, interval_ms):
-    """Fake clock only: corroborate quiet with reads wholly inside the window."""
+    """Corroborate quiet with reads wholly inside the window (the
+    refusal-first order's quiet point, live or rehearsed)."""
     required = {node: cap.PENDING for node in nodes}
     required[cap.CONTROLLER] = "arca_controller_gc_backlog"
     latest = {}
@@ -1430,6 +1431,111 @@ class Run:
         return cap.refusal_first_window(self.c.samples(), start, tl["refusal_end_ms"],
                                         first, judge.VALUES) is not None
 
+    def s4_refusal_first(self, st, deadline):
+        """Stage 4 in the refusal-first order (docs/verification/
+        r110-refusal-first-p1.md; only a campaign whose plan names it): the
+        fill to the refusal, D1 under it, the hold until the refusal ends,
+        then D1's chain from its last acknowledgement: the quiet point from
+        its chain time to C1b's deadline. Two refusals are never joined."""
+        if list(self.c.gateways()) != ["gateway0"]:
+            raise ValueError("the refusal-first order is defined for one gateway")
+        d1, fill, hold = st["steps"]
+        tl = self.tl["4"]
+        tl.update(order=cap.REFUSAL_FIRST, fill_start_ms=self.host_ms(), hold_live_limit=None)
+        # D1 frees no slot before the fill: keep the probe object and the
+        # load's own live headroom.
+        slots = self.cfg["limits"]["max_live"] - self.cfg["settings"]["l0"] - 1 - fill["live_headroom"]
+        if slots <= 0:
+            return False
+        r = self.run_step(dict(fill, stage="4", max_new=min(slots, fill["max_new"])), deadline)
+        if not r or not r.get("refusal_reached") or self._stopped("4"):
+            return False
+        if not self.wait("4", deadline, lambda s: self._admission(s, 3)):
+            return False
+        key = "arca_gateway_admission_state"
+        # The refusal's start: the onset (host clock) of the refusal in force
+        # now, not the driver's poll; a short refusal earlier in the fill that
+        # ended is counted, never its start.
+        start, earlier = cap.refusal_onset(self.c.samples(), tl["fill_start_ms"], self.host_ms())
+        if start is None:
+            return False
+        tl.update(refusal_start_ms=start, fill_refusals_ended=earlier)
+
+        def observing(samples):
+            # Samples taken during the blocking DELETE step included. A
+            # recovery followed by a second refusal is not one refusal; a gap
+            # ends the observation (a write could land unseen).
+            if "refusal_end_ms" in tl:
+                return False
+            now = self.host_ms()
+            pts = judge.series(samples, "gateway0", key, start, now)
+            end = next((t for t, state in pts if not self._rejecting(state)), None)
+            until = now if end is None else end
+            if not judge.covered([p for p in pts if p[0] <= until], start, until, self.iv_ms,
+                                 judge.VALUES["max_gap_factor"]):
+                tl.update(admission_gap=True, refusal_end_ms=now, refusal_ended_by="admission gap")
+                return False
+            if end is not None:
+                tl.update(refusal_end_ms=end, refusal_ended_by="natural recovery")
+                return False
+            return True
+
+        # From here on neither a recovery nor a gap stops the stage: D1's
+        # chain and its quiet point (C1b, stage 5's baseline) are still due;
+        # the samples decide what the refusal shows.
+        observing(self.c.samples())
+        tl["d1_start_ms"] = self.host_ms()
+        if not self.run_step(dict(d1, stage="4"), deadline) or self._stopped("4"):
+            return False
+        # D1's first request and last acknowledgement from the ledger (the
+        # load's clock), not from when the driver read it.
+        records = self.c.ledger_records()
+        n, first, _, done = cap._deletes(records, {"4"})
+        if not n or first is None or done is None:
+            return False
+        tl.update(d1_first_ms=first, d1_done_ms=done, d1_planned=len(d1["keys"]),
+                  d1_acknowledged=len(ledger_mod.acknowledged(records, "DELETE", stage="4")))
+        # Recorded, not a stop: P1R's witnesses count from before D1.
+        floor = cap.GC_GRACE_S + accounting.earliest_reclaim_s(self.cfg)
+        tl["early_reclaim_possible"] = done - first >= floor * 1000 - accounting.DELTA_MS
+        due = done + judge.VALUES["c1b_deadline_s"] * 1000
+        limit = min(deadline, self.clock.monotonic() + (due - self.host_ms()) / 1000)
+        if self.clock.monotonic() >= limit:
+            return False
+        active = first > start and observing(self.c.samples())
+        pending = None
+        if active:
+            pending = self.c.send_step(dict(hold, stage="4", max_seconds=limit - self.clock.monotonic()))
+
+        def quiet(samples):
+            nonlocal active
+            if active and not observing(samples):
+                active = False
+                self.c.step_done(pending)
+            now = self.host_ms()
+            chain = done + CHAIN_S * 1000
+            if chain <= now <= due and rehearsal_quiet(samples, self.c.nodes(), chain, now, self.iv_ms):
+                tl["d1_quiet_ms"] = now
+                return True
+            return False
+
+        failed = False
+        try:
+            self.wait("4", limit, quiet)
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if active:
+                tl["refusal_end_ms"] = self.host_ms()
+                tl["refusal_ended_by"] = ("stop" if self.stop is not None else "error" if failed
+                                          else "D1's chain over" if "d1_quiet_ms" in tl else "stage end")
+                self.c.step_done(pending)
+            if pending is not None:
+                # The hold's ticks skipped for a full live set (C1a, judge.ticks_sent).
+                tl["hold_live_limit"] = live_limit(self.c.wait_step(pending, deadline), "hold")
+        return "d1_quiet_ms" in tl
+
     def s4(self, st, deadline):
         d1, fill, hold = st["steps"]
         tl = self.tl["4"]
@@ -1679,10 +1785,17 @@ class Run:
         self.run_step({"kind": "finish", "stage": "7"}, deadline)
         return r is not None and r.get("complete") is not None and not self._stopped("7")
 
-    def execute(self):
+    def bodies(self):
+        """Each stage's body for this run's kind (and S's stage-4 order)."""
         bodies = {"1": self.s1, "2": self.s2, "3": self.s3, "4": self.s4, "5": self.s5, "6": self.s6, "7": self.s7}
         if self.kind == "m":
             bodies.update({"3": self.m3, "4": self.m4, "5": self.m5, "6": self.m6})
+        elif self.cfg.get("stage4_order") == cap.REFUSAL_FIRST:
+            bodies["4"] = self.s4_refusal_first
+        return bodies
+
+    def execute(self):
+        bodies = self.bodies()
         # Before the first contact with a host: from here on the attempt
         # counts as made (0.2.0 plan §3, ``campaign_ledger``).
         self.ev.event(self.clock.wall_ms(), "contact")

@@ -738,6 +738,10 @@ def validate(cfg, error):
         error(f"cohort_accounting: {ACCT_REVISION} ({CAMPAIGN5}'s CAP runs, exactly)")
     if not acct and "cohort_accounting" in cfg:
         error(f"cohort_accounting: {CAMPAIGN5}'s CAP runs only")
+    # Stage 4's refusal-first order (docs/verification/r110-refusal-first-p1.md):
+    # no campaign so far runs it; a new campaign's reviewed plan names it.
+    if "stage4_order" in cfg:
+        error("stage4_order: no campaign so far runs stage 4 refusal-first")
     if rh:
         # Never the campaign's: no attempt ledger to write, its own
         # campaign name, its run's directories outside the campaign's.
