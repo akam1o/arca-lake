@@ -14,7 +14,7 @@ import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
 
-from r110 import accounting, cap, driver, judge
+from r110 import accounting, campaign as c3, cap, driver, judge
 from r110.tests import acct_model as am
 
 CFG = {"settings": {"reclaim_retention_secs": 600, "reclaim_skew_secs": 60}}
@@ -44,7 +44,8 @@ def scenario(seed=0, n=200, extra=None, until=T_S + 2600, rate=20.0, **kw):
 
 def bound(m, **kw):
     ledgers = kw.pop("ledgers", [m.ledgers[0], m.ledgers[1], m.ledgers[2], m.ledgers[3]])
-    return accounting.Bound(kw.pop("samples", m.samples), ledgers, m.cohort, am.ms(T_S), CFG, am.NODES, IV, GAP)
+    cfg = dict(CFG, cohort_closure=c3.CLOSURE_REVISION) if kw.pop("closure", False) else CFG
+    return accounting.Bound(kw.pop("samples", m.samples), ledgers, m.cohort, am.ms(T_S), cfg, am.NODES, IV, GAP)
 
 
 def series(m, b):
@@ -303,8 +304,8 @@ class Oracle(unittest.TestCase):
                 self.assertFalse(guarded_progress(m.samples, window, progress))
         self.assertTrue(guarded_progress(m.samples, window, progress))
 
-    def check(self, m, evaluable=True, n=200, late_s=60):
-        b = bound(m)
+    def check(self, m, evaluable=True, n=200, late_s=60, closure=False):
+        b = bound(m, closure=closure)
         self.assertEqual(b.problems, [])
         s = series(m, b)
         known = [(t, lb, truth) for t, lb, truth, why in s if why is None]
@@ -663,6 +664,226 @@ class Oracle(unittest.TestCase):
             with self.subTest(seed=seed):
                 self.check(scenario(seed=seed, extra=extra, reclaim_pass_s=rng.choice((1.0, 20.0, 50.0)),
                                     read_s=(0.01, rng.choice((0.5, 3.0)))), evaluable=False)
+
+
+def intent(op_id, key, op, t, attempt=1):
+    return {"type": "intent", "op_id": op_id, "attempt": attempt, "key": key, "op": op, "stage": "5", "kind": "op",
+            "wall_ms": t}
+
+
+def outcome(op_id, result, t, attempt=1):
+    return {"type": "outcome", "op_id": op_id, "attempt": attempt, "result": result, "wall_ms": t}
+
+
+class Closure(unittest.TestCase):
+    """The run's closure (§4.1): RC at most what the quiet end of the run
+    leaves for it, from the retirements the ledgers prove."""
+
+    check, naive_overcounts = Oracle.check, Oracle.naive_overcounts
+
+    def test_proven_retirements(self):
+        led = [intent(1, "a", "PUT", 10), outcome(1, "ack", 20), intent(2, "a", "DELETE", 30), outcome(2, "ack", 40),
+               # a second delete retires nothing more
+               intent(3, "a", "DELETE", 50), outcome(3, "ack", 60),
+               # after a refused delete, the retried one counts once
+               intent(4, "b", "PUT", 10), outcome(4, "ack", 20), intent(5, "b", "DELETE", 30),
+               outcome(5, "refused", 31), intent(5, "b", "DELETE", 40, 2), outcome(5, "ack", 45, 2),
+               # a PUT still running when the delete was requested
+               intent(6, "c", "PUT", 10), outcome(6, "ack", 35), intent(7, "c", "DELETE", 30), outcome(7, "ack", 40),
+               # an unknown PUT before: the key's history stops
+               intent(8, "d", "PUT", 10), outcome(8, "unknown", 20), intent(9, "d", "PUT", 21),
+               outcome(9, "ack", 22), intent(10, "d", "DELETE", 30), outcome(10, "ack", 40),
+               # a PUT with no outcome
+               intent(11, "e", "PUT", 10), intent(12, "e", "DELETE", 30), outcome(12, "ack", 40),
+               # an unknown delete never counts
+               intent(13, "f", "PUT", 10), outcome(13, "ack", 20), intent(14, "f", "DELETE", 30),
+               outcome(14, "unknown", 40),
+               # a key another ledger also writes
+               intent(15, "g", "PUT", 10), outcome(15, "ack", 20), intent(16, "g", "DELETE", 30), outcome(16, "ack", 40),
+               # an overwrite: one generation proven, the delete's
+               intent(17, "h", "PUT", 10), outcome(17, "ack", 20), intent(18, "h", "PUT", 21), outcome(18, "ack", 25),
+               intent(19, "h", "DELETE", 30), outcome(19, "ack", 40),
+               # a refused PUT between the PUT and the delete
+               intent(20, "i", "PUT", 10), outcome(20, "ack", 20), intent(21, "i", "PUT", 21),
+               outcome(21, "refused", 22), intent(22, "i", "DELETE", 30), outcome(22, "ack", 41),
+               # a later PUT overlapping the delete: the earlier PUT's
+               # generation is retired by the delete's acknowledgement
+               intent(23, "j", "PUT", 10), outcome(23, "ack", 20), intent(24, "j", "DELETE", 30),
+               outcome(24, "ack", 42), intent(25, "j", "PUT", 35), outcome(25, "ack", 45)]
+        self.assertEqual(accounting.proven_retired(led, {"g"}), [(30, 40), (30, 40), (30, 41), (30, 42), (40, 45)])
+        self.assertEqual(len(accounting.proven_retired(led)), 6)
+
+    def orphan_run(self, rc_retires, until=T_S + 3600):
+        # Removed after every base can be taken, logged well before the
+        # cohort (its deletes over 800 s) is counted (as r110-c6 CAP1's 31,
+        # logged 1,700 s into stage 5).
+        def extra(m):
+            m.orphans(T_S + 700, "node1", 4)
+            m.orphans(T_S + 1000, "node3", 2)
+        return scenario(extra=extra, rc_retires=rc_retires, until=until, rate=0.25)
+
+    def test_removals_that_retire_nothing_leave_rc_out(self):
+        # r110-c6 CAP1's case: reconciliation's removals never reach the
+        # count; the full RC keeps the bound short of 3n for good.
+        m = self.orphan_run(False)
+        self.assertEqual(sum(n for _, n in m.log_lines), 6)
+        # Never above the truth, with or without the closure (a removal
+        # logged before a late base's log sample is never credited back).
+        s, _ = self.check(m, evaluable=False)
+        self.assertFalse([t for t, lb, _, why in s if why is None and lb >= 600])
+        s, b = self.check(m, closure=True)
+        self.assertEqual((b.closure["rc_max"], b.closure["proven_retirements"]), (0, 300), b.closure)
+
+    def test_a_removal_before_a_late_bases_log_sample_is_never_credited(self):
+        # Removals that retire nothing, logged inside the bases' span: an
+        # early reading's RC would be negative for a late base (its log
+        # sample after rc_end's), adding records no pending count offsets.
+        def extra(m):
+            m.orphans(T_S + 100, "node1", 4)
+            m.orphans(T_S + 400, "node3", 2)
+        self.check(scenario(extra=extra, rc_retires=False))
+
+    def test_removals_that_reach_the_count_stay_subtracted(self):
+        m = self.orphan_run(True)
+        s, b = self.check(m, closure=True)
+        self.assertEqual(b.closure["rc_max"], 6, b.closure)
+        self.assertTrue(self.naive_overcounts(m, b))
+
+    def test_after_the_closure_the_full_rc(self):
+        m = self.orphan_run(False)
+        b = bound(m, closure=True)
+        later = [x for x in m.samples if x["target"] == "controller" and x["ended_wall_ms"] > b.closure["t_ms"]]
+        self.assertTrue(later)
+        x = later[0]
+        lb, parts, why = b.at(x["ended_wall_ms"], x["values"][accounting.RECLAIMED]["value"])
+        self.assertIsNone(why)
+        self.assertEqual((lb, parts["reconcile_removed"]), (600 - 6, 6))
+
+    def test_no_quiet_end_no_closure(self):
+        # The run ends before the cohort is counted: RC as before.
+        m = self.orphan_run(False, until=T_S + 1500)
+        b = bound(m, closure=True)
+        self.assertIsNone(b.closure)
+        self.assertIn("no quiet end", b.closure_why)
+        self.assertEqual(b.parts["closure"], {"why": b.closure_why})
+
+    def test_whatever_hides_a_record_leaves_no_closure(self):
+        m = self.orphan_run(False)
+        cases = (("controller", "arca_controller_reclaim_errors_total", 1, "changed"),
+                 ("controller", "arca_controller_reclaim_refused_total", 1, "changed"),
+                 ("node2", accounting.QUARANTINED, 1, "changed"),
+                 ("node0", accounting.DAMAGED, 1, "changed"),
+                 ("node1", 'arca_node_written_bytes_total{kind="repair"}', 9, "changed"),
+                 ("proc-node3", "cpu_seconds", -1, "went back"),
+                 ("controller", "arca_controller_leader_token", 9, "changed"),
+                 ("controller", "arca_controller_nodes_not_deferring", 1, "changed"),
+                 ("node1", accounting.QUARANTINE_LOG, 64, "changed"),
+                 ("node2", accounting.RETENTION, 0, "changed"),
+                 ("controller", accounting.RECLAIMED, 0, "went back"),
+                 ("proc-controller", "cpu_seconds", -1, "went back"))
+        for target, key, val, want in cases:
+            s = []
+            for x in m.samples:
+                if x["target"] == target and x["ended_wall_ms"] > am.ms(T_S + 300):
+                    x = dict(x, values=dict(x["values"], **{key: {"value": val}}))
+                s.append(x)
+            with self.subTest(key=key):
+                b = bound(m, samples=s, closure=True)
+                self.assertIsNone(b.closure)
+                self.assertIn(want, b.closure_why or "".join(b.problems))
+        # A retired generation still queued at every snapshot.
+        s = [dict(x, values=dict(x["values"], **{accounting.SNAP["retired"]: {"value": 1}}))
+             if x["target"] == "controller" else x for x in m.samples]
+        b = bound(m, samples=s, closure=True)
+        self.assertIsNone(b.closure)
+        self.assertIn("no quiet end", b.closure_why)
+        # A fence opened before the first proven retirement: still a closure.
+        first = min(r["wall_ms"] for led in m.ledgers.values() for r in led if r.get("type") == "intent")
+        s = [dict(x, values=dict(x["values"], arca_controller_delete_fence_generation={"value": 0}))
+             if x["target"] == "controller" and x["ended_wall_ms"] < first else x for x in m.samples]
+        self.assertTrue(any(x["target"] == "controller" and x["ended_wall_ms"] < first for x in m.samples))
+        self.assertIsNotNone(bound(m, samples=s, closure=True).closure)
+        # A quarantined record from the start, never changing.
+        s = [dict(x, values=dict(x["values"], **{accounting.QUARANTINED: {"value": 1}})) if x["target"] == "node2"
+             else x for x in m.samples]
+        b = bound(m, samples=s, closure=True)
+        self.assertIn("not 0", b.closure_why)
+        # A node not deferring, or the controller counting one, from the start.
+        for target, key, val, want in (("node3", accounting.RETENTION, 0, "not above 0"),
+                                       ("controller", "arca_controller_nodes_not_deferring", 1, "not 0")):
+            s = [dict(x, values=dict(x["values"], **{key: {"value": val}})) if x["target"] == target else x
+                 for x in m.samples]
+            with self.subTest(key=key):
+                self.assertIn(want, bound(m, samples=s, closure=True).closure_why)
+        # A reclaim pass never ending after the node reads: no count to take.
+        s = [dict(x, values=dict(x["values"], **{accounting.RUNNING.format("reclaim"): {"value": am.ms(T_S) / 1000}}))
+             if x["target"] == "controller" and x["ended_wall_ms"] > am.ms(T_S + 300) else x for x in m.samples]
+        b = bound(m, samples=s, closure=True)
+        self.assertIsNone(b.closure)
+        self.assertIn("no quiet end", b.closure_why)
+
+    def test_what_the_premise_needs_before_the_samples(self):
+        m = self.orphan_run(False)
+        # The nodes configured not to defer.
+        cfg = {"settings": dict(CFG["settings"], reclaim_retention_secs=0), "cohort_closure": c3.CLOSURE_REVISION}
+        led = [m.ledgers[0], m.ledgers[1], m.ledgers[2], m.ledgers[3]]
+        b = accounting.Bound(m.samples, led, m.cohort, am.ms(T_S), cfg, am.NODES, IV, GAP)
+        self.assertIn("retention 0", b.closure_why)
+        # A proven retirement requested before the controller's first sample.
+        first = min(x[0] for recs in led for x in accounting.proven_retired(recs))
+        s = [x for x in m.samples if x["target"] != "controller" or x["started_wall_ms"] > first + 1000]
+        b = bound(m, samples=s, closure=True)
+        self.assertIsNone(b.closure)
+        self.assertIn("before the controller's first sample", b.closure_why)
+
+    def test_keys_of_two_ledgers_prove_nothing(self):
+        # The cohort's ledger given twice: its keys are in both, so none is
+        # proven (3 G would count each generation twice).
+        m = self.orphan_run(False)
+        once = bound(m, closure=True).closure
+        b = bound(m, ledgers=[m.ledgers[0], m.ledgers[1], m.ledgers[2], m.ledgers[3], m.ledgers[0]], closure=True)
+        self.assertEqual(b.closure["proven_retirements"], once["proven_retirements"] - 200, b.closure)
+        # (Its closure is then earlier, before the cohort is counted.)
+        self.assertEqual(b.closure["rc_max"], b.closure["reclaimed"] - 3 * b.closure["proven_retirements"])
+        self.assertLess(b.closure["t_ms"], once["t_ms"])
+
+    def test_a_count_below_the_proven_records_is_a_contradiction(self):
+        m = self.orphan_run(False)
+        s = [dict(x, values=dict(x["values"], **{accounting.RECLAIMED: {"value": 0}}))
+             if x["target"] == "controller" else x for x in m.samples]
+        b = bound(m, samples=s, closure=True)
+        self.assertIsNone(b.closure)
+        self.assertIn("below the proven", b.closure_why)
+
+    def test_only_under_the_revision(self):
+        m = self.orphan_run(False)
+        b = bound(m)
+        self.assertIsNone(b.closure)
+        self.assertNotIn("closure", b.parts)
+
+    def test_random_mixes_are_always_sound(self):
+        hows = ("admission", "reserve", "failure", "unavailable", "timeout", "ack", "late")
+        for seed in range(12):
+            rng = random.Random(100 + seed)
+
+            def extra(m, rng=rng):
+                for i in range(rng.randrange(5, 40)):
+                    how = rng.choice(hows)
+                    t = T_S + rng.uniform(-1500, 1500)
+                    m.put(t, f"z{i}" if how != "ack" else f"b{rng.randrange(200, 250):05d}", how=how, stage="5",
+                          counter=rng.choice(list(am.FAILURE_KEYS)) if how == "failure" else None,
+                          shards=rng.choice((1, 2, 3)), appended=rng.random() < 0.7,
+                          abort_ok=rng.random() < 0.6)
+                for i in range(rng.randrange(0, 8)):
+                    m.orphans(T_S + rng.uniform(-300, 900), rng.choice(am.NODES), rng.randrange(1, 4))
+                for i in range(rng.randrange(0, 20)):
+                    k = f"b{rng.randrange(200, 250):05d}"
+                    m.delete(T_S + rng.uniform(-1500, 1500), k, stage="5",
+                             result=rng.choice(("ack", "ack", "unknown", "refused")))
+            with self.subTest(seed=seed):
+                m = scenario(seed=seed, extra=extra, rc_retires=rng.random() < 0.5,
+                             reclaim_pass_s=rng.choice((1.0, 20.0, 50.0)), read_s=(0.01, rng.choice((0.5, 3.0))))
+                self.check(m, evaluable=False, closure=True)
 
 
 class Unknown(unittest.TestCase):
