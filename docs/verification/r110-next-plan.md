@@ -4008,3 +4008,36 @@ r110-c3, r110-c4 and r110-c5 stay closed.
    driver's `check`, `check_approval` (preflight and run), and the
    ledger checks `claim` makes (slot 3, anchor, pins, `check_c6_cap2`,
    the rerun record) read without writing; the ledger still 7 lines.
+
+### 2026-12-20, r110-c6 CAP2: Incomplete (the gateway's log capped at collection); every phase evaluable, every CAP row passing
+
+1. **Run** `r110-c6-cap2-20261220T144931Z` (slot 3; preflight 14:51Z, 25
+   checks passing, boot IDs unchanged; run 14:51Z to 22:22Z, 27,009 s):
+   every stage to its end, no stop, no finding. Ledger seq 10: verdict
+   Incomplete, `result_sha256` `4c59e8fe…9c6`.
+2. **Why Incomplete:** the only entry of `missing`: `host_evidence:
+   incomplete: run/logs/gateway0.log: capped at 67108864 bytes (its last
+   bytes saved)`. The gateway's log was 91,148,869 bytes; the run was
+   launched without the collection limits this plan sets for S's scale
+   (`--log-cap 256M --log-total-cap 512M`, §15 "the gate after M", from
+   M9: about 109 MB expected), so the default 64 MiB applied. An operator
+   error, not the product's or the tools'. **CAP1 had the same entry**
+   (gateway log 91,260,020 bytes, also launched without the limits);
+   the CAP1 records above named only P2: corrected here. r110-c5's CAP1
+   was collected with `--log-cap 256M` (98 MB, not capped).
+3. **The run's substance** (CAP2's result as recorded): P1 (P1R), P2
+   and P3 evaluable; P2's bound reached 185,949 under the closure (cap
+   0: `G` 97,570, `R(T)` 292,710); rows 11 (27,009 s of 54,000 s), 13
+   (503 s ≤ 1,200 s), 13a (lower bound 4,809 vs 2,382, margin 2.02,
+   bracket 1,380 s), 14 (1,295 s ≤ 3,000 s) and the churn all PASS.
+4. **Collection again** (2026-12-20 22:24Z, `collect` under CAP2's
+   approval, scope `collect`, with `--log-cap 256M --log-total-cap 512M`):
+   complete (attempt 2, 119 files, no error); `gateway0.log` saved
+   whole, its sha256 `95965eea…630` the one attempt 1 recorded for the
+   host's file. `result.json` and the ledger unchanged (10 lines); the
+   analysis recomputed from the complete evidence is the same (every
+   phase evaluable, every CAP row passing). The run directory stays on
+   HOST_B.
+5. **Consequence under r110-c6-plan.md §4:** CAP2 is the last CAP and is
+   not Complete; S1 needs a Complete CAP. Without a decision of the
+   maintainer, r110-c6 ends here (R-110 unresolved).
