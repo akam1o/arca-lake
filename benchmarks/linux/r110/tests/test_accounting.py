@@ -699,9 +699,19 @@ class Closure(unittest.TestCase):
                intent(13, "f", "PUT", 10), outcome(13, "ack", 20), intent(14, "f", "DELETE", 30),
                outcome(14, "unknown", 40),
                # a key another ledger also writes
-               intent(15, "g", "PUT", 10), outcome(15, "ack", 20), intent(16, "g", "DELETE", 30), outcome(16, "ack", 40)]
-        self.assertEqual(accounting.proven_retired(led, {"g"}), [(30, 40), (40, 45)])
-        self.assertEqual(len(accounting.proven_retired(led)), 3)
+               intent(15, "g", "PUT", 10), outcome(15, "ack", 20), intent(16, "g", "DELETE", 30), outcome(16, "ack", 40),
+               # an overwrite: one generation proven, the delete's
+               intent(17, "h", "PUT", 10), outcome(17, "ack", 20), intent(18, "h", "PUT", 21), outcome(18, "ack", 25),
+               intent(19, "h", "DELETE", 30), outcome(19, "ack", 40),
+               # a refused PUT between the PUT and the delete
+               intent(20, "i", "PUT", 10), outcome(20, "ack", 20), intent(21, "i", "PUT", 21),
+               outcome(21, "refused", 22), intent(22, "i", "DELETE", 30), outcome(22, "ack", 41),
+               # a later PUT overlapping the delete: the earlier PUT's
+               # generation is retired by the delete's acknowledgement
+               intent(23, "j", "PUT", 10), outcome(23, "ack", 20), intent(24, "j", "DELETE", 30),
+               outcome(24, "ack", 42), intent(25, "j", "PUT", 35), outcome(25, "ack", 45)]
+        self.assertEqual(accounting.proven_retired(led, {"g"}), [(30, 40), (30, 40), (30, 41), (30, 42), (40, 45)])
+        self.assertEqual(len(accounting.proven_retired(led)), 6)
 
     def orphan_run(self, rc_retires, until=T_S + 3600):
         # Removed after every base can be taken, logged well before the
@@ -765,7 +775,12 @@ class Closure(unittest.TestCase):
                  ("node0", accounting.DAMAGED, 1, "changed"),
                  ("node1", 'arca_node_written_bytes_total{kind="repair"}', 9, "changed"),
                  ("proc-node3", "cpu_seconds", -1, "went back"),
-                 ("controller", "arca_controller_leader_token", 9, "changed"))
+                 ("controller", "arca_controller_leader_token", 9, "changed"),
+                 ("controller", "arca_controller_nodes_not_deferring", 1, "changed"),
+                 ("node1", accounting.QUARANTINE_LOG, 64, "changed"),
+                 ("node2", accounting.RETENTION, 0, "changed"),
+                 ("controller", accounting.RECLAIMED, 0, "went back"),
+                 ("proc-controller", "cpu_seconds", -1, "went back"))
         for target, key, val, want in cases:
             s = []
             for x in m.samples:
@@ -793,6 +808,44 @@ class Closure(unittest.TestCase):
              else x for x in m.samples]
         b = bound(m, samples=s, closure=True)
         self.assertIn("not 0", b.closure_why)
+        # A node not deferring, or the controller counting one, from the start.
+        for target, key, val, want in (("node3", accounting.RETENTION, 0, "not above 0"),
+                                       ("controller", "arca_controller_nodes_not_deferring", 1, "not 0")):
+            s = [dict(x, values=dict(x["values"], **{key: {"value": val}})) if x["target"] == target else x
+                 for x in m.samples]
+            with self.subTest(key=key):
+                self.assertIn(want, bound(m, samples=s, closure=True).closure_why)
+        # A reclaim pass never ending after the node reads: no count to take.
+        s = [dict(x, values=dict(x["values"], **{accounting.RUNNING.format("reclaim"): {"value": am.ms(T_S) / 1000}}))
+             if x["target"] == "controller" and x["ended_wall_ms"] > am.ms(T_S + 300) else x for x in m.samples]
+        b = bound(m, samples=s, closure=True)
+        self.assertIsNone(b.closure)
+        self.assertIn("no quiet end", b.closure_why)
+
+    def test_what_the_premise_needs_before_the_samples(self):
+        m = self.orphan_run(False)
+        # The nodes configured not to defer.
+        cfg = {"settings": dict(CFG["settings"], reclaim_retention_secs=0), "cohort_closure": c3.CLOSURE_REVISION}
+        led = [m.ledgers[0], m.ledgers[1], m.ledgers[2], m.ledgers[3]]
+        b = accounting.Bound(m.samples, led, m.cohort, am.ms(T_S), cfg, am.NODES, IV, GAP)
+        self.assertIn("retention 0", b.closure_why)
+        # A proven retirement requested before the controller's first sample.
+        first = min(x[0] for recs in led for x in accounting.proven_retired(recs))
+        s = [x for x in m.samples if x["target"] != "controller" or x["started_wall_ms"] > first + 1000]
+        b = bound(m, samples=s, closure=True)
+        self.assertIsNone(b.closure)
+        self.assertIn("before the controller's first sample", b.closure_why)
+
+    def test_keys_of_two_ledgers_prove_nothing(self):
+        # The cohort's ledger given twice: its keys are in both, so none is
+        # proven (3 G would count each generation twice).
+        m = self.orphan_run(False)
+        once = bound(m, closure=True).closure
+        b = bound(m, ledgers=[m.ledgers[0], m.ledgers[1], m.ledgers[2], m.ledgers[3], m.ledgers[0]], closure=True)
+        self.assertEqual(b.closure["proven_retirements"], once["proven_retirements"] - 200, b.closure)
+        # (Its closure is then earlier, before the cohort is counted.)
+        self.assertEqual(b.closure["rc_max"], b.closure["reclaimed"] - 3 * b.closure["proven_retirements"])
+        self.assertLess(b.closure["t_ms"], once["t_ms"])
 
     def test_a_count_below_the_proven_records_is_a_contradiction(self):
         m = self.orphan_run(False)

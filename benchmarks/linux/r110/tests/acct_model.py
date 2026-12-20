@@ -344,6 +344,7 @@ class Model:
                         "arca_controller_delete_fence_nodes_stale": 0,
                         "arca_controller_passes_skipped_by_state_total": 0,
                         "arca_controller_reclaim_refused_total": 0, "arca_controller_reclaim_errors_total": 0,
+                        "arca_controller_nodes_not_deferring": 0,
                         "arca_controller_gc_collected_total": 0, "arca_controller_reclaimed_bytes_total": 0,
                         "arca_controller_shards_deleted_total": 0, "arca_controller_gc_skipped_referenced_total": 0,
                     })
@@ -373,7 +374,9 @@ class Model:
                      'arca_node_written_bytes_total{kind="repair"}': 0,
                      'arca_node_written_bytes_total{kind="migration"}': 0,
                      'arca_node_written_bytes_total{kind="cache"}': 0,
-                     'arca_node_index_entries{kind="quarantined"}': 0, "arca_node_reclaim_damaged": 0}
+                     'arca_node_index_entries{kind="quarantined"}': 0, "arca_node_reclaim_damaged": 0,
+                     'arca_node_written_bytes_total{kind="quarantine_log"}': 0,
+                     "arca_node_reclaim_retention_seconds": 600}
             self._emit(target, st, en, v)
         self._later(st + 0.5 * span, read)
 

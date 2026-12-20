@@ -65,7 +65,13 @@ SMOKE_LOADS = ("smoke-hb", "smoke-limit", "smoke-ops")
 # retirements: either must stay at zero.
 QUARANTINED = 'arca_node_index_entries{kind="quarantined"}'
 DAMAGED = "arca_node_reclaim_damaged"
-CLOSURE_CONSTANT = ("arca_controller_reclaim_errors_total", "arca_controller_reclaim_refused_total")
+# The quarantined gauge is read after a compaction pass: a record
+# quarantined and deleted between two passes shows only in the log's bytes.
+QUARANTINE_LOG = 'arca_node_written_bytes_total{kind="quarantine_log"}'
+CLOSURE_CONSTANT = ("arca_controller_reclaim_errors_total", "arca_controller_reclaim_refused_total",
+                    "arca_controller_nodes_not_deferring")
+# A node that does not defer removes a record on delete, never counted.
+RETENTION = "arca_node_reclaim_retention_seconds"
 # One host's wall clock (every process of a run on the load host): a margin
 # for its slewing between the controller's, the sampler's and the loads'
 # readings of it.
@@ -168,9 +174,11 @@ def proven_retired(ledger, elsewhere=frozenset()):
     attempts: the delete's last earlier attempt not refused or unsent is an
     acknowledged PUT, and every earlier attempt ended before the delete was
     requested; the key's history stops at its first attempt with no outcome
-    or an unknown one (it may act later). Each counted delete retires a
-    distinct generation (its PUT's), with all its shards stored (the
-    gateway acknowledges only when every shard is durable)."""
+    or an unknown one (it may act later). Each counted delete pairs with its
+    acknowledged PUT, one to one, whose generation is retired by the
+    delete's acknowledgement (by the delete, or by a later write ordered
+    before it), with all its shards stored (the gateway acknowledges only
+    when every shard is durable)."""
     outcomes = {(r["op_id"], r["attempt"]): r for r in ledger if r.get("type") == "outcome"}
     hist = {}
     for r in ledger:
@@ -341,13 +349,17 @@ class Bound:
             # request on (the fence opens at the controller's start).
             for key in CONSTANT + CLOSURE_CONSTANT:
                 why = why or self._constant(self.ctl, key, t_first, t_q)
+            v = self.ctl.series(CLOSURE_CONSTANT[-1], t_first, t_q)
+            why = why or (f"{CLOSURE_CONSTANT[-1]} not 0" if v and v[0][1] != 0 else None)
             for n in self.nodes:
                 n0 = self.node[n].rows[0][0]
-                for key in MOVED + (QUARANTINED, DAMAGED):
+                for key in MOVED + (QUARANTINED, QUARANTINE_LOG, DAMAGED, RETENTION):
                     why = why or (f"{n}: " + w if (w := self._constant(self.node[n], key, n0, t_q)) else None)
                 for key in (QUARANTINED, DAMAGED):
                     v = self.node[n].series(key, n0, t_q)
                     why = why or (f"{n}: {key} not 0" if v and v[0][1] != 0 else None)
+                v = self.node[n].series(RETENTION, n0, t_q)
+                why = why or (f"{n}: {RETENTION} not above 0" if v and not v[0][1] > 0 else None)
                 w = self._monotone(Rows(self._samples, f"proc-{n}"), "cpu_seconds", n0, t_q)
                 why = why or (f"proc-{n}: {w}" if w else None)
             if why:

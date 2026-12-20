@@ -149,7 +149,7 @@ class Approval(Base):
                 c3.check_approval({k: v for k, v in good.items() if k != "cohort_accounting"}, cfg, self.tools)
             with self.subTest(lb=lb), self.assertRaisesRegex(c3.Refused, "campaign_record"):
                 c3.check_approval(dict(good, campaign_record=c3.C5_RECORD), cfg, self.tools)
-        for lb, has in (("cap1", False), ("s1", True)):
+        for lb, has in (("cap1", False), ("cap2", True), ("s1", True)):
             cfg = self.cfg(lb)
             extra = {"cap_result_sha256": "a" * 64, "gate_record": "/g", "gate_record_sha256": "b" * 64} \
                 if lb == "s1" else {}

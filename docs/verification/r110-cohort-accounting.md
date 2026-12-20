@@ -284,10 +284,15 @@ only).**
   base's `c` and `c2`). Over the run up to `T`: `R` and the controller's
   CPU time never go back from its first sample; every node's CPU time
   never goes back; no repair, migration or cache write, no quarantined
-  record, no damaged reclaim history on any node; and from the first
-  proven retirement's request on, no reclaim error or refusal, no
-  leadership or fence change. Every proven retirement was requested after
-  the controller's first sample. Retention is above 0.
+  record and no quarantine log write (the quarantined gauge lags: it is
+  read after a compaction pass), no damaged reclaim history, and a
+  retention constant and above 0 on every node; and from the first proven
+  retirement's request on, no reclaim error or refusal, no leadership or
+  fence change, and no node the controller counts as not deferring (a
+  node that does not defer removes a record on delete, never counted:
+  `R(T)` would then hold fewer than `3G` proven records and the cap be too
+  small). Every proven retirement was requested after the controller's
+  first sample. The configured retention is above 0.
 - *Product premise* (reviewed in the code of v0.4.0, `ec27c6e5`): GC
   collects a generation by deleting each member's shard of each chunk
   (`gc::delete_shards`); a node that defers deletes retires the live
@@ -296,7 +301,18 @@ only).**
   counted at its pass's end unless the pass fails on that node or the
   answer is lost (both counted as reclaim errors). So at `T` each proven
   generation's 3 records are in `R(T)`, and `R(T) − 3G` bounds every other
-  record counted by `T`, reconciliation's included.
+  record counted by `T`, reconciliation's included. Residual exceptions,
+  not observed by the conditions and far-fetched in these runs: a retired
+  record the reclaim judges still needed is made live again uncounted
+  (only if GC's `finish` keeps failing for a retention, while snapshots
+  show retired generations); a delete succeeds without retiring (a group
+  or node missing from the map, `NotFound`, no live record), which needs
+  a membership change or lost data (excluded by the repair, migration
+  and restart conditions).
+- *Proven, one to one.* A counted delete pairs with its acknowledged PUT;
+  that PUT's generation is retired by the delete's acknowledgement (by
+  the delete, or by a later write ordered before it). An overwrite proves
+  only the generation the delete retires.
 - *Use.* For a reading `t ≤ T`, `RC(t)` is replaced by
   `min(RC(t), R(T) − 3G)`; after `T`, and with no closure, `RC` as above.
   `R(T) < 3G` is a contradiction: no closure. The result records the
@@ -304,9 +320,13 @@ only).**
 - On r110-c6 CAP1's evidence (diagnostic only; CAP1 stays Incomplete):
   `G` 97,592, `R(T)` 292,776, so the cap is 0; P2 evaluable at 4,440 s
   after its base, every CAP row passing.
+- S1 has the same stage 7 (settle and quiet) as a CAP, where CAP1's
+  closure was found; a run with no quiet end keeps the full `RC` (safe,
+  possibly not evaluable).
 - Tests: `tests/test_accounting.py` `Closure` (the model's reconciliation
   removals retiring nothing or reaching the count; random mixes always
-  sound; each condition's failure leaving no closure).
+  sound; each condition's failure leaving no closure), each condition
+  with a mutation entry in `tests/mutate.py`.
 
 ## 5. The observation added to the controller
 
