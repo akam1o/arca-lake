@@ -3836,3 +3836,43 @@ r110-c3, r110-c4 and r110-c5 stay closed.
    M1's evidence) and the slot rule, offline on HOST_C (no claim).
 5. **Next:** with the user's confirmation, CAP1's preflight and CAP1
    (about 8.5 h); then the gate after M1 and CAP1, row 13a included.
+
+### 2026-12-20, r110-c6 CAP1: Incomplete (P2 not evaluable by 31 records); row 13a passed; S1 not allowed
+
+r110-c3, r110-c4 and r110-c5 stay closed.
+
+1. **CAP1's preflight** (the user confirmed CAP1 on 2026-12-20): every
+   check passed; slot 2 claimed. **CAP1**
+   `r110-c6-cap1-20261219T192827Z` ran in tmux on HOST_C from
+   2026-12-20T01:34:06Z to 09:05:46Z (7 h 32 min), every stage to its end,
+   no stop and no finding: **Incomplete**, P2 not evaluable (`result.json`
+   sha256 `e8c24832…`, the ledger's verdict line). No test process left on
+   HOST_B; its run directory stays there; evidence on HOST_C.
+2. **Stage 4 in the refusal-first order worked as designed.** P1R
+   evaluable (D1's 23,820 records shown reclaimed). **Row 13a PASS**: D1's
+   progress inside the refusal's bracket of 1,470 s had a lower bound of
+   2,901 records against C1a's 2,382 (margin 1.22; the bracket's passes
+   2,901, 3,636, 3,618). Row 13 PASS (558 s, limit 1,200 s), row 14 PASS
+   (1,355 s, limit 3,000 s), the churn PASS (67 passes).
+3. **P2 (row 11) not evaluable by 31 records.** Stage 5's cohort is
+   186,015 records (3 × 62,005 deletes). The cohort bound rose to 185,984
+   about 4,400 s after the base and stayed there to the evidence's end
+   (3.6 h); every later reading's bound was that value. The last reading's
+   parts: `reconcile_removed` 31, failures 0, the base's snapshot with no
+   retired or pending generation. The 31 are reconciliation's removals
+   logged during stage 5 (15 at about 1,700 s into it, 16 more about
+   630 s later): orphans that stage 4's refused writes most likely left
+   (`min_orphan_age` 900 s). At the run's end every node's
+   `reclaim_pending_records` was 0 and the controller had counted
+   292,776 reclaimed records. The shortfall equals the bound's `RC` term
+   exactly: whether that is double counting in the bound (the bound
+   allows it, r110-cohort-accounting.md §4: it only lowers the bound) or
+   31 of the cohort's records truly not counted is not yet established.
+4. **Consequences under r110-c6-plan.md §4:** CAP1 is not Complete, so
+   the gate is not computed and S1 is not allowed. CAP2 is allowed once,
+   only after the cause is found offline, any tools change reviewed, and
+   both recorded here first; its approval names CAP1.
+5. **Next:** the offline analysis of the 31 records (which generations
+   the orphans belong to, whether any term of the bound already counts
+   them, whether reconciliation's removals reach `reclaimed_total`), then
+   the maintainer's decision on CAP2.
