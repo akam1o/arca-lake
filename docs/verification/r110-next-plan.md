@@ -3936,3 +3936,35 @@ r110-c3, r110-c4 and r110-c5 stay closed.
    the orphans belong to, whether any term of the bound already counts
    them, whether reconciliation's removals reach `reclaimed_total`), then
    the maintainer's decision on CAP2.
+
+### 2026-12-20, r110-c6: P2's fix chosen, `RC` bounded by the run's closure (no run)
+
+1. **The maintainer's choice** (2026-12-20): option (b′) of item 8 above,
+   `RC` bounded by the run's end, not by product behaviour: no product
+   change, the candidate stays the v0.4.0 archive (D15a), M1 stands.
+2. **The change** (PR #238; `docs/verification/r110-cohort-accounting.md`
+   §4.1):
+   - every run: `RC = max(0, rc_end − l0)` (a removal logged before a late
+     base's log sample is never credited back; only ever subtracts more;
+     no earlier run's analysis changes);
+   - the run's closure (`campaign.CLOSURE_REVISION`, field
+     `cohort_closure`, record "2026-12-20, cohort accounting: RC bounded
+     by the run's closure", r110-c6's CAP2 and S1 only, in their configuration
+     and approval alike, refused elsewhere): a quiet end `T` after the
+     last ledger-proven retirement (empty queue, no pending generation,
+     every node's pending records 0, no restart, reclaim error or
+     refusal, quarantine, damaged history, non-deferring node, repair or
+     migration, leadership or fence change); for `t ≤ T`,
+     `RC(t) ≤ R(T) − 3G`, `G` the ledgers' proven deletes. No closure:
+     `RC` as before.
+3. **Checks:** an independent review (no blocking issue; its should-fix
+   items addressed: deferring nodes read from the nodes' metrics, the
+   quarantine log, a test for each condition); 24 mutation entries, all
+   killed; the local suite passing but for the two macOS-only
+   `FinalStops` failures. On real evidence (diagnostic, not a verdict):
+   r110-c6 CAP1's closure caps `RC` at 0 (`G` 97,592, `R(T)` 292,776),
+   P2 evaluable at 4,440 s, every CAP row passing; CAP1 stays Incomplete.
+   r110-c5 CAP1's analysis is the same with and without the revision.
+4. **Next:** PR #238 merged and the tools pinned again; CAP2's
+   configuration and approval (naming CAP1 and this record), checked
+   offline; the maintainer's go before CAP2's preflight (slot 3).
