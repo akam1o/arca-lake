@@ -3883,7 +3883,35 @@ r110-c3, r110-c4 and r110-c5 stay closed.
    product's reclaim; which of its terms double-counts (the orphans'
    records in `reclaimed_total` and `RC` both, or `E` above its true
    value) is the analysis still to do.
-6. **Next:** the offline analysis of the 31 records (which generations
+6. **Second offline reading** (2026-12-20): the counters close exactly.
+   The main ledger's deletes of existing keys (stage 4: 7,940; stage 5:
+   62,005; its tail: 547; stage 6: 27,000; no overwrite) give 3 × 97,492
+   = 292,476 records, the smoke loads' 300 more: 292,776, which is
+   `arca_controller_reclaimed_total` at the end exactly (no reclaim error,
+   refusal or task error over the run). `arca_controller_shards_deleted_total`
+   is 292,807 = that + 31: reconciliation's 31 deletes are counted as
+   deleted shards but never reached `reclaimed_total`. No PUT had an
+   unknown outcome (stage 4: 1,117 + 148 refused); `E` is exact. So the
+   bound's `RC` term subtracted 31 records that were never in `R`: the
+   whole shortfall. A retired record is counted when reclaimed
+   (`gc::reclaim_node`), and the node retires a deleted record when
+   deletes are deferred (`DeleteShard`, retention 600 s); these 31 were
+   therefore most likely shards with no live record on their node (the
+   delete's "no live record" path removes nothing to reclaim). Not yet
+   shown from the node's code and evidence.
+7. **Fix options (not decided):**
+   - (a) **`RC` from evidence, not the log alone:** subtract only the
+     reconciliation removals that can reach `R`, bounded by
+     `shards_deleted_total` − GC's own deletes, or by the nodes' retired
+     records; needs the cohort accounting text revised, reviewed, and the
+     product behaviour shown (which deletes retire a record);
+   - (b) **a closure witness for P2:** at a reading where
+     `R − R(c2)` equals 3 × (the cohort's deletes + `E`) and the queue,
+     the pending index and every node's pending records are empty, the
+     cohort is wholly counted; a new rule, reviewed;
+   - either is a tools change under r110-c6-plan.md §4 before CAP2,
+     reviewed and recorded here first. CAP1 itself stays Incomplete.
+8. **Next:** the node-side check of the 31 shards (which generations
    the orphans belong to, whether any term of the bound already counts
    them, whether reconciliation's removals reach `reclaimed_total`), then
    the maintainer's decision on CAP2.
