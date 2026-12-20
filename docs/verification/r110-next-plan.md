@@ -3911,7 +3911,28 @@ r110-c3, r110-c4 and r110-c5 stay closed.
      cohort is wholly counted; a new rule, reviewed;
    - either is a tools change under r110-c6-plan.md §4 before CAP2,
      reviewed and recorded here first. CAP1 itself stays Incomplete.
-8. **Next:** the node-side check of the 31 shards (which generations
+8. **Material for the choice** (2026-12-20, offline, CAP1's evidence and
+   the earlier runs'):
+   - **Recurrence:** r110-c5's M1 and CAP1 and r110-c6's M1 had no
+     reconciliation delete (`shards_deleted_total` = `reclaimed_total`);
+     r110-c6's CAP1 had 31, logged 15 and 16 at 04:36:45Z and 04:47:20Z
+     (88 reconcile passes, no other delete). Its stage 4 refused 1,117 PUTs
+     (+148 retries) in the hold, where r110-c5's refusal lasted 25 s. The
+     orphans most likely come with the refusal-first hold, so CAP2 and S1
+     are expected to see them again; the bound had no other slack (exact
+     to the record), so without a change P2 is expected to fail again.
+   - **What-if (not a verdict):** CAP1's analysis recomputed with the `RC`
+     term at 0 (its other checks kept): P1, P2 and P3 evaluable (P2 at
+     4,440 s after its base, 186,015 shown, drain 57.9 records/s) and every
+     CAP row passing (11, 13, 13a, 14, churn).
+   - **Why the 31 never reached `reclaimed_total`:** not established.
+     Reconciliation deletes through the same conditional `DeleteShard` as
+     GC, and a node with retention 600 s retires a live record and the
+     controller counts it when reclaimed; no reconcile pass deleted them
+     again, and every node's pending records were 0 at the end. The
+     delete's "no live record" path (nothing retired) fits the counters
+     but is not shown.
+9. **Next:** the maintainer's choice between the options (which generations
    the orphans belong to, whether any term of the bound already counts
    them, whether reconciliation's removals reach `reclaimed_total`), then
    the maintainer's decision on CAP2.
