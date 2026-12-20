@@ -97,6 +97,14 @@ class Run:
         self.records = self._load("ledger.json")
         self.result = self._load("result.json")
         self.result_sha256 = self.digests["result.json"]
+        # r110-c6's CAP re-judged (campaign.REJUDGED_FILE): its result, which
+        # names the original's sha256 (the ledger's last verdict line names it).
+        again = self._load(c3.REJUDGED_FILE, missing=True)
+        if again is not None:
+            if c3.campaign_of(self.cfg["run_id"]) != c3.CAMPAIGN6 or c3.kind(self.cfg["run_id"]) != c3.CAP \
+                    or (again.get("rejudged") or {}).get("from_result_sha256") != self.result_sha256:
+                raise ValueError(f"{c3.REJUDGED_FILE}: not a re-judgment of this run's result.json")
+            self.result, self.result_sha256 = again, self.digests[c3.REJUDGED_FILE]
         self.run_id = self.cfg["run_id"]
         pf = c3.PREFLIGHT_FILE.format(run_id=self.run_id)
         self.preflight = self._load(pf, os.path.join(os.path.dirname(d), pf), missing=True)

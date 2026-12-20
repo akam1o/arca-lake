@@ -117,6 +117,35 @@ slot returned or reallocated, no rerun under another name, as r110-c5 §4:
 - Run IDs `r110-c6-<m1|m2|cap1|cap2|s1>-<UTC time>`; the campaign's own
   ledger, evidence root and approvals.
 
+### 4.1 A CAP re-judged once its capped logs are collected whole (2026-12-21)
+
+The maintainer's decision after CAP2 (r110-next-plan.md §15, "r110-c6
+CAP2"): CAP1 and CAP2 were launched without the collection limits this
+campaign sets at S's scale (`--log-cap 256M --log-total-cap 512M`), so the
+gateway's log was capped at 64 MiB and each run's verdict was Incomplete
+for its evidence alone. The judging rules do not change; what is added:
+
+- **`driver.py rejudge <config>`** (local, `campaign.rejudge`), for
+  r110-c6's CAP runs only, once each: its single verdict line Incomplete
+  with the `result.json` it recorded; in that result no finding, no stop,
+  and nothing missing but the evidence, whose every failure is a log
+  capped at collection; the run's collection since completed (`collect`
+  with the limits): every capped log saved whole, its sha256 the host's
+  (the saved copy hashed again), and each earlier capped copy its last
+  bytes; and the same judge (`cap.judge_cap`) on the saved evidence
+  giving that result Complete, every other field equal.
+- The re-judged result is written beside the original
+  (`rejudged-result.json`, naming the original's sha256, the manifest's
+  and the logs), never over it; a new verdict line names it
+  (`rejudge`). The ledger's verdict, S1's claim and the gate read it
+  (`gate.Run` takes it only as a re-judgment of that `result.json`).
+- No slot is returned or added; the re-judgment is not a run. Any other
+  missing part (a phase not evaluable, a finding, a stop) is never
+  re-judged: CAP1 stays Incomplete (P2).
+- **Collection limits enforced:** the driver refuses `run`, `collect` and
+  `teardown` of CAP2 and S1 without `--log-cap` ≥ 256M and
+  `--log-total-cap` ≥ 512M.
+
 ## 5. When a CAP leads to S
 
 - **P1R evaluable:** r110-refusal-first-p1.md §4 (refusal before D1, the
