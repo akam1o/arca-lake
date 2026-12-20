@@ -115,6 +115,22 @@ class Configuration(Base):
             with self.subTest(lb=lb), self.assertRaisesRegex(driver.ConfigError, "archive_sha256"):
                 driver.validate(cfg)
 
+    def test_the_closure_on_cap2_and_s1_exactly(self):
+        for lb in ("cap2", "s1"):
+            self.bad(lb, lambda c: c.pop("cohort_closure"), "cohort_closure")
+            self.bad(lb, lambda c: c.update(cohort_closure={"record": "x"}), "cohort_closure")
+        for lb in ("m1", "m2", "cap1"):
+            self.bad(lb, lambda c: c.update(cohort_closure=copy.deepcopy(c3.CLOSURE_REVISION)), "cohort_closure")
+        for rid in (t5.c5_id("cap2"), t5.c5_id("s1")):
+            x = t3.s_cfg(rid)
+            x["cohort_closure"] = copy.deepcopy(c3.CLOSURE_REVISION)
+            if c3.accounted_run(rid):
+                x["cohort_accounting"] = copy.deepcopy(c3.ACCT_REVISION)
+            with self.subTest(rid=rid), self.assertRaisesRegex(driver.ConfigError, "cohort_closure"):
+                driver.validate(x)
+        self.assertEqual([lb for lb in ("m1", "m2", "cap1", "cap2", "s1") if c3.closure_run(c6_id(lb))],
+                         ["cap2", "s1"])
+
     def test_other_campaigns_fields_refused(self):
         self.bad("cap1", lambda c: c.update(campaign_revision=copy.deepcopy(c3.REVISION)), "campaign_revision")
         self.bad("s1", lambda c: c.update(inherited_m={"run_id": "x"}), "inherited_m")
@@ -133,6 +149,16 @@ class Approval(Base):
                 c3.check_approval({k: v for k, v in good.items() if k != "cohort_accounting"}, cfg, self.tools)
             with self.subTest(lb=lb), self.assertRaisesRegex(c3.Refused, "campaign_record"):
                 c3.check_approval(dict(good, campaign_record=c3.C5_RECORD), cfg, self.tools)
+        for lb, has in (("cap1", False), ("s1", True)):
+            cfg = self.cfg(lb)
+            extra = {"cap_result_sha256": "a" * 64, "gate_record": "/g", "gate_record_sha256": "b" * 64} \
+                if lb == "s1" else {}
+            good = self.approval(cfg, **extra)
+            self.assertEqual("cohort_closure" in good, has)
+            bad = {k: v for k, v in good.items() if k != "cohort_closure"} if has \
+                else dict(good, cohort_closure=copy.deepcopy(c3.CLOSURE_REVISION))
+            with self.subTest(lb=lb), self.assertRaisesRegex(c3.Refused, "cohort_closure"):
+                c3.check_approval(bad, cfg, self.tools)
         m1 = self.cfg("m1")
         with self.assertRaisesRegex(c3.Refused, "cohort_accounting"):
             c3.check_approval(dict(self.approval(m1), cohort_accounting=copy.deepcopy(c3.ACCT_REVISION)), m1,
@@ -254,6 +280,8 @@ class Dispatch(unittest.TestCase):
                 cfg["cohort_accounting"] = copy.deepcopy(c3.ACCT_REVISION)
             if c3.stage4_order(rid):
                 cfg["stage4_order"] = c3.stage4_order(rid)
+            if c3.closure_run(rid):
+                cfg["cohort_closure"] = copy.deepcopy(c3.CLOSURE_REVISION)
             r = driver.Run(driver.validate(cfg), None, None)
             with self.subTest(rid=rid):
                 self.assertEqual(r.bodies()["4"].__name__, want)

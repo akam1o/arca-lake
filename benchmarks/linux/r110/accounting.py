@@ -19,7 +19,7 @@ import bisect
 import json
 import os
 
-from . import judge, ledger as ledger_mod
+from . import campaign as c3, judge, ledger as ledger_mod
 
 RECORDS_PER_OBJECT = 3
 RECLAIMED = "arca_controller_reclaimed_total"
@@ -60,6 +60,12 @@ CONTROLLER_FAMILIES = ("arca_controller_reconcile_errors_total", "arca_controlle
                        "arca_controller_gc_snapshot_failures_total")
 GATEWAY_FAMILIES = ("arca_gateway_meta_txn_exhausted_total", "arca_gateway_refused_write_settle_timeouts_total")
 SMOKE_LOADS = ("smoke-hb", "smoke-limit", "smoke-ops")
+# The closure's node families (§4.1): a quarantined record is removed by a
+# delete without being retired, a damaged reclaim history may lose
+# retirements: either must stay at zero.
+QUARANTINED = 'arca_node_index_entries{kind="quarantined"}'
+DAMAGED = "arca_node_reclaim_damaged"
+CLOSURE_CONSTANT = ("arca_controller_reclaim_errors_total", "arca_controller_reclaim_refused_total")
 # One host's wall clock (every process of a run on the load host): a margin
 # for its slewing between the controller's, the sampler's and the loads'
 # readings of it.
@@ -155,6 +161,37 @@ def retiring_events(ledgers, cohort):
     return out
 
 
+def proven_retired(ledger, elsewhere=frozenset()):
+    """Every acknowledged DELETE of the ledger proven to have retired an
+    acknowledged PUT's generation: ``[(intent ms, ack ms)]``. Per key (none
+    of ``elsewhere``, the keys of the other ledgers), in the order of the
+    attempts: the delete's last earlier attempt not refused or unsent is an
+    acknowledged PUT, and every earlier attempt ended before the delete was
+    requested; the key's history stops at its first attempt with no outcome
+    or an unknown one (it may act later). Each counted delete retires a
+    distinct generation (its PUT's), with all its shards stored (the
+    gateway acknowledges only when every shard is durable)."""
+    outcomes = {(r["op_id"], r["attempt"]): r for r in ledger if r.get("type") == "outcome"}
+    hist = {}
+    for r in ledger:
+        if r.get("type") == "intent" and r.get("op") in ("PUT", "DELETE") and r.get("key") not in elsewhere:
+            o = outcomes.get((r["op_id"], r["attempt"]))
+            hist.setdefault(r.get("key"), []).append((r["wall_ms"], r["op_id"], r["attempt"], r["op"],
+                                                      (o or {}).get("result"), (o or {}).get("wall_ms")))
+    out = []
+    for h in hist.values():
+        h.sort(key=lambda x: (x[0], x[1], x[2]))
+        for k, (start, _op_id, _a, op, res, end) in enumerate(h):
+            if end is None or res not in ("ack", "refused", "not-sent"):
+                break
+            if op != "DELETE" or res != "ack" or any(x[5] > start for x in h[:k]):
+                continue
+            before = [x for x in h[:k] if x[4] not in ("refused", "not-sent")]
+            if before and before[-1][3] == "PUT" and before[-1][4] == "ack":
+                out.append((start, end))
+    return sorted(out)
+
+
 def cohort_retired(ledger, cohort):
     """The cohort's operations proven to have retired an existing
     generation, by the time their acknowledgement was recorded: ``[ack
@@ -205,7 +242,10 @@ class Bound:
         self.gw = Rows(samples, "gateway0")
         self.node = {n: Rows(samples, n) for n in nodes}
         self.proc = {p: Rows(samples, f"proc-{p}") for p in ("controller", "gateway0")}
+        self._samples = samples
         self.problems, self.parts, self.bases = [], {}, []
+        # The run's closure (§4.1): ``{"t_ms", "rc_max", ...}`` or None.
+        self.closure, self.closure_why = None, None
         if ledgers is None or any(x is None for x in ledgers):
             self.problems.append("a load's ledger not read (the smoke loads' with the host's evidence)")
             return
@@ -253,6 +293,72 @@ class Bound:
         self.moved_from = b0_min - self.gap * self.iv
         self.parts = {"bases": len(self.bases), "first_base_node_reads_ms": [self.bases[0]["s_min"],
                                                                               self.bases[0]["s_max"]]}
+        if (cfg or {}).get("cohort_closure") == c3.CLOSURE_REVISION:
+            self.closure, self.closure_why = self._closure(ledgers)
+            self.parts["closure"] = self.closure or {"why": self.closure_why}
+
+    def _closure(self, ledgers):
+        """The run's closure (§4.1): a controller sample ``T`` at which every
+        proven retirement's generation was collected and its 3 records
+        counted, so that the records counted by ``T`` that are not theirs,
+        ``R(T) - 3 G``, bound every reconciliation removal counted by then.
+        ``(closure, None)`` or ``(None, why)``."""
+        if not self.cfg["settings"].get("reclaim_retention_secs", 0) > 0:
+            return None, "the nodes do not defer deletes (retention 0)"
+        if not self.ctl.rows:
+            return None, "the controller not sampled"
+        keys = [{r.get("key") for r in recs if r.get("type") == "intent"} for recs in ledgers]
+        proven = []
+        for i, recs in enumerate(ledgers):
+            proven += proven_retired(recs, set().union(*(k for j, k in enumerate(keys) if j != i)))
+        if not proven:
+            return None, "no retirement proven by the ledgers"
+        t0, t_first = self.ctl.rows[0][0], min(s for s, _ in proven)
+        if t_first < t0:
+            return None, "a proven retirement requested before the controller's first sample"
+        last_ack = max(a for _, a in proven)
+        for x in self.snaps:
+            if x["started"] * 1000 - DELTA_MS < last_ack or x["retired"] or x["pending"]:
+                continue
+            fin = x["finished"] * 1000 + DELTA_MS
+            reads = [self.node[n].first_started_after(fin, PENDING) for n in self.nodes]
+            if any(r is None or r[2][PENDING]["value"] != 0 for r in reads):
+                continue
+            s_max = max(r[1] for r in reads)
+            # The count read after every reclaim pass begun by the node reads
+            # had ended (as a base's c and c2).
+            over = self.ctl.first_started_after(s_max, RUNNING.format("reclaim"),
+                                                pred=lambda v: v == 0 or v > (s_max + DELTA_MS) / 1000)
+            read = over and self.ctl.first_started_after(over[1], RECLAIMED)
+            if not read:
+                continue
+            t_q, r_q = read[1], read[2][RECLAIMED]["value"]
+            why = self._monotone(self.ctl, RECLAIMED, t0, t_q) \
+                or self._monotone(self.proc["controller"], "cpu_seconds", t0, t_q)
+            # A record reclaimed on its node but not counted (a node's
+            # failed pass, a lost answer) shows as a reclaim error or refusal.
+            # The leader and the fence from the first proven retirement's
+            # request on (the fence opens at the controller's start).
+            for key in CONSTANT + CLOSURE_CONSTANT:
+                why = why or self._constant(self.ctl, key, t_first, t_q)
+            for n in self.nodes:
+                n0 = self.node[n].rows[0][0]
+                for key in MOVED + (QUARANTINED, DAMAGED):
+                    why = why or (f"{n}: " + w if (w := self._constant(self.node[n], key, n0, t_q)) else None)
+                for key in (QUARANTINED, DAMAGED):
+                    v = self.node[n].series(key, n0, t_q)
+                    why = why or (f"{n}: {key} not 0" if v and v[0][1] != 0 else None)
+                w = self._monotone(Rows(self._samples, f"proc-{n}"), "cpu_seconds", n0, t_q)
+                why = why or (f"proc-{n}: {w}" if w else None)
+            if why:
+                return None, why
+            g = RECORDS_PER_OBJECT * len(proven)
+            if r_q < g:
+                return None, f"the count at the closure, {r_q}, below the proven retirements' {g} records"
+            return {"t_ms": t_q, "rc_max": r_q - g, "reclaimed": r_q, "proven_retirements": len(proven),
+                    "snapshot_started": x["started"], "node_reads_ms": s_max}, None
+        return None, "no quiet end after the last proven retirement (an empty queue, no pending generation, " \
+                     "every node's pending records 0, the count read after)"
 
     def _base(self, T, limit):
         """A base from each node's last pending read ended by ``T`` (within
@@ -391,7 +497,13 @@ class Bound:
         n_intent = bisect.bisect_right(self.ev_intent, t_e)
         best = None
         for b in live:
-            rc = rc_end - b["l0"]
+            # Removals logged before the base's log sample but after rc_end's
+            # (a reading early in the window) are never credited: a removal
+            # that retired no record is in no pending count to offset it.
+            rc = max(0, rc_end - b["l0"])
+            if self.closure is not None and t <= self.closure["t_ms"]:
+                # Every removal counted by t is counted by the closure.
+                rc = min(rc, self.closure["rc_max"])
             for x in b["snaps"]:
                 b0 = x["started"] * 1000 - DELTA_MS
                 # Events requested by t_e, less those done before b0 (and

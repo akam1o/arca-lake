@@ -63,8 +63,13 @@ class Record:
 class Model:
     """Build a run with the load methods, then ``run(until)``."""
 
-    def __init__(self, seed=0, reclaim_pass_s=1.0, reconcile_pass_s=2.0, gc_pass_s=1.0, read_s=(0.01, 1.0)):
+    def __init__(self, seed=0, reclaim_pass_s=1.0, reconcile_pass_s=2.0, gc_pass_s=1.0, read_s=(0.01, 1.0),
+                 rc_retires=True):
         self.rng = random.Random(seed)
+        # Whether a reconciliation removal retires a record the reclaim then
+        # counts (False: it removes a shard with no live record, as r110-c6
+        # CAP1's 31 removals behaved).
+        self.rc_retires = rc_retires
         self.reclaim_pass_s, self.reconcile_pass_s, self.gc_pass_s = reclaim_pass_s, reconcile_pass_s, gc_pass_s
         self.read_s = read_s
         self.gens, self.records, self.current = {}, [], {}
@@ -284,7 +289,8 @@ class Model:
                 continue
             g.orphans_gone = True
             for nd in g.nodes:
-                self.records.append(Record(g.gid, nd, False, t + 0.5))
+                if self.rc_retires:
+                    self.records.append(Record(g.gid, nd, False, t + 0.5))
                 removed += 1
 
         def end():
@@ -366,7 +372,8 @@ class Model:
                      "arca_node_delete_fence_generation": 2, "arca_node_compaction_backlog_bytes": 0,
                      'arca_node_written_bytes_total{kind="repair"}': 0,
                      'arca_node_written_bytes_total{kind="migration"}': 0,
-                     'arca_node_written_bytes_total{kind="cache"}': 0}
+                     'arca_node_written_bytes_total{kind="cache"}': 0,
+                     'arca_node_index_entries{kind="quarantined"}': 0, "arca_node_reclaim_damaged": 0}
             self._emit(target, st, en, v)
         self._later(st + 0.5 * span, read)
 

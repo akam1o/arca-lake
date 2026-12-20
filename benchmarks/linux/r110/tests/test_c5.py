@@ -54,6 +54,8 @@ class Base(unittest.TestCase):
             cfg["cohort_accounting"] = copy.deepcopy(c3.ACCT_REVISION)
         if c3.stage4_order(rid):
             cfg["stage4_order"] = c3.stage4_order(rid)
+        if c3.closure_run(rid):
+            cfg["cohort_closure"] = copy.deepcopy(c3.CLOSURE_REVISION)
         return cfg
 
     def cfg(self, lb, day=1):
@@ -79,6 +81,8 @@ class Base(unittest.TestCase):
             a.update(kind=c3.CAP, judged=False)
         if c3.accounted_run(cfg["run_id"]):
             a["cohort_accounting"] = copy.deepcopy(c3.ACCT_REVISION)
+        if c3.closure_run(cfg["run_id"]):
+            a["cohort_closure"] = copy.deepcopy(c3.CLOSURE_REVISION)
         prev = c3.PREVIOUS5.get(lb)
         if prev:
             a["rerun"] = self.rerun(self.by().get(prev) or self.run_id(prev))

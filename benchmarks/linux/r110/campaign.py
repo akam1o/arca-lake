@@ -105,6 +105,11 @@ C4_MAX_RUNS = 3
 # their runs takes it, so implementing it makes neither runnable again.
 ACCT_RECORD = "2026-12-12, cohort accounting: P1 and P2 by a lower bound of the cohort's records"
 ACCT_REVISION = {"record": ACCT_RECORD, "phases": ["P1", "P2"], "needs": "the controller's GC snapshot"}
+# The run's closure (docs/verification/r110-cohort-accounting.md §4.1): the
+# bound's RC term at most what the end of the run leaves for it. r110-c6's
+# CAP2 and S1 only (r110-next-plan.md §15, after r110-c6's CAP1).
+CLOSURE_RECORD = "2026-12-20, cohort accounting: RC bounded by the run's closure"
+CLOSURE_REVISION = {"record": CLOSURE_RECORD, "term": "RC", "needs": "a quiet end of the run"}
 # The fifth campaign (docs/verification/r110-c5-plan.md; the user's decisions
 # of 2026-12-12): its own M on the candidate H′, CAP up to twice under the
 # cohort accounting revision, S1; five slots at most, none returned.
@@ -248,6 +253,12 @@ def accounted_run(run_id):
     CAP runs, r110-c6's CAP and S runs."""
     camp, k = campaign_of(run_id), kind(run_id)
     return (camp == CAMPAIGN5 and k == CAP) or (camp == CAMPAIGN6 and k in S_KINDS)
+
+
+def closure_run(run_id):
+    """Whether the run takes the closure revision (``CLOSURE_REVISION``):
+    r110-c6's CAP2 and S1."""
+    return campaign_of(run_id) == CAMPAIGN6 and label(run_id) in ("cap2", "s1")
 
 
 def stage4_order(run_id):
@@ -776,6 +787,11 @@ def validate(cfg, error):
         error(f"cohort_accounting: {ACCT_REVISION} ({CAMPAIGN5}'s CAP runs and {CAMPAIGN6}'s CAP and S runs, exactly)")
     if not acct and "cohort_accounting" in cfg:
         error(f"cohort_accounting: {CAMPAIGN5}'s CAP runs only ({CAMPAIGN6}'s: its CAP and S runs)")
+    closed = closure_run(rid)
+    if closed and cfg.get("cohort_closure") != CLOSURE_REVISION:
+        error(f"cohort_closure: {CLOSURE_REVISION} ({CAMPAIGN6}'s CAP2 and S1, exactly)")
+    if not closed and "cohort_closure" in cfg:
+        error(f"cohort_closure: {CAMPAIGN6}'s CAP2 and S1 only")
     # Stage 4's refusal-first order (docs/verification/r110-refusal-first-p1.md):
     # r110-c6's CAP and S runs, exactly; refused everywhere else.
     order = stage4_order(rid)
@@ -996,6 +1012,12 @@ def check_approval(a, cfg, tools_tree):
             or ("cohort_accounting" in a and a["cohort_accounting"] != cfg.get("cohort_accounting")):
         raise Refused(f"cohort_accounting: {ACCT_REVISION}, in {CAMPAIGN5}'s CAP and {CAMPAIGN6}'s CAP and S "
                       "approvals and configurations alike, never elsewhere")
+    # r110-c6's CAP2 and S1 approvals name the closure revision, as their
+    # configuration does; no other approval names it.
+    if closure_run(cfg["run_id"]) != ("cohort_closure" in a) \
+            or ("cohort_closure" in a and a["cohort_closure"] != cfg.get("cohort_closure")):
+        raise Refused(f"cohort_closure: {CLOSURE_REVISION}, in {CAMPAIGN6}'s CAP2 and S1 approvals and "
+                      "configurations alike, never elsewhere")
     if "rehearsal" in a:
         raise Refused("rehearsal: a rehearsal's approval never approves a run of the campaign")
     # CAP1's approval (§15 "CAP1") is its own: never an M's or an S's, and
