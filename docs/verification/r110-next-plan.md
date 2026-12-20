@@ -3767,3 +3767,204 @@ campaign yet. r110-c3, r110-c4 and r110-c5 stay closed.
    campaign's ledger on HOST_C; M1's configuration and approval written
    and checked offline. The maintainer confirms again before M1's
    preflight.
+
+### 2026-12-20, before r110-c6 M1: the archive, the tools pin, the ledger, M1's configuration and approval (no run)
+
+No run, claim, preflight or rehearsal; the ledger holds its `init` line
+only. r110-c3, r110-c4 and r110-c5 stay closed.
+
+1. **#236 merged** (main `194e8a15`, CI passed on all 6 jobs that run;
+   the two upgrade jobs skipped as usual).
+2. **The candidate (D15a)** on HOST_B under `~/r110-dev/r110-c6-bin`, apart
+   from H's and H′'s: the release archive
+   `arca-lake-0.4.0-x86_64-unknown-linux-gnu.tar.gz` (downloaded from the
+   v0.4.0 release, checked against its `.sha256`; sha256
+   `8677a633102f3b453baf6c781217460626df2740fb10001adf0268ad1bdbd312`, read
+   again on HOST_B) and the binary extracted from it as
+   `arca-lake-0.4.0-ec27c6e578304913933375c957ae3b49b20dd2f2` (sha256
+   `81f9a528e95672063998918b5ee2982d19129e076b677f172de06c6ac395a948`, as
+   `BUILD-INFO.txt` names; `--version` prints `arca-lake 0.4.0`; every
+   library resolved), both read-only. The preflight extracts the archive
+   again and checks both (`remote._archive`).
+3. **Tools** pinned at `194e8a15`: `tools_sha256`
+   `677f891adcabbde5358b0a0895d1cf3f3ac8faddbe957bc4204391d5d25d35e1`, from
+   a `git archive` of the commit in HOST_C's
+   `~/r110-dev/r110-c6-operator/tools-194e8a15`, read there again by the
+   operator's wrapper `run-driver-194e8a15.sh`.
+4. **The ledger** `~/r110-dev/r110-c6-operator/ledger/attempts.jsonl` on
+   HOST_C (`init`, campaign r110-c6; anchor seq 1, sha256
+   `5433c0c5…fadd3`).
+5. **M1's configuration** `r110-c6-m1-20261219T173428Z` (sha256
+   `05ae260c07015b0865508992145b1aee49f5d352459e8fdcd04fd47fca888111`):
+   r110-c5 M1's settings, limits and caps, the archive's binary,
+   `retained_record` empty on every host (no `p41-*` left on any host,
+   read 2026-12-20; boot IDs unchanged since r110-c5). The driver's
+   `check` passed (no contact).
+6. **M1's approval** (slot 1; window 2026-12-19T17:34:58Z to
+   2026-12-20T16:34:58Z; `candidate` "final" with the archive's sha256;
+   plan commit `194e8a15`) passed the driver's approval checks for the
+   preflight and the run, offline on HOST_C (no claim). It names the
+   user's plan approval; the user confirms again before the preflight.
+7. **Next:** with the user's confirmation, M1's formal preflight, then
+   M1 (about 2 h; every test process on HOST_B).
+
+### 2026-12-20, r110-c6: M1 Complete (R_b 105,876); CAP1's configuration and approval (no CAP run yet)
+
+r110-c3, r110-c4 and r110-c5 stay closed.
+
+1. **M1's preflight** (2026-12-19T17:36:27Z; the user confirmed it and M1
+   on 2026-12-20): every check passed, the archive and the binary
+   included; slot 1 claimed.
+2. **M1** `r110-c6-m1-20261219T173428Z`, run in tmux on HOST_C from
+   17:36:39Z to 19:27:48Z (1 h 51 min): **Complete**, no finding, nothing
+   missing (`result.json` sha256 `b4fdef2f…41cf`, the ledger's verdict
+   line seq 4). Evidence (185 MB) in
+   `~/r110-dev/r110-c6-operator/evidence/` on HOST_C; no test process left
+   on HOST_B; its run directory stays on HOST_B's data mount (97 GB
+   free).
+3. **R_b 105,876** (`driver.py derive-s` on M1's evidence; node0, C_r
+   8,192.41 bytes, linearity within its tolerance): the same as r110-c5's
+   M1, so this campaign's values are those of r110-c6-plan.md §3: L0
+   63,525, **D1 7,940**, stage 4's maximum 63,525, L1 31,762, live set
+   127,050.
+4. **CAP1's configuration** `r110-c6-cap1-20261219T192827Z` (sha256
+   `e18d17c0…644d`): r110-c5 CAP1's stages, caps and limits at these
+   values, `stage4_order` refusal-first, `cohort_accounting`, the
+   archive's binary; the driver's `check` passed. **Its approval** (slot
+   2; window 2026-12-19T19:28:45Z to 2026-12-20T18:28:45Z, against the
+   run's 57,600 s) passed the approval checks, the scale check (R_b from
+   M1's evidence) and the slot rule, offline on HOST_C (no claim).
+5. **Next:** with the user's confirmation, CAP1's preflight and CAP1
+   (about 8.5 h); then the gate after M1 and CAP1, row 13a included.
+
+### 2026-12-20, r110-c6 CAP1: Incomplete (P2 not evaluable by 31 records); row 13a passed; S1 not allowed
+
+r110-c3, r110-c4 and r110-c5 stay closed.
+
+1. **CAP1's preflight** (the user confirmed CAP1 on 2026-12-20): every
+   check passed; slot 2 claimed. **CAP1**
+   `r110-c6-cap1-20261219T192827Z` ran in tmux on HOST_C from
+   2026-12-20T01:34:06Z to 09:05:46Z (7 h 32 min), every stage to its end,
+   no stop and no finding: **Incomplete**, P2 not evaluable (`result.json`
+   sha256 `e8c24832…`, the ledger's verdict line). No test process left on
+   HOST_B; its run directory stays there; evidence on HOST_C.
+2. **Stage 4 in the refusal-first order worked as designed.** P1R
+   evaluable (D1's 23,820 records shown reclaimed). **Row 13a PASS**: D1's
+   progress inside the refusal's bracket of 1,470 s had a lower bound of
+   2,901 records against C1a's 2,382 (margin 1.22; the bracket's passes
+   2,901, 3,636, 3,618). Row 13 PASS (558 s, limit 1,200 s), row 14 PASS
+   (1,355 s, limit 3,000 s), the churn PASS (67 passes).
+3. **P2 (row 11) not evaluable by 31 records.** Stage 5's cohort is
+   186,015 records (3 × 62,005 deletes). The cohort bound rose to 185,984
+   about 4,400 s after the base and stayed there to the evidence's end
+   (3.6 h); every later reading's bound was that value. The last reading's
+   parts: `reconcile_removed` 31, failures 0, the base's snapshot with no
+   retired or pending generation. The 31 are reconciliation's removals
+   logged during stage 5 (15 at about 1,700 s into it, 16 more about
+   630 s later): orphans that stage 4's refused writes most likely left
+   (`min_orphan_age` 900 s). At the run's end every node's
+   `reclaim_pending_records` was 0 and the controller had counted
+   292,776 reclaimed records. The shortfall equals the bound's `RC` term
+   exactly: whether that is double counting in the bound (the bound
+   allows it, r110-cohort-accounting.md §4: it only lowers the bound) or
+   31 of the cohort's records truly not counted is not yet established.
+4. **Consequences under r110-c6-plan.md §4:** CAP1 is not Complete, so
+   the gate is not computed and S1 is not allowed. CAP2 is allowed once,
+   only after the cause is found offline, any tools change reviewed, and
+   both recorded here first; its approval names CAP1.
+5. **First offline reading** (2026-12-20, CAP1's evidence only): at the
+   run's end the GC snapshot shows 0 retired and 0 pending generations,
+   the GC backlog is 0 and every node's pending records are 0: every
+   retired generation, the cohort's included, was collected and every
+   retired record reclaimed. In the bound's last reading the records
+   reclaimed since the base less 3 × the later load events (27,547) are
+   268,656 − 82,641 = 186,015, the cohort's size exactly; the `RC` term
+   alone takes the 31 off. So the shortfall is in the bound, not in the
+   product's reclaim; which of its terms double-counts (the orphans'
+   records in `reclaimed_total` and `RC` both, or `E` above its true
+   value) is the analysis still to do.
+6. **Second offline reading** (2026-12-20): the counters close exactly.
+   The main ledger's deletes of existing keys (stage 4: 7,940; stage 5:
+   62,005; its tail: 547; stage 6: 27,000; no overwrite) give 3 × 97,492
+   = 292,476 records, the smoke loads' 300 more: 292,776, which is
+   `arca_controller_reclaimed_total` at the end exactly (no reclaim error,
+   refusal or task error over the run). `arca_controller_shards_deleted_total`
+   is 292,807 = that + 31: reconciliation's 31 deletes are counted as
+   deleted shards but never reached `reclaimed_total`. No PUT had an
+   unknown outcome (stage 4: 1,117 + 148 refused); `E` is exact. So the
+   bound's `RC` term subtracted 31 records that were never in `R`: the
+   whole shortfall. A retired record is counted when reclaimed
+   (`gc::reclaim_node`), and the node retires a deleted record when
+   deletes are deferred (`DeleteShard`, retention 600 s); these 31 were
+   therefore most likely shards with no live record on their node (the
+   delete's "no live record" path removes nothing to reclaim). Not yet
+   shown from the node's code and evidence.
+7. **Fix options (not decided):**
+   - (a) **`RC` from evidence, not the log alone:** subtract only the
+     reconciliation removals that can reach `R`, bounded by
+     `shards_deleted_total` − GC's own deletes, or by the nodes' retired
+     records; needs the cohort accounting text revised, reviewed, and the
+     product behaviour shown (which deletes retire a record);
+   - (b) **a closure witness for P2:** at a reading where
+     `R − R(c2)` equals 3 × (the cohort's deletes + `E`) and the queue,
+     the pending index and every node's pending records are empty, the
+     cohort is wholly counted; a new rule, reviewed;
+   - either is a tools change under r110-c6-plan.md §4 before CAP2,
+     reviewed and recorded here first. CAP1 itself stays Incomplete.
+8. **Material for the choice** (2026-12-20, offline, CAP1's evidence and
+   the earlier runs'):
+   - **Recurrence:** r110-c5's M1 and CAP1 and r110-c6's M1 had no
+     reconciliation delete (`shards_deleted_total` = `reclaimed_total`);
+     r110-c6's CAP1 had 31, logged 15 and 16 at 04:36:45Z and 04:47:20Z
+     (88 reconcile passes, no other delete). Its stage 4 refused 1,117 PUTs
+     (+148 retries) in the hold, where r110-c5's refusal lasted 25 s. The
+     orphans most likely come with the refusal-first hold, so CAP2 and S1
+     are expected to see them again; the bound had no other slack (exact
+     to the record), so without a change P2 is expected to fail again.
+   - **What-if (not a verdict):** CAP1's analysis recomputed with the `RC`
+     term at 0 (its other checks kept): P1, P2 and P3 evaluable (P2 at
+     4,440 s after its base, 186,015 shown, drain 57.9 records/s) and every
+     CAP row passing (11, 13, 13a, 14, churn).
+   - **Why the 31 never reached `reclaimed_total`:** not established.
+     Reconciliation deletes through the same conditional `DeleteShard` as
+     GC, and a node with retention 600 s retires a live record and the
+     controller counts it when reclaimed; no reconcile pass deleted them
+     again, and every node's pending records were 0 at the end. The
+     delete's "no live record" path (nothing retired) fits the counters
+     but is not shown.
+9. **Next:** the maintainer's choice between the options (which generations
+   the orphans belong to, whether any term of the bound already counts
+   them, whether reconciliation's removals reach `reclaimed_total`), then
+   the maintainer's decision on CAP2.
+
+### 2026-12-20, r110-c6: P2's fix chosen, `RC` bounded by the run's closure (no run)
+
+1. **The maintainer's choice** (2026-12-20): option (b′) of item 8 above,
+   `RC` bounded by the run's end, not by product behaviour: no product
+   change, the candidate stays the v0.4.0 archive (D15a), M1 stands.
+2. **The change** (PR #238; `docs/verification/r110-cohort-accounting.md`
+   §4.1):
+   - every run: `RC = max(0, rc_end − l0)` (a removal logged before a late
+     base's log sample is never credited back; only ever subtracts more;
+     no earlier run's analysis changes);
+   - the run's closure (`campaign.CLOSURE_REVISION`, field
+     `cohort_closure`, record "2026-12-20, cohort accounting: RC bounded
+     by the run's closure", r110-c6's CAP2 and S1 only, in their configuration
+     and approval alike, refused elsewhere): a quiet end `T` after the
+     last ledger-proven retirement (empty queue, no pending generation,
+     every node's pending records 0, no restart, reclaim error or
+     refusal, quarantine, damaged history, non-deferring node, repair or
+     migration, leadership or fence change); for `t ≤ T`,
+     `RC(t) ≤ R(T) − 3G`, `G` the ledgers' proven deletes. No closure:
+     `RC` as before.
+3. **Checks:** an independent review (no blocking issue; its should-fix
+   items addressed: deferring nodes read from the nodes' metrics, the
+   quarantine log, a test for each condition); 24 mutation entries, all
+   killed; the local suite passing but for the two macOS-only
+   `FinalStops` failures. On real evidence (diagnostic, not a verdict):
+   r110-c6 CAP1's closure caps `RC` at 0 (`G` 97,592, `R(T)` 292,776),
+   P2 evaluable at 4,440 s, every CAP row passing; CAP1 stays Incomplete.
+   r110-c5 CAP1's analysis is the same with and without the revision.
+4. **Next:** PR #238 merged and the tools pinned again; CAP2's
+   configuration and approval (naming CAP1 and this record), checked
+   offline; the maintainer's go before CAP2's preflight (slot 3).
