@@ -3872,7 +3872,18 @@ r110-c3, r110-c4 and r110-c5 stay closed.
    the gate is not computed and S1 is not allowed. CAP2 is allowed once,
    only after the cause is found offline, any tools change reviewed, and
    both recorded here first; its approval names CAP1.
-5. **Next:** the offline analysis of the 31 records (which generations
+5. **First offline reading** (2026-12-20, CAP1's evidence only): at the
+   run's end the GC snapshot shows 0 retired and 0 pending generations,
+   the GC backlog is 0 and every node's pending records are 0: every
+   retired generation, the cohort's included, was collected and every
+   retired record reclaimed. In the bound's last reading the records
+   reclaimed since the base less 3 × the later load events (27,547) are
+   268,656 − 82,641 = 186,015, the cohort's size exactly; the `RC` term
+   alone takes the 31 off. So the shortfall is in the bound, not in the
+   product's reclaim; which of its terms double-counts (the orphans'
+   records in `reclaimed_total` and `RC` both, or `E` above its true
+   value) is the analysis still to do.
+6. **Next:** the offline analysis of the 31 records (which generations
    the orphans belong to, whether any term of the bound already counts
    them, whether reconciliation's removals reach `reclaimed_total`), then
    the maintainer's decision on CAP2.
