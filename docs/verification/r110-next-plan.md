@@ -3968,3 +3968,43 @@ r110-c3, r110-c4 and r110-c5 stay closed.
 4. **Next:** PR #238 merged and the tools pinned again; CAP2's
    configuration and approval (naming CAP1 and this record), checked
    offline; the maintainer's go before CAP2's preflight (slot 3).
+
+### 2026-12-20, before r110-c6 CAP2: the tools pin, CAP2's configuration, approval and rerun record (no run)
+
+1. **Tools pin:** main `e93b9386` (#238), exported to HOST_C
+   `~/r110-dev/r110-c6-operator/tools-e93b9386/` with its wrapper
+   `run-driver-e93b9386.sh`; `tools_sha256`
+   `907930575c66626f7070a5a0f33327d7d9be0ae8cef9a33b885632e736057c43`
+   (the same computed on HOST_C and locally; unchanged by #237, docs
+   only). Changed from `677f891a…5e1` (M1, CAP1): the approval's
+   `pin_changes` names this section's predecessor
+   ("2026-12-20, r110-c6: P2's fix chosen, `RC` bounded by the run's
+   closure").
+2. **CAP2's configuration** `r110-c6-cap2-20261220T144931Z` (slot 3):
+   CAP1's with the run ID, its local and run directories, and
+   `cohort_closure` (`campaign.CLOSURE_REVISION`); every value, limit,
+   port and the v0.4.0 archive as CAP1's. `config_sha256`
+   `07d3554cba4dad77e7b4e7d50c1133d510511007e007fd79f26c0ef8dca0f037`.
+3. **Approval** (sha256 `a6d7e2f1…9055`): slot 3, ledger anchor seq 7
+   (CAP1's verdict, `342511d1…7eec`), the new tools pin, `plan_commit`
+   `301d3be6`, `cohort_accounting` and `cohort_closure`, window
+   2026-12-20T14:49Z + 23 h. Not a per-run approval of the maintainer:
+   the maintainer confirms before CAP2's preflight.
+4. **Rerun record** (the approval's `rerun` and CAP1's evidence
+   directory's `rerun-record.json`, sha256 `603bdfce…0c94`, the same):
+   - `previous_run_id`: `r110-c6-cap1-20261219T192827Z`;
+   - `cause`: CAP1 Incomplete: P2 not evaluable, its bound 31 records
+     short (185,984 of 186,015): the `RC` term subtracted 31
+     reconciliation removals that never reached
+     `arca_controller_reclaimed_total`;
+   - `change`: tools only (#238): `RC` never credited back; for
+     `t ≤` the run's closure, `RC ≤ R(T) − 3G`; no product change, the
+     same v0.4.0 archive;
+   - `hypothesis`: with `RC` bounded by the closure, P2 is evaluable
+     whether or not the refusal-first hold leaves reconciliation
+     orphans (CAP1's evidence re-read under the revision, diagnostic:
+     P2 at 4,440 s, every CAP row passing).
+5. **Offline checks** on HOST_C with the pinned tools: `validate`, the
+   driver's `check`, `check_approval` (preflight and run), and the
+   ledger checks `claim` makes (slot 3, anchor, pins, `check_c6_cap2`,
+   the rerun record) read without writing; the ledger still 7 lines.
