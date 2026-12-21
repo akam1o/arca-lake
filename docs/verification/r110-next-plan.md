@@ -4223,3 +4223,9 @@ three hosts, HOST_A's only process of the run), D17a (C3b unchanged; the
 stall observations are evidence only), D18a (a fresh M1 → CAP1 → S1 on the
 v0.4.0 archive). The plan's approval and the campaign's tools change
 come next; no host contact before both.
+
+### 2026-12-21, r110-c7 approved (no run)
+
+The maintainer approved [r110-c7-plan.md](r110-c7-plan.md) as merged in
+#244. Next: the campaign's tools change (§5 item 2 of that plan), reviewed
+independently and merged; no host contact before it and the tools pin.

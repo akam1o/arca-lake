@@ -1,7 +1,8 @@
-# R-110, a seventh campaign: plan (draft)
+# R-110, a seventh campaign: plan (approved)
 
-Status: **draft; D16–D18 decided by the maintainer on 2026-12-21 (D16a,
-D17a, D18a), the plan's approval pending.** Written 2026-12-21 after
+Status: **approved by the user on 2026-12-21** with D16a, D17a and D18a
+(this text as merged in #244; r110-next-plan.md §15 "2026-12-21, r110-c7
+planned" and "r110-c7 approved"). Written 2026-12-21 after
 r110-c6 closed with S1 Failed on C3b (r110-next-plan.md §15, "r110-c6 S1:
 Failed", "r110-c6 closed", "S1's stall: the shared storage under all three
 VMs"). No run and no host contact for it. R-110 stays open.
@@ -118,7 +119,8 @@ As r110-c6 §3, at the new M's R_b.
 ## 5. Before any host contact
 
 1. D16–D18 decided (2026-12-21: D16a, D17a, D18a); this plan approved by
-   the maintainer; both recorded in r110-next-plan.md §15.
+   the maintainer; both recorded in r110-next-plan.md §15: done
+   2026-12-21.
 2. **The campaign's tools change**, reviewed independently and merged
    (tests in `tests/test_c7.py`, mutation entries for the new checks):
    `r110-c7`'s name, run-ID pattern, ledger and slots; `hostio.py` and its
