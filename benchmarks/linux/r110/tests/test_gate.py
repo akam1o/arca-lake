@@ -746,6 +746,7 @@ class Floors(GateBase):
             ("S1 writing elsewhere", lambda: self.s1_to("/elsewhere/evidence"), "s1_headroom"),
             ("S1's local dir under another parent", lambda: self.s1_local("/elsewhere/op-s1"), "s1_headroom"),
             ("S1's local dir relative", lambda: self.s1_local("op-s1"), "s1_headroom"),
+            # CAP2's directory existing at its preflight, a separate mount.
             ("CAP2's local dir a mount of its own", lambda: (
                 self.s1_local(os.path.join(os.path.dirname(self.kcfg()["local_dir"]), "op-s1")),
                 _preflight(self.root, kc, local={"local_dir": {"mount": self.kcfg()["local_dir"]}})), "s1_headroom"),
@@ -781,6 +782,16 @@ class Floors(GateBase):
         r = self.r8()
         self.assertEqual((self.parts(r)["s1_headroom"], r["result"]), (gate.PASS, gate.PASS), r["inputs"])
         self.assertEqual(r["inputs"]["s1_headroom"], base["inputs"]["s1_headroom"])
+        # The same directory written otherwise: normalised alike.
+        parent = os.path.dirname(self.kcfg()["local_dir"])
+        for p in (parent + "//op-s1", parent + "/op-s1/", self.kcfg()["local_dir"] + "/"):
+            with self.subTest(p=p):
+                self.s1_local(p)
+                self.assertEqual(self.parts(self.r8())["s1_headroom"], gate.PASS)
+        # Both relative: never taken (siblings by their text only).
+        self.assertFalse(gate._local_dir_read("op/b", "op/a", [{"name": "local_dir", "path": "op/a",
+                                                                "filesystem": {"mount": "/"}}]))
+        self.assertFalse(gate._local_dir_read("op/a", "op/a", []))
 
     def s1_to(self, root):
         s1 = json.loads(open(self.s1_path).read())

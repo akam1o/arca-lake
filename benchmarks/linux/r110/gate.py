@@ -339,10 +339,17 @@ def fitness(run):
 
 def _local_dir_read(s1_dir, k_dir, rs):
     """Whether S1's ``local_dir`` is on the file system CAP2's preflight
-    read for its own: the same path, or a sibling (each run has its own,
-    created at its start, so never the same path) under the same parent,
-    CAP2's reading of exactly its path and its mount not that path (a new
-    directory beside it is then on the parent's file system, as CAP2's)."""
+    read for its own: the same path, or a sibling under the same parent
+    (each run creates its own at its start, ``exist_ok=False``, so never the
+    same path), CAP2's reading of exactly its path and its mount not that
+    path. Why that suffices: the preflight measures the nearest existing
+    ancestor of ``local_dir`` (``remote`` ``measured``; the directory itself
+    is created after it), and ``fs_identity`` walks that path lexically
+    (``abspath``) comparing ``st_dev``: the mount is the parent's or an
+    ancestor's file system, which a new directory beside CAP2's lands on.
+    The mount is lexical like these paths: never ``realpath`` either side
+    alone. Only when CAP2's directory existed at its preflight does the
+    mount check matter (a mount, or a symlink to another device, there)."""
     if not (isinstance(s1_dir, str) and isinstance(k_dir, str) and os.path.isabs(s1_dir) and os.path.isabs(k_dir)):
         return False
     s1_dir, k_dir = os.path.normpath(s1_dir), os.path.normpath(k_dir)
@@ -368,7 +375,8 @@ def headroom(k, s1, ev):
             or not _local_dir_read(s1.get("local_dir"), kc.get("local_dir"), rs) \
             or s1["remote"].get("data_mount") != kc["remote"].get("data_mount"):
         return {"result": UNKNOWN, "reason": "S1 writes elsewhere than CAP2 read (hosts, roles, operator paths, data "
-                                             "mount): its headroom not known from CAP2's preflight"}
+                                             "mount; its local dir neither CAP2's nor a sibling on the file system "
+                                             "CAP2 read): its headroom not known from CAP2's preflight"}
     if not isinstance(hc.get("machine_id"), str) or any(r["machine_id"] != hc["machine_id"] for r in rs):
         return {"result": UNKNOWN, "reason": "CAP2's operator readings are not shown to be HOST_C's"}
     if None in (ev, k.operator_bytes):
