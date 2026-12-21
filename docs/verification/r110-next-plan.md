@@ -4097,3 +4097,85 @@ r110-c3, r110-c4 and r110-c5 stay closed.
 5. **Next:** PR #241 merged, the tools pinned again, the gate's record
    computed with them, S1's approval prepared and checked offline, then
    the maintainer's go before S1's preflight.
+
+### 2026-12-21, before r110-c6 S1: the tools pin, the gate's record MET, S1's configuration and approval (no run)
+
+1. **Tools pin:** main `a460b060` (#241), HOST_C `tools-a460b060/` with
+   its wrapper `run-driver-a460b060.sh`; `tools_sha256`
+   `7db8ed3cfe3a6c962a9ae7043e49bee9f9bd22e90bd641a131a505c5edb4aa50`
+   (the same locally; unchanged by #239, docs only).
+2. **The gate after M1 and CAP2** (record
+   `gate/gate-m1-cap2-a460b060.json`, sha256 `3dcf4454…ebaf`): **MET**,
+   rows 1–15, B1–B3 and CAP all PASS; M1's result `b4fdef2f…41cf`,
+   CAP2's re-judged result `77ab416d…8104`; capacity identity mapping
+   with no run (sha256 `2333f991…b2bc`).
+3. **S1's configuration** `r110-c6-s1-20261221T003456Z` (slot 4):
+   CAP2's with the run ID, its local and run directories; S's values from
+   M1's R_b 105,876 at r110-c6's fractions; refusal-first,
+   `cohort_accounting`, `cohort_closure`; the v0.4.0 archive.
+   `config_sha256` `b06229e4…78e9`. To be launched with
+   `--log-cap 256M --log-total-cap 512M` (the driver refuses otherwise).
+4. **Approval** (sha256 `917924dd…94b5`): slot 4, ledger anchor seq 11
+   (CAP2's re-judged verdict, `d1fe0c14…c581`), the tools pin,
+   `plan_commit` `b493cff7`, `pin_changes` from `677f891a…` (M1, CAP1)
+   and `90793057…` (CAP2), `cap_result_sha256`, the gate's record and its
+   sha256, window 2026-12-21T01:20Z + 23 h. Not a per-run approval of the
+   maintainer: the maintainer confirms before S1's preflight.
+5. **Offline checks** with the pinned tools: `validate`, the driver's
+   `check`, `check_approval` (preflight; run with its 57,600 s), and the
+   claim's ledger checks read without writing (slot 4, anchor, pins,
+   `check_gate` recomputed from the ledger's evidence: the same rows and
+   verdict); the ledger still 11 lines. HOST_B: 95 GB free on the data
+   mount, about 7 GB of memory available, no arca-lake process.
+
+### 2026-12-21, r110-c6 S1: Failed (C3b: the gateway throttled for one sample in stage 6)
+
+1. **Run** `r110-c6-s1-20261221T003456Z` (slot 4; preflight 01:3xZ, 25
+   checks passing, boot IDs unchanged; run 01:32Z to 08:59Z; collected
+   with `--log-cap 256M --log-total-cap 512M`: complete, 119 files): every
+   stage to its end, no stop. Ledger seq 14: verdict **Failed**,
+   `result_sha256` `438cc499…797e`.
+2. **Criteria:** C1a Passed (D1's records reclaimed at least 3,231 of
+   2,382 needed in the refusal's 1,425 s bracket, natural recovery); C1b
+   Passed (23,820 of 23,820); C2 Passed; C3a Passed (60 probes); C4
+   Passed; C5 Passed (130,260 keys, no scrub finding). **C3b Failed**:
+   "gateway0 above warning in stage 6". All 27,000 stage-6 PUTs were
+   acknowledged, none refused; the gateway's admission state, sampled 360
+   times in stage 6, was 0 (355), 1 (4) and **2, throttled (1)**, at
+   3,637 s into stage 6 (06:38:46Z).
+3. **What the evidence shows of that sample:**
+   - every node had 873–949 MiB of 1,024 MiB available; the controller's
+     backpressure was 0; the gateway's throttled and rejected counters
+     did not move;
+   - the controller's passes stalled: its health pass took 27.9 s and GC
+     18.5 s (otherwise 0.03–0.4 s and 0.15 s), GC's 30 s cadence broke
+     (06:37:47Z to 06:38:36Z), the next reclaim pass took 41 s; its CPU
+     time barely moved during the stall;
+   - the gateway's request latencies rose from about 6 ms to up to 8.4 s
+     from 06:38:00Z to 06:38:50Z, its throughput falling from about 100 to
+     4 requests per 10 s: the whole data path waited;
+   - v0.4.0's gateway (`cluster/admission.rs`) treats an admission record
+     unchanged beyond its TTL (`RECORD_TTL_MS` 30 s) as at least
+     throttled: the stale record, not capacity, made state 2;
+   - the stall's cause is not established: FoundationDB's traces of that
+     time were rotated out before collection (the kept files begin about
+     08:07Z), the kernel logs of the three hosts show nothing, the nodes'
+     logs show ordinary compaction. The three VMs share one
+     virtualisation host.
+   - CAP1's and CAP2's stage 6 never went above 1.
+4. **Verdict as recorded:** under the plan's C3b rule the run is Failed;
+   no rule is changed by this record. Slots used: 4 of 5 (M1, CAP1, CAP2,
+   S1); r110-c6-plan.md §4 has no second S. The run directory stays on
+   HOST_B. The maintainer decides what follows.
+
+### 2026-12-21, r110-c6 closed (R-110 Failed on C3b; the stall under investigation, no run)
+
+1. **The maintainer's decision** (2026-12-21): r110-c6 is closed with
+   S1's verdict as recorded (Failed, C3b); slot 5 is not used. R-110 is
+   not met.
+2. **Next:** an offline investigation of S1's 40 s stall (its
+   recurrence across M1, CAP1, CAP2 and S1's evidence; where the data
+   path waited; whether a 30 s admission record TTL turning one metadata
+   stall into `throttled` is the intended fail-closed behaviour), before
+   any new campaign is planned. The run directories on HOST_B stay until
+   the maintainer decides on their removal.
