@@ -4276,3 +4276,23 @@ No host contact.
    10.7 GB against 12 GiB); they are estimated again from r110-c6 M1's
    evidence with this campaign's trace rate, and S1's `fdb_dir_cap_bytes`
    set above row 6, before M1's configuration is approved.
+
+### 2026-12-22, r110-c7: before M1 (record only)
+
+1. **Tools pinned:** main `1399d4b1` (#245, CI passing), `tools_sha256`
+   `d9c0a508780674520ba3056a73487165840482b7bc59f44a46091694a9e3f3c6`,
+   checked on HOST_C by the operator's wrapper before every command.
+2. **Gate rows 6 and 7 estimated again** (read only, r110-c6's evidence):
+   the test's FoundationDB wrote about 55 MB of traces an hour in M1, CAP2
+   and S1 alike (about 830 MB to 15 h, under the 2 GiB limit). M's
+   extrapolation already took its traces to 15 h uncapped (M1 stayed below
+   100 MiB), so row 6 is about 3.8 GB (r110-c6: 3.71 GB; limit 6 GiB) and
+   row 7's rows about 10.2 GB (limit 12 GiB); CAP's uncapped figure (about
+   1.05 GB) stays below M's.
+3. **M1** `r110-c7-m1-20261221T161344Z`: r110-c6 M1's settings, limits and
+   caps; the v0.4.0 archive and binary on HOST_B as r110-c6 left them (read
+   only, sha256 checked). Ledger initialised (seq 1, `74f17f91…`); the
+   preflight on 2026-12-21 16:14Z passed its 24 checks, `fdb_maxlogssize`
+   among them (slot 1, seq 2). The maintainer approved the run; launched
+   16:14Z with `--log-cap 256M --log-total-cap 3G`, `hostio` on all three
+   hosts.
