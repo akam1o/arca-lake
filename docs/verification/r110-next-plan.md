@@ -4167,3 +4167,15 @@ r110-c3, r110-c4 and r110-c5 stay closed.
    no rule is changed by this record. Slots used: 4 of 5 (M1, CAP1, CAP2,
    S1); r110-c6-plan.md §4 has no second S. The run directory stays on
    HOST_B. The maintainer decides what follows.
+
+### 2026-12-21, r110-c6 closed (R-110 Failed on C3b; the stall under investigation, no run)
+
+1. **The maintainer's decision** (2026-12-21): r110-c6 is closed with
+   S1's verdict as recorded (Failed, C3b); slot 5 is not used. R-110 is
+   not met.
+2. **Next:** an offline investigation of S1's 40 s stall (its
+   recurrence across M1, CAP1, CAP2 and S1's evidence; where the data
+   path waited; whether a 30 s admission record TTL turning one metadata
+   stall into `throttled` is the intended fail-closed behaviour), before
+   any new campaign is planned. The run directories on HOST_B stay until
+   the maintainer decides on their removal.
