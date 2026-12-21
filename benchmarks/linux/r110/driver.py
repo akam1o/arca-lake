@@ -59,7 +59,7 @@ import os
 import re
 import sys
 
-from . import accounting, budget, campaign as c3, candidate, cap, common, judge, ledger as ledger_mod
+from . import accounting, budget, campaign as c3, candidate, cap, common, hostio, judge, ledger as ledger_mod
 
 # The plan's values (docs/verification/phase-4.1-r110-retest-plan.md).
 STAGE_MAX_S = {"1": 1800, "2": 1800, "3": 3600, "4": 3600, "5": 3600, "6": 6000, "7": 3600}
@@ -897,6 +897,7 @@ class Run:
         self.run_max = min(run_max_s(cfg), cfg["limits"].get("run_seconds", run_max_s(cfg)))
         self._prot_n, self._prot_seen = 0, None
         self._why, self._last_blocking = [], None
+        self.hostio_factory = hostio.HostIo
 
     def remaining(self):
         return max(0.0, self.run_max - (self.clock.monotonic() - self.start))
@@ -1856,6 +1857,7 @@ class Run:
         # counts as made (0.2.0 plan §3, ``campaign_ledger``).
         self.ev.event(self.clock.wall_ms(), "contact")
         try:
+            self.start_hostio()
             for st in stages(self.cfg):
                 if self._stopped(st["stage"]):
                     break
@@ -1870,8 +1872,38 @@ class Run:
                 if not ok:
                     break
         finally:
-            self.finish()
+            try:
+                self.finish()
+            finally:
+                # A finish cut short never leaves the hosts' sessions running.
+                self.stop_hostio()
         return self.result
+
+    def start_hostio(self):
+        """r110-c7 (r110-c7-plan.md §1, D16a): every host's disks and CPU
+        sampled for the run's whole time (``hostio``), evidence only: a
+        session that fails is recorded, never a stop."""
+        if not c3.observed_run(self.cfg["run_id"]):
+            return
+        try:
+            self.hostio = self.hostio_factory(self.cfg, self.ev.dir, self.run_max + DRAIN_OBSERVE_S
+                                              + self.collect_kw["deadline_s"] + 3600)
+            self.tl["hostio"] = {"start": self.hostio.start()}
+        except Exception as e:  # noqa: BLE001 - evidence only
+            self.hostio = None
+            self.tl["hostio"] = {"error": f"{type(e).__name__}: {e}"[:300]}
+
+    def stop_hostio(self):
+        """The ``hostio`` sessions stopped, once (``finish`` stops them
+        before the evidence is collected; ``execute`` again if ``finish``
+        was cut short): recorded in the timeline, never a failure."""
+        if getattr(self, "hostio", None) is None or "stop" in self.tl.get("hostio", {}):
+            return
+        try:
+            res = self.hostio.stop()
+        except Exception as e:  # noqa: BLE001 - evidence only
+            res = {"error": f"{type(e).__name__}: {e}"[:300]}
+        self.tl.setdefault("hostio", {})["stop"] = res
 
     def drain(self):
         """Plan §6.2: after a stop that is not a resource danger, keep the
@@ -2014,6 +2046,7 @@ class Run:
                 cause = "host-reboot" if rebooted else "unknown (the host's boot could not be compared)"
                 for v in gone_verdicts(self.tl.get("final_stops", {})):
                     v["cause"] = cause
+        self.stop_hostio()
         parts = {}
         for name, f in (("samples", self.c.samples), ("ledger", self.c.ledger_records)):
             try:
@@ -2066,6 +2099,13 @@ class Run:
                                       cfg=self.cfg if rf else None,
                                       smoke=accounting.read_smoke(self.ev.dir) if rf and cap.accounted(self.cfg)
                                       else None)
+        if getattr(self, "hostio", None) is not None:
+            # Read by no criterion (r110-c7-plan.md D17a).
+            try:
+                self.result["observations"] = hostio.observations(self.ev.dir, self.cfg["hosts"], parts["samples"],
+                                                                  self.tl, tuple(self.c.gateways()))
+            except Exception as e:  # noqa: BLE001 - evidence only
+                self.result["observations"] = {"error": f"{type(e).__name__}: {e}"[:300]}
         if self.ev.failures:
             self.result["evidence_failures"] = list(self.ev.failures)
             if self.result["outcome"] == judge.PASSED:
@@ -2235,11 +2275,16 @@ def main(argv=None, now=None, cluster_factory=None):
               f"saved there; the host's evidence under <root>/{cfg['run_id']} before anything on the host is "
               "removed)", file=sys.stderr)
         return 2
-    if a.command in ("run", "collect", "teardown") and c3.closure_run(cfg["run_id"]) \
-            and not (collect_kw.get("log_cap", 0) >= c3.MIN_LOG_CAP and collect_kw.get("total_cap", 0) >= c3.MIN_LOG_TOTAL):
-        # r110-c6's CAP2 and S1: the collection limits of S's scale (§15).
-        print(f"not approved: {cfg['run_id']} needs --log-cap of at least 256M and --log-total-cap of at least 512M",
-              file=sys.stderr)
+    if c3.observed_run(cfg["run_id"]):
+        # r110-c7: the test's FoundationDB traces collected whole take longer.
+        collect_kw.setdefault("deadline_s", c3.COLLECT_S7)
+    least = c3.collection_minimum(cfg["run_id"])
+    if a.command in ("run", "collect", "teardown") and least is not None \
+            and not (collect_kw.get("log_cap", 0) >= least[0] and collect_kw.get("total_cap", 0) >= least[1]):
+        # r110-c6's CAP2 and S1: the collection limits of S's scale (§15);
+        # r110-c7's CAP and S runs: with the test's FoundationDB traces.
+        print(f"not approved: {cfg['run_id']} needs --log-cap of at least {least[0] >> 20}M and --log-total-cap of "
+              f"at least {least[1] >> 20}M", file=sys.stderr)
         return 2
     now = now or datetime.datetime.now(datetime.timezone.utc)
     campaign = a.command in ("preflight", "run") and (campaign_run(cfg["run_id"]) is not None or third)
