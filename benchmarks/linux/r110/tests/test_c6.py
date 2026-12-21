@@ -688,6 +688,12 @@ class RejudgeRealJudge(tg.GateBase):
             f.write(data)
         k = gate.Run(d)
         self.assertEqual((k.result["outcome"], k.result_sha256), (c3.COMPLETE, c3._sha(data)))
+        # Beside another campaign's CAP (r110-c3's here), never taken.
+        sha = c3._sha(open(os.path.join(self.k, "result.json"), "rb").read())
+        with open(os.path.join(self.k, c3.REJUDGED_FILE), "w") as f:
+            json.dump(dict(new, rejudged={"from_result_sha256": sha}), f)
+        with self.assertRaisesRegex(ValueError, "not a re-judgment"):
+            gate.Run(self.k)
 
 
 if __name__ == "__main__":
