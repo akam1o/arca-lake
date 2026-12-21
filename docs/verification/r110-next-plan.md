@@ -4229,3 +4229,50 @@ come next; no host contact before both.
 The maintainer approved [r110-c7-plan.md](r110-c7-plan.md) as merged in
 #244. Next: the campaign's tools change (§5 item 2 of that plan), reviewed
 independently and merged; no host contact before it and the tools pin.
+
+### 2026-12-22, r110-c7's tools change (no run)
+
+The tools change of [r110-c7-plan.md](r110-c7-plan.md) §5 item 2, reviewed
+independently once (no blocking finding; its findings addressed below).
+No host contact.
+
+1. **The campaign:** `r110-c7`'s name, run IDs, ledger, approvals and
+   slots, under r110-c6's rules (`campaign.C6_RULES`: refusal-first, D1 =
+   3/40 R_b, the cohort accounting on CAP and S, CAP2 after a row-13a miss,
+   S1's gate on the last Complete CAP); the closure on every CAP and S run.
+   r110-c3 to r110-c6 unchanged (the re-judgment stays r110-c6's only).
+2. **The test's FoundationDB traces for the whole run:** `fdbserver
+   --maxlogssize 2GiB`, on its command line and in the sampler's identity of
+   the process; the preflight requires the option (`fdb_maxlogssize`).
+   Every run of r110-c7, M included (its traces no longer rotate), needs
+   `--log-cap` ≥ 256M and `--log-total-cap` ≥ 3G (the traces count as logs);
+   the collection's deadline defaults to 5,400 s (about 200 trace files).
+3. **`hostio` (D16a), as implemented:** the operator holds one ssh session
+   per host for the run; the script (sent on its standard input from the
+   pinned tools, never copied to a host) reads `/proc/diskstats` and
+   `/proc/stat` each second and prints one line, which the operator writes
+   to the run's evidence (`hostio/<host>.jsonl`). **Nothing is written on
+   the hosts** (the plan's "under `~/r110-dev/`" and "collection on the
+   hosts" are superseded). The sessions start inside the run's `try` and
+   stop in `finish` before the evidence is collected, again if `finish` is
+   cut short, and at the driver's exit; the script ends by itself when its
+   output breaks, its parent goes, or after its time.
+4. **Observations (D17a):** `result.json`'s `observations`, read by no
+   criterion: each host's slow-disk intervals (await above 10 × its run
+   median, or I/O in flight with none completed, for 5 s or more), and the
+   stage-6 samples C3b reads (each gateway's admission state and the
+   controller's backpressure state, by `judge.series`) above `warning`,
+   with each host's nearest interval. A failure of `hostio` or of the
+   observations is recorded in the timeline or the result, never an
+   evidence failure; the verdict and every other field are unchanged
+   (tested).
+5. **Known limits added:** a session ends after 45 s of an unresponsive
+   link (`ServerAliveInterval` 15 s, 3 probes) and is not restarted, so an
+   outage of the link is a gap in the observation; a driver killed by
+   SIGKILL leaves the sessions until their time ends. The hosts' clocks are
+   their own (the preflight records each offset).
+6. **Before M1:** the gate's rows 6 and 7 rise with traces no longer
+   capped at 100 MiB (from r110-c4's figures about 4.3 GB against 6 GiB and
+   10.7 GB against 12 GiB); they are estimated again from r110-c6 M1's
+   evidence with this campaign's trace rate, and S1's `fdb_dir_cap_bytes`
+   set above row 6, before M1's configuration is approved.

@@ -20,12 +20,15 @@ completing), and the gateway's samples above ``warning`` in stage 6 with
 the nearest such interval on every host. The hosts' clocks are their own
 (the preflight records each one's offset)."""
 
+import atexit
 import hashlib
 import json
 import os
 import shlex
 import statistics
 import subprocess
+
+from . import judge
 
 INTERVAL_S = 1.0
 MAX_OUT_BYTES = 256 << 20
@@ -64,7 +67,9 @@ while time.monotonic() - t0 < max_s and os.getppid() == parent and written < max
         break
     written += len(line)
     n += 1
-    time.sleep(max(0.0, t0 + n * interval - time.monotonic()))
+    # The next tick after now: ticks missed by a late sample are skipped.
+    now = time.monotonic()
+    time.sleep(max(0.0, t0 + (int((now - t0) / interval) + 1) * interval - now))
 '''
 
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"]
@@ -93,17 +98,21 @@ class HostIo:
                 with open(path(self.dest, host), "ab") as f, open(path(self.dest, host) + ".err", "ab") as e:
                     p = self.popen(SSH + [self.cfg["hosts"][host], "python3 -I - " + args], stdin=subprocess.PIPE,
                                    stdout=f, stderr=e, start_new_session=True)
+                # Kept from here on, so that ``stop`` reaps it whatever follows.
+                self.procs[host] = p
                 p.stdin.write(SCRIPT.encode())
                 p.stdin.close()
-                self.procs[host] = p
                 out[host] = {"started": True, "pid": p.pid}
             except Exception as e:  # noqa: BLE001 - evidence only: never stops the run
                 out[host] = {"started": False, "error": f"{type(e).__name__}: {e}"[:300]}
+        # The driver's exit (an exception past ``finish``) stops them too.
+        atexit.register(self.stop)
         return out
 
     def stop(self):
         out = {}
-        for host, p in sorted(self.procs.items()):
+        procs, self.procs = self.procs, {}
+        for host, p in sorted(procs.items()):
             rec = {"ended_before_stop": p.poll() is not None}
             if p.poll() is None:
                 p.terminate()
@@ -117,6 +126,7 @@ class HostIo:
                         pass
             rec["returncode"] = p.poll()
             rec.update(digest(path(self.dest, host)))
+            rec["stderr"] = digest(path(self.dest, host) + ".err")
             out[host] = rec
         return out
 
@@ -250,20 +260,23 @@ def observations(dest, hosts, samples, tl, gateways=("gateway0",)):
     s6 = (tl or {}).get("6") or {}
     above = []
     if s6.get("start_ms") is not None and s6.get("end_ms") is not None:
-        for r in samples or []:
-            if r.get("target") not in gateways or not (s6["start_ms"] <= r.get("started_wall_ms", -1) <= s6["end_ms"]):
-                continue
-            v = (r.get("values") or {}).get("arca_gateway_admission_state", {}).get("value")
-            if v is not None and v > WARNING:
+        # The samples C3b reads (judge._admission_window): each gateway's
+        # admission state and the controller's backpressure state.
+        for g in list(gateways) + ["controller"]:
+            key = "arca_controller_backpressure_state" if g == "controller" else "arca_gateway_admission_state"
+            for t, v in judge.series(samples or [], g, key, s6["start_ms"], s6["end_ms"]):
+                if v <= WARNING:
+                    continue
                 near = {}
                 for host in sorted(hosts):
                     best = None
                     for x in found.get(host, []):
-                        dist = 0 if x["start_ms"] <= r["started_wall_ms"] <= x["end_ms"] else min(
-                            abs(r["started_wall_ms"] - x["start_ms"]), abs(r["started_wall_ms"] - x["end_ms"]))
+                        dist = 0 if x["start_ms"] <= t <= x["end_ms"] else min(abs(t - x["start_ms"]),
+                                                                                abs(t - x["end_ms"]))
                         if best is None or dist < best["distance_ms"]:
                             best = {"distance_ms": dist, **x}
                     near[host] = best
-                above.append({"target": r["target"], "at_ms": r["started_wall_ms"], "state": v, "nearest": near})
+                above.append({"target": g, "at_ms": t, "state": v, "nearest": near})
+        above.sort(key=lambda x: (x["at_ms"], x["target"]))
     out["stage6_above_warning"] = above
     return out

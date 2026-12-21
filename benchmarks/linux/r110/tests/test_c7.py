@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from r110 import campaign as c3, cap, driver, hostio, judge, remote
+from r110 import campaign as c3, cap, common, driver, hostio, judge, remote
 from r110.tests import test_c3 as t3
 from r110.tests import test_c5 as t5
 from r110.tests import test_c6 as t6
@@ -62,9 +62,9 @@ class RunIds(unittest.TestCase):
     def test_the_collection_limits(self):
         self.assertEqual(c3.collection_minimum(t6.c6_id("s1")), (256 << 20, 512 << 20))
         self.assertIsNone(c3.collection_minimum(t6.c6_id("cap1")))
-        for lb in ("cap1", "cap2", "s1"):
+        # Every run of r110-c7, M too (its traces no longer rotate).
+        for lb in ("m1", "m2", "cap1", "cap2", "s1"):
             self.assertEqual(c3.collection_minimum(c7_id(lb)), (256 << 20, 3 << 30))
-        self.assertIsNone(c3.collection_minimum(c7_id("m1")))
 
 
 class Configuration(Base):
@@ -123,8 +123,8 @@ class Slots(Base):
 
 
 class CollectionLimits(Base):
-    def test_cap_and_s_need_room_for_the_traces(self):
-        for lb in ("cap1", "s1"):
+    def test_every_run_needs_room_for_the_traces(self):
+        for lb in ("m1", "cap1", "s1"):
             cfg = dict(self.cfg(lb), fdb_memory="3GiB", fdb_cache_memory="1GiB")
             p = os.path.join(self.tmp.name, f"{lb}.json")
             with open(p, "w") as f:
@@ -140,6 +140,33 @@ class CollectionLimits(Base):
                         self.assertEqual(rc, 2)
                         self.assertEqual("--log-total-cap of at least 3072M" in err.getvalue(), refused,
                                          err.getvalue())
+
+
+    def test_a_longer_collection_deadline_by_default(self):
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        def factory(cfg):
+            raise Stop()
+        for rid, argv, want in ((c7_id("s1"), [], c3.COLLECT_S7), (c7_id("s1"), ["--collect-deadline", "600"], 600),
+                                (t6.c6_id("s1"), [], None)):
+            cfg = dict(self.cfg("s1"), run_id=rid, fdb_memory="3GiB")
+            if rid.startswith("r110-c6"):
+                cfg.update(campaign=c3.CAMPAIGN6)
+            with self.subTest(rid=rid, argv=argv), \
+                    mock.patch.object(driver, "load_config", lambda *a, **k: (cfg, "0" * 64)), \
+                    mock.patch.object(driver, "check_approval", lambda *a, **k: seen.update(duration=a[4]) or {}), \
+                    mock.patch.object(driver, "preflight_boot_ids", lambda *a: None), \
+                    mock.patch.object(c3, "claim", lambda *a, **k: (_ for _ in ()).throw(c3.Refused("stop here"))), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO):
+                ap = os.path.join(self.tmp.name, "approval.json")
+                open(ap, "w").close()
+                driver.main(["run", "/x.json", "--approval", ap, "--execute", "--evidence", self.root,
+                             "--log-cap", "256M", "--log-total-cap", "3G"] + argv, cluster_factory=factory)
+                base = min(driver.run_max_s(cfg), cfg["limits"]["run_seconds"]) + driver.DRAIN_OBSERVE_S
+                self.assertEqual(seen["duration"] - base, want if want is not None else driver.COLLECT_S)
 
 
 class FdbTraces(Base):
@@ -264,8 +291,18 @@ class Observations(unittest.TestCase):
                     f.write(json.dumps(r) + "\n")
                 f.write('{"torn')
 
-    def gw(self, t, state):
-        return {"target": "gateway0", "started_wall_ms": t, "values": {"arca_gateway_admission_state": {"value": state}}}
+    def gw(self, t, state, target="gateway0", status="ok"):
+        key = "arca_controller_backpressure_state" if target == "controller" else "arca_gateway_admission_state"
+        return {"target": target, "started_wall_ms": t - 3000, "ended_wall_ms": t, "status": status,
+                "values": {key: {"value": state}}}
+
+    def test_the_samples_c3b_reads(self):
+        tl = {"6": {"start_ms": 1_050_000, "end_ms": 1_200_000}}
+        samples = [self.gw(1_105_000, 2), self.gw(1_106_000, 2, "controller"), self.gw(1_107_000, 3, status="error"),
+                   self.gw(1_051_000, 2), self.gw(1_201_000, 2)]
+        out = hostio.observations(self.tmp.name, ["host1"], samples, tl)
+        self.assertEqual([(x["target"], x["at_ms"]) for x in out["stage6_above_warning"]],
+                         [("gateway0", 1_051_000), ("gateway0", 1_105_000), ("controller", 1_106_000)])
 
     def test_per_host_and_stage_6s_samples_above_warning(self):
         tl = {"6": {"start_ms": 1_050_000, "end_ms": 1_200_000}}
@@ -360,6 +397,22 @@ class Sessions(unittest.TestCase):
             self.assertEqual(res["host2"]["returncode"], 255)
             self.assertEqual(res["host1"]["lines"], 1)
 
+    def test_a_session_whose_script_was_not_sent_is_still_stopped(self):
+        with tempfile.TemporaryDirectory() as d:
+            made = []
+
+            def popen(argv, **kw):
+                p = FakeProc(argv, **kw)
+                p.stdin.write = lambda b: (_ for _ in ()).throw(BrokenPipeError("gone"))
+                made.append(p)
+                return p
+            h = hostio.HostIo({"run_id": "r", "hosts": {"host1": "u@a"}}, d, 60, popen=popen)
+            self.assertFalse(h.start()["host1"]["started"])
+            h.stop()
+            self.assertTrue(made[0].terminated)
+            # Stopped once: a second stop (at exit) finds nothing.
+            self.assertEqual(h.stop(), {})
+
     def test_a_session_that_does_not_start_is_recorded(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = {"run_id": "r", "hosts": {"host1": "u@a"}}
@@ -387,10 +440,10 @@ class FakeHostIo:
 
 
 class Driver(td.EngineBase):
-    def engine(self, run_id):
+    def engine(self, run_id, name="e"):
         cfg = dict(self.cfg, run_id=run_id)
         e = driver.Run(cfg, td.FakeCluster(self.cfg, self.clock),
-                       driver.Evidence(os.path.join(self.dir, "e"), run_id), self.clock)
+                       driver.Evidence(os.path.join(self.dir, name), run_id), self.clock)
         e.hostio_factory = FakeHostIo
         return e
 
@@ -413,12 +466,21 @@ class Driver(td.EngineBase):
         self.assertIn("boom", e.tl["hostio"]["error"])
 
     def test_stopped_before_the_evidence_and_the_outcome_unchanged(self):
-        plain = driver.Run(self.cfg, td.FakeCluster(self.cfg, self.clock),
-                           driver.Evidence(os.path.join(self.dir, "p"), self.cfg["run_id"]), self.clock)
+        # Each run on a clock of its own from the same time: equal results.
+        ck = common.FakeClock()
+        plain = driver.Run(self.cfg, td.FakeCluster(self.cfg, ck),
+                           driver.Evidence(os.path.join(self.dir, "p"), self.cfg["run_id"]), ck)
         plain.stage(driver.stages(self.cfg)[6], plain.s7)
         plain.finish()
-        e = driver.Run(self.cfg, td.FakeCluster(self.cfg, self.clock),
-                       driver.Evidence(os.path.join(self.dir, "o"), self.cfg["run_id"]), self.clock)
+        order = []
+        ck = common.FakeClock()
+
+        class Cluster(td.FakeCluster):
+            def collect_evidence(c, *a, **k):
+                order.append(("collect", e.hostio.stopped))
+                return super().collect_evidence(*a, **k)
+        e = driver.Run(self.cfg, Cluster(self.cfg, ck),
+                       driver.Evidence(os.path.join(self.dir, "o"), self.cfg["run_id"]), ck)
         e.hostio = FakeHostIo(self.cfg, e.ev.dir, 1)
         e.tl["hostio"] = {"start": {}}
         e.stage(driver.stages(self.cfg)[6], e.s7)
@@ -428,8 +490,14 @@ class Driver(td.EngineBase):
         self.assertEqual(e.result["observations"]["seen"]["hostio"]["stop"], {"host1": {"returncode": -15}})
         with open(os.path.join(e.ev.dir, "timeline.json")) as f:
             self.assertEqual(json.load(f)["hostio"]["stop"], {"host1": {"returncode": -15}})
-        self.assertEqual(e.result["outcome"], plain.result["outcome"])
-        self.assertEqual(e.result.get("criteria"), plain.result.get("criteria"))
+        self.assertEqual(order, [("collect", True)])
+        # Nothing but the observations and the timeline's own record differ.
+        strip = lambda r: json.loads(json.dumps({k: v for k, v in r.items() if k != "observations"}))  # noqa: E731
+        self.assertEqual(strip(e.result), strip(plain.result))
+        self.assertEqual(e.ev.failures, plain.ev.failures)
+        with open(os.path.join(e.ev.dir, "timeline.json")) as f, open(os.path.join(plain.ev.dir, "timeline.json")) as g:
+            a, b = json.load(f), json.load(g)
+        self.assertEqual({k: v for k, v in a.items() if k != "hostio"}, b)
         with mock.patch.object(hostio, "observations", lambda *a: 1 / 0):
             e2 = driver.Run(self.cfg, td.FakeCluster(self.cfg, self.clock),
                             driver.Evidence(os.path.join(self.dir, "q"), self.cfg["run_id"]), self.clock)
@@ -439,6 +507,34 @@ class Driver(td.EngineBase):
             e2.finish()
         self.assertIn("ZeroDivisionError", e2.result["observations"]["error"])
         self.assertEqual(e2.result["outcome"], plain.result["outcome"])
+
+    def test_a_stop_that_raises_is_recorded(self):
+        e = driver.Run(self.cfg, td.FakeCluster(self.cfg, self.clock),
+                       driver.Evidence(os.path.join(self.dir, "r"), self.cfg["run_id"]), self.clock)
+        e.hostio = FakeHostIo(self.cfg, e.ev.dir, 1)
+        e.hostio.stop = lambda: {}["no"]
+        e.tl["hostio"] = {}
+        e.stage(driver.stages(self.cfg)[6], e.s7)
+        with mock.patch.object(hostio, "observations", lambda *a: {}):
+            e.finish()
+        self.assertIn("KeyError", e.tl["hostio"]["stop"]["error"])
+        self.assertNotIn("hostio", " ".join(e.ev.failures))
+
+    def test_a_finish_cut_short_still_stops_the_sessions(self):
+        e = self.engine(c7_id("s1"))
+        with mock.patch.object(driver, "stages", lambda cfg: []), \
+                mock.patch.object(driver.Run, "final_stops", lambda self: (_ for _ in ()).throw(KeyboardInterrupt())):
+            with self.assertRaises(KeyboardInterrupt):
+                e.execute()
+        self.assertTrue(e.hostio.stopped)
+        # Started inside the run's try: a failure there still reaches finish.
+        e = self.engine(c7_id("s1"), "e2")
+        e.hostio_factory = lambda *a: (_ for _ in ()).throw(KeyboardInterrupt())
+        with mock.patch.object(driver, "stages", lambda cfg: []), \
+                mock.patch.object(driver.Run, "finish", lambda self: setattr(self, "finished", True)):
+            with self.assertRaises(KeyboardInterrupt):
+                e.execute()
+        self.assertTrue(e.finished)
 
 
 if __name__ == "__main__":

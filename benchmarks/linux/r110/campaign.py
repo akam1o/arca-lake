@@ -160,6 +160,9 @@ STAGE4_ORDER = {CAMPAIGN6: "refusal-first", CAMPAIGN7: "refusal-first"}
 # room for them beside the logs.
 FDB_MAX_LOGS = "2GiB"
 MIN_LOG_TOTAL7 = 3 << 30
+# The collection's deadline when none is given (s): about 200 trace files of
+# 10 MiB, four calls each, beside the logs.
+COLLECT_S7 = 5400
 
 
 def campaign_record(camp):
@@ -176,11 +179,13 @@ def observed_run(run_id):
 def collection_minimum(run_id):
     """``(log cap, total cap)`` the run's ``run``, ``collect`` and
     ``teardown`` need at least, or None: r110-c6's CAP2 and S1 the limits of
-    S's scale; r110-c7's CAP and S runs those with a total that holds the
-    test's FoundationDB traces too."""
+    S's scale; every run of r110-c7 (its M too: its traces no longer rotate)
+    those with a total that holds the test's FoundationDB traces."""
+    if observed_run(run_id):
+        return (MIN_LOG_CAP, MIN_LOG_TOTAL7)
     if not closure_run(run_id):
         return None
-    return (MIN_LOG_CAP, MIN_LOG_TOTAL7 if observed_run(run_id) else MIN_LOG_TOTAL)
+    return (MIN_LOG_CAP, MIN_LOG_TOTAL)
 
 
 def previous(run_id):

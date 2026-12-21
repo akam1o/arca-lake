@@ -1856,8 +1856,8 @@ class Run:
         # Before the first contact with a host: from here on the attempt
         # counts as made (0.2.0 plan §3, ``campaign_ledger``).
         self.ev.event(self.clock.wall_ms(), "contact")
-        self.start_hostio()
         try:
+            self.start_hostio()
             for st in stages(self.cfg):
                 if self._stopped(st["stage"]):
                     break
@@ -1872,7 +1872,11 @@ class Run:
                 if not ok:
                     break
         finally:
-            self.finish()
+            try:
+                self.finish()
+            finally:
+                # A finish cut short never leaves the hosts' sessions running.
+                self.stop_hostio()
         return self.result
 
     def start_hostio(self):
@@ -1888,6 +1892,18 @@ class Run:
         except Exception as e:  # noqa: BLE001 - evidence only
             self.hostio = None
             self.tl["hostio"] = {"error": f"{type(e).__name__}: {e}"[:300]}
+
+    def stop_hostio(self):
+        """The ``hostio`` sessions stopped, once (``finish`` stops them
+        before the evidence is collected; ``execute`` again if ``finish``
+        was cut short): recorded in the timeline, never a failure."""
+        if getattr(self, "hostio", None) is None or "stop" in self.tl.get("hostio", {}):
+            return
+        try:
+            res = self.hostio.stop()
+        except Exception as e:  # noqa: BLE001 - evidence only
+            res = {"error": f"{type(e).__name__}: {e}"[:300]}
+        self.tl.setdefault("hostio", {})["stop"] = res
 
     def drain(self):
         """Plan §6.2: after a stop that is not a resource danger, keep the
@@ -2030,11 +2046,7 @@ class Run:
                 cause = "host-reboot" if rebooted else "unknown (the host's boot could not be compared)"
                 for v in gone_verdicts(self.tl.get("final_stops", {})):
                     v["cause"] = cause
-        if getattr(self, "hostio", None) is not None:
-            try:
-                self.tl["hostio"]["stop"] = self.hostio.stop()
-            except Exception as e:  # noqa: BLE001 - evidence only
-                self.tl["hostio"]["stop"] = {"error": f"{type(e).__name__}: {e}"[:300]}
+        self.stop_hostio()
         parts = {}
         for name, f in (("samples", self.c.samples), ("ledger", self.c.ledger_records)):
             try:
@@ -2263,6 +2275,9 @@ def main(argv=None, now=None, cluster_factory=None):
               f"saved there; the host's evidence under <root>/{cfg['run_id']} before anything on the host is "
               "removed)", file=sys.stderr)
         return 2
+    if c3.observed_run(cfg["run_id"]):
+        # r110-c7: the test's FoundationDB traces collected whole take longer.
+        collect_kw.setdefault("deadline_s", c3.COLLECT_S7)
     least = c3.collection_minimum(cfg["run_id"])
     if a.command in ("run", "collect", "teardown") and least is not None \
             and not (collect_kw.get("log_cap", 0) >= least[0] and collect_kw.get("total_cap", 0) >= least[1]):
