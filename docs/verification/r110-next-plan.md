@@ -4179,3 +4179,38 @@ r110-c3, r110-c4 and r110-c5 stay closed.
    stall into `throttled` is the intended fail-closed behaviour), before
    any new campaign is planned. The run directories on HOST_B stay until
    the maintainer decides on their removal.
+
+### 2026-12-21, S1's stall: the shared storage under all three VMs (no run)
+
+The offline investigation of the stall behind S1's C3b failure (from the
+evidence collected on HOST_C and each host's sysstat history; nothing
+was written on the hosts).
+
+1. **All three VMs' disks slowed at once.** The 10-minute sysstat averages
+   of each host's root disk (`sda`) await, normally 0.3–0.5 ms, were
+   7.7 / 11.3 / 9.7 ms (HOST_A / B / C) for 06:30–06:40Z and
+   8.6 / 6.0 / 7.1 ms for 06:40–06:50Z on 2026-12-21; HOST_A and HOST_C
+   carried almost no load. In the three days 12-19 to 12-21 no other
+   window had all three above 2.7 ms. HOST_B's data disk (`sdb`) await
+   went from 0.56 to 2.59 ms and its iowait from 2 % to 10–12 %.
+2. **What waited on the disk stalled; nothing was CPU-bound.** Every
+   process's CPU use fell during the stall (FDB 0.7 → 0.2 s per 15 s,
+   gateway 0.4 → 0). The four storage nodes' metrics answered in
+   3.4–4.7 s (normally a few ms), compactions took 1–2 s (normally
+   0.15 s), the controller's 30 s passes took 48–59 s; `/proc` reads and
+   the controller's and gateway's metrics stayed fast; about 6.5 GB of
+   memory stayed free.
+3. **Episodes in S1** (requests over 1 s, from the load ledger): about
+   5 s at 06:07:44Z; 41 s from 06:38:15Z (up to 8.4 s; the throttled
+   sample at 06:38:46Z); about 104 s of degradation from 06:39:52Z (up
+   to 12 s; the record still refreshed within its TTL, no throttled
+   sample). M1 had none, CAP1 2 just over 1 s, CAP2 16 up to 1.9 s.
+4. **The product behaved as documented.** ADR-0020 (Publication, Gateway
+   enforcement): a record unchanged for its TTL (30 s) counts as at least
+   `throttled`, the intended fail-closed while no leader evaluates
+   capacity. Capacity was ample throughout.
+5. **Conclusion:** environmental (the virtualisation host's shared
+   storage), not a product defect. A next campaign would need host I/O
+   sampling at a short interval on all hosts and a longer FDB trace
+   retention to record such a stall; how a stall seen on all three hosts
+   at once counts in C3b is a judging-rule question for the maintainer.
