@@ -337,6 +337,24 @@ def fitness(run):
     return {"result": _ok(ok), "operator": checks, "host_b_data": hb}
 
 
+def _local_dir_read(s1_dir, k_dir, rs):
+    """Whether S1's ``local_dir`` is on the file system CAP2's preflight
+    read for its own: the same path, or a sibling (each run has its own,
+    created at its start, so never the same path) under the same parent,
+    CAP2's reading of exactly its path and its mount not that path (a new
+    directory beside it is then on the parent's file system, as CAP2's)."""
+    if not (isinstance(s1_dir, str) and isinstance(k_dir, str) and os.path.isabs(s1_dir) and os.path.isabs(k_dir)):
+        return False
+    s1_dir, k_dir = os.path.normpath(s1_dir), os.path.normpath(k_dir)
+    if s1_dir == k_dir:
+        return True
+    r = next((r for r in rs if r["name"] == "local_dir"), None)
+    mount = ((r or {}).get("filesystem") or {}).get("mount")
+    return os.path.dirname(s1_dir) == os.path.dirname(k_dir) and r is not None \
+        and isinstance(r.get("path"), str) and os.path.normpath(r["path"]) == k_dir \
+        and isinstance(mount, str) and os.path.normpath(mount) != k_dir
+
+
 def headroom(k, s1, ev):
     """S1's headroom from CAP2's preflight, on the machines S1 writes: the
     operator (HOST_C) and HOST_B's data mount."""
@@ -345,8 +363,9 @@ def headroom(k, s1, ev):
         return {"result": UNKNOWN, "reason": rs}
     roles, kc = k.cfg["host_roles"], k.cfg
     hc = ((k.preflight.get("checks") or {}).get(f"host {roles['HOST_C']}") or {})
-    if s1.get("host_roles") != roles or any(s1.get(x) != kc.get(x) for x in ("evidence_root", "local_dir",
-                                                                            "attempt_ledger", "load_host")) \
+    if s1.get("host_roles") != roles or any(s1.get(x) != kc.get(x) for x in ("evidence_root", "attempt_ledger",
+                                                                            "load_host")) \
+            or not _local_dir_read(s1.get("local_dir"), kc.get("local_dir"), rs) \
             or s1["remote"].get("data_mount") != kc["remote"].get("data_mount"):
         return {"result": UNKNOWN, "reason": "S1 writes elsewhere than CAP2 read (hosts, roles, operator paths, data "
                                              "mount): its headroom not known from CAP2's preflight"}

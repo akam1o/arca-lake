@@ -744,6 +744,14 @@ class Floors(GateBase):
              "s1_headroom"),
             ("CAP2's run directories not sampled", lambda: self.drop_dirs(), "s1_headroom"),
             ("S1 writing elsewhere", lambda: self.s1_to("/elsewhere/evidence"), "s1_headroom"),
+            ("S1's local dir under another parent", lambda: self.s1_local("/elsewhere/op-s1"), "s1_headroom"),
+            ("S1's local dir relative", lambda: self.s1_local("op-s1"), "s1_headroom"),
+            ("CAP2's local dir a mount of its own", lambda: (
+                self.s1_local(os.path.join(os.path.dirname(self.kcfg()["local_dir"]), "op-s1")),
+                _preflight(self.root, kc, local={"local_dir": {"mount": self.kcfg()["local_dir"]}})), "s1_headroom"),
+            ("CAP2's reading of another path", lambda: (
+                self.s1_local(os.path.join(os.path.dirname(self.kcfg()["local_dir"]), "op-s1")),
+                _preflight(self.root, kc, local={"local_dir": {"path": "/other"}})), "s1_headroom"),
         ]
         for what, f, part in cases:
             with self.subTest(what):
@@ -756,6 +764,23 @@ class Floors(GateBase):
     def drop_dirs(self):
         p = os.path.join(self.k, "samples.json")
         common.atomic_write_json(p, [x for x in common.read_json(p) if x.get("target") != "node2-dir"])
+
+    def s1_local(self, path):
+        s1 = json.loads(open(self.s1_path).read())
+        s1["local_dir"] = path
+        with open(self.s1_path, "w") as f:
+            json.dump(s1, f)
+
+    def test_s1s_own_local_dir_beside_cap2s(self):
+        # Each run creates its own local dir: S1's beside CAP2's, on the file
+        # system CAP2's preflight read for its own.
+        own, s1 = self.reserve()
+        _preflight(self.root, self.kcfg(), ev_free=C_FLOOR + own + s1)
+        base = self.r8()
+        self.s1_local(os.path.join(os.path.dirname(self.kcfg()["local_dir"]), "op-s1"))
+        r = self.r8()
+        self.assertEqual((self.parts(r)["s1_headroom"], r["result"]), (gate.PASS, gate.PASS), r["inputs"])
+        self.assertEqual(r["inputs"]["s1_headroom"], base["inputs"]["s1_headroom"])
 
     def s1_to(self, root):
         s1 = json.loads(open(self.s1_path).read())
