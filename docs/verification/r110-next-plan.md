@@ -4041,3 +4041,29 @@ r110-c3, r110-c4 and r110-c5 stay closed.
 5. **Consequence under r110-c6-plan.md §4:** CAP2 is the last CAP and is
    not Complete; S1 needs a Complete CAP. Without a decision of the
    maintainer, r110-c6 ends here (R-110 unresolved).
+
+### 2026-12-21, r110-c6: the maintainer's decision, a CAP re-judged once its capped logs are collected whole (no run)
+
+1. **The maintainer's choice** (2026-12-21), among closing r110-c6, a
+   CAP3, and a re-judgment: the re-judgment
+   (`campaign.REJUDGE_RECORD`, r110-c6-plan.md §4.1, PR #240). No judging
+   rule changes; no slot is returned or added; any missing part other
+   than capped logs is never re-judged (CAP1 stays Incomplete).
+2. **The change** (PR #240): `driver.py rejudge` for r110-c6's CAP runs,
+   once, only when the run's one verdict is Incomplete for capped logs
+   alone (the timeline's whole list), the collection is since complete
+   with each log saved whole (its recorded host sha256, its earlier
+   capped copy its tail), and the same judge on the saved evidence gives
+   the recorded result Complete; the result written beside the original,
+   a new verdict line naming it; S1's claim and the gate read it. The
+   driver now refuses CAP2's and S1's `run`, `collect` and `teardown`
+   without `--log-cap` ≥ 256M and `--log-total-cap` ≥ 512M.
+3. **Checks:** an independent review (no blocking issue; its should-fix
+   items addressed); 25 mutation entries, all killed; the local suite
+   passing but for the two macOS-only `FinalStops` failures; on CAP2's
+   evidence, read only, the re-judgment gives Complete and CAP1's is
+   refused.
+4. **Next:** PR #240 merged, the tools pinned again (recorded here), the
+   re-judgment of CAP2 run on HOST_C (one ledger line), the gate after M1
+   and CAP2 computed, S1's configuration and approval prepared and
+   checked offline, then the maintainer's go before S1's preflight.
