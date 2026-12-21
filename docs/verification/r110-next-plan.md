@@ -3968,3 +3968,132 @@ r110-c3, r110-c4 and r110-c5 stay closed.
 4. **Next:** PR #238 merged and the tools pinned again; CAP2's
    configuration and approval (naming CAP1 and this record), checked
    offline; the maintainer's go before CAP2's preflight (slot 3).
+
+### 2026-12-20, before r110-c6 CAP2: the tools pin, CAP2's configuration, approval and rerun record (no run)
+
+1. **Tools pin:** main `e93b9386` (#238), exported to HOST_C
+   `~/r110-dev/r110-c6-operator/tools-e93b9386/` with its wrapper
+   `run-driver-e93b9386.sh`; `tools_sha256`
+   `907930575c66626f7070a5a0f33327d7d9be0ae8cef9a33b885632e736057c43`
+   (the same computed on HOST_C and locally; unchanged by #237, docs
+   only). Changed from `677f891a…5e1` (M1, CAP1): the approval's
+   `pin_changes` names this section's predecessor
+   ("2026-12-20, r110-c6: P2's fix chosen, `RC` bounded by the run's
+   closure").
+2. **CAP2's configuration** `r110-c6-cap2-20261220T144931Z` (slot 3):
+   CAP1's with the run ID, its local and run directories, and
+   `cohort_closure` (`campaign.CLOSURE_REVISION`); every value, limit,
+   port and the v0.4.0 archive as CAP1's. `config_sha256`
+   `07d3554cba4dad77e7b4e7d50c1133d510511007e007fd79f26c0ef8dca0f037`.
+3. **Approval** (sha256 `a6d7e2f1…9055`): slot 3, ledger anchor seq 7
+   (CAP1's verdict, `342511d1…7eec`), the new tools pin, `plan_commit`
+   `301d3be6`, `cohort_accounting` and `cohort_closure`, window
+   2026-12-20T14:49Z + 23 h. Not a per-run approval of the maintainer:
+   the maintainer confirms before CAP2's preflight.
+4. **Rerun record** (the approval's `rerun` and CAP1's evidence
+   directory's `rerun-record.json`, sha256 `603bdfce…0c94`, the same):
+   - `previous_run_id`: `r110-c6-cap1-20261219T192827Z`;
+   - `cause`: CAP1 Incomplete: P2 not evaluable, its bound 31 records
+     short (185,984 of 186,015): the `RC` term subtracted 31
+     reconciliation removals that never reached
+     `arca_controller_reclaimed_total`;
+   - `change`: tools only (#238): `RC` never credited back; for
+     `t ≤` the run's closure, `RC ≤ R(T) − 3G`; no product change, the
+     same v0.4.0 archive;
+   - `hypothesis`: with `RC` bounded by the closure, P2 is evaluable
+     whether or not the refusal-first hold leaves reconciliation
+     orphans (CAP1's evidence re-read under the revision, diagnostic:
+     P2 at 4,440 s, every CAP row passing).
+5. **Offline checks** on HOST_C with the pinned tools: `validate`, the
+   driver's `check`, `check_approval` (preflight and run), and the
+   ledger checks `claim` makes (slot 3, anchor, pins, `check_c6_cap2`,
+   the rerun record) read without writing; the ledger still 7 lines.
+
+### 2026-12-20, r110-c6 CAP2: Incomplete (the gateway's log capped at collection); every phase evaluable, every CAP row passing
+
+1. **Run** `r110-c6-cap2-20261220T144931Z` (slot 3; preflight 14:51Z, 25
+   checks passing, boot IDs unchanged; run 14:51Z to 22:22Z, 27,009 s):
+   every stage to its end, no stop, no finding. Ledger seq 10: verdict
+   Incomplete, `result_sha256` `4c59e8fe…9c6`.
+2. **Why Incomplete:** the only entry of `missing`: `host_evidence:
+   incomplete: run/logs/gateway0.log: capped at 67108864 bytes (its last
+   bytes saved)`. The gateway's log was 91,148,869 bytes; the run was
+   launched without the collection limits this plan sets for S's scale
+   (`--log-cap 256M --log-total-cap 512M`, §15 "the gate after M", from
+   M9: about 109 MB expected), so the default 64 MiB applied. An operator
+   error, not the product's or the tools'. **CAP1 had the same entry**
+   (gateway log 91,260,020 bytes, also launched without the limits);
+   the CAP1 records above named only P2: corrected here. r110-c5's CAP1
+   was collected with `--log-cap 256M` (98 MB, not capped).
+3. **The run's substance** (CAP2's result as recorded): P1 (P1R), P2
+   and P3 evaluable; P2's bound reached 185,949 under the closure (cap
+   0: `G` 97,570, `R(T)` 292,710); rows 11 (27,009 s of 54,000 s), 13
+   (503 s ≤ 1,200 s), 13a (lower bound 4,809 vs 2,382, margin 2.02,
+   bracket 1,380 s), 14 (1,295 s ≤ 3,000 s) and the churn all PASS.
+4. **Collection again** (2026-12-20 22:24Z, `collect` under CAP2's
+   approval, scope `collect`, with `--log-cap 256M --log-total-cap 512M`):
+   complete (attempt 2, 119 files, no error); `gateway0.log` saved
+   whole, its sha256 `95965eea…630` the one attempt 1 recorded for the
+   host's file. `result.json` and the ledger unchanged (10 lines); the
+   analysis recomputed from the complete evidence is the same (every
+   phase evaluable, every CAP row passing). The run directory stays on
+   HOST_B.
+5. **Consequence under r110-c6-plan.md §4:** CAP2 is the last CAP and is
+   not Complete; S1 needs a Complete CAP. Without a decision of the
+   maintainer, r110-c6 ends here (R-110 unresolved).
+
+### 2026-12-21, r110-c6: the maintainer's decision, a CAP re-judged once its capped logs are collected whole (no run)
+
+1. **The maintainer's choice** (2026-12-21), among closing r110-c6, a
+   CAP3, and a re-judgment: the re-judgment
+   (`campaign.REJUDGE_RECORD`, r110-c6-plan.md §4.1, PR #240). No judging
+   rule changes; no slot is returned or added; any missing part other
+   than capped logs is never re-judged (CAP1 stays Incomplete).
+2. **The change** (PR #240): `driver.py rejudge` for r110-c6's CAP runs,
+   once, only when the run's one verdict is Incomplete for capped logs
+   alone (the timeline's whole list), the collection is since complete
+   with each log saved whole (its recorded host sha256, its earlier
+   capped copy its tail), and the same judge on the saved evidence gives
+   the recorded result Complete; the result written beside the original,
+   a new verdict line naming it; S1's claim and the gate read it. The
+   driver now refuses CAP2's and S1's `run`, `collect` and `teardown`
+   without `--log-cap` ≥ 256M and `--log-total-cap` ≥ 512M.
+3. **Checks:** an independent review (no blocking issue; its should-fix
+   items addressed); 25 mutation entries, all killed; the local suite
+   passing but for the two macOS-only `FinalStops` failures; on CAP2's
+   evidence, read only, the re-judgment gives Complete and CAP1's is
+   refused.
+4. **Next:** PR #240 merged, the tools pinned again (recorded here), the
+   re-judgment of CAP2 run on HOST_C (one ledger line), the gate after M1
+   and CAP2 computed, S1's configuration and approval prepared and
+   checked offline, then the maintainer's go before S1's preflight.
+
+### 2026-12-21, r110-c6: CAP2 re-judged Complete; the gate's row 8 fixed (no run)
+
+1. **Tools pin** `4ab90954` (#240), HOST_C `tools-4ab90954/`, wrapper
+   `run-driver-4ab90954.sh`, `tools_sha256`
+   `c5adc5f81206478a73239dc50ea4f55bc0c50adcbb5202ec2eedad3cbd757cff`
+   (the same computed locally).
+2. **CAP2 re-judged** (2026-12-21 00:33Z, `driver.py rejudge`): ledger
+   seq 11, verdict Complete, `rejudged-result.json` sha256
+   `77ab416d…8104`, from `result.json` `4c59e8fe…9c6` (kept unchanged);
+   the gateway's log 91,148,869 bytes, sha256 `95965eea…630`, capped at
+   67,108,864 before.
+3. **The gate after M1 and CAP2** (tools `4ab90954`, S1's configuration
+   `r110-c6-s1-20261221T003456Z`, a capacity identity mapping with no run:
+   r110-c6's preflights record their own identity): **NOT MET**, row 8
+   alone not evaluable (`s1_headroom`: "S1 writes elsewhere than CAP2
+   read"); rows 1–7 and 9–15, B1–B3 and the CAP row PASS. Cause: a latent
+   tools bug, the gate requiring S1's `local_dir` to be CAP2's while the
+   driver creates each run's own exclusively; no earlier campaign reached
+   S1's gate.
+4. **The maintainer's choice** (2026-12-21): S1's `local_dir` taken as a
+   sibling of CAP2's under the same parent, on the file system CAP2's
+   preflight read (PR #241); the capacity formula and floors unchanged.
+   Independent review: no blocking issue, its should-fix items addressed;
+   the new mutation entries all killed. On the real evidence (diagnostic,
+   a scratch copy): the gate MET, row 8's S1 headroom 168.6 GB left on
+   HOST_C against a 42.1 GB floor, HOST_B's data mount passing.
+5. **Next:** PR #241 merged, the tools pinned again, the gate's record
+   computed with them, S1's approval prepared and checked offline, then
+   the maintainer's go before S1's preflight.
