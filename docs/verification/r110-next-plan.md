@@ -4097,3 +4097,33 @@ r110-c3, r110-c4 and r110-c5 stay closed.
 5. **Next:** PR #241 merged, the tools pinned again, the gate's record
    computed with them, S1's approval prepared and checked offline, then
    the maintainer's go before S1's preflight.
+
+### 2026-12-21, before r110-c6 S1: the tools pin, the gate's record MET, S1's configuration and approval (no run)
+
+1. **Tools pin:** main `a460b060` (#241), HOST_C `tools-a460b060/` with
+   its wrapper `run-driver-a460b060.sh`; `tools_sha256`
+   `7db8ed3cfe3a6c962a9ae7043e49bee9f9bd22e90bd641a131a505c5edb4aa50`
+   (the same locally; unchanged by #239, docs only).
+2. **The gate after M1 and CAP2** (record
+   `gate/gate-m1-cap2-a460b060.json`, sha256 `3dcf4454…ebaf`): **MET**,
+   rows 1–15, B1–B3 and CAP all PASS; M1's result `b4fdef2f…41cf`,
+   CAP2's re-judged result `77ab416d…8104`; capacity identity mapping
+   with no run (sha256 `2333f991…b2bc`).
+3. **S1's configuration** `r110-c6-s1-20261221T003456Z` (slot 4):
+   CAP2's with the run ID, its local and run directories; S's values from
+   M1's R_b 105,876 at r110-c6's fractions; refusal-first,
+   `cohort_accounting`, `cohort_closure`; the v0.4.0 archive.
+   `config_sha256` `b06229e4…78e9`. To be launched with
+   `--log-cap 256M --log-total-cap 512M` (the driver refuses otherwise).
+4. **Approval** (sha256 `917924dd…94b5`): slot 4, ledger anchor seq 11
+   (CAP2's re-judged verdict, `d1fe0c14…c581`), the tools pin,
+   `plan_commit` `b493cff7`, `pin_changes` from `677f891a…` (M1, CAP1)
+   and `90793057…` (CAP2), `cap_result_sha256`, the gate's record and its
+   sha256, window 2026-12-21T01:20Z + 23 h. Not a per-run approval of the
+   maintainer: the maintainer confirms before S1's preflight.
+5. **Offline checks** with the pinned tools: `validate`, the driver's
+   `check`, `check_approval` (preflight; run with its 57,600 s), and the
+   claim's ledger checks read without writing (slot 4, anchor, pins,
+   `check_gate` recomputed from the ledger's evidence: the same rows and
+   verdict); the ledger still 11 lines. HOST_B: 95 GB free on the data
+   mount, about 7 GB of memory available, no arca-lake process.
