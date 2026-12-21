@@ -115,7 +115,7 @@ CLOSURE_REVISION = {"record": CLOSURE_RECORD, "term": "RC", "needs": "a quiet en
 # result in its own file and its own verdict line.
 REJUDGE_RECORD = "2026-12-21, r110-c6: a CAP re-judged once its capped logs are collected whole"
 REJUDGED_FILE = "rejudged-result.json"
-CAPPED = re.compile(r"'([^']+): capped at (\d+) bytes \(its last bytes saved\)'")
+CAPPED = re.compile(r"(.+): capped at (\d+) bytes \(its last bytes saved\)")
 # The collection limits r110-c6's CAP2 and S1 run under (§15 "the gate after
 # M": the gateway's log at S's scale, about 109 MB).
 MIN_LOG_CAP, MIN_LOG_TOTAL = 256 << 20, 512 << 20
@@ -1822,10 +1822,11 @@ def close(cfg):
 def check_rejudge(entries, run_id, d):
     """r110-c6's CAP re-judged (``REJUDGE_RECORD``): its one verdict line
     Incomplete with its ``result.json``; nothing in that result missing but
-    the evidence, whose only failures are logs capped at the collection;
-    the run's collection now complete, each of those logs saved whole (its
-    sha256 the host's, read again here) and its capped copy its last
-    bytes; and the same judge (``cap.judge_cap``) on the saved evidence
+    the evidence, whose only failure is the collection's, every entry of
+    which (the timeline's whole list, not the result's first five) a log
+    capped; the run's collection now complete, each of those logs saved
+    whole (the saved copy hashed again, its sha256 the one the collection
+    recorded for the host's file) and its capped copy its last bytes; and the same judge (``cap.judge_cap``) on the saved evidence
     giving that result, but for the evidence, Complete. Returns ``(the
     re-judged result, its rejudge record)``; raises ``Refused``."""
     from . import accounting, cap
@@ -1855,15 +1856,20 @@ def check_rejudge(entries, run_id, d):
     cfg = saved.get("config") or {}
     if cfg.get("run_id") != run_id:
         raise Refused(f"{run_id}'s config.json is another run's")
-    fails = res.get("evidence_failures")
-    capped = {}
-    for f in fails if isinstance(fails, list) else []:
-        m = re.fullmatch(r"host_evidence: incomplete: \[(.*)\]", f) if isinstance(f, str) else None
-        items = CAPPED.findall(m.group(1)) if m else []
-        if not items or ", ".join(f"'{p}: capped at {n} bytes (its last bytes saved)'" for p, n in items) != m.group(1):
-            raise Refused(f"rejudge: an evidence failure other than a capped log: {f!r}"[:300])
-        capped.update((p, int(n)) for p, n in items)
-    if not capped or res.get("findings") != [] or res.get("stop") is not None \
+    # The collection's whole list, as the driver wrote it at the run's end;
+    # the result's failure is built from its first five (driver.Run).
+    he = tl.get("host_evidence") if isinstance(tl.get("host_evidence"), dict) else {}
+    inc = he.get("incomplete")
+    items = [CAPPED.fullmatch(x) if isinstance(x, str) else None for x in inc] if isinstance(inc, list) else []
+    if not items or not all(items) or set(he) != {"complete", "attempt", "files", "incomplete"} \
+            or he.get("complete") is not False:
+        raise Refused("rejudge: an evidence failure other than a capped log (the collection's list: "
+                      f"{inc!r})"[:300])
+    capped = {m.group(1): int(m.group(2)) for m in items}
+    fails = [f"host_evidence: incomplete: {inc[:5]}"]
+    if res.get("evidence_failures") != fails:
+        raise Refused(f"rejudge: an evidence failure other than a capped log: {res.get('evidence_failures')!r}"[:300])
+    if res.get("findings") != [] or res.get("stop") is not None \
             or res.get("missing") != ["evidence: " + "; ".join(fails)[:300]]:
         raise Refused("rejudge: only when the evidence's capped logs are all that is missing (no finding, no stop)")
     if man.get("complete") is not True or man.get("incomplete") or man.get("errors") or man.get("run_id") != run_id:
@@ -1920,12 +1926,18 @@ def rejudge(cfg):
         try:
             fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         except FileExistsError:
-            raise Refused(f"{p} exists: a run is re-judged once") from None
-        try:
-            os.write(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+            # Written by an attempt that ended before its line: the same
+            # bytes (the judge is deterministic) are taken, never others.
+            with open(p, "rb") as f:
+                if f.read() != data:
+                    raise Refused(f"{p} exists and is not this re-judgment: refused") from None
+            fd = None
+        if fd is not None:
+            try:
+                os.write(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         common.fsync_dir(d)
         line = {"event": "verdict", "run_id": run_id, "outcome": COMPLETE, "result_sha256": _sha(data),
                 "rejudge": rec}

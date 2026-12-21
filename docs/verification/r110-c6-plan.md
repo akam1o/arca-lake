@@ -128,17 +128,22 @@ for its evidence alone. The judging rules do not change; what is added:
 - **`driver.py rejudge <config>`** (local, `campaign.rejudge`), for
   r110-c6's CAP runs only, once each: its single verdict line Incomplete
   with the `result.json` it recorded; in that result no finding, no stop,
-  and nothing missing but the evidence, whose every failure is a log
-  capped at collection; the run's collection since completed (`collect`
-  with the limits): every capped log saved whole, its sha256 the host's
-  (the saved copy hashed again), and each earlier capped copy its last
+  and nothing missing but the evidence, whose one failure is the
+  collection's, every entry of which (the timeline's whole list, not the
+  result's first five) a log capped at collection; the run's collection
+  since completed (`collect` with the limits): every capped log saved
+  whole (the saved copy hashed again, its sha256 the one the collection
+  recorded for the host's file), and each earlier capped copy its last
   bytes; and the same judge (`cap.judge_cap`) on the saved evidence
   giving that result Complete, every other field equal.
 - The re-judged result is written beside the original
   (`rejudged-result.json`, naming the original's sha256, the manifest's
   and the logs), never over it; a new verdict line names it
   (`rejudge`). The ledger's verdict, S1's claim and the gate read it
-  (`gate.Run` takes it only as a re-judgment of that `result.json`).
+  (`gate.Run` takes it only as a re-judgment of that `result.json`). An
+  attempt that ended between the file and its line is finished only with
+  the same bytes. The manifest's sha256 in the record is informational (a
+  later `teardown` collection rewrites the manifest).
 - No slot is returned or added; the re-judgment is not a run. Any other
   missing part (a phase not evaluable, a finding, a stop) is never
   re-judged: CAP1 stays Incomplete (P2).

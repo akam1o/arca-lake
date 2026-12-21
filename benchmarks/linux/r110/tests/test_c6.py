@@ -367,16 +367,14 @@ class Gate(tg.GateBase):
         rec = gate.evaluate(self.m6, self.k6, self.s1_6, self.ident)
         self.assertEqual(self.rows(rec)["4"]["result"], gate.FAIL)
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class Rejudge(Base):
     """A CAP of r110-c6 re-judged once its capped logs are collected whole
     (``campaign.rejudge``, r110-next-plan.md §15 after r110-c6's CAP2)."""
 
     LOG = "run/logs/gateway0.log"
-    FAIL = f"host_evidence: incomplete: ['{LOG}: capped at 600 bytes (its last bytes saved)']"
+    INC = f"{LOG}: capped at 600 bytes (its last bytes saved)"
+    FAIL = f"host_evidence: incomplete: {[INC]}"
 
     def judged(self, **kw):
         return dict({"outcome": c3.COMPLETE, "kind": c3.CAP, "judged": False, "campaign": c3.CAMPAIGN6,
@@ -396,7 +394,8 @@ class Rejudge(Base):
         man = {"run_id": cfg["run_id"], "complete": True, "incomplete": [], "errors": [],
                "files": [{"path": self.LOG, "class": "log", "size": 1000, "sha256": c3._sha(whole), "saved_from": 0,
                           "saved_bytes": 1000, "saved_sha256": c3._sha(whole), "capped": False, "verified": True}]}
-        files = {"config.json": {"config": cfg}, "timeline.json": {}, "samples.json": [], "ledger.json": [],
+        tl = {"host_evidence": {"complete": False, "attempt": 1, "files": 1, "incomplete": [self.INC]}}
+        files = {"config.json": {"config": copy.deepcopy(cfg)}, "timeline.json": tl, "samples.json": [], "ledger.json": [],
                  "result.json": res, "private/manifest.json": man}
         blobs = {"private/host/" + self.LOG: whole, "private/superseded/attempt-2/" + self.LOG: whole[-600:]}
         if change:
@@ -465,17 +464,39 @@ class Rejudge(Base):
         def entry(**kw):
             return lambda files, blobs: files["private/manifest.json"]["files"][0].update(kw)
 
-        other = "host_evidence: incomplete: ['run/x: not read']"
+        def listed(inc, **kw):
+            def change(files, blobs):
+                files["timeline.json"]["host_evidence"].update(incomplete=inc, **kw)
+                fail = f"host_evidence: incomplete: {inc[:5]}"
+                files["result.json"].update(evidence_failures=[fail], missing=["evidence: " + fail])
+            return change
+
+        caps = [f"run/logs/l{i}.log: capped at 600 bytes (its last bytes saved)" for i in range(5)]
         cases = (
-            ("another evidence failure", res(evidence_failures=[other], missing=["evidence: " + other]),
+            ("another evidence failure", listed(["run/x: not read"]), "other than a capped log"),
+            ("a capped log and a failed read", listed([self.INC, "1 file(s) or reads failed"]),
              "other than a capped log"),
-            ("a capped log and more", res(evidence_failures=[self.FAIL, "watchdog: lost"],
-                                         missing=["evidence: " + self.FAIL + "; watchdog: lost"]),
+            # The result names the first five only; the sixth is in the timeline.
+            ("a sixth entry not a capped log", listed(caps + ["1 file(s) or reads failed"]),
+             "other than a capped log"),
+            ("a collection error", lambda files, blobs: files["timeline.json"].update(
+                host_evidence={"complete": False, "error": "lost"}), "other than a capped log"),
+            ("writers not confirmed stopped", lambda files, blobs: files["timeline.json"]["host_evidence"].update(
+                state="complete, writers not confirmed stopped"), "other than a capped log"),
+            ("a capped log and another failure", res(evidence_failures=[self.FAIL, "watchdog: lost"],
+                                                     missing=["evidence: " + self.FAIL + "; watchdog: lost"]),
              "other than a capped log"),
             ("a finding", res(findings=["node0 arca_node_reclaim_damaged"]), "only when"),
             ("a stop", res(stop={"reason": "guard"}), "only when"),
             ("something else missing", res(missing=["evidence: " + self.FAIL, "P2: not evaluable"]), "only when"),
-            ("no failure", res(evidence_failures=[], missing=[]), "only when"),
+            ("no failure", res(evidence_failures=[], missing=[]), "other than a capped log"),
+            ("missing without the evidence", res(missing=[]), "only when"),
+            ("another run's configuration", lambda files, blobs: files["config.json"]["config"].update(
+                run_id=c6_id("cap1")), "another run's"),
+            ("another run's collection", man(run_id=c6_id("cap1")), "not complete"),
+            ("the saved hash not the host's", entry(saved_sha256="0" * 64), "not saved whole"),
+            ("the saved size not the file's", entry(saved_bytes=999), "not saved whole"),
+            ("a log no longer than its cap", entry(size=600, saved_bytes=600), "not saved whole"),
             ("the collection incomplete", man(complete=False), "not complete"),
             ("an error left", man(errors=[{"path": "x"}]), "not complete"),
             ("the log still capped", entry(capped=True, saved_from=400, saved_bytes=600), "not saved whole"),
@@ -483,8 +504,9 @@ class Rejudge(Base):
                 {"private/host/" + self.LOG: os.urandom(1000)}), "not the host's file"),
             ("the capped copy not its tail", lambda files, blobs: blobs.update(
                 {"private/superseded/attempt-2/" + self.LOG: os.urandom(600)}), "capped copy"),
-            ("no capped copy", lambda files, blobs: blobs.pop("private/superseded/attempt-2/" + self.LOG),
-             "capped copy|saved copies not read"),
+            ("no capped copy", lambda files, blobs: (blobs.pop("private/superseded/attempt-2/" + self.LOG),
+                                                     blobs.update({"private/superseded/attempt-3/other": b"x"})),
+             "capped copy"),
         )
         for name, change, text in cases:
             with self.subTest(name), mock.patch.object(self, "tmp", self.tmp):
@@ -533,3 +555,139 @@ class Rejudge(Base):
                                       "--evidence", self.root] + argv)
                     self.assertEqual(rc, 2)
                     self.assertEqual("--log-cap of at least 256M" in err.getvalue(), refused, err.getvalue())
+
+    def test_the_verdict_line_must_be_the_runs_one_incomplete_line(self):
+        for name, change, text in (
+                ("Complete", lambda e: e.update(outcome=c3.COMPLETE), "one verdict line"),
+                ("no result", lambda e: e.update(result_sha256=None), "one verdict line"),
+                ("closed", lambda e: e.update(closed=True), "one verdict line")):
+            with self.subTest(name):
+                self.setUp()
+                cfg, d = self.capped()
+                entries = self.entries()
+                change(next(e for e in entries if e["event"] == "verdict" and e["run_id"] == cfg["run_id"]))
+                with self.assertRaisesRegex(c3.Refused, text):
+                    c3.check_rejudge(entries, cfg["run_id"], d)
+
+    def test_an_attempt_that_ended_before_its_line_is_finished_with_the_same_bytes(self):
+        cfg, d = self.capped()
+        real = c3._append
+        with mock.patch.object(c3, "_append", side_effect=OSError("lost")), self.assertRaises(OSError):
+            self.rejudge(cfg)
+        self.assertTrue(os.path.exists(os.path.join(d, c3.REJUDGED_FILE)))
+        self.assertEqual(c3.verdict(self.entries(), cfg["run_id"]), c3.INCOMPLETE)
+        self.assertIs(c3._append, real)
+        line = self.rejudge(cfg)
+        self.assertEqual(c3.verdict(self.entries(), cfg["run_id"]), c3.COMPLETE)
+        self.assertEqual(line["result_sha256"], c3._sha(open(os.path.join(d, c3.REJUDGED_FILE), "rb").read()))
+        # Other bytes there: refused.
+        self.setUp()
+        cfg, d = self.capped()
+        with open(os.path.join(d, c3.REJUDGED_FILE), "w") as f:
+            f.write("{}")
+        with self.assertRaisesRegex(c3.Refused, "not this re-judgment"):
+            self.rejudge(cfg)
+
+    def test_a_rejudged_line_elsewhere_reads_result_json(self):
+        # Only r110-c6's lines name the re-judged file.
+        cfg, d = self.capped()
+        entries = self.entries()
+        v = next(e for e in entries if e["event"] == "verdict" and e["run_id"] == cfg["run_id"])
+        v["rejudge"] = {}
+        with mock.patch.object(c3, "campaign_of", lambda rid: c3.CAMPAIGN5):
+            self.assertEqual(c3.verdict(entries, cfg["run_id"]), c3.INCOMPLETE)
+        self.assertIsNone(c3.verdict(entries, cfg["run_id"]))
+
+    def test_the_command(self):
+        cfg, d = self.capped()
+        p = os.path.join(self.tmp.name, "cap2.json")
+        with open(p, "w") as f:
+            json.dump(cfg, f)
+        out = __import__("io").StringIO()
+        with mock.patch.object(cap, "judge_cap", lambda *a, **k: self.judged()), mock.patch("sys.stdout", out):
+            self.assertEqual(driver.main(["rejudge", p]), 0)
+        self.assertEqual(json.loads(out.getvalue())["outcome"], c3.COMPLETE)
+        with mock.patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            self.assertEqual(driver.main(["rejudge", p]), 2)
+        self.assertIn("never re-judged", err.getvalue())
+
+    def test_only_cap2_and_s1_need_the_limits(self):
+        for rid, refused in ((c6_id("s1"), True), (c6_id("cap1"), False), (t5.c5_id("cap2"), False)):
+            with self.subTest(rid=rid):
+                self.assertEqual(c3.closure_run(rid), refused)
+                cfg = dict(self.cfg("cap1"), run_id=rid)
+                with mock.patch.object(driver, "load_config", lambda *a, **k: (cfg, "0" * 64)), \
+                        mock.patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+                    driver.main(["run", "/x.json", "--approval", "/none.json", "--execute", "--evidence", self.root])
+                self.assertEqual("--log-cap of at least 256M" in err.getvalue(), refused, err.getvalue())
+
+
+class RejudgeRealJudge(tg.GateBase):
+    """The re-judgment with the real judge (no mock): a simulated CAP's saved
+    evidence judged again gives its recorded result, and the gate reads a
+    re-judged CAP."""
+
+    LOG = Rejudge.LOG
+
+    def capped(self, rid):
+        d = os.path.join(self.root, rid)
+        shutil.copytree(self.k, d)
+        saved = c3.common.read_json(os.path.join(d, "config.json"))
+        saved["config"].update(run_id=rid, campaign=c3.CAMPAIGN6)
+        saved["config"].pop("campaign_revision", None)
+        c3.common.atomic_write_json(os.path.join(d, "config.json"), saved)
+        shutil.copy(os.path.join(self.root, f"{self.k_id}.preflight.json"), os.path.join(self.root, f"{rid}.preflight.json"))
+        res = c3.common.read_json(os.path.join(d, "result.json"))
+        self.assertEqual(res["outcome"], c3.COMPLETE)
+        whole = os.urandom(1000)
+        inc = f"{self.LOG}: capped at 600 bytes (its last bytes saved)"
+        fail = f"host_evidence: incomplete: {[inc]}"
+        res.update(outcome=c3.INCOMPLETE, evidence_failures=[fail], missing=["evidence: " + fail])
+        c3.common.atomic_write_json(os.path.join(d, "result.json"), res)
+        tl = c3.common.read_json(os.path.join(d, "timeline.json"))
+        tl["host_evidence"] = {"complete": False, "attempt": 1, "files": 1, "incomplete": [inc]}
+        c3.common.atomic_write_json(os.path.join(d, "timeline.json"), tl)
+        man = c3.common.read_json(os.path.join(d, "private", "manifest.json"))
+        man.update(run_id=rid, complete=True, incomplete=[], errors=[])
+        man["files"] = [x for x in man.get("files", []) if x.get("path") != self.LOG] + [
+            {"path": self.LOG, "class": "log", "size": 1000, "sha256": c3._sha(whole), "saved_from": 0,
+             "saved_bytes": 1000, "saved_sha256": c3._sha(whole), "capped": False, "verified": True}]
+        c3.common.atomic_write_json(os.path.join(d, "private", "manifest.json"), man)
+        for name, data in (("host/" + self.LOG, whole), ("superseded/attempt-2/" + self.LOG, whole[-600:])):
+            q = os.path.join(d, "private", *name.split("/"))
+            os.makedirs(os.path.dirname(q), exist_ok=True)
+            with open(q, "wb") as f:
+                f.write(data)
+        raw = open(os.path.join(d, "result.json"), "rb").read()
+        entries = [{"event": "contact", "run_id": rid, "command": "run", "evidence_dir": d},
+                   {"event": "verdict", "run_id": rid, "outcome": c3.INCOMPLETE, "result_sha256": c3._sha(raw)}]
+        return d, entries
+
+    def test_the_real_judge_gives_the_recorded_result_complete(self):
+        d, entries = self.capped(c6_id("cap2"))
+        new, rec = c3.check_rejudge(entries, c6_id("cap2"), d)
+        orig = c3.common.read_json(os.path.join(self.k, "result.json"))
+        norm = lambda x: json.loads(json.dumps(x, sort_keys=True, default=str))  # noqa: E731
+        self.assertEqual(norm({k: v for k, v in new.items() if k != "rejudged"}), norm(orig))
+        self.assertEqual(rec["logs"][0]["capped_at"], 600)
+        # A changed sample: the judge no longer gives the recorded result.
+        s = c3.common.read_json(os.path.join(d, "samples.json"))
+        x = next(x for x in s if x["target"] == "controller")
+        x["values"]["arca_controller_gc_skipped_referenced_total"] = {"value": 1, "unit": "count"}
+        c3.common.atomic_write_json(os.path.join(d, "samples.json"), s)
+        with self.assertRaisesRegex(c3.Refused, "does not give"):
+            c3.check_rejudge(entries, c6_id("cap2"), d)
+
+    def test_the_gate_run_takes_the_rejudged_result(self):
+        rid = c6_id("cap2")
+        d, entries = self.capped(rid)
+        new, _ = c3.check_rejudge(entries, rid, d)
+        data = json.dumps(new, indent=1, sort_keys=True).encode()
+        with open(os.path.join(d, c3.REJUDGED_FILE), "wb") as f:
+            f.write(data)
+        k = gate.Run(d)
+        self.assertEqual((k.result["outcome"], k.result_sha256), (c3.COMPLETE, c3._sha(data)))
+
+
+if __name__ == "__main__":
+    unittest.main()
