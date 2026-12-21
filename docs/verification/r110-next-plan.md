@@ -4214,3 +4214,12 @@ was written on the hosts).
    sampling at a short interval on all hosts and a longer FDB trace
    retention to record such a stall; how a stall seen on all three hosts
    at once counts in C3b is a judging-rule question for the maintainer.
+
+### 2026-12-21, r110-c7 planned: D16a, D17a, D18a (no run)
+
+The maintainer's decisions on [r110-c7-plan.md](r110-c7-plan.md) (draft):
+D16a (`hostio`, 1 s samples of `/proc/diskstats` and `/proc/stat`, on all
+three hosts, HOST_A's only process of the run), D17a (C3b unchanged; the
+stall observations are evidence only), D18a (a fresh M1 → CAP1 → S1 on the
+v0.4.0 archive). The plan's approval and the campaign's tools change
+come next; no host contact before both.

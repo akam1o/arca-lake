@@ -1,10 +1,10 @@
 # R-110, a seventh campaign: plan (draft)
 
-Status: **draft, not approved.** Written 2026-12-21 after r110-c6 closed
-with S1 Failed on C3b (r110-next-plan.md §15, "r110-c6 S1: Failed", "r110-c6
-closed", "S1's stall: the shared storage under all three VMs"). No run and
-no host contact for it. R-110 stays open. Decisions D16–D18 (§2) are the
-maintainer's.
+Status: **draft; D16–D18 decided by the maintainer on 2026-12-21 (D16a,
+D17a, D18a), the plan's approval pending.** Written 2026-12-21 after
+r110-c6 closed with S1 Failed on C3b (r110-next-plan.md §15, "r110-c6 S1:
+Failed", "r110-c6 closed", "S1's stall: the shared storage under all three
+VMs"). No run and no host contact for it. R-110 stays open.
 
 It follows [r110-c6-plan.md](r110-c6-plan.md) and changes only what §1
 names. Everything not stated here is as in r110-c6-plan.md (and, through
@@ -56,30 +56,30 @@ Changes:
      the intervals where a host's disk await (from `hostio`) exceeded
      10 × its run median for 5 s or more, per host, and the stage-6
      samples above `warning` with the nearest such interval. It decides
-     nothing (D17a) or feeds C3b's exception (D17b).
-2. **C3b per D17.**
-3. **Runs per D18.**
+     nothing (D17a).
+2. **C3b unchanged** (D17a).
+3. **A fresh M1 → CAP1 → S1** (D18a).
 
 ## 2. Decisions
 
 ### D16: where `hostio` runs
 
-- **D16a (recommended): all three hosts.** A shared slowdown is told
+- **D16a (decided): all three hosts.** A shared slowdown is told
   apart from a slowdown of HOST_B alone only by a host that runs none of
   the test. HOST_A carries nothing of the test today (r110-next-plan §4);
   `hostio` reads `/proc` only, writes its output under `~/r110-dev/`, and
   is the only process of the run there.
-- D16b: HOST_B and HOST_C only. HOST_C runs the operator (light load), so
+- D16b (not chosen): HOST_B and HOST_C only. HOST_C runs the operator (light load), so
   it still shows a slowdown it shares, but less cleanly than an idle host.
 
 ### D17: what C3b does with a shared slowdown
 
-- **D17a (recommended): no change.** C3b stays as in r110-next-plan; the
+- **D17a (decided): no change.** C3b stays as in r110-next-plan; the
   observations are evidence only. A failure on a shared slowdown fails S
   again, and its record then rests on measurements instead of a
   reconstruction. Changing the judging rule after a failure, on one
   event, is what the campaign rules exist to avoid.
-- D17b: an exception, fixed before any run: a stage-6 sample above
+- D17b (not chosen): an exception, fixed before any run: a stage-6 sample above
   `warning` does not fail C3b when all hold: the gateway's state is
   `throttled` (never `write_rejected` or `recovery_only`); the controller's
   admission record was older than its TTL at that sample (staleness, not
@@ -88,16 +88,16 @@ Changes:
   above on every sampled host overlapping the stale period; at most 2
   such samples and at most 120 s in total in stage 6; the 99 % PUT rule
   met. Any other above-`warning` sample fails C3b as today.
-- D17c: a product change (the TTL or the staleness margin, ADR-0020):
+- D17c (not chosen): a product change (the TTL or the staleness margin, ADR-0020):
   not this campaign; a new candidate restarts from M.
 
 ### D18: runs
 
-- **D18a (recommended): a fresh campaign, as r110-c6 §4.** M1 → CAP1 → S1,
+- **D18a (decided): a fresh campaign, as r110-c6 §4.** M1 → CAP1 → S1,
   at most five counted runs (M2, CAP2 under r110-c6's conditions), about
   22 h plus review. Simplest tools change; the whole chain runs under the
   new observation.
-- D18b: inherit r110-c6's M1 and re-judged CAP2 (same candidate, same
+- D18b (not chosen): inherit r110-c6's M1 and re-judged CAP2 (same candidate, same
   hosts, gate `MET`) and run S1 only, about 9.5 h. Needs inheritance rules
   in the tools (the gate reading another campaign's M and CAP, as
   `inherited_m` did for r110-c4 only) and the M and CAP ran without the
@@ -105,11 +105,11 @@ Changes:
 
 ## 3. Values
 
-As r110-c6 §3 at the new M's R_b (D18a) or at r110-c6 M1's R_b (D18b).
+As r110-c6 §3, at the new M's R_b.
 
 ## 4. Time, hosts and cost
 
-- As r110-c6 §6; with D18a about 22 h, D18b about 9.5 h.
+- As r110-c6 §6: about 22 h for M1 → CAP1 → S1, plus review.
 - `hostio`: about 86,400 lines a day per host, roughly 30 MB per host for
   an S; FDB traces up to 2 GiB on HOST_B's data mount (96 GB free on
   2026-12-21) and in the evidence on HOST_C (158 GB free on `/`).
@@ -117,15 +117,14 @@ As r110-c6 §3 at the new M's R_b (D18a) or at r110-c6 M1's R_b (D18b).
 
 ## 5. Before any host contact
 
-1. This plan approved by the maintainer with D16–D18 decided; recorded in
-   r110-next-plan.md §15.
+1. D16–D18 decided (2026-12-21: D16a, D17a, D18a); this plan approved by
+   the maintainer; both recorded in r110-next-plan.md §15.
 2. **The campaign's tools change**, reviewed independently and merged
    (tests in `tests/test_c7.py`, mutation entries for the new checks):
    `r110-c7`'s name, run-ID pattern, ledger and slots; `hostio.py` and its
    start, stop and collection on the hosts of D16; `--maxlogssize` on the
    test's `fdbserver`, checked in the preflight on its command line; the
-   result's `observations`; D17b's rule if chosen; D18b's inheritance if
-   chosen.
+   result's `observations`.
 3. The tools pinned (`tools_sha256`) at the merged commit with CI passing;
    the archive checked as in r110-c6 §8.
 4. The campaign's ledger initialised; each run's configuration and
@@ -135,7 +134,7 @@ As r110-c6 §3 at the new M's R_b (D18a) or at r110-c6 M1's R_b (D18b).
 ## 6. Known limits
 
 - The observation records a slowdown; it cannot prevent one. Under D17a
-  S can fail again for the same reason.
+  S can fail again for the same reason (D17a).
 - 1 s samples of `/proc/diskstats` show the guest's view of the virtual
   disk; the hypervisor's cause stays outside it.
 - r110-c6 §9 holds unchanged.
