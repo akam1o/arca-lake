@@ -499,7 +499,8 @@ class Rejudge(Base):
             ("a log no longer than its cap", entry(size=600, saved_bytes=600), "not saved whole"),
             ("the collection incomplete", man(complete=False), "not complete"),
             ("an error left", man(errors=[{"path": "x"}]), "not complete"),
-            ("the log still capped", entry(capped=True, saved_from=400, saved_bytes=600), "not saved whole"),
+            ("the log still capped", entry(capped=True), "not saved whole"),
+            ("saved from an offset", entry(saved_from=400), "not saved whole"),
             ("the saved copy not the host's", lambda files, blobs: blobs.update(
                 {"private/host/" + self.LOG: os.urandom(1000)}), "not the host's file"),
             ("the capped copy not its tail", lambda files, blobs: blobs.update(
