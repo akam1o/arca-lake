@@ -101,7 +101,7 @@ class Base(unittest.TestCase):
         last = {e["run_id"]: e for e in self.entries() if e["event"] == "verdict"}
         by = self.by()
         done = [by[x] for x in ("cap1", "cap2") if x in by and last.get(by[x], {}).get("outcome") == c3.COMPLETE]
-        cap = (done[-1] if self.CAMP == c3.CAMPAIGN6 else done[0]) if done else None
+        cap = (done[-1] if self.CAMP in c3.C6_RULES else done[0]) if done else None
         m = by.get("m2") or by.get("m1")
         ident = os.path.join(self.tmp.name, "identity.json")
         with open(ident, "w") as f:

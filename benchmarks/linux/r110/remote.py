@@ -372,6 +372,7 @@ class SshCluster:
         hosts = list(self.cfg["hosts"])
         return (["space", "dirs_absent", "ports_free", "binary", "tools", "proc_stat", "kernel_log",
                  "fdb_memory", "fdb_memory_fits", "retained"] + [f"host {h}" for h in hosts] + [f"clock {h}" for h in hosts]
+                + (["fdb_maxlogssize"] if c3.observed_run(self.cfg["run_id"]) else [])
                 + [f"system_fdb {h}" for h in self.cfg.get("system_fdb_hosts", [])]
                 + (["archive"] if self.cfg["binary"].get("archive_sha256") else [])
                 + (["local_space"] + [f"system_fdb_detected {h}" for h in hosts]
@@ -430,6 +431,9 @@ class SshCluster:
                            "readable": klog == "yes"}
         mem = self.ssh("fdbserver --help 2>&1 | grep -c -- '--memory' || true", check=False).strip()
         c["fdb_memory"] = {"ok": mem not in ("", "0")}
+        if c3.observed_run(self.cfg["run_id"]):
+            logs = self.ssh("fdbserver --help 2>&1 | grep -c -- '--maxlogssize' || true", check=False).strip()
+            c["fdb_maxlogssize"] = {"ok": logs not in ("", "0"), "value": c3.FDB_MAX_LOGS}
         for h in self.cfg["hosts"]:
             raw = self.ssh(f"python3 -I - {Q(self.mount)}", stdin=HOST_CHECK, check=False, host=h, timeout=60)
             try:
@@ -734,7 +738,7 @@ class SshCluster:
         self.start("fdb", ["fdbserver", "-p", f"{addr}:{p['fdb']}", "-C", cf, "-d", f"{self.fdb_data}/d",
                            "-L", f"{self.fdb_data}/l", "--memory", self.cfg["fdb_memory"],
                            *(["--cache-memory", self.cfg["fdb_cache_memory"]] if self.cfg.get("fdb_cache_memory")
-                             else [])])
+                             else []), *self.fdb_trace_args()])
         self.ssh(f"for i in $(seq 1 60); do fdbcli -C {Q(cf)} --exec 'configure new single ssd' >/dev/null 2>&1; "
                  f"fdbcli -C {Q(cf)} --exec 'status minimal' | grep -q 'is available' && exit 0; sleep 1; done; exit 1")
         env = ["env", "ARCA_INSECURE_PLAINTEXT=1", "ARCA_FDB_INSECURE_PLAINTEXT=1"]
@@ -772,6 +776,11 @@ class SshCluster:
                                       "--small-threshold", str(small),
                                       "--failure-domain", "node"])
         self.start_sampler()
+
+    def fdb_trace_args(self):
+        """The test's FoundationDB traces kept for the whole run (r110-c7:
+        ``--maxlogssize``; the default keeps the last 100 MiB)."""
+        return ["--maxlogssize", c3.FDB_MAX_LOGS] if c3.observed_run(self.cfg["run_id"]) else []
 
     def sampler_config(self):
         p, n = self.ports, self.cfg["settings"]["nodes"]
@@ -836,7 +845,8 @@ class SshCluster:
         RSS and CPU by its service record and command line, the host's
         memory, the private FoundationDB's data and trace directories."""
         p, svc, addr = self.ports, f"{self.run_dir}/services", "127.0.0.1"
-        expect = {"fdb": ["fdbserver", "-p", f"{addr}:{p['fdb']}"],
+        # r110-c7: the trace limit on FoundationDB's command line, every sample.
+        expect = {"fdb": ["fdbserver", "-p", f"{addr}:{p['fdb']}", *self.fdb_trace_args()],
                   "controller": [self.bin, "controller", "--cluster-file"],
                   "gateway0": [self.bin, "gateway", "--listen", f"{addr}:{p['gateway']}"],
                   "load": ["python3", "run", "--run-dir", self.load_dir],
