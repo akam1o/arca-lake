@@ -4127,3 +4127,43 @@ r110-c3, r110-c4 and r110-c5 stay closed.
    `check_gate` recomputed from the ledger's evidence: the same rows and
    verdict); the ledger still 11 lines. HOST_B: 95 GB free on the data
    mount, about 7 GB of memory available, no arca-lake process.
+
+### 2026-12-21, r110-c6 S1: Failed (C3b: the gateway throttled for one sample in stage 6)
+
+1. **Run** `r110-c6-s1-20261221T003456Z` (slot 4; preflight 01:3xZ, 25
+   checks passing, boot IDs unchanged; run 01:32Z to 08:59Z; collected
+   with `--log-cap 256M --log-total-cap 512M`: complete, 119 files): every
+   stage to its end, no stop. Ledger seq 14: verdict **Failed**,
+   `result_sha256` `438cc499…797e`.
+2. **Criteria:** C1a Passed (D1's records reclaimed at least 3,231 of
+   2,382 needed in the refusal's 1,425 s bracket, natural recovery); C1b
+   Passed (23,820 of 23,820); C2 Passed; C3a Passed (60 probes); C4
+   Passed; C5 Passed (130,260 keys, no scrub finding). **C3b Failed**:
+   "gateway0 above warning in stage 6". All 27,000 stage-6 PUTs were
+   acknowledged, none refused; the gateway's admission state, sampled 360
+   times in stage 6, was 0 (355), 1 (4) and **2, throttled (1)**, at
+   3,637 s into stage 6 (06:38:46Z).
+3. **What the evidence shows of that sample:**
+   - every node had 873–949 MiB of 1,024 MiB available; the controller's
+     backpressure was 0; the gateway's throttled and rejected counters
+     did not move;
+   - the controller's passes stalled: its health pass took 27.9 s and GC
+     18.5 s (otherwise 0.03–0.4 s and 0.15 s), GC's 30 s cadence broke
+     (06:37:47Z to 06:38:36Z), the next reclaim pass took 41 s; its CPU
+     time barely moved during the stall;
+   - the gateway's request latencies rose from about 6 ms to up to 8.4 s
+     from 06:38:00Z to 06:38:50Z, its throughput falling from about 100 to
+     4 requests per 10 s: the whole data path waited;
+   - v0.4.0's gateway (`cluster/admission.rs`) treats an admission record
+     unchanged beyond its TTL (`RECORD_TTL_MS` 30 s) as at least
+     throttled: the stale record, not capacity, made state 2;
+   - the stall's cause is not established: FoundationDB's traces of that
+     time were rotated out before collection (the kept files begin about
+     08:07Z), the kernel logs of the three hosts show nothing, the nodes'
+     logs show ordinary compaction. The three VMs share one
+     virtualisation host.
+   - CAP1's and CAP2's stage 6 never went above 1.
+4. **Verdict as recorded:** under the plan's C3b rule the run is Failed;
+   no rule is changed by this record. Slots used: 4 of 5 (M1, CAP1, CAP2,
+   S1); r110-c6-plan.md §4 has no second S. The run directory stays on
+   HOST_B. The maintainer decides what follows.
