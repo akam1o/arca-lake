@@ -110,6 +110,15 @@ ACCT_REVISION = {"record": ACCT_RECORD, "phases": ["P1", "P2"], "needs": "the co
 # CAP2 and S1 only (r110-next-plan.md §15, after r110-c6's CAP1).
 CLOSURE_RECORD = "2026-12-20, cohort accounting: RC bounded by the run's closure"
 CLOSURE_REVISION = {"record": CLOSURE_RECORD, "term": "RC", "needs": "a quiet end of the run"}
+# A CAP re-judged after its capped logs were collected whole (r110-next-plan.md
+# §15, after r110-c6's CAP2): r110-c6's CAP runs only, the same judge, the
+# result in its own file and its own verdict line.
+REJUDGE_RECORD = "2026-12-21, r110-c6: a CAP re-judged once its capped logs are collected whole"
+REJUDGED_FILE = "rejudged-result.json"
+CAPPED = re.compile(r"(.+): capped at (\d+) bytes \(its last bytes saved\)")
+# The collection limits r110-c6's CAP2 and S1 run under (§15 "the gate after
+# M": the gateway's log at S's scale, about 109 MB).
+MIN_LOG_CAP, MIN_LOG_TOTAL = 256 << 20, 512 << 20
 # The fifth campaign (docs/verification/r110-c5-plan.md; the user's decisions
 # of 2026-12-12): its own M on the candidate H′, CAP up to twice under the
 # cohort accounting revision, S1; five slots at most, none returned.
@@ -1336,7 +1345,9 @@ def verdict(entries, run_id):
     if not vs or not d:
         return None
     v = vs[-1]
-    p = os.path.join(d, "result.json")
+    # A re-judged CAP's line names its own result (``rejudge``).
+    name = REJUDGED_FILE if "rejudge" in v and campaign_of(run_id) == CAMPAIGN6 else "result.json"
+    p = os.path.join(d, name)
     if v.get("result_sha256") is None:
         return v.get("outcome") if not os.path.exists(p) and v.get("outcome") not in (
             judge.PASSED, COMPLETE) else None
@@ -1806,6 +1817,132 @@ def close(cfg):
         rec = {"event": "verdict", "run_id": run_id, "outcome": outcome, "result_sha256": sha, "closed": True}
         _append(path, entries, shas, rec)
         return rec
+
+
+def check_rejudge(entries, run_id, d):
+    """r110-c6's CAP re-judged (``REJUDGE_RECORD``): its one verdict line
+    Incomplete with its ``result.json``; nothing in that result missing but
+    the evidence, whose only failure is the collection's, every entry of
+    which (the timeline's whole list, not the result's first five) a log
+    capped; the run's collection now complete, each of those logs saved
+    whole (the saved copy hashed again, its sha256 the one the collection
+    recorded for the host's file) and its capped copy its last bytes; and the same judge (``cap.judge_cap``) on the saved evidence
+    giving that result, but for the evidence, Complete. Returns ``(the
+    re-judged result, its rejudge record)``; raises ``Refused``."""
+    from . import accounting, cap
+    if campaign_of(run_id) != CAMPAIGN6 or kind(run_id) != CAP:
+        raise Refused(f"rejudge: {CAMPAIGN6}'s CAP runs only")
+    r = runs(entries).get(run_id)
+    if not r or "run" not in r["commands"] or r["evidence_dir"] != d:
+        raise Refused(f"{run_id} has no run contact with its evidence at {d}")
+    vs = [e for e in entries if e["event"] == "verdict" and e["run_id"] == run_id]
+    if len(vs) != 1 or vs[0].get("outcome") != INCOMPLETE or not vs[0].get("result_sha256") or "closed" in vs[0]:
+        raise Refused(f"{run_id}: one verdict line, Incomplete with its result.json, and never re-judged")
+    try:
+        with open(os.path.join(d, "result.json"), "rb") as f:
+            raw = f.read()
+        res = json.loads(raw)
+        saved = common.read_json(os.path.join(d, "config.json"))
+        tl = common.read_json(os.path.join(d, "timeline.json"))
+        samples = common.read_json(os.path.join(d, "samples.json"))
+        records = common.read_json(os.path.join(d, "ledger.json"))
+        with open(os.path.join(d, "private", "manifest.json"), "rb") as f:
+            man_raw = f.read()
+        man = json.loads(man_raw)
+    except (OSError, ValueError) as e:
+        raise Refused(f"{run_id}'s evidence not read: {e}") from None
+    if _sha(raw) != vs[0]["result_sha256"] or res.get("outcome") != INCOMPLETE:
+        raise Refused(f"{run_id}'s result.json is not the one the attempt ledger recorded")
+    cfg = saved.get("config") or {}
+    if cfg.get("run_id") != run_id:
+        raise Refused(f"{run_id}'s config.json is another run's")
+    # The collection's whole list, as the driver wrote it at the run's end;
+    # the result's failure is built from its first five (driver.Run).
+    he = tl.get("host_evidence") if isinstance(tl.get("host_evidence"), dict) else {}
+    inc = he.get("incomplete")
+    items = [CAPPED.fullmatch(x) if isinstance(x, str) else None for x in inc] if isinstance(inc, list) else []
+    if not items or not all(items) or set(he) != {"complete", "attempt", "files", "incomplete"} \
+            or he.get("complete") is not False:
+        raise Refused("rejudge: an evidence failure other than a capped log (the collection's list: "
+                      f"{inc!r})"[:300])
+    capped = {m.group(1): int(m.group(2)) for m in items}
+    fails = [f"host_evidence: incomplete: {inc[:5]}"]
+    if res.get("evidence_failures") != fails:
+        raise Refused(f"rejudge: an evidence failure other than a capped log: {res.get('evidence_failures')!r}"[:300])
+    if res.get("findings") != [] or res.get("stop") is not None \
+            or res.get("missing") != ["evidence: " + "; ".join(fails)[:300]]:
+        raise Refused("rejudge: only when the evidence's capped logs are all that is missing (no finding, no stop)")
+    if man.get("complete") is not True or man.get("incomplete") or man.get("errors") or man.get("run_id") != run_id:
+        raise Refused(f"{run_id}'s collection is not complete")
+    files = {x.get("path"): x for x in man.get("files", [])}
+    logs = []
+    for p, n in sorted(capped.items()):
+        x = files.get(p) or {}
+        if x.get("capped") is not False or x.get("saved_from") != 0 or x.get("verified") is not True \
+                or x.get("saved_sha256") != x.get("sha256") or x.get("saved_bytes") != x.get("size") \
+                or not x.get("size", 0) > n:
+            raise Refused(f"rejudge: {p} not saved whole by the collection")
+        try:
+            whole = open(os.path.join(d, "private", "host", *p.split("/")), "rb").read()
+            sup = os.path.join(d, "private", "superseded")
+            copies = [os.path.join(sup, a, *p.split("/")) for a in sorted(os.listdir(sup))]
+            copies = [open(c, "rb").read() for c in copies if os.path.isfile(c)]
+        except OSError as e:
+            raise Refused(f"rejudge: {p}'s saved copies not read: {e}") from None
+        if _sha(whole) != x["sha256"] or len(whole) != x["size"]:
+            raise Refused(f"rejudge: {p}'s saved copy is not the host's file")
+        if not copies or any(len(c) != n or not whole.endswith(c) for c in copies):
+            raise Refused(f"rejudge: {p}'s capped copy is not the last bytes of the file saved whole")
+        logs.append({"path": p, "sha256": x["sha256"], "size": x["size"], "capped_at": n})
+    nodes = tuple(f"node{i}" for i in range(cfg["settings"]["nodes"]))
+    try:
+        again = cap.judge_cap(samples, records, tl, res["stop"], cfg, nodes, ("gateway0",),
+                              accounting.read_smoke(d) if cap.accounted(cfg) else None)
+    except Exception as e:  # noqa: BLE001 - not judged again: not re-judged
+        raise Refused(f"rejudge: not judged again: {type(e).__name__}: {e}"[:300]) from None
+    if tl.get("binary"):
+        again["binary"] = tl["binary"]
+    norm = lambda x: json.loads(json.dumps(x, sort_keys=True, default=str))  # noqa: E731
+    rest = lambda x: {k: v for k, v in x.items() if k not in ("outcome", "missing", "evidence_failures")}  # noqa: E731
+    if again.get("outcome") != COMPLETE or again.get("missing") != [] or norm(rest(again)) != norm(rest(res)):
+        raise Refused("rejudge: the judge on the saved evidence does not give the recorded result Complete "
+                      f"(outcome {again.get('outcome')}, missing {again.get('missing')})"[:300])
+    rec = {"record": REJUDGE_RECORD, "from_result_sha256": vs[0]["result_sha256"],
+           "manifest_sha256": _sha(man_raw), "logs": logs}
+    return dict(again, rejudged=rec), rec
+
+
+def rejudge(cfg):
+    """``check_rejudge`` under the ledger's lock: the re-judged result
+    written (``REJUDGED_FILE``, created once, beside the original) and its
+    verdict line appended, naming it. Returns the line."""
+    path, run_id = cfg["attempt_ledger"], cfg["run_id"]
+    with locked(path):
+        entries, shas = read(path, campaign=campaign_of(run_id))
+        d = (runs(entries).get(run_id) or {}).get("evidence_dir")
+        new, rec = check_rejudge(entries, run_id, d)
+        data = json.dumps(new, indent=1, sort_keys=True).encode()
+        p = os.path.join(d, REJUDGED_FILE)
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            # Written by an attempt that ended before its line: the same
+            # bytes (the judge is deterministic) are taken, never others.
+            with open(p, "rb") as f:
+                if f.read() != data:
+                    raise Refused(f"{p} exists and is not this re-judgment: refused") from None
+            fd = None
+        if fd is not None:
+            try:
+                os.write(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        common.fsync_dir(d)
+        line = {"event": "verdict", "run_id": run_id, "outcome": COMPLETE, "result_sha256": _sha(data),
+                "rejudge": rec}
+        _append(path, entries, shas, line)
+        return line
 
 
 def known(cfg, run_id):

@@ -2117,7 +2117,7 @@ def main(argv=None, now=None, cluster_factory=None):
     p.add_argument("command", nargs="?", default="check", choices=["check", "preflight", "run", "collect", "teardown",
                                                                  "init-ledger", "close",
                                                                  "repair-orphan-sidecar", "build-candidate",
-                                                                 "derive-s"])
+                                                                 "derive-s", "rejudge"])
     p.add_argument("config")
     p.add_argument("--approval")
     p.add_argument("--execute", action="store_true")
@@ -2169,6 +2169,17 @@ def main(argv=None, now=None, cluster_factory=None):
                           "stages": [{k: v for k, v in s.items() if k != "steps"} | {
                               "steps": [st["kind"] for st in s["steps"]]} for s in stages(cfg)]}, indent=1))
         print("check only: nothing contacted. Connecting needs an approval and --execute.", file=sys.stderr)
+        return 0
+    if a.command == "rejudge":
+        # Local only (r110-next-plan.md §15, after r110-c6's CAP2): a CAP of
+        # r110-c6 whose only failure was a log capped at collection,
+        # re-judged once its collection is complete (``campaign.rejudge``).
+        try:
+            out = c3.rejudge(cfg)
+        except (OSError, c3.Refused) as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps(out, indent=1))
         return 0
     if a.command in ("init-ledger", "close", "repair-orphan-sidecar"):
         # The third campaign's attempt ledger (local only, no host): created
@@ -2223,6 +2234,12 @@ def main(argv=None, now=None, cluster_factory=None):
         print(f"{a.command} needs --evidence (the evidence root: the campaign's runs and preflights are read and "
               f"saved there; the host's evidence under <root>/{cfg['run_id']} before anything on the host is "
               "removed)", file=sys.stderr)
+        return 2
+    if a.command in ("run", "collect", "teardown") and c3.closure_run(cfg["run_id"]) \
+            and not (collect_kw.get("log_cap", 0) >= c3.MIN_LOG_CAP and collect_kw.get("total_cap", 0) >= c3.MIN_LOG_TOTAL):
+        # r110-c6's CAP2 and S1: the collection limits of S's scale (§15).
+        print(f"not approved: {cfg['run_id']} needs --log-cap of at least 256M and --log-total-cap of at least 512M",
+              file=sys.stderr)
         return 2
     now = now or datetime.datetime.now(datetime.timezone.utc)
     campaign = a.command in ("preflight", "run") and (campaign_run(cfg["run_id"]) is not None or third)
