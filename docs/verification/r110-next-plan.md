@@ -4067,3 +4067,33 @@ r110-c3, r110-c4 and r110-c5 stay closed.
    re-judgment of CAP2 run on HOST_C (one ledger line), the gate after M1
    and CAP2 computed, S1's configuration and approval prepared and
    checked offline, then the maintainer's go before S1's preflight.
+
+### 2026-12-21, r110-c6: CAP2 re-judged Complete; the gate's row 8 fixed (no run)
+
+1. **Tools pin** `4ab90954` (#240), HOST_C `tools-4ab90954/`, wrapper
+   `run-driver-4ab90954.sh`, `tools_sha256`
+   `c5adc5f81206478a73239dc50ea4f55bc0c50adcbb5202ec2eedad3cbd757cff`
+   (the same computed locally).
+2. **CAP2 re-judged** (2026-12-21 00:33Z, `driver.py rejudge`): ledger
+   seq 11, verdict Complete, `rejudged-result.json` sha256
+   `77ab416d…8104`, from `result.json` `4c59e8fe…9c6` (kept unchanged);
+   the gateway's log 91,148,869 bytes, sha256 `95965eea…630`, capped at
+   67,108,864 before.
+3. **The gate after M1 and CAP2** (tools `4ab90954`, S1's configuration
+   `r110-c6-s1-20261221T003456Z`, a capacity identity mapping with no run:
+   r110-c6's preflights record their own identity): **NOT MET**, row 8
+   alone not evaluable (`s1_headroom`: "S1 writes elsewhere than CAP2
+   read"); rows 1–7 and 9–15, B1–B3 and the CAP row PASS. Cause: a latent
+   tools bug, the gate requiring S1's `local_dir` to be CAP2's while the
+   driver creates each run's own exclusively; no earlier campaign reached
+   S1's gate.
+4. **The maintainer's choice** (2026-12-21): S1's `local_dir` taken as a
+   sibling of CAP2's under the same parent, on the file system CAP2's
+   preflight read (PR #241); the capacity formula and floors unchanged.
+   Independent review: no blocking issue, its should-fix items addressed;
+   the new mutation entries all killed. On the real evidence (diagnostic,
+   a scratch copy): the gate MET, row 8's S1 headroom 168.6 GB left on
+   HOST_C against a 42.1 GB floor, HOST_B's data mount passing.
+5. **Next:** PR #241 merged, the tools pinned again, the gate's record
+   computed with them, S1's approval prepared and checked offline, then
+   the maintainer's go before S1's preflight.
