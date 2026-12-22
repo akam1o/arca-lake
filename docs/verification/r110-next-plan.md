@@ -4296,3 +4296,23 @@ No host contact.
    among them (slot 1, seq 2). The maintainer approved the run; launched
    16:14Z with `--log-cap 256M --log-total-cap 3G`, `hostio` on all three
    hosts.
+
+### 2026-12-22, r110-c7: M1 Complete, CAP1 launched (record only)
+
+1. **M1** `r110-c7-m1-20261221T161344Z`: **Complete** (ledger seq 4), no
+   missing evidence, no evidence failure, no stop; the host's evidence
+   whole at the first collection (111 files). R_b = 105,876, as r110-c6
+   M1's, so S's values are r110-c6's (L0 63,525, D1 7,940, L1 31,762,
+   max_live 127,050).
+2. **`hostio` in M1:** about 6,600 one-second samples per host, no
+   unparsed line, no gap over 3 s, empty standard error, every session
+   stopped by the driver before the collection; no slow-disk interval on
+   any host and no stage-6 sample above `warning` (evidence only, D17a).
+3. **CAP1** `r110-c7-cap1-20261222T002204Z`: r110-c6 CAP1's configuration
+   with r110-c7's names and paths and the closure (`cohort_closure`, as
+   r110-c6 CAP2's; r110-c7 requires it on every CAP and S run). Preflight
+   on 2026-12-22 00:22Z passed its 24 checks (slot 2); the maintainer
+   approved the run; launched 00:25Z with `--log-cap 256M
+   --log-total-cap 3G`, `hostio` on all three hosts.
+4. M1's run directory on HOST_B is kept for now, as r110-c6's; it is
+   removed only after asking.
