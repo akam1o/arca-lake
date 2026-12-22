@@ -4339,3 +4339,22 @@ No host contact.
    ID and paths. Preflight at 14:57Z passed its 24 checks (slot 3); the
    maintainer approved the run; launched 15:08Z with `--log-cap 256M
    --log-total-cap 3G`, `hostio` on all three hosts.
+
+### 2026-12-22, r110-c7: S1 Passed (record only)
+
+1. **S1** `r110-c7-s1-20261222T145700Z`: **Passed** (ledger verdict,
+   `result.json` sha256 `e9fd10c3…`), 15:08–22:36Z (7.46 h). Every
+   criterion passed: C1a (refusal 1,365 s, ended by natural recovery), C1b,
+   C2, C3a (60 probes), C3b (27,000 of 27,000 PUTs acknowledged, no stage-6
+   sample above `warning`), C4, C5 (no scrub error); nothing forbidden, no
+   stop, no evidence failure; the host's evidence whole at the first
+   collection (140 files).
+2. **`hostio` in S1** (evidence only, D17a): about 26,860 samples per
+   host, no gap over 3 s. HOST_A and HOST_B slowed together several times
+   in stages 3 and 4 (15:30, 15:59, 16:10 for 22 s, 16:30, 17:58 for 27 s;
+   await up to about 140 ms against medians of 1.0–1.4 ms, HOST_B's data
+   disk too), HOST_C only marginally (5 s, at most 5 ms). None fell in
+   stage 6 (19:15–20:45Z).
+3. With M1 and CAP1 Complete and the gate `MET`, this is R-110's pass for
+   the v0.4.0 archive under r110-c7-plan.md. The run directories on HOST_B
+   are kept until the maintainer decides on their removal.
