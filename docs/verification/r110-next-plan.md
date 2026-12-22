@@ -4316,3 +4316,26 @@ No host contact.
    --log-total-cap 3G`, `hostio` on all three hosts.
 4. M1's run directory on HOST_B is kept for now, as r110-c6's; it is
    removed only after asking.
+
+### 2026-12-22, r110-c7: CAP1 Complete, the gate MET, S1 launched (record only)
+
+1. **CAP1** `r110-c7-cap1-20261222T002204Z`: **Complete** after 7.45 h,
+   no missing evidence, no evidence failure, no stop; the host's evidence
+   whole at the first collection (140 files); no stage-6 sample above
+   `warning`.
+2. **`hostio` in CAP1** (evidence only, D17a): about 26,800 samples per
+   host, no gap over 3 s. HOST_A and HOST_B slowed at the same time at
+   06:37:06–06:37:12Z and 06:41:21–06:41:30Z (await up to 100–130 ms
+   against a median of about 1.4 ms; HOST_B's data disk too at 06:41Z),
+   HOST_C did not; HOST_B alone once at 03:17Z (5 s, 53 ms). The times
+   match r110-c6 S1's stall (06:39–06:42Z), which points to a daily task
+   on the shared storage around 06:37Z. S1 was started so that it ends
+   well before that time.
+3. **The gate after M1 and CAP1:** `MET`, every row passing (record
+   `gate-m1-cap1-1399d4b1.json`, sha256 `40054f4e…`); row 6 3,708,979,432
+   against S1's FoundationDB directory cap of 3,711,503,209 (as r110-c6's),
+   row 7 10.15 GB against 12 GiB.
+4. **S1** `r110-c7-s1-20261222T145700Z`: CAP1's configuration with its run
+   ID and paths. Preflight at 14:57Z passed its 24 checks (slot 3); the
+   maintainer approved the run; launched 15:08Z with `--log-cap 256M
+   --log-total-cap 3G`, `hostio` on all three hosts.
