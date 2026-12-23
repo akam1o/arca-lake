@@ -4371,10 +4371,11 @@ No host contact.
    archive: C1a to C5 at the record-bound step with r110-c6's rules
    (refusal-first stage 4, D1 = 3/40 R_b, the cohort accounting and the
    closure). **R-110 stays open (Medium).**
-2. **The shared storage, for later campaigns:** in CAP1 and S1, HOST_A
-   and HOST_B slowed together for 5–27 s at a time, up to about 140 ms
-   await, HOST_C barely; at 06:37Z and 06:41Z on 2026-12-22 as at
-   r110-c6 S1's stall. S1's stage 6 fell outside every such interval. Its
+2. **The shared storage, for later campaigns:** HOST_A and HOST_B
+   slowed together for about 6–27 s at a time, up to about 140 ms await,
+   HOST_C barely: in CAP1 at 06:37Z and 06:41Z on 2026-12-22 (the time of
+   r110-c6 S1's stall), in S1 at 15:30–17:58Z (stages 3 and 4). S1's
+   stage 6 fell outside every such interval. Its
    pass does not show that C3b holds through one.
 3. **Run directories removed** at the maintainer's decision of
    2026-12-23: on HOST_B, `/mnt/arca-fdb/r110-c6-{m1,cap1,cap2,s1}-*` and
