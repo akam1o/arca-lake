@@ -1,4 +1,4 @@
-# R-110, a seventh campaign: plan (approved)
+# R-110, a seventh campaign: plan (approved; closed 2026-12-23, S1 Passed)
 
 Status: **approved by the user on 2026-12-21** with D16a, D17a and D18a
 (this text as merged in #244; r110-next-plan.md §15 "2026-12-21, r110-c7
