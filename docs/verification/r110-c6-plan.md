@@ -4,7 +4,10 @@ Status: **approved by the user on 2026-12-20** (this text as merged in
 #236; r110-next-plan.md §15 "2026-12-20, a sixth campaign r110-c6"). No
 run and no host contact for it yet. Written 2026-12-20 on the
 refusal-first work of [r110-refusal-first-p1.md](r110-refusal-first-p1.md)
-(merged in #235, main `8c3d92e6`). R-110 stays open.
+(merged in #235, main `8c3d92e6`). R-110 stays open. **Closed
+2026-12-21:** M1 and CAP2 Complete, S1 Failed on C3b during a stall of
+the shared storage under all three VMs (r110-next-plan.md §15 "r110-c6
+closed"); followed by [r110-c7](r110-c7-plan.md).
 
 It follows [r110-c5-plan.md](r110-c5-plan.md) (closed 2026-12-13 after M1
 and CAP1) and changes only what §1 names. Everything not stated here is as

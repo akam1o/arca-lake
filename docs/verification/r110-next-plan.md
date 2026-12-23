@@ -4358,3 +4358,27 @@ No host contact.
 3. With M1 and CAP1 Complete and the gate `MET`, this is R-110's pass for
    the v0.4.0 archive under r110-c7-plan.md. The run directories on HOST_B
    are kept until the maintainer decides on their removal.
+
+### 2026-12-23, r110-c7: what S1's pass verifies; run directories removed (record only)
+
+1. **Correction to "r110-c7: S1 Passed", item 3.** That item called S1's
+   result "R-110's pass for the v0.4.0 archive". By §2, a Passed S
+   verifies the **record-bound small-object step** (about 10⁵ objects,
+   sized by the busiest node), **not R-110**: R-110 can be reconsidered
+   only after L (10⁶ objects, designed in
+   [r110-l-design.md](r110-l-design.md), not approved, not run), and the
+   limits of §12 stay. What r110-c7 verifies, on the published v0.4.0
+   archive: C1a to C5 at the record-bound step with r110-c6's rules
+   (refusal-first stage 4, D1 = 3/40 R_b, the cohort accounting and the
+   closure). **R-110 stays open (Medium).**
+2. **The shared storage, for later campaigns:** in CAP1 and S1, HOST_A
+   and HOST_B slowed together for 5–27 s at a time, up to about 140 ms
+   await, HOST_C barely; at 06:37Z and 06:41Z on 2026-12-22 as at
+   r110-c6 S1's stall. S1's stage 6 fell outside every such interval. Its
+   pass does not show that C3b holds through one.
+3. **Run directories removed** at the maintainer's decision of
+   2026-12-23: on HOST_B, `/mnt/arca-fdb/r110-c6-{m1,cap1,cap2,s1}-*` and
+   `/mnt/arca-fdb/r110-c7-{m1,cap1,s1}-*` (no process of them running;
+   data mount 99 GB free afterwards). The evidence, ledgers, configurations
+   and approvals of r110-c6 and r110-c7 are kept on HOST_C under
+   `~/r110-dev/r110-c6-operator/` and `~/r110-dev/r110-c7-operator/`.

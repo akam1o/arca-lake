@@ -30,7 +30,7 @@ Two related engineering priorities can proceed in parallel:
 
 | Priority | Next work | How we decide what ships |
 | --- | --- | --- |
-| Recover space under pressure (Phase 4.1, R-110) | Review the [small-object test order](docs/verification/r110-stage4.md), then retest at about 100,000 objects. | Show separately that reclamation progresses while writes are refused and that the backlog drains afterward. Use the result to decide whether to attempt one million objects. |
+| Recover space under pressure (Phase 4.1, R-110) | The retest at about 100,000 objects [passed on the v0.4.0 archive](docs/verification/r110-c7-plan.md) (r110-c7, 2026-12-22). Next: decide whether to plan the [one-million-object step](docs/verification/r110-l-design.md). | Show separately that reclamation progresses while writes are refused and that the backlog drains afterward. Use the result to decide whether to attempt one million objects. |
 | Find where tiering pays off (T2–T3) | The [12 GiB crossover](benchmarks/reports/2026-12-15-crossover.md#repeat-with-12-gib-per-node) improved range reads in both orders with normal admission. Write latency still varied substantially. Compare a single tier, read-through cache and durable migration with separate foreground traffic. | Keep the 4 MiB default while baseline PUT latency varies. Accept a change only if it improves reads within preset limits on unrelated GET and PUT latency. |
 
 [Waiting for each speculative fill](benchmarks/reports/2026-12-15-reader-window.md)

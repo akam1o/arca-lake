@@ -81,7 +81,7 @@ the environments described in their reports.
    R-110 unresolved; [r110-c5](../verification/r110-c5-plan.md) closed
    after its M1 and CAP1, both Complete, with S not run because S's
    stage-4 order cannot judge C1 at small objects
-   ([next-plan](../verification/r110-next-plan.md) §15 "2026-12-13, r110-c5: M1 and CAP1 Complete; S's stage 4 cannot judge C1 at 1 KiB; r110-c5 closed (R-110 unresolved)"); the 10⁶-object step is [designed, not
+   ([next-plan](../verification/r110-next-plan.md) §15 "2026-12-13, r110-c5: M1 and CAP1 Complete; S's stage 4 cannot judge C1 at 1 KiB; r110-c5 closed (R-110 unresolved)"); [r110-c6](../verification/r110-c6-plan.md) closed with S1 Failed on C3b during a stall of the shared VM storage; [r110-c7](../verification/r110-c7-plan.md)'s S1 **Passed** C1a to C5 on the v0.4.0 archive (2026-12-22), which verifies the record-bound small-object step (about 10⁵ objects), not R-110 ([next-plan](../verification/r110-next-plan.md) §15 "r110-c7: what S1's pass verifies"); the 10⁶-object step is [designed, not
    run](../verification/r110-l-design.md).* The
    implementation uses batched read-only
    judgments per listing page, bounded parallelism, settle time from the
