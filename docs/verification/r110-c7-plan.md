@@ -1,11 +1,12 @@
-# R-110, a seventh campaign: plan (approved)
+# R-110, a seventh campaign: plan (approved; closed 2026-12-23, S1 Passed)
 
 Status: **approved by the user on 2026-12-21** with D16a, D17a and D18a
 (this text as merged in #244; r110-next-plan.md §15 "2026-12-21, r110-c7
 planned" and "r110-c7 approved"). Written 2026-12-21 after
 r110-c6 closed with S1 Failed on C3b (r110-next-plan.md §15, "r110-c6 S1:
 Failed", "r110-c6 closed", "S1's stall: the shared storage under all three
-VMs"). **Run 2026-12-21 to 2026-12-22:** M1 and CAP1 Complete, the gate
+VMs"). **Run 2026-12-21 to 2026-12-22, closed 2026-12-23** (r110-next-plan.md §15
+"2026-12-23, r110-c7 closed"): M1 and CAP1 Complete, the gate
 `MET`, S1 **Passed** every criterion on the v0.4.0 archive
 (r110-next-plan.md §15 "r110-c7: S1 Passed" and "what S1's pass
 verifies"). That verifies the record-bound small-object step, not R-110

@@ -4383,3 +4383,13 @@ No host contact.
    data mount 99 GB free afterwards). The evidence, ledgers, configurations
    and approvals of r110-c6 and r110-c7 are kept on HOST_C under
    `~/r110-dev/r110-c6-operator/` and `~/r110-dev/r110-c7-operator/`.
+
+### 2026-12-23, r110-c7 closed (the record-bound step Passed; R-110 open; no run)
+
+The maintainer's decision of 2026-12-23: **r110-c7 is closed** with S1
+Passed (§15 "2026-12-22, r110-c7: S1 Passed" and "2026-12-23, r110-c7:
+what S1's pass verifies"). Slots 4 and 5 (M2, CAP2) are not used, and no
+further run is made under r110-c7-plan.md; its ledger is kept on HOST_C
+as the record. The record-bound small-object step is verified on the
+v0.4.0 archive; R-110 stays open (Medium) until the 10⁶-object step L,
+which needs its own plan and approval ([r110-l-design.md](r110-l-design.md)).
