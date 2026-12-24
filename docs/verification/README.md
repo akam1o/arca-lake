@@ -19,6 +19,7 @@ reports for reproduction details and the boundaries of each conclusion.
 | [R-110: seventh campaign plan](r110-c7-plan.md) | r110-c7: r110-c6's rules with per-host disk sampling (evidence only); M1 and CAP1 Complete, the gate MET, S1 Passed C1a to C5 on the v0.4.0 archive: the record-bound step verified, R-110 open until L (r110-next-plan.md §15 "r110-c7: what S1's pass verifies") |
 | [R-110: stage 4](r110-stage4.md) | Offline CAP timing diagnostic and proposed S trial order; R-110 remains open |
 | [R-110: L design](r110-l-design.md) | The 10⁶-object step: placement options with their capacity, load, time, tooling and risks; for approval, not run |
+| [R-110: L plan](r110-l-plan.md) | The 10⁶-object step on S's placement (O1), refusal-first with stage 4's D1 = 3/80 R_b, at most four runs (LM1, LM2, LCAP1, L1); draft for approval, not run |
 | [Representative-workload performance plan](performance-plan.md) | Workloads covering each size class and operation, baselines from earlier reports, A/B reporting rules; for approval, not run; separate from R-110 |
 | [0.2.0: R-110 campaign plan](0.2.0-r110-plan.md) | At most three new main runs of plan version 3 on the 0.2.0 binary, with the amendments for its scrub classes, strict write ownership and commit queue; the three runs were made |
 | [0.2.0: R-110 campaign results](0.2.0-r110-results.md) | Run 3 on the 0.2.0 release binary Passed every criterion (small-allotment step only; R-110 stays open); run 1 Inconclusive and run 2 not judged, both on a superseded candidate, for causes outside the product |
