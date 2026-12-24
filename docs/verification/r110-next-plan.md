@@ -4393,3 +4393,17 @@ further run is made under r110-c7-plan.md; its ledger is kept on HOST_C
 as the record. The record-bound small-object step is verified on the
 v0.4.0 archive; R-110 stays open (Medium) until the 10⁶-object step L,
 which needs its own plan and approval ([r110-l-design.md](r110-l-design.md)).
+
+### 2026-12-25, L: the maintainer's decisions and a draft plan (no run)
+
+The maintainer's decisions of 2026-12-25 on [r110-l-design.md](r110-l-design.md)
+§0.7, each its recommendation: **D1 O1** (every test process on HOST_B,
+the operator on HOST_C), D2 (10⁶ objects at the refusal), D3 (100/s in
+one 24 h window), D4 (an L CAP kept), D5 (S's churn), D8 (the reconcile
+cycle recorded only), D9 (the snapshot cap kept), D10 (at most four
+counted runs, about 58 h), D11 (S's absolute limits in bytes), **D13 for
+L: refusal-first with D1 = 3/80 R_b**, and **D19: a fixed start** after
+the daily stall near 06:37Z with C3b unchanged. From them, the draft
+[r110-l-plan.md](r110-l-plan.md), for approval, with one decision open
+(D20, the candidate; proposed: the v0.4.0 archive). No tooling is
+changed and no host is contacted before that plan is approved (its §9).
