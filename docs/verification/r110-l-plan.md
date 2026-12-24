@@ -10,8 +10,8 @@ never by moving a value after a result was seen.
 
 Conventions as in r110-next-plan.md: **E** an estimate with its source and
 the measurement that replaces it, **P** a proposed value that binds once
-this plan is approved. "D1" alone is the decision on placement; the
-identified deletes of stage 4 are written "stage 4's D1" where the two
+this plan is approved. Decision D1 (placement) and stage 4's D1 (the
+identified deletes) share a name; the text says "stage 4's D1" where they
 could be confused.
 
 ## 1. What L verifies, and what it does not
@@ -37,7 +37,7 @@ Decided by the maintainer on 2026-12-25 (r110-l-design.md §0.7):
 | --- | --- | --- |
 | D1 | placement and layout | **O1**: S's layout and placement, every test process on HOST_B, the operator on HOST_C, nothing of the test on HOST_A; **O2** only by a plan change after LM (r110-l-design.md §0.7) |
 | D2 | what "10⁶" means | 10⁶ objects at the refusal, about 10⁶ records on node0 and node1 |
-| D3 | rate and window | 100 requests/s in one window of at most 24 h, conditional on LM's M4. If LM shows 100/s cannot be held, the campaign stops at the pre-LCAP1 check (§5) and goes back to the maintainer with the design's three ways (a smaller L, a longer window under a new rule, or no L on these hosts; r110-l-design.md §6) |
+| D3 | rate and window | 100 requests/s in one window of at most 24 h, conditional on LM's M4 |
 | D4 | an L CAP before L1 | kept (LCAP1) |
 | D5 | churn | S's, 5 PUT + 5 DELETE per second |
 | D8 | the reconcile cycle | recorded, not judged |
@@ -46,6 +46,12 @@ Decided by the maintainer on 2026-12-25 (r110-l-design.md §0.7):
 | D11 | C4's and C2's limits at 8 GiB | **S's absolute limits in bytes** (C4: 10.7 MB/h and 107 MB per node; C2's reclaimable bound at S's scale): nothing loosened |
 | D13 (L) | stage 4 and its D1 | r110-c6's refusal-first order with **stage 4's D1 = 3/80 R_b** (one reclaim pass covers about 20 % of D1, S's share), chosen from the design's options |
 | D19 | the shared storage (R14) | **a fixed start** just after the daily stall near 06:37Z, chosen from the design's options; C3b unchanged, the other stalls recorded by `hostio` (evidence only, as r110-c7's D17a); a run that fails on a stall fails |
+
+The plan's reading of D3 (P): LM's M4 is a row of the pre-LCAP1 check
+(§5), the rate held at 100/s within the bucket's limits; if it is not met,
+the campaign stops there and goes back to the maintainer with the
+design's three ways (a smaller L, a longer window under a new rule, or no
+L on these hosts; r110-l-design.md §6).
 
 Carried from the design, not asked: D6 (the operator on HOST_C), D7
 (failure domain `node`, as S), D12 (superseded by the refusal-first
@@ -128,9 +134,10 @@ ledger, evidence root and approvals on HOST_C.
 ## 5. The gate
 
 **Before LCAP1** (P, new): the rows LM alone can compute, each `MET` from
-LM's evidence, with the same formulas as below: row 6, row 7 with B3, row
-10, rows 11 and 12 at LM's rates, the operator's memory (§7, L-T5) and
-the trace limit (below). Anything unknown is not met. It keeps a 20 h
+LM's evidence, with the formulas below and LM's terms only: M4 (100/s
+held, D3), row 6, row 7 with B3, row
+10, rows 11 and 12 at LM's rates, the operator's memory (§7, L-T5), the
+trace limit (below) and the evidence's size within its cap (§6). Anything unknown is not met. It keeps a 20 h
 L-scale run from starting on a host LM already shows short.
 
 **After LCAP1** (before L1): S's gate (r110-next-plan.md §6.4, as amended
@@ -140,11 +147,9 @@ LM:
 
 - **row 6**: ceil(1.5 × (the private FoundationDB's data at R_b + its
   traces to 20 h)), as S's form, within 6 GiB and L1's FoundationDB
-  directory cap. If M7's trace rate does not fit both the traces of the
-  whole run and the data within that cap, the row is not met, unless a
-  shorter trace limit (the traces' loss of coverage for part of the run,
-  against r110-c7's observation) is accepted as a recorded plan change
-  before LCAP1;
+  directory cap. P, decided now: if M7's trace rate does not fit the
+  traces of the whole run with the data within that cap, the row is not
+  met (no shorter trace limit is chosen after LM);
 - **row 7 and B3**: the test directories on HOST_B (four nodes at 8 GiB,
   row 6, the load's files and the evidence) within HOST_B's space above
   its floor and L1's cap (§6);
@@ -152,8 +157,9 @@ LM:
   2 GiB. **P, a gate-row change less conservative than S's row 10, fixed
   before LM and never changed after.** S's row 10 takes each process
   linear from zero by its driver; at L, with a fixed baseline per process,
-  that form overstates (on r110-c7's points it gives about 5.4–6.6 GB
-  against about 5.44 GB, r110-l-design.md §0.4). L's form: each process's
+  that form overstates (about 6.6 GB on r110-c7 S1's peaks, and about
+  5.4 GB for an LM at 2 × 10⁵ on the design's estimate, against about
+  5.44 GB; r110-l-design.md §0.4). L's form: each process's
   peak along the line through LM's points at 10⁵ and 2 × 10⁵ objects,
   along its own axis (the nodes, the FoundationDB, the controller and the
   gateway by objects; the load by attempts), with a slope never below that
@@ -191,8 +197,12 @@ LM:
     (`campaign.TEST_DIR_EXTRA`) and the driver's own check the allotments
     plus 3 GiB; both move with L-T6;
   - the run maximum 20 h and the stage maxima of r110-l-design.md §5.3,
-    which after LM may only go down; the evidence cap 10 GiB; any host's
-    reboot ends the run.
+    which after LM may only go down; **the evidence cap, P 16 GiB**: about
+    8 GB of logs, ledger and samples (r110-l-design.md §8), the
+    FoundationDB's traces up to their limit (about 5.5 GB at most, §0.4
+    there) and `hostio`'s files (about 0.1 GB), checked before LCAP1 (§5);
+    HOST_C keeps about twice that on its 166 GB root; any host's reboot
+    ends the run.
 - **The watchdog's load rule** (`max_load_per_cpu` 4.0) is kept. Whether a
   stall of the shared storage raises the load average past it is read
   from r110-c7's evidence before LM; any loosening is decided on that
@@ -208,10 +218,10 @@ check, merged and pinned before LM (r110-l-design.md §0.6, §9):
 | --- | --- |
 | L-T1 | campaign `r110-l`: name, run IDs, ledger, the four slots of §4 (no CAP2 rule), its place in every campaign-keyed rule (`STAGE4_ORDER`, `OBSERVED`, `S_FRACTIONS_BY_CAMPAIGN` with stage 4's D1 = 3/80, the cohort accounting, the closure, the collection minimums) and the pre-LCAP1 check of §5 in LCAP1's claim |
 | L-T4 | the load at L's rate, burst and concurrency, and without its quadratic scan of the live list (`load.py`) |
-| L-T5 | the ledger never read whole: the load's verification, the driver's stage-4 reads (`remote.ledger_records`, `hold_ledger_complete`), the cohort accounting, the judge and `derive-s`; P: the load at most 0.3 GB and the operator's processes at most 1 GiB, which LM checks |
+| L-T5 | the ledger never read whole: the load's verification, the driver's stage-4 reads (`remote.ledger_records`, `hold_ledger_complete`), the cohort accounting, the judge and `derive-s`; P: the load at most 0.3 GB and the operator's processes at most 1 GiB, with tests that show the memory does not grow with the ledger's length, and LM checks it |
 | L-T6 | L's values from the approved configuration, refusing others: the fractions, ceilings and `budget.CEILINGS` for `r110-l` (100/s, burst 25, concurrency 32, 3.9 × 10⁶ attempts, 2 GiB, live set 1.32 × 10⁶, 20 h), the step rates, the stage maxima, the 8 GiB allotment (today only 1 GiB or 768 MiB are accepted), `TEST_DIR_EXTRA` and the driver's directory check (§6), the FoundationDB's `--cache-memory` and trace limit (`FDB_MAX_LOGS`), D19's latest start; the attempt model at L |
 | L-T8 | the gate before LCAP1 and after it with §5's rows: row 10's formula, row 6's form, row 7's 12 GiB and B3's limit at L, and the gate's S constants (`M_MAX_OBJECTS`, `M_MAX_LIVE`, `S_HOURS`) at L's |
-| L-T9 | collection at L's sizes: log caps, total and deadline from LM's M9 (`MIN_LOG_TOTAL7`, `COLLECT_S7` at L's), with `hostio`'s files (about 22 h on three hosts), within the 10 GiB evidence cap |
+| L-T9 | collection at L's sizes: log caps and total from LM's M9 (`MIN_LOG_TOTAL7` at L's), the deadline (`COLLECT_S7`) at most 1.5 h (P: if M9 needs more, the pre-LCAP1 check is not met), with `hostio`'s files (about 22 h on three hosts) and the FoundationDB's traces, within the evidence cap (§6) |
 | L-T10 | the GC snapshot and backlog at L's sizes: bases on an untruncated snapshot; the backlog's 200,000 cap read as a lower bound |
 | L-T13 | the judgement values at 8 GiB: `allotment_bytes` at 8 GiB with C4's and C2's limits pinned at S's bytes (D11); the judge refuses any other combination |
 
@@ -237,7 +247,8 @@ preflight and smoke about 1 h: **about 14–16.5 h** a run.
 | **LM1 → LCAP1 → L1** | | **about 39–43 h**, in three windows, plus review between runs |
 | at most four runs | | about 45–49 h (D10's 58 h is the bound) |
 
-Evidence about 6–8 GB per L-scale run, kept about twice on HOST_C (166 GB
+Evidence about 6–8 GB per L-scale run plus the FoundationDB's traces (up
+to about 5.5 GB), within the 16 GiB cap, kept about twice on HOST_C (166 GB
 free on its root). No cloud resource; host time only.
 
 ## 9. Before any host contact
@@ -278,7 +289,7 @@ As r110-l-design.md §10 and §0, in particular:
   L1 with nothing wrong in the product; a stall that stops the run through
   the watchdog ends it Incomplete or Inconclusive.
 - **The FoundationDB's traces** (row 6): if their rate at 100/s does not
-  fit the cap with the data, either the gate is not met or part of the
-  run's traces is lost by a recorded plan change.
+  fit the cap with the data, the gate is not met and the campaign stops
+  before LCAP1 or L1.
 - **One virtualisation host** (R1): no outage since about 2026-12-09; one
   outage in a 20 h run ends it, its slot used.
