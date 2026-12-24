@@ -8,12 +8,158 @@ choose. It is not a plan: L needs its own plan, its own tooling changes
 (§9) and its own approval after its preconditions (§2) hold. Nothing here
 moves a value of r110-next-plan.md, r110-c5-plan.md or a running campaign.
 
+Status 2026-12-25: **revised after r110-c7, still not approved, not run**;
+§0 records what changed since 2026-12-13 and supersedes the sections it
+names where they differ. The rest of the text is kept as written.
+
 Conventions, as in r110-next-plan.md: **E** is an estimate derived from a
 named source and not measured for L; each names what replaces it. **P** is
 a proposed value: it binds only once a plan for L is approved. A value
 that is neither is quoted from the named source. "Unmeasured" means no
 document in the repository measured it; the measurement that would is
 named.
+
+## 0. What changed since 2026-12-13 (after r110-c6 and r110-c7)
+
+Sources: r110-next-plan.md §15 from "2026-12-20, a sixth campaign
+r110-c6" to "2026-12-23, r110-c7 closed"; [r110-c6-plan.md](r110-c6-plan.md);
+[r110-c7-plan.md](r110-c7-plan.md); r110-c7's evidence on HOST_C (read
+2026-12-25, no run); the hosts' figures read on 2026-12-25 (`df`, `free`,
+boot IDs; no process started).
+
+### 0.1 Preconditions (§2)
+
+| # | 2026-12-13 | 2026-12-25 |
+| --- | --- | --- |
+| 1 | S's stage-4 order cannot judge C1 at 1 KiB | **holds**: stage 4 refusal-first (the fill to the refusal, D1 under it, the hold, the quiet point within C1b's deadline) and D1 = 3/40 R_b, with P1R and row 13a for the CAP, reviewed and used by r110-c6 and r110-c7 (L-T14 done) |
+| 2 | no S Passed | **holds**: r110-c7 S1 Passed C1a–C5 on that order, on the published v0.4.0 archive (2026-12-22) |
+| 3 | M, CAP and S measurements reviewed | **partly**: §0.4 reads r110-c7's figures; the full dated record is a step of L's plan |
+| 4 | §9's tooling | open; the list is shorter with O1 (§0.5) |
+| 5 | the hosts | re-read: §0.2; the c5, c6 and c7 run directories are removed |
+| 6 | the maintainer's decisions | open (§0.6) |
+
+### 0.2 The hosts on 2026-12-25
+
+The data mounts are now **113.8 GB** each (not 33.5 GB), so the free-space
+floor on them is 20 %, 22.76 GB (max(10 GiB, 20 %)).
+
+| Host | Data mount free | Above the floor | Root free | Memory available |
+| --- | --- | --- | --- | --- |
+| HOST_A | 92.34 GB | 69.58 GB | 188.3 GB | 7.24 GB |
+| HOST_B | 106.23 GB | 83.47 GB | 192.1 GB | 7.24 GB |
+| HOST_C | 80.98 GB | 58.22 GB | 166.4 GB | 7.31 GB |
+
+- **Outages**: all three VMs up 15 days 16 h on 2026-12-25 (no reboot
+  since about 2026-12-09, the BIOS update); R1's rate of §3 is from the
+  record before it.
+- **The shared storage (new risk R14)**: the three VMs' disks slow
+  together for seconds at a time. r110-c6 S1 failed C3b on one such stall
+  in stage 6 (06:39–06:42Z); r110-c7's `hostio` (evidence only) saw
+  HOST_A and HOST_B slow together for about 6–27 s, up to about 140 ms
+  await against medians of 1.0–1.4 ms, twice in CAP1 (06:37Z, 06:41Z) and
+  five times in S1's 7.5 h (all in stages 3 and 4, at 20 requests/s).
+  C3b is unchanged (D17a of r110-c7), so at L such a stall in stage 6 can
+  fail the run with nothing wrong in the product, and L writes at about
+  five times S's rate.
+
+### 0.3 Disk: every option now fits
+
+§4.4's needs against §0.2's space above the floor:
+
+| Option | HOST_A | HOST_B | HOST_C | Fits (disk) |
+| --- | --- | --- | --- | --- |
+| **O1** (S's placement: everything on HOST_B) | — | 45.09 / 83.47 (margin 38.38) | operator only | **yes** (was no) |
+| O1d | — | 36.51 / 83.47 | — | yes |
+| O2 | 16.11 / 69.58 | 12.88 / 83.47 | 18.25 / 58.22 | yes |
+| O3 | 16.11 / 69.58 | 12.88 / 83.47 | 9.66 / 58.22 | yes |
+
+Disk no longer chooses the placement; memory, CPU and the tooling do.
+
+### 0.4 Memory from r110-c7's peaks (E, replaces §4.5's per-process guesses)
+
+Peak RSS sampled in r110-c7 M1 (live set at most 2 × 10⁴, about 7 × 10⁴
+attempts) and S1 (live set at most 127,050, about 446,000 attempts), and a
+line through the two, taken to L's ceilings (live set 1.32 × 10⁶, 3.40 ×
+10⁶ attempts). Two points, so an estimate for LM's M3 to replace:
+
+| Process | M1 | S1 | Per unit | L (E) |
+| --- | --- | --- | --- | --- |
+| node0, node1 (a record per object) | 60 MB | 108 MB | 0.45 KB per live record | about 0.64 GB each |
+| node2, node3 (about half) | 40–44 MB | 92 MB | as above | about 0.34 GB each |
+| private FoundationDB | 128 MB | 167 MB | 0.36 KB per live object | about 0.60 GB; the gate counts it with its 1 GiB cache, about 1.1 GB (its `--memory` 3 GiB is a kill limit) |
+| controller | 89 MB | 98 MB | — | about 0.2 GB |
+| gateway | 50 MB | 51 MB | — | about 0.05 GB |
+| **load** | 131 MB | **684 MB** | 1.47 KB per attempt | **about 5.0 GB** today: `Load.verify` reads the whole ledger |
+| sampler | 32 MB | 32 MB | — | 0.03 GB |
+
+- **L-T5 is required for every option**: the load alone at L would take
+  about 5.0 GB, near HOST_B's whole limit (available less 2 GiB, about
+  5.09 GB). With a streaming verification (P: at most 0.3 GB), the sum for
+  **O1** on HOST_B is about 1.96 (nodes) + 1.1 + 0.2 + 0.05 + 0.3 + 0.03 +
+  0.27 (the processes not sampled, as gate row 10) ≈ **3.9 GB against
+  5.09 GB**: it fits by about 1.2 GB on this estimate. O2 and O3 spread it.
+- The private FoundationDB's data file showed 218 MB allocated in every
+  r110-c7 run (preallocated), so its size at 10⁶ is still unmeasured
+  (§4.3): LM's M7 decides it; its traces stay within `--maxlogssize`
+  2 GiB (r110-c7's tools).
+- CPU at 100 requests/s with every process on one host's 4 CPUs is
+  unmeasured (M4).
+
+### 0.5 D1 and C1 at L under r110-c6's rules
+
+D1 is now 3/40 of R_b (r110-c6 D14a): **about 75,000 deletes at L**
+(225,000 records), 82,500 at the ceiling, instead of §5.1's 150,000.
+
+- **D12 settles without L-T12**: at 100/s, D1 takes 750 s (825 s at the
+  ceiling), plus S's allowance of 75 s, below the 1,200 s before any
+  record can be reclaimed, so none of D1's records is reclaimed before its
+  last delete and the judge's count from `d1_done_ms` loses nothing.
+- **C1b**: 225,000 records by 3,000 s after D1's last delete; eligible from
+  about 540 s after it, so about 91 records/s on average, inside the
+  107–213/s measured under pressure (§5.5). E → LCAP.
+- **C1a**: 10 % of D1's records (22,500) reclaimed inside the refusal; the
+  refusal must last about one reclaim pass past the first eligibility, as
+  r110-c6 sized it at S (r110-c7 S1's refusal: 1,365 s, ended by natural
+  recovery). E → LCAP's row 13a at L's scale.
+
+### 0.6 The tooling, by option (§9)
+
+| Change | O1 | O2 / O3 |
+| --- | --- | --- |
+| L-T1 campaign, L-T6 values, L-T8 gate, L-T9 collection, L-T10 snapshot | needed | needed |
+| L-T4 load (rate, burst, concurrency) | needed (one gateway endpoint) | needed (several endpoints) |
+| **L-T5 streaming verification** | **needed** (§0.4) | **needed** |
+| L-T13 judgement values at 8 GiB (D11) | needed | needed |
+| L-T2 placement, L-T3 guards per host, L-T11 every gateway | not needed | needed |
+| **L-T7 clocks across hosts** | not needed | needed, **with a revision of the cohort accounting's bound** (it is proved for one host only, and S's C1a and C1b read it since r110-c6) |
+| L-T12 D1's counting | not needed (§0.5) | not needed |
+| L-T14 stage 4's order | done (r110-c6) | done |
+
+### 0.7 Recommendation, revised (supersedes §12 where they differ)
+
+**O1, conditional on LM**: S's layout and S's placement (every test
+process on HOST_B, the operator on HOST_C), four 8 GiB nodes, 100/s, burst
+25, concurrency 32, r110-c6's rules (refusal-first, D1 = 3/40 R_b, the
+cohort accounting and the closure), r110-c7's observation (`hostio`,
+`--maxlogssize`), the campaign LM1 → (LM2) → LCAP1 → L1.
+
+Why: with the larger mounts it fits on disk with 38 GB to spare; it keeps
+S's whole shape, so L changes only the scale and the rate; it needs about
+half of §9's tooling and none of the cross-host work, the cohort bound's
+revision above all. Its open points: HOST_B's memory (about 1.2 GB of
+margin on §0.4's estimate, after L-T5), its CPU at 100/s (M4), the
+FoundationDB at 10⁶ (M7), and R14. **O2** is the fallback if LM shows
+HOST_B's memory or CPU short; it then needs L-T2, L-T3, L-T7 with the
+bound's revision, and L-T11.
+
+What has to be decided before a plan for L is written (§11, as revised):
+D1 (O1 or O2), D3 (100/s in one 24 h window), D4 (LCAP kept), D5 (S's
+churn), D8 (the reconcile cycle recorded only), D9 (the snapshot cap
+kept), D10 (at most four counted runs, about 58 h of host time), D11
+(S's absolute limits in bytes), and, new, **D19: R14** — C3b unchanged
+with the stall recorded by `hostio` (as r110-c7), or a reviewed rule
+change before LM. D6, D7 and D13 keep their recommendation; D12 is settled
+by §0.5.
 
 ## 1. What L verifies, and what it does not
 
