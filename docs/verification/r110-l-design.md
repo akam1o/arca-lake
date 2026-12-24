@@ -65,8 +65,11 @@ free-space floor is 20 %, 22.76 GB (max(10 GiB, 20 %)). The roots are
   - C3b is unchanged (r110-c7's D17a): a stall in stage 6 can fail L with
     nothing wrong in the product, and L writes at about five times S's
     rate;
-  - **scheduling cannot keep L's stage 6 clear of 06:37Z**: a 16–20 h run
-    crosses that time, and stage 6's start is uncertain by hours;
+  - **scheduling avoids the daily event only**: the run with its drain
+    and collection (about 17.6–19.4 h) fits between two 06:37Z events if
+    it starts just after one (a fixed start the plan has to accept), but
+    the other stalls, as r110-c7 S1's at 15:30–17:58Z, are not tied to a
+    time;
   - **the watchdog's load rule**: `max_load_per_cpu` 4.0
     (`benchmarks/linux/r110/watchdog.py`) reads the load average, which
     counts threads waiting on I/O; with every process and 32 load workers
@@ -120,15 +123,21 @@ M3 to replace.
   on the two-point line.
 - **The gate's own formula is stricter**: row 10 (`gate.py`) takes each
   process linear from zero and FoundationDB with its 1 GiB cache; on
-  r110-c7 S1's peaks that gives about 6.6 GB at L with L-T5, and from an
-  LM at 2 × 10⁵ objects about 5.4 GB, at the limit. Which form L's gate
+  r110-c7 S1's peaks that gives about 6.6 GB at L, and from an LM at
+  2 × 10⁵ objects about 5.4 GB, at the limit, both with the load held at
+  0.3 GB. Today's row 10 also scales the load linearly by attempts, which
+  even with a streaming verification adds about 0.9–1.7 GB more, so the
+  gate is above the limit unless L-T8 changes the load's term too. Which form L's gate
   uses is L-T8's (a plan decision, never loosened after LM). **HOST_B's
   memory is O1's main open risk.**
 - **The operator's memory on HOST_C**: the driver reads the whole ledger
   in stage 4 (`remote.ledger_records`, `hold_ledger_complete`), and the
-  cohort accounting and the judge read every ledger whole; at L that is
-  about 1 × 10⁶ attempts by stage 4 and 3.9 × 10⁶ at the end (1.5–2 GB of
-  ledger), not estimated here: L-T5 covers these reads too (§0.6).
+  cohort accounting and the judge read every ledger whole. At the load's
+  1.47 KB per parsed attempt, the driver's stage-4 read (about 1 × 10⁶
+  attempts) takes about 1.5 GB, and the judge's and the accounting's at
+  3.9 × 10⁶ attempts about 5.7 GB, against HOST_C's 7,311 MiB available
+  less its floors and the driver's and the watchdog's own memory: the
+  operator's side of L-T5 is as necessary as the load's (§0.6).
 - The private FoundationDB's data file showed 218 MB allocated in every
   r110-c7 run (preallocated), so its size at 10⁶ is still unmeasured
   (§4.3): LM's M7 decides it.
@@ -171,9 +180,10 @@ At D1 = 3/40 R_b (r110-c6 D14a), L's D1 is **about 75,000 deletes**
   allowance, so within 1,125 s) needs about **200 records/s** at 3/40
   (225,000 records), the top of the 107–213/s measured under pressure
   (§5.5), and about 100/s at 3/80. Row 14 (C1b's 3,000 s from D1's last
-  acknowledgement) needs about 91/s on average at 3/40 (eligible from
-  about 540 s after it), below the measured range; 46/s at 3/80. Row 13
-  gates L1.
+  acknowledgement, less the 75 s allowance) needs about 91–94/s on
+  average at 3/40 (eligible from about 540 s after it), below the
+  measured range; about 54–56/s at 3/80 (D1 375 s, eligible from about
+  915 s after it). Row 13 gates L1.
 
 ### 0.6 The tooling, by option (§9)
 
@@ -192,12 +202,13 @@ At D1 = 3/40 R_b (r110-c6 D14a), L's D1 is **about 75,000 deletes**
 | L-T14 stage 4's order | the code exists (r110-c6); L's D13 is open (§0.5) | as O1 |
 
 O1 needs 8 of the 13 open items of this table and none of the cross-host
-work; O2 and O3 need all of them.
+work; O2 needs all of them, O3 all but the multi-gateway refusal-first
+item if it runs one gateway.
 
 ### 0.7 Time, recommendation and decisions (supersede §6 and §12 where they differ)
 
 **Time**: §5.3 and §6 were written for the old order. Under refusal-first
-stage 4 is the fill to the refusal (about R_b − L0, 400,000–420,000 PUTs,
+stage 4 is the fill to the refusal (about 380,000–420,000 PUTs: the refusal comes near 96 % of R_b,
 about 2.3 h at 50/s), D1 (750 s at 3/40, 375 s at 3/80), then the hold
 and the quiet point within 3,000 s of D1's end: about 3.3 h instead of
 4.0 h. Stage 5's deletes include the fill's keys; it is recomputed in L's
@@ -219,7 +230,12 @@ points: **HOST_B's memory** (0.3–1.4 GB of margin on the two-point line
 after L-T5, and the gate's own formula above the limit, §0.4), its CPU at
 100/s (M4), the FoundationDB at 10⁶ (M7), C1a's margin (§0.5) and R14.
 **O2** is the fallback if LM shows HOST_B's memory or CPU short, with all
-of §0.6's items; if neither fits, L does not run on these hosts.
+of §0.6's items; on §0.4's figures HOST_A's share in O2 (FoundationDB
+0.6–1.7 GB, node0 0.64, the controller 0.2, a gateway 0.05, about 0.3 for
+the sampler and the processes not sampled) is about 1.8–2.9 GB against
+about 5.44 GB, which closes §4.5's "not shown" for HOST_A on the
+two-point line, pending LM (`free` already counts the system
+FoundationDB). If neither fits, L does not run on these hosts.
 
 Decisions before a plan for L is written (§11, as revised): **D1** (O1 or
 O2), **D2** (what "10⁶" means; with O1, 10⁶ objects at the refusal and
@@ -228,7 +244,7 @@ about 10⁶ records on node0 and node1), **D3** (100/s in one 24 h window),
 only), **D9** (the snapshot cap kept), **D10** (at most four counted runs,
 about 58 h of host time), **D11** (S's absolute limits in bytes), **D13
 for L** (D1 = 3/40 as S, or 3/80 R_b for S's per-pass share, or another
-reviewed order), and, new, following r110-c7's D16–D18, **D19: R14** (C3b
+reviewed order), and, new, following r110-c7's D16–D18, **D19: R14** (a fixed start just after 06:37Z or not; C3b
 unchanged with the stalls recorded by `hostio`, as r110-c7; or a reviewed
 rule change before LM). D6 and D7 keep their recommendation; D12 is
 superseded (§0.5).
