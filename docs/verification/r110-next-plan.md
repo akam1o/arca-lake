@@ -4410,3 +4410,16 @@ approval, with one decision open (D20, the candidate; proposed: the v0.4.0
 archive) and its P values for approval (D19's hours among them). No
 tooling is changed and no host is contacted before that plan is approved
 (its §9).
+
+### 2026-12-25, L approved (no run)
+
+The maintainer approved [r110-l-plan.md](r110-l-plan.md) on 2026-12-25 as
+merged in #253 (main `74865df7`): **D20, the published v0.4.0 archive**
+(sha256 `8677a633…d312`); D19's hours (LCAP1 and L1 start between 06:45Z
+and 08:30Z); and every P value as written, among them row 10's formula
+(less conservative than S's, fixed before LM), the check before LCAP1,
+the test-directory cap of 46 GiB on HOST_B, the evidence cap of 16 GiB,
+no LCAP2, LM's scale and the step rates. Next, before any host contact
+(its §9): the dated record of r110-c7's measurements, then the tooling
+changes L-T1, L-T4, L-T5, L-T6, L-T8, L-T9, L-T10 and L-T13, each its own
+reviewed PR. Every preflight and run waits for the maintainer's go.
