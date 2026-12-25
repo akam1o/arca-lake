@@ -4549,27 +4549,50 @@ is the next change. No host contact; no rule changed.
    took 966 MB, about 1.1 KB per record; L's 3.46 × 10⁶ attempts would take
    about 9 GB.
 2. **The verification in parts:** `ledger.complete_end` checks every line
-   (its CRC) up to the ledger's last complete line, once, line by line;
-   `ledger.expected_part` then reads those lines again for the writes
-   (PUT, DELETE) of one part's keys and their outcomes only, and gives
-   `ledger.expected` of them (one function computes both). The load reads
-   the ledger in parts of about 20,000 keys (a key's part by its CRC-32),
-   verifies each part's keys, and adds up the results (`parts` in the
-   step's result). The lines are those before the verification began, as
-   the whole read was; the checks and the result fields are unchanged. At
-   L about 50 parts, each a pass over the file.
-3. **One entry per key:** each key's version and whether it may exist are
-   one entry (`version << 1 | may exist`) instead of a dict's and a set's,
-   and a key's lock exists only while an operation holds or waits for it
-   (one at a time per key, as before). On a local count at L's 1.32 × 10⁶
-   live keys: the key names 75 MB, their entries 31 MB, the live order
-   90 MB, the set and the locks removed 67 and 105 MB; with a part of the
-   verification (about 23 MB) about 0.22 GB before the interpreter. LM's
-   M3 measures it.
+   (its CRC and its JSON, as `ledger.read` does) up to the ledger's last
+   complete line, line by line, within the size read under the ledger's
+   lock when the verification starts (so the probe's line being written is
+   no torn tail). `ledger.expected_parts` then reads those lines once and
+   writes each part's writes (PUT, DELETE) and their outcomes to a file of
+   its own in the load's run directory, then gives `ledger.expected` of
+   each part from its file alone (one function computes both), removing
+   each file once read and the directory at the end. The load uses parts of
+   about 20,000 keys (a key's part by its CRC-32), verifies each part's
+   keys in turn, and adds up the results (`parts` in the step's result).
+   The lines are those before the verification began, as the whole read
+   was; the checks and the result fields are unchanged; a verification
+   stopped or past its deadline sends nothing more and only counts the
+   parts left (`complete` false, as before). Timed on r110-c7 S1's ledger
+   (175 MB, HOST_C, read only): the check 2.8 s, the split 3.4 s, all 7
+   parts (about 18,600 keys each) 4.1 s, peak RSS 45 MB; about 70 s at L's
+   ten times the size, inside stage 7's maximum (L-T6's). The parts' files
+   hold one short line per write and outcome while they exist.
+3. **The load's own memory:** each key's version and whether it may exist
+   are one entry (`version << 1 | may exist`) instead of a dict's and a
+   set's; a key's lock exists only while an operation holds or waits for it
+   (one at a time per key, as before); a step's keys are no longer copied
+   into `status.json` (their number is), and a delete step neither copies
+   its keys nor makes sets of them. The entries are kept for every key ever
+   written, not only the live ones (at L about 1.3–1.5 × 10⁶). On a local
+   count at 1.32 × 10⁶ keys: the key names 75 MB, their entries 31 MB, the
+   live order 90 MB (the set and the locks removed: 67 and 105 MB); with a
+   part of the verification about 0.22 GB before the interpreter, and the
+   largest delete step's list (stage 5, about 690,000 keys, about 45 MB
+   while it runs) on top. That is at P's 0.3 GB with little margin: LM's
+   M3 measures it, at stage 5 and stage 7.
 4. **Tests:** the parts together equal the whole ledger's expected state
    on a random ledger (every outcome, late outcomes, retries, other
-   requests, misleading error texts); lines after the end, a torn tail and
-   a corrupt line; one part's peak memory the same (about 0.23 MB) on a
-   ledger ten times longer, where the whole parse grew from 17 to 173 MB;
-   the verification in 8 parts against a fake S3; the per-key entry and
-   locks.
+   requests, misleading error texts), each key in its own part and each
+   part's file gone once read; lines after the end, a size inside a line,
+   a torn tail, a corrupt line and a line that is not JSON; the Python
+   heap's peak about the same (1.6 and 3.7 MB, all parts kept) on a ledger
+   ten times longer where the whole parse grew from 18 to 183 MB (what stays
+   is a part's keys and the writes still without an outcome); the
+   verification in 8 parts against a fake S3, and stopped in its first
+   part (every key counted, nothing more sent, the ledger read twice: the
+   check and the split); the per-key entry and locks; a step's keys out of
+   the status.
+5. Reviewed independently once: no blocking finding; the should-fix
+   findings addressed (one pass instead of one per part, stopped parts only
+   counted, the JSON checked, the load's memory beyond the verification
+   named).

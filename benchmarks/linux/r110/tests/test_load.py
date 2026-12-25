@@ -817,9 +817,15 @@ class Process(Base):
             with open(os.path.join(ctl, f"{n:06d}.json"), "w") as f:
                 json.dump(s, f)
         from r110 import load
-        rc = load.main(["run", "--run-dir", self.dir, "--endpoint", srv.url, "--object-size", "512",
-                        "--limits", json.dumps({"rate_per_s": 20})])
+        seen = []
+        real = load.write_status
+        with mock.patch.object(load, "write_status", lambda d, st: seen.append(st["running"]) or real(d, st)):
+            rc = load.main(["run", "--run-dir", self.dir, "--endpoint", srv.url, "--object-size", "512",
+                            "--limits", json.dumps({"rate_per_s": 20})])
         self.assertEqual(rc, 0)
+        # A step's keys as their number only (L-T5).
+        self.assertIn({"kind": "put", "keys_n": 1}, seen)
+        self.assertFalse(any("keys" in r for r in seen if r))
         st = common.read_json(os.path.join(self.dir, "status.json"))
         self.assertEqual(st["exit"], "finished")
         self.assertEqual(st["steps"][2]["result"]["ok"], 1)
@@ -1142,10 +1148,11 @@ class LScale(Base):
 
 
 
-def random_ledger(path, keys, ops, seed=1):
+def random_ledger(path, keys, ops, seed=1, lost=1):
     """A ledger as the load writes it: PUTs, DELETEs and GETs of ``keys``
-    keys with every kind of outcome (some none), the bucket's and a list's
-    requests, checks, and outcomes that come later than other intents."""
+    keys with every kind of outcome (``lost`` in 9 none), the bucket's and a
+    list's requests, checks, and outcomes that come later than other
+    intents."""
     import random
     rng = random.Random(seed)
     versions, op, lines, late = {}, 0, [], []
@@ -1161,6 +1168,8 @@ def random_ledger(path, keys, ops, seed=1):
                 rec.update(version=v, sha256=f"{rng.getrandbits(64):016x}")
             lines.append(ledger._line(rec))
             result = rng.choice(("ack", "ack", "ack", "refused", "unknown", "not-sent", "found", "missing", None))
+            if result is None and rng.random() >= lost:
+                result = "ack"
             out = {"type": "outcome", "op_id": op, "attempt": attempt, "status": 200, "result": result,
                    "wall_ms": op, "seconds": 0.1, "rate_wait_s": 0.0, "concurrency_wait_s": 0.0}
             if rng.random() < 0.05:
@@ -1180,6 +1189,17 @@ class StreamedLedger(Base):
     """L-T5 (r110-l-plan.md §7): the verification reads the ledger line by
     line, in parts of keys, as ``ledger.expected`` of the whole ledger."""
 
+    def parts(self, p, end, n):
+        work = os.path.join(self.dir, f"work-{n}")
+        os.mkdir(work)
+        out = []
+        for j, st, un in ledger.expected_parts(p, end, n, work):
+            # A part's file is gone once read.
+            self.assertEqual(sorted(os.listdir(work)), sorted(f"{i}.jsonl" for i in range(j + 1, n)))
+            out.append((j, st, un))
+        self.assertFalse(os.path.exists(work))
+        return out
+
     def test_the_parts_together_are_the_whole(self):
         p = os.path.join(self.dir, "l.jsonl")
         random_ledger(p, 300, 3000)
@@ -1187,14 +1207,15 @@ class StreamedLedger(Base):
         whole = ledger.expected(recs)
         end, torn2 = ledger.complete_end(p)
         self.assertEqual((end, torn2), (os.path.getsize(p), None))
-        for parts in (1, 2, 7):
+        for n in (1, 2, 7):
             state, unresolved = {}, []
-            for j in range(parts):
-                st, un = ledger.expected_part(p, end, lambda k: zlib.crc32(k.encode()) % parts == j)
-                self.assertFalse(set(st) & set(state))
+            got = self.parts(p, end, n)
+            self.assertEqual([j for j, *_ in got], list(range(n)))
+            for j, st, un in got:
+                self.assertEqual({ledger.part_of(k, n) for k in st} - {j}, set())
                 state.update(st)
                 unresolved += un
-            with self.subTest(parts=parts):
+            with self.subTest(parts=n):
                 self.assertEqual(state, whole[0])
                 self.assertEqual(sorted(unresolved), sorted(whole[1]))
         self.assertGreater(len(whole[1]), 10)
@@ -1203,44 +1224,56 @@ class StreamedLedger(Base):
     def test_lines_after_the_end_are_not_read(self):
         p = os.path.join(self.dir, "l.jsonl")
         random_ledger(p, 50, 300)
+        size = os.path.getsize(p)
         end, _ = ledger.complete_end(p)
-        before = ledger.expected_part(p, end, lambda k: True)
+        before = self.parts(p, end, 1)
         with open(p, "a") as f:
             f.write(ledger._line({"type": "intent", "op_id": 10_000, "attempt": 1, "op": "PUT", "key": "zz",
                                   "version": 1, "sha256": "x"}))
             f.write('0000 {"type":"outc')
-        self.assertEqual(ledger.expected_part(p, end, lambda k: True), before)
+        self.assertEqual(self.parts(p, end, 1), before)
+        # Within the size read before: the same end, no torn tail.
+        self.assertEqual(ledger.complete_end(p, size), (end, None))
+        # A size inside a line: that line torn.
+        self.assertEqual(ledger.complete_end(p, size + 5)[0], end)
+        self.assertIsNotNone(ledger.complete_end(p, size + 5)[1])
         end2, torn = ledger.complete_end(p)
         self.assertGreater(end2, end)
         self.assertEqual(torn, '0000 {"type":"outc')
-        self.assertIn("zz", ledger.expected_part(p, end2, lambda k: True)[0])
+        self.assertIn("zz", self.parts(p, end2, 1)[0][1])
 
     def test_a_corrupt_line_is_an_error(self):
-        p = os.path.join(self.dir, "l.jsonl")
-        random_ledger(p, 20, 50)
-        with open(p, "a") as f:
-            f.write('deadbeef {"type":"intent"}\n' + ledger._line({"a": 1}))
-        with self.assertRaisesRegex(ledger.LedgerFailure, "corrupt"):
-            ledger.complete_end(p)
+        for bad in ('deadbeef {"type":"intent"}\n', f"{zlib.crc32(b'not json'):08x} not json\n"):
+            p = os.path.join(self.dir, "l.jsonl")
+            random_ledger(p, 20, 50)
+            with open(p, "a") as f:
+                f.write(bad + ledger._line({"a": 1}))
+            with self.subTest(bad=bad), self.assertRaisesRegex(ledger.LedgerFailure, "corrupt"):
+                ledger.complete_end(p)
 
     def test_a_parts_memory_does_not_grow_with_the_ledger(self):
-        """The same 200 keys read from a ledger of 2,000 keys and one of
-        20,000: about the same peak (the whole ledger's parse grows ten
-        times)."""
+        """The same 2,000 keys in 10 parts from a ledger of 6,000 operations
+        and of 60,000 (few without an outcome, as the load's): about the same
+        peak of the Python heap, where the whole ledger's parse grows ten
+        times. What stays is a part's keys and the writes still without an
+        outcome."""
         import tracemalloc
         peaks = []
-        for keys in (2_000, 20_000):
-            p = os.path.join(self.dir, f"l{keys}.jsonl")
-            random_ledger(p, keys, keys * 3)
+        for ops in (6_000, 60_000):
+            p = os.path.join(self.dir, f"l{ops}.jsonl")
+            random_ledger(p, 2_000, ops, lost=0.002)
             end, _ = ledger.complete_end(p)
-            want = {f"k{i:06d}" for i in range(200)}
+            work = os.path.join(self.dir, f"w{ops}")
+            os.mkdir(work)
             tracemalloc.start()
             try:
-                st, _ = ledger.expected_part(p, end, want.__contains__)
+                n = 0
+                for _j, st, _un in ledger.expected_parts(p, end, 10, work):
+                    n = max(n, len(st))
                 peaks.append(tracemalloc.get_traced_memory()[1])
             finally:
                 tracemalloc.stop()
-            self.assertGreater(len(st), 100)
+            self.assertGreater(n, 150)
         self.assertLess(peaks[1], 2 * peaks[0], peaks)
 
     def test_the_verification_in_parts(self):
@@ -1266,6 +1299,33 @@ class StreamedLedger(Base):
         self.assertEqual(sorted(checks), [f"k{i:02d}" for i in range(50)])
         self.assertTrue(out["complete"])
         self.assertEqual(ld.stop_reason, "integrity-violation")
+        self.assertEqual([n for n in os.listdir(self.dir) if n.startswith("verify-parts-")], [])
+
+    def test_a_verification_stopped_in_its_first_part_counts_the_rest(self):
+        """Stopped during part 0 of 8: nothing more sent, every key still
+        counted (``complete`` false), the ledger read once."""
+        c = fakes.Scripted(common.FakeClock(), fakes.ok)
+        ld = self.load(c, {"max_live": 1000})
+        ld.step({"kind": "put", "keys": [f"k{i:02d}" for i in range(50)]})
+        sent, reads = len(c.sent), []
+        real_open = open
+
+        def counting(path, *a, **k):
+            if path == ld.ledger.path and a[:1] == ("rb",):
+                reads.append(1)
+            return real_open(path, *a, **k)
+        orig = ld.attempt
+
+        def stop_after_two(*a, **k):
+            if len(c.sent) - sent >= 2:
+                ld.stop("operator")
+            return orig(*a, **k)
+        with mock.patch("r110.load.VERIFY_PART_KEYS", 7), mock.patch.object(ld, "attempt", stop_after_two), \
+                mock.patch("builtins.open", counting):
+            out = ld.verify("7")
+        self.assertEqual((out["parts"], out["keys"], out["complete"]), (8, 50, False))
+        self.assertLessEqual(len(c.sent) - sent, 2 + budget.DEFAULTS["concurrency"])
+        self.assertEqual(len(reads), 2)  # complete_end, then the one pass
 
 
 class KeyBookkeeping(Base):
@@ -1284,6 +1344,15 @@ class KeyBookkeeping(Base):
         self.assertEqual({"a", "b", "c"} - ld.may_exist, {"b", "c"})
         ld.step({"kind": "put", "keys": ["b"]})
         self.assertEqual(ld._keys["b"], 2 << 1 | 1)
+
+    def test_a_keys_lock_is_given_back_after_an_exception(self):
+        ld = self.load(fakes.Scripted(common.FakeClock(), fakes.ok))
+        with self.assertRaises(RuntimeError):
+            with ld._key_lock("k"):
+                raise RuntimeError("inside")
+        self.assertEqual(ld._key_locks, {})
+        with ld._key_lock("k"):
+            self.assertEqual(ld._key_locks["k"][1], 1)
 
     def test_a_keys_lock_is_kept_only_while_used(self):
         ld = self.load(fakes.Scripted(common.Clock(), fakes.ok, hold=0.05), {"concurrency": 4}, clock=common.Clock())

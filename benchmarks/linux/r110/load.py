@@ -40,9 +40,9 @@ import random
 import re
 import signal
 import sys
+import tempfile
 import threading
 import urllib.parse
-import zlib
 
 from . import budget as budget_mod
 from . import common, ledger as ledger_mod, s3
@@ -477,13 +477,15 @@ class Load:
                     kept = {k for k in keys if k in self.protected}
                 if kept:
                     out["protected_not_deleted"] = sorted(kept)
-                keys = [k for k in keys if k not in kept]
+                if kept:
+                    keys = [k for k in keys if k not in kept]
             self._pool(keys, lambda k: self.operation(stage, "op", method, k, deadline),
                        s.get("rate"), deadline)
             if method == "DELETE":
                 with self._lock:
-                    for k in set(s["keys"]) - self.may_exist:
-                        self.live_order.pop(k, None)
+                    for k in s["keys"]:
+                        if k not in self.may_exist:
+                            self.live_order.pop(k, None)
         elif kind == "put-until-refused":
             prefix, max_new = s["prefix"], s["max_new"]
             state = {"refused_since": None, "reached": False, "headroom_reached": False}
@@ -666,9 +668,12 @@ class Load:
         """Read every key the ledger knows and check it against its candidate
         states (plan §8 C5). Each read is an attempt under the budget."""
         # The ledger as it is now (its later lines are this verification's
-        # and the probe's reads), read in parts of keys (L-T5): each part's
-        # writes and outcomes read again from the same lines.
-        end, torn = ledger_mod.complete_end(self.ledger.path)
+        # and the probe's reads; its size read under the ledger's lock, so at
+        # a line's end), in parts of keys (L-T5): one pass gives each part
+        # its writes and outcomes, then a part at a time.
+        with self.ledger._lock:
+            size = os.path.getsize(self.ledger.path)
+        end, torn = ledger_mod.complete_end(self.ledger.path, size)
         with self._lock:
             parts = max(1, math.ceil(len(self._keys) / VERIFY_PART_KEYS))
         results = {"keys": 0, "unresolved_attempts": 0, "torn_tail": torn is not None,
@@ -710,12 +715,13 @@ class Load:
                                                   "candidates": sorted(list(c) for c in cands)})
             return "ack"
 
-        for j in range(parts):
-            state, unresolved = ledger_mod.expected_part(
-                self.ledger.path, end, lambda k: parts == 1 or zlib.crc32(k.encode()) % parts == j)
+        work = tempfile.mkdtemp(prefix="verify-parts-", dir=self.run_dir)
+        for _j, state, unresolved in ledger_mod.expected_parts(self.ledger.path, end, parts, work):
             results["keys"] += len(state)
             results["unresolved_attempts"] += len(unresolved)
             del unresolved
+            # Once stopped (or past the deadline) nothing is sent: the parts
+            # left are only counted.
             self._pool(sorted(state), check, None, deadline)
         state = None
         checked = results["ok"] + len(results["violations"]) + results["not_checked"]
@@ -862,6 +868,10 @@ def run(args, clock=None, client=None):
     ending = threading.Event()  # set at the end: background steps stop
 
     def status(current):
+        # A step's keys as their number (L-T5: a list of 10^5 keys and more
+        # is the driver's, never copied into every status).
+        if current is not None and "keys" in current:
+            current = dict({k: v for k, v in current.items() if k != "keys"}, keys_n=len(current["keys"]))
         with lock:
             write_status(args.run_dir, {"run_id": run_id, "step": n, "running": current, "steps": list(steps),
                                         "background": sorted(running), "budget": load.budget.snapshot(),
