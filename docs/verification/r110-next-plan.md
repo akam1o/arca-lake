@@ -4536,3 +4536,40 @@ gateway endpoint). No host contact; no rule changed.
 3. Reviewed independently once: no blocking finding; the rate test now
    exercises the burst on the budget alone, this item corrected, and a
    step is tested never to go over the live keys once per key.
+
+### 2026-12-25, L-T5 (the load's side): the verification never reads the ledger whole (no run)
+
+[r110-l-plan.md](r110-l-plan.md) §7, L-T5, its first part: the load (P:
+at most 0.3 GB). The operator's side (the driver's stage-4 reads, the
+cohort accounting, the judge, the gate and `derive-s`; P: at most 1 GiB)
+is the next change. No host contact; no rule changed.
+
+1. **Measured on r110-c7 S1's ledger** (HOST_C, read only): 855,778
+   records (362,771 intents, as many outcomes, 130,236 checks) parsed whole
+   took 966 MB, about 1.1 KB per record; L's 3.46 × 10⁶ attempts would take
+   about 9 GB.
+2. **The verification in parts:** `ledger.complete_end` checks every line
+   (its CRC) up to the ledger's last complete line, once, line by line;
+   `ledger.expected_part` then reads those lines again for the writes
+   (PUT, DELETE) of one part's keys and their outcomes only, and gives
+   `ledger.expected` of them (one function computes both). The load reads
+   the ledger in parts of about 20,000 keys (a key's part by its CRC-32),
+   verifies each part's keys, and adds up the results (`parts` in the
+   step's result). The lines are those before the verification began, as
+   the whole read was; the checks and the result fields are unchanged. At
+   L about 50 parts, each a pass over the file.
+3. **One entry per key:** each key's version and whether it may exist are
+   one entry (`version << 1 | may exist`) instead of a dict's and a set's,
+   and a key's lock exists only while an operation holds or waits for it
+   (one at a time per key, as before). On a local count at L's 1.32 × 10⁶
+   live keys: the key names 75 MB, their entries 31 MB, the live order
+   90 MB, the set and the locks removed 67 and 105 MB; with a part of the
+   verification (about 23 MB) about 0.22 GB before the interpreter. LM's
+   M3 measures it.
+4. **Tests:** the parts together equal the whole ledger's expected state
+   on a random ledger (every outcome, late outcomes, retries, other
+   requests, misleading error texts); lines after the end, a torn tail and
+   a corrupt line; one part's peak memory the same (about 0.23 MB) on a
+   ledger ten times longer, where the whole parse grew from 17 to 173 MB;
+   the verification in 8 parts against a fake S3; the per-key entry and
+   locks.

@@ -31,6 +31,7 @@ the oldest live key per second, for ``seconds``); ``list`` (pages);
 
 import argparse
 import collections
+import contextlib
 import hashlib
 import json
 import math
@@ -41,6 +42,7 @@ import signal
 import sys
 import threading
 import urllib.parse
+import zlib
 
 from . import budget as budget_mod
 from . import common, ledger as ledger_mod, s3
@@ -56,6 +58,36 @@ PROBE_STALL_INTERVALS = 3
 # The baseline probe's stage name in the ledger; its attempts use the
 # concurrency slot the budget keeps for it.
 PROBE_STAGE = "probe"
+# The verification reads the ledger in parts of about this many keys each
+# (L-T5: its memory follows a part, never the ledger's length).
+VERIFY_PART_KEYS = 20_000
+
+
+class _MayExist:
+    """The keys that may exist on the server: bit 0 of the load's one
+    per-key entry (``Load._keys``: ``version << 1 | may exist``), so that a
+    key costs one entry, not a set's and a dict's (L-T5). Read and changed
+    under the load's lock."""
+
+    def __init__(self, keys):
+        self._keys = keys
+
+    def __contains__(self, key):
+        return self._keys.get(key, 0) & 1 == 1
+
+    def add(self, key):
+        self._keys[key] = self._keys.get(key, 0) | 1
+
+    def discard(self, key):
+        if key in self._keys:
+            self._keys[key] &= ~1
+
+    def clear(self):
+        for k in self._keys:
+            self._keys[k] &= ~1
+
+    def __rsub__(self, keys):
+        return {k for k in keys if k not in self}
 
 
 class Load:
@@ -73,9 +105,12 @@ class Load:
         self._local = threading.local()
         self._rr = 0
         self._lock = threading.Lock()
+        # key -> [lock, holders and waiters]: an entry only while one is
+        # (L-T5: none kept per key).
         self._key_locks = {}
-        self._versions = {}
-        self.may_exist = set()
+        # key -> version << 1 | may exist (``_MayExist``).
+        self._keys = {}
+        self.may_exist = _MayExist(self._keys)
         # The live keys oldest first (r110-l-plan.md L-T4: membership, adding
         # and removing a key, and the oldest key, without scanning the list;
         # at L it holds 10^6 keys). Changed under ``_lock``. An OrderedDict,
@@ -139,9 +174,22 @@ class Load:
         finally:
             self._close_client()
 
+    @contextlib.contextmanager
     def _key_lock(self, key):
+        """One operation at a time on ``key``."""
         with self._lock:
-            return self._key_locks.setdefault(key, threading.Lock())
+            entry = self._key_locks.get(key)
+            if entry is None:
+                entry = self._key_locks[key] = [threading.Lock(), 0]
+            entry[1] += 1
+        try:
+            with entry[0]:
+                yield
+        finally:
+            with self._lock:
+                entry[1] -= 1
+                if not entry[1]:
+                    del self._key_locks[key]
 
     def _count(self, name, n=1):
         with self._lock:
@@ -323,7 +371,9 @@ class Load:
         version = None
         if method == "PUT":
             with self._lock:
-                version = self._versions[key] = self._versions.get(key, 0) + 1
+                e = self._keys.get(key, 0)
+                version = (e >> 1) + 1
+                self._keys[key] = version << 1 | e & 1
         first_refusal = None
         for n in range(retries + 1):
             result = self.attempt(stage, "retry" if n else kind, method, key, op_id, n + 1,
@@ -615,11 +665,16 @@ class Load:
     def verify(self, stage, deadline=None):
         """Read every key the ledger knows and check it against its candidate
         states (plan §8 C5). Each read is an attempt under the budget."""
-        records, torn = ledger_mod.read(self.ledger.path)
-        state, unresolved = ledger_mod.expected(records)
-        results = {"keys": len(state), "unresolved_attempts": len(unresolved), "torn_tail": torn is not None,
-                   "ok": 0, "violations": [], "unknown_resolved": 0, "not_checked": 0}
+        # The ledger as it is now (its later lines are this verification's
+        # and the probe's reads), read in parts of keys (L-T5): each part's
+        # writes and outcomes read again from the same lines.
+        end, torn = ledger_mod.complete_end(self.ledger.path)
+        with self._lock:
+            parts = max(1, math.ceil(len(self._keys) / VERIFY_PART_KEYS))
+        results = {"keys": 0, "unresolved_attempts": 0, "torn_tail": torn is not None,
+                   "ok": 0, "violations": [], "unknown_resolved": 0, "not_checked": 0, "parts": parts}
         lock = threading.Lock()
+        state = {}
 
         def check(key):
             cands = state[key]
@@ -655,9 +710,16 @@ class Load:
                                                   "candidates": sorted(list(c) for c in cands)})
             return "ack"
 
-        self._pool(sorted(state), check, None, deadline)
+        for j in range(parts):
+            state, unresolved = ledger_mod.expected_part(
+                self.ledger.path, end, lambda k: parts == 1 or zlib.crc32(k.encode()) % parts == j)
+            results["keys"] += len(state)
+            results["unresolved_attempts"] += len(unresolved)
+            del unresolved
+            self._pool(sorted(state), check, None, deadline)
+        state = None
         checked = results["ok"] + len(results["violations"]) + results["not_checked"]
-        results["complete"] = checked == len(state) and results["not_checked"] == 0
+        results["complete"] = checked == results["keys"] and results["not_checked"] == 0
         if results["violations"]:
             self.stop("integrity-violation")
         return results

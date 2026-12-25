@@ -1007,6 +1007,19 @@ muts = [
  ('L-T4: the churn deletes the newest key', 'r110/load.py', 'old = next((key for key in self.live_order if key not in self.protected), None)', 'old = next((key for key in reversed(self.live_order) if key not in self.protected), None)', 'test_load'),
  ("L-T4: the churn's deleted key kept live", 'r110/load.py', '                            del self.live_order[old]\n', '                            pass\n', 'test_load'),
  ("L-T4: a step's deleted keys kept live", 'r110/load.py', '                        self.live_order.pop(k, None)\n', '                        pass\n', 'test_load'),
+ ('L-T5: a corrupt line before the end taken', 'r110/ledger.py', '                if f"{zlib.crc32(body.encode()):08x}" != crc:\n                    raise ValueError("crc")\n            except (ValueError, UnicodeDecodeError) as e:\n                raise LedgerFailure(f"{path}: line {n} corrupt ({e})") from None\n            end += len(raw)', '                pass\n            except (ValueError, UnicodeDecodeError) as e:\n                raise LedgerFailure(f"{path}: line {n} corrupt ({e})") from None\n            end += len(raw)', 'test_load'),
+ ('L-T5: a torn tail taken as a line', 'r110/ledger.py', '            if not raw.endswith(b"\\n"):\n                torn = raw.decode(errors="replace")\n                break', '            if False:\n                torn = raw.decode(errors="replace")\n                break', 'test_load'),
+ ('L-T5: lines after the end read', 'r110/ledger.py', '            if pos > end:\n                break', '            if False:\n                break', 'test_load'),
+ ("L-T5: another part's keys taken", 'r110/ledger.py', ' and r["op"] in ("PUT", "DELETE") and select(r["key"]):', ' and r["op"] in ("PUT", "DELETE"):', 'test_load'),
+ ('L-T5: outcomes not joined', 'r110/ledger.py', '                if a and o and (int(o.group(1)), int(a.group(1))) in intents:', '                if False:', 'test_load'),
+ ('L-T5: deletes not read', 'r110/ledger.py', '                if not (_WRITE[0] in raw or _WRITE[1] in raw):', '                if not _WRITE[0] in raw:', 'test_load'),
+ ('L-T5: the verification in one part', 'r110/load.py', '            parts = max(1, math.ceil(len(self._keys) / VERIFY_PART_KEYS))', '            parts = 1', 'test_load'),
+ ("L-T5: one part's keys counted", 'r110/load.py', '            results["keys"] += len(state)', '            results["keys"] = len(state)', 'test_load'),
+ ('L-T5: may exist never cleared', 'r110/load.py', '            self._keys[key] &= ~1\n', '            pass\n', 'test_load'),
+ ('L-T5: a version not kept', 'r110/load.py', '                self._keys[key] = version << 1 | e & 1', '                self._keys[key] = 1 << 1 | e & 1', 'test_load'),
+ ('L-T5: a version loses may exist', 'r110/load.py', '                self._keys[key] = version << 1 | e & 1', '                self._keys[key] = version << 1', 'test_load'),
+ ("L-T5: a key's lock kept", 'r110/load.py', '                if not entry[1]:\n                    del self._key_locks[key]', '                if False:\n                    del self._key_locks[key]', 'test_load'),
+ ("L-T5: a key's lock shared too early", 'r110/load.py', '            entry[1] += 1\n', '', 'test_load'),
 ]
 
 # Entries whose removal makes the code under test wait for ever: their

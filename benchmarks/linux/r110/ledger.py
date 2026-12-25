@@ -44,6 +44,7 @@ checks the body against them.
 
 import json
 import os
+import re
 import threading
 import zlib
 
@@ -125,6 +126,61 @@ def read(path):
     return out, torn
 
 
+def complete_end(path):
+    """``(end, torn_tail)``: the byte offset just after the file's last
+    complete line, each line before it checked as ``read`` checks it (its
+    CRC), read line by line (never whole); ``torn_tail`` as ``read``'s.
+    Corruption raises ``LedgerFailure``."""
+    end, torn = 0, None
+    with open(path, "rb") as f:
+        for n, raw in enumerate(f, 1):
+            if not raw.endswith(b"\n"):
+                torn = raw.decode(errors="replace")
+                break
+            try:
+                crc, body = raw[:-1].decode().split(" ", 1)
+                if f"{zlib.crc32(body.encode()):08x}" != crc:
+                    raise ValueError("crc")
+            except (ValueError, UnicodeDecodeError) as e:
+                raise LedgerFailure(f"{path}: line {n} corrupt ({e})") from None
+            end += len(raw)
+    return end, torn
+
+
+_WRITE = (b'"op":"PUT"', b'"op":"DELETE"')
+_OP_ID, _ATTEMPT = re.compile(rb'"op_id":(\d+)[,}]'), re.compile(rb'"attempt":(\d+)[,}]')
+
+
+def expected_part(path, end, select, initial=None):
+    """``expected`` of the writes (PUT, DELETE) of the keys ``select(key)``
+    takes, read from ``path`` up to ``end`` (``complete_end``'s, the lines
+    before it already checked) line by line: only those writes and their
+    outcomes are kept, so a part's memory follows its keys, never the
+    ledger's length. Every line is as ``_line`` wrote it (its CRC checked),
+    so a line without the text of a write's intent or of an outcome is
+    neither."""
+    intents, outcomes = {}, {}
+    pos = 0
+    with open(path, "rb") as f:
+        for raw in f:
+            pos += len(raw)
+            if pos > end:
+                break
+            if b'"type":"intent"' in raw:
+                if not (_WRITE[0] in raw or _WRITE[1] in raw):
+                    continue
+                r = json.loads(raw[:-1].split(b" ", 1)[1])
+                if r.get("type") == "intent" and r["op"] in ("PUT", "DELETE") and select(r["key"]):
+                    intents[(r["op_id"], r["attempt"])] = (r["op"], r["key"], r.get("version"), r.get("sha256"))
+            elif intents and b'"type":"outcome"' in raw:
+                a, o = _ATTEMPT.search(raw), _OP_ID.search(raw)
+                if a and o and (int(o.group(1)), int(a.group(1))) in intents:
+                    r = json.loads(raw[:-1].split(b" ", 1)[1])
+                    if r.get("type") == "outcome":
+                        outcomes[(r["op_id"], r["attempt"])] = r["result"]
+    return _expected(intents, outcomes, initial)
+
+
 ABSENT = ("absent",)
 
 
@@ -135,29 +191,33 @@ def expected(records, initial=None):
     intents, outcomes = {}, {}
     for r in records:
         if r.get("type") == "intent":
-            intents[(r["op_id"], r["attempt"])] = r
+            if r["op"] in ("PUT", "DELETE"):
+                intents[(r["op_id"], r["attempt"])] = (r["op"], r["key"], r.get("version"), r.get("sha256"))
         elif r.get("type") == "outcome":
-            outcomes[(r["op_id"], r["attempt"])] = r
+            outcomes[(r["op_id"], r["attempt"])] = r["result"]
+    return _expected(intents, outcomes, initial)
+
+
+def _expected(intents, outcomes, initial):
+    """``expected`` from the writes' intents (``(op_id, attempt)`` ->
+    ``(op, key, version, sha256)``) and the outcomes' results."""
     state = {}
     pending = {}  # key -> states of writes whose outcome is unknown
     unresolved = []
     for k in sorted(intents):
-        i = intents[k]
-        if i["op"] not in ("PUT", "DELETE"):
-            continue
-        key = i["key"]
+        op, key, version, sha = intents[k]
         cur = state.setdefault(key, {(initial or {}).get(key, ABSENT)})
-        new = ("body", i["version"], i["sha256"]) if i["op"] == "PUT" else ABSENT
+        new = ("body", version, sha) if op == "PUT" else ABSENT
         o = outcomes.get(k)
         if o is None:
             unresolved.append(k)
             cur.add(new)
             pending.setdefault(key, set()).add(new)
-        elif o["result"] == "ack":
+        elif o == "ack":
             # An earlier write of unknown outcome may still be applied after
             # this one (a delayed request): its state stays a candidate.
             state[key] = {new} | pending.get(key, set())
-        elif o["result"] in ("refused", "not-sent"):
+        elif o in ("refused", "not-sent"):
             pass
         else:
             cur.add(new)
