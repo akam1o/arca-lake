@@ -639,6 +639,16 @@ class PrecheckOnTheHost(unittest.TestCase):
                 other.wait()
             # (only this test's children counted: a host may run others)
             self.assertIn(other.pid, [p for p, _ in found])
+            # r110-l's too (its run IDs name no ``c<n>``).
+            other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
+                                      "/mnt/x/r110-l-lm1-20270101T000000Z/run"])
+            try:
+                time.sleep(0.3)
+                found = run()["campaign_procs"]
+            finally:
+                other.kill()
+                other.wait()
+            self.assertIn(other.pid, [p for p, _ in found])
 
     def test_the_configured_campaigns_run_directories_only(self):
         import subprocess

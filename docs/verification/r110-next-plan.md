@@ -4470,3 +4470,38 @@ where a figure differs from the plan's E it is named here.
    16 (4.0 × 4 CPUs). `hostio` shows at most 6 I/Os in flight on HOST_B in
    any of S1's five stalls (58 at other times). The rule is kept as
    approved; nothing is loosened. At L's rate it is LM's to record.
+
+### 2026-12-25, L-T1: the campaign `r110-l` in the tools (no run)
+
+[r110-l-plan.md](r110-l-plan.md) §7, L-T1. No host contact; no rule
+changed.
+
+1. **The campaign:** `r110-l`, its plan record "2026-12-25, L approved",
+   run IDs `r110-l-lm1-…`, `lm2`, `lcap1` and `l1` (no `lcap2`: an LCAP2
+   run ID is not a run ID), its own ledger, approvals naming the run as
+   written (`campaign_run: "lm1"`, …). Internally each run takes the label
+   of its kind of run (`lm1` → `m1`, `lcap1` → `cap1`, `l1` → `s1`), so
+   that r110-c5's slot rules apply: LM2 only after an LM1 not Complete,
+   LCAP1 only after a Complete LM, L1 only after a Complete LCAP1. Four
+   slots at most (`campaign_slot` 1 to 4). It is not under `C6_RULES`, so
+   r110-c6's CAP2 rule never applies (§4). The ledger's `label` field and
+   the slot rules' messages name the kind's label (`m1`, `cap1`, …); the run
+   ID names the run.
+2. **The campaign-keyed rules:** refusal-first (`STAGE4_ORDER`), D1 = 3/80
+   of R_b (`S_FRACTIONS_BY_CAMPAIGN`; every other fraction as r110-c7's),
+   the cohort accounting and the closure on LCAP1 and L1, r110-c7's
+   observation (`OBSERVED`: `hostio`, the trace limit) and so its
+   collection minimums on every run, LM included; judged as amended. The
+   build's precheck takes an `r110-l-…` process or directory for a live
+   campaign's, as it does `r110-c<n>-…`.
+3. **Refused until the later tools are merged:** no configuration of
+   `r110-l` validates until L-T6 sets L's values (today's ceilings and R_b
+   band are S's); LCAP1's and L1's claims refuse and `gate.py` computes no
+   gate for `r110-l` until L-T8. **Against the plan's table:** L-T1 names
+   "the pre-LCAP1 check of §5 in LCAP1's claim". The check is computed
+   again from LM's evidence at the claim with L-T8's formulas, so it is
+   added with L-T8; until then LCAP1's claim refuses, which is never
+   looser. r110-c3 to r110-c7 unchanged. Reviewed independently once (no
+   blocking finding; the should-fix findings addressed: the precheck above,
+   a test that no driver command of an `r110-l` configuration reaches a
+   host, a stricter test of LM2's refusal).
