@@ -15,6 +15,7 @@ added after H 6fa65b39) and the gateway's ``meta_txn_exhausted``: a run
 without them is not evaluable under it.
 """
 
+import array
 import bisect
 import json
 import os
@@ -122,13 +123,13 @@ class Rows:
 
 def read_smoke(evidence_dir):
     """The smoke loads' ledgers saved with the host's evidence, each read
-    whole (``ledger.read``), or None when one is missing or unreadable (the
-    bound is then unknown)."""
+    as ``ledger.read`` checks it, kept as ``ledger.Records`` (L-T5), or None
+    when one is missing or unreadable (the bound is then unknown)."""
     out = []
     for name in SMOKE_LOADS:
         p = os.path.join(evidence_dir, "private", "host", "run", name, "ledger.jsonl")
         try:
-            recs, _torn = ledger_mod.read(p)
+            recs, _torn = ledger_mod.read_records(p)
         except (OSError, ValueError, ledger_mod.LedgerFailure):
             return None
         out.append(recs)
@@ -147,24 +148,51 @@ def retiring_events(ledgers, cohort):
     (the gateway has no request deadline; a metadata commit whose outcome
     was unknown may still apply)."""
     out = []
+    _retiring(ledgers, cohort, lambda at, t: out.append((at, t)))
+    return out
+
+
+_RESULTS = {"ack": 1, "refused": 2, "not-sent": 3}
+
+
+def _retiring(ledgers, cohort, emit):
+    """``retiring_events``' events, each given to ``emit(at, t)``: a
+    ledger's DELETEs in its order, then its PUTs in time order (ties in the
+    ledger's, as a stable sort by time gives them; ``seen`` needs that
+    order). Only the fields used are kept, in arrays (L-T5: about 3 x 10^6
+    events at L, never a tuple each)."""
     for i, recs in enumerate(ledgers):
         mine = cohort if i == 0 else set()
-        outcomes = {(r["op_id"], r["attempt"]): r for r in recs if r.get("type") == "outcome"}
-        seen = set()
-        for r in sorted((r for r in recs if r.get("type") == "intent"), key=lambda r: r["wall_ms"]):
+        outcomes = ledger_mod.lookup(recs, "outcome")
+        # Every intent has its time and its pair, as the sort by time and
+        # the join read them before L-T5.
+        ledger_mod.require(recs, "intent", ("wall_ms", "op_id", "attempt"))
+        ts, ats, has_at, codes, kids, ids = (array.array("q"), array.array("q"), bytearray(), bytearray(),
+                                             array.array("q"), {})
+        for r in ledger_mod.of_type(recs, "intent"):
+            if r.get("op") not in ("DELETE", "PUT"):
+                continue
             o = outcomes.get((r["op_id"], r["attempt"]))
             res, at = (o or {}).get("result"), (o or {}).get("wall_ms")
             if res not in ("ack", "refused", "not-sent"):
                 at = None
-            if r.get("op") == "DELETE":
+            if r["op"] == "DELETE":
                 if r["op_id"] not in mine and res not in ("refused", "not-sent"):
-                    out.append((at, r["wall_ms"]))
-            elif r.get("op") == "PUT":
-                if res == "ack" and r.get("key") in seen or res not in ("ack", "refused", "not-sent"):
-                    out.append((at, r["wall_ms"]))
-                if res not in ("refused", "not-sent"):
-                    seen.add(r.get("key"))
-    return out
+                    emit(at, r["wall_ms"])
+            else:
+                ts.append(r["wall_ms"])
+                ats.append(0 if at is None else at)
+                has_at.append(at is not None)
+                codes.append(_RESULTS.get(res, 0) if isinstance(res, str) else 0)
+                kids.append(ids.setdefault(r.get("key"), len(ids)))
+        seen = bytearray(len(ids))
+        del ids
+        for j in sorted(range(len(ts)), key=ts.__getitem__):
+            res, k = codes[j], kids[j]
+            if res == 1 and seen[k] or res == 0:
+                emit(ats[j] if has_at[j] else None, ts[j])
+            if res not in (2, 3):
+                seen[k] = 1
 
 
 def proven_retired(ledger, elsewhere=frozenset()):
@@ -179,10 +207,10 @@ def proven_retired(ledger, elsewhere=frozenset()):
     delete's acknowledgement (by the delete, or by a later write ordered
     before it), with all its shards stored (the gateway acknowledges only
     when every shard is durable)."""
-    outcomes = {(r["op_id"], r["attempt"]): r for r in ledger if r.get("type") == "outcome"}
+    outcomes = ledger_mod.lookup(ledger, "outcome")
     hist = {}
-    for r in ledger:
-        if r.get("type") == "intent" and r.get("op") in ("PUT", "DELETE") and r.get("key") not in elsewhere:
+    for r in ledger_mod.of_type(ledger, "intent"):
+        if r.get("op") in ("PUT", "DELETE") and r.get("key") not in elsewhere:
             o = outcomes.get((r["op_id"], r["attempt"]))
             hist.setdefault(r.get("key"), []).append((r["wall_ms"], r["op_id"], r["attempt"], r["op"],
                                                       (o or {}).get("result"), (o or {}).get("wall_ms")))
@@ -208,10 +236,10 @@ def cohort_retired(ledger, cohort):
     before the delete was requested; anything else (an unknown PUT, another
     delete, an attempt still running) is not counted (fewer subtracted from
     the snapshot's queue: never more than the truth)."""
-    outcomes = {(r["op_id"], r["attempt"]): r for r in ledger if r.get("type") == "outcome"}
+    outcomes = ledger_mod.lookup(ledger, "outcome")
     hist = {}
-    for r in ledger:
-        if r.get("type") == "intent" and r.get("op") in ("PUT", "DELETE"):
+    for r in ledger_mod.of_type(ledger, "intent"):
+        if r.get("op") in ("PUT", "DELETE"):
             o = outcomes.get((r["op_id"], r["attempt"]))
             hist.setdefault(r.get("key"), []).append((r["wall_ms"], r["op_id"], r["attempt"],
                                                       (o or {}).get("wall_ms"), r["op"], (o or {}).get("result")))
@@ -257,9 +285,16 @@ class Bound:
         if ledgers is None or any(x is None for x in ledgers):
             self.problems.append("a load's ledger not read (the smoke loads' with the host's evidence)")
             return
-        ev = retiring_events(ledgers, cohort)
-        self.ev_intent = sorted(i for _, i in ev)
-        self.ev_done = sorted(d for d, _ in ev if d is not None)
+        # Kept as arrays of their times (L-T5: about 3 x 10^6 events at L).
+        self.ev_intent, self.ev_done = array.array("q"), array.array("q")
+
+        def emit(at, t):
+            self.ev_intent.append(t)
+            if at is not None:
+                self.ev_done.append(at)
+        _retiring(ledgers, cohort, emit)
+        self.ev_intent = array.array("q", sorted(self.ev_intent))
+        self.ev_done = array.array("q", sorted(self.ev_done))
         keys0 = {r.get("key") for recs in ledgers[1:] for r in recs}
         mine = {r["op_id"] for r in ledgers[0] if r.get("op_id") in cohort and r.get("key") not in keys0}
         self.cohort_acks = cohort_retired(ledgers[0], mine)
@@ -315,7 +350,7 @@ class Bound:
             return None, "the nodes do not defer deletes (retention 0)"
         if not self.ctl.rows:
             return None, "the controller not sampled"
-        keys = [{r.get("key") for r in recs if r.get("type") == "intent"} for recs in ledgers]
+        keys = [{r.get("key") for r in ledger_mod.of_type(recs, "intent")} for recs in ledgers]
         proven = []
         for i, recs in enumerate(ledgers):
             proven += proven_retired(recs, set().union(*(k for j, k in enumerate(keys) if j != i)))

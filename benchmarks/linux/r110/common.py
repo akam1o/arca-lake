@@ -81,7 +81,12 @@ def atomic_write_json(path, obj):
     d = os.path.dirname(os.path.abspath(path))
     tmp = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}"
     with open(tmp, "w") as f:
-        json.dump(obj, f, sort_keys=True)
+        if hasattr(obj, "dump_json"):
+            # A ledger's records (``ledger.Records``): the same bytes as
+            # ``json.dump``'s, written a record at a time (L-T5).
+            obj.dump_json(f)
+        else:
+            json.dump(obj, f, sort_keys=True)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)

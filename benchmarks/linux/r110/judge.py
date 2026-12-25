@@ -652,16 +652,17 @@ def _attempts(records, stage, kind, op, t0=None, t1=None):
     whose intent falls in [t0, t1]; an intent without an outcome is
     ``no-outcome`` (never left out: it is neither acknowledged nor shown
     to have failed)."""
-    outcomes = {(r["op_id"], r["attempt"]): r["result"] for r in records if r.get("type") == "outcome"}
+    outcomes = ledger_mod.lookup(records, "outcome")
+    # Every outcome has its result, as the dict of results read it before.
+    ledger_mod.require(records, "outcome", ("result",))
     out = []
-    for i in records:
-        if i.get("type") != "intent":
-            continue
+    for i in ledger_mod.of_type(records, "intent"):
         if i.get("stage") != stage or i["op"] != op or (kind and i.get("kind") != kind):
             continue
         if (t0 is not None and i["wall_ms"] < t0) or (t1 is not None and i["wall_ms"] > t1):
             continue
-        out.append(outcomes.get((i["op_id"], i["attempt"]), "no-outcome"))
+        o = outcomes.get((i["op_id"], i["attempt"]))
+        out.append("no-outcome" if o is None else o["result"])
     return out
 
 
@@ -764,11 +765,16 @@ def churn_windows(records, tl, stage="6"):
     # at the minimum live set each is one iteration without a DELETE, so a
     # DELETE shortfall they account for is the product's, recorded as such
     # (it never makes the churn established).
-    acked = {r.get("op_id") for r in records if r.get("type") == "outcome" and r.get("result") == "ack"}
+    # (Only the op_ids of the stage's first PUT attempts are kept, L-T5.)
+    puts = {r.get("op_id") for r in ledger_mod.of_type(records, "intent") if r.get("stage") == stage
+            and r.get("kind") == "op" and r.get("attempt") == 1 and r.get("op") == "PUT"}
+    acked = {r.get("op_id") for r in ledger_mod.of_type(records, "outcome")
+             if r.get("result") == "ack" and r.get("op_id") in puts}
+    del puts
     put_not_acked = [0] * n
     seen = set()
-    for r in records:
-        if r.get("type") != "intent" or r.get("stage") != stage or r.get("kind") != "op" or r.get("attempt") != 1 \
+    for r in ledger_mod.of_type(records, "intent"):
+        if r.get("stage") != stage or r.get("kind") != "op" or r.get("attempt") != 1 \
                 or r.get("op") not in counts or r.get("op_id") in seen:
             continue
         seen.add(r.get("op_id"))

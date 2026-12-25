@@ -46,7 +46,7 @@ import os
 import re
 import sys
 
-from . import accounting, budget, campaign as c3, cap, common, judge
+from . import accounting, budget, campaign as c3, cap, common, judge, ledger as ledger_mod
 
 GIB = 1 << 30
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "NOT EVALUABLE"
@@ -94,7 +94,8 @@ class Run:
         self.cfg = saved["config"]
         self.tl = self._load("timeline.json")
         self.samples = self._load("samples.json")
-        self.records = self._load("ledger.json")
+        # Read a piece at a time, kept as ``ledger.Records`` (L-T5).
+        self.records = self._load_ledger("ledger.json")
         self.result = self._load("result.json")
         self.result_sha256 = self.digests["result.json"]
         # r110-c6's CAP re-judged (campaign.REJUDGED_FILE): its result, which
@@ -131,6 +132,14 @@ class Run:
         self.digests[name] = hashlib.sha256(raw).hexdigest()
         return json.loads(raw) if parse else raw
 
+    def _load_ledger(self, name):
+        """``ledger.Records`` of a saved ledger.json, its sha256 kept in
+        ``digests`` as ``_load``'s, from the same bytes."""
+        h = hashlib.sha256()
+        recs = ledger_mod.read_json_array(os.path.join(self.dir, name), h)
+        self.digests[name] = h.hexdigest()
+        return recs
+
     def digest(self):
         """``campaign.inherited_digest`` of the files as read here."""
         names = list(c3.INHERITED_FILES) + [c3.PREFLIGHT_FILE.format(run_id=self.run_id)]
@@ -146,14 +155,16 @@ class Run:
         return max((v for _, v in self.ix.series(target, key)), default=None)
 
     def rate(self, stage, op, kind="op"):
-        xs = [r["wall_ms"] for r in self.records if r.get("type") == "intent" and str(r.get("stage")) == stage
+        xs = [r["wall_ms"] for r in ledger_mod.of_type(self.records, "intent") if str(r.get("stage")) == stage
               and r.get("op") == op and r.get("kind") == kind]
         if len(xs) < 2 or max(xs) == min(xs):
             return None
         return len(xs) / ((max(xs) - min(xs)) / 1000)
 
     def intents(self, op=None):
-        return sum(1 for r in self.records if r.get("type") == "intent" and (op is None or r.get("op") == op))
+        if op is None:
+            return ledger_mod.count(self.records, "intent")
+        return sum(1 for r in ledger_mod.of_type(self.records, "intent") if r.get("op") == op)
 
 
 def row(n, condition, result, value=None, limit=None, formula=None, **inputs):

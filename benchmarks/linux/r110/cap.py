@@ -227,25 +227,43 @@ class Index:
         return None
 
 
+def _phase_deletes(records, stages):
+    """The phase's DELETE intents (kind ``op``) by op_id: ``{op_id:
+    [(op_id, attempt, key, wall_ms)]}`` in the ledger's order (only those
+    fields kept, L-T5)."""
+    intents = {}
+    for r in ledger_mod.of_type(records or [], "intent"):
+        if r.get("stage") in stages and r.get("op") == "DELETE" and r.get("kind") == "op":
+            intents.setdefault(r["op_id"], []).append((r["op_id"], r["attempt"], r.get("key", _NONE),
+                                                       r.get("wall_ms", _NONE)))
+    return intents
+
+
+_NONE = object()
+
+
+def _need(v, name):
+    """``v``, or the ``KeyError`` that reading a missing field raised before
+    L-T5."""
+    if v is _NONE:
+        raise KeyError(name)
+    return v
+
+
 def _deletes(records, stages):
     """The phase's DELETE operations (kind ``op``) not shown refused: ``(n,
     first request ms, last end ms, last acknowledgement ms)``."""
-    intents, outcomes = {}, {}
-    for r in records or []:
-        if r.get("type") == "intent" and r.get("stage") in stages and r.get("op") == "DELETE" \
-                and r.get("kind") == "op":
-            intents.setdefault(r["op_id"], []).append(r)
-        elif r.get("type") == "outcome":
-            outcomes[(r["op_id"], r["attempt"])] = r
+    intents = _phase_deletes(records, stages)
+    outcomes = ledger_mod.lookup(records or [], "outcome")
     keys, t_s, t_last, t_ack = set(), None, None, None
     for op, its in intents.items():
-        res = [outcomes.get((i["op_id"], i["attempt"])) for i in its]
+        res = [outcomes.get((op_id, attempt)) for op_id, attempt, _k, _t in its]
         if all(o is not None and o["result"] in ("refused", "not-sent") for o in res):
             continue
-        keys.add(its[0]["key"])
-        first = min(i["wall_ms"] for i in its)
+        keys.add(_need(its[0][2], "key"))
+        first = min(_need(t, "wall_ms") for *_x, t in its)
         t_s = first if t_s is None else min(t_s, first)
-        end = max([o["wall_ms"] for o in res if o is not None] + [i["wall_ms"] for i in its])
+        end = max([o["wall_ms"] for o in res if o is not None] + [t for *_x, t in its])
         t_last = end if t_last is None else max(t_last, end)
         for o in res:
             if o is not None and o["result"] == "ack":
@@ -428,16 +446,11 @@ def refusal_first(tl):
 
 def cohort_ops(records, stages):
     """The op_ids of the phase's cohort (``_deletes``'s operations)."""
-    intents, outcomes = {}, {}
-    for r in records or []:
-        if r.get("type") == "intent" and r.get("stage") in stages and r.get("op") == "DELETE" \
-                and r.get("kind") == "op":
-            intents.setdefault(r["op_id"], []).append(r)
-        elif r.get("type") == "outcome":
-            outcomes[(r["op_id"], r["attempt"])] = r
+    intents = _phase_deletes(records, stages)
+    outcomes = ledger_mod.lookup(records or [], "outcome")
     return {op for op, its in intents.items()
-            if not all((o := outcomes.get((i["op_id"], i["attempt"]))) is not None
-                       and o["result"] in ("refused", "not-sent") for i in its)}
+            if not all((o := outcomes.get((op_id, attempt))) is not None
+                       and o["result"] in ("refused", "not-sent") for op_id, attempt, _k, _t in its)}
 
 
 def cohort_bound(samples, records, cfg, nodes, stages, smoke, t_s, v):
@@ -686,7 +699,7 @@ def phase(ix, samples, records, tl, cfg, nodes, gateways, name, stages, v, smoke
         at = {nn: next((t for t, _ in reversed(ix.series(nn, PENDING, t_s - gap * iv, t_s))), None) for nn in nodes}
         probs.append(f"the base not quiet (GC backlog {backlog}, its oldest {age} s, at the base sample {base_ms}; "
                      f"records pending per node {base_pending} at {at})")
-    other = sum(1 for r in records or [] if r.get("type") == "intent" and r.get("op") == "DELETE"
+    other = sum(1 for r in ledger_mod.of_type(records or [], "intent") if r.get("op") == "DELETE"
                 and r.get("stage") not in stages and base_ms <= r["wall_ms"] <= t_end - floor_s * 1000)
     if other:
         probs.append(f"{other} DELETE requests of other stages could be reclaimed by the end")
@@ -1078,7 +1091,7 @@ def report(d, replay_accounting=False):
     cfg = common.read_json(os.path.join(d, "config.json"))["config"]
     tl = common.read_json(os.path.join(d, "timeline.json"))
     samples = common.read_json(os.path.join(d, "samples.json"))
-    records = common.read_json(os.path.join(d, "ledger.json"))
+    records = ledger_mod.read_json_array(os.path.join(d, "ledger.json"))
     nodes = tuple(f"node{i}" for i in range(cfg["settings"]["nodes"]))
     replay = replay_accounting and not accounted(cfg)
     if replay:
