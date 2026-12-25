@@ -21,17 +21,19 @@ follow, checked by the tests:
 """
 
 import hashlib
+import io
 import json
 import os
 import re
 import shlex
 import subprocess
-import tempfile
 import time
 
 from . import accounting, campaign as c3, candidate, common, judge, ledger as ledger_mod
 
 Q = shlex.quote
+# The most of the ledger one ssh call reads (L-T5: never the whole file).
+LEDGER_PIECE = 16 << 20
 TOOLS_FILES = ("__init__.py", "common.py", "budget.py", "ledger.py", "s3.py", "load.py", "proc.py",
                "guard.py", "sampler.py")
 MARK = ".r110-run"
@@ -1133,17 +1135,44 @@ class SshCluster:
         return list(self._samples)
 
     def ledger_records(self):
-        """The ledger, checked line by line as ``ledger.read`` does (CRC;
-        corruption raises; a torn last line left out). A ledger that cannot
-        be read raises: never an empty one."""
-        out = self.ssh(f"cat {Q(self.load_dir)}/ledger.jsonl", timeout=600)
-        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
-            f.write(out)
+        """The ledger as it is now (``ledger.Records``: never a list of a
+        dict per record, L-T5), checked line by line as ``ledger.read`` does
+        (CRC and JSON; corruption raises; a torn last line left out), read
+        incrementally: only the bytes written since the last read, at most
+        ``LEDGER_PIECE`` an ssh call, once the host shows the bytes already
+        read unchanged (the sha256 of as many of its first bytes the same:
+        a shorter file's is not);
+        else, as the whole file was read before L-T5, from its first byte
+        again. A ledger that cannot be read raises, never an empty one, and
+        the next read starts again from its first byte. Returns a view that
+        does not grow."""
+        path = f"{self.load_dir}/ledger.jsonl"
+        if getattr(self, "_ledger", None) is not None and self._ledger_off:
+            out = self.ssh(f"head -c {self._ledger_off} {Q(path)} | sha256sum", timeout=600).split()
+            if not out or out[0] != self._ledger_sha.hexdigest():
+                self._ledger = None
+        if getattr(self, "_ledger", None) is None:
+            self._ledger, self._ledger_off, self._ledger_lines = ledger_mod.Records(), 0, 0
+            self._ledger_sha = hashlib.sha256()
         try:
-            recs, _torn = ledger_mod.read(f.name)
-        finally:
-            os.unlink(f.name)
-        return recs
+            while True:
+                out = self.ssh(f"dd if={Q(path)} bs=1M iflag=skip_bytes,count_bytes skip={self._ledger_off} "
+                               f"count={LEDGER_PIECE} status=none", timeout=600)
+                data = out.encode()
+                end = data.rfind(b"\n") + 1
+                before = len(self._ledger)
+                ledger_mod._fill(self._ledger, io.BytesIO(data[:end]), path, self._ledger_lines + 1)
+                self._ledger_lines += len(self._ledger) - before
+                self._ledger_off += end
+                self._ledger_sha.update(data[:end])
+                if len(data) < LEDGER_PIECE:
+                    break
+                if end == 0:
+                    raise ledger_mod.LedgerFailure(f"{path}: a line longer than {LEDGER_PIECE} bytes")
+        except BaseException:
+            self._ledger = None
+            raise
+        return self._ledger.view()
 
     def live_count(self):
         st = self._status(self.load_dir) or {}

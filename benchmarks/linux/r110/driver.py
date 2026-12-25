@@ -619,14 +619,16 @@ def hold_ledger_complete(records, result, sent_ms, interval_s=1, prefix="h"):
     def held(r):
         return r.get("stage") == "4" and str(r.get("key") or "").startswith(prefix)
 
-    intents = [r for r in records if r.get("type") == "intent" and held(r)]
-    # Operations of every other step: a hold tick never reuses one.
-    prior = {r.get("op_id") for r in records if r.get("type") == "intent" and not held(r)}
+    intents = [r for r in ledger_mod.of_type(records, "intent") if held(r)]
+    # Operations of every other step: a hold tick never reuses one (only
+    # the hold's op_ids are kept, L-T5).
+    ops = {r.get("op_id") for r in intents if type(r.get("op_id")) is int}
+    prior = {r.get("op_id") for r in ledger_mod.of_type(records, "intent") if not held(r) and r.get("op_id") in ops}
     if len(intents) != n:
         return False
     outcomes = {}
-    for r in records:
-        if r.get("type") == "outcome":
+    for r in ledger_mod.of_type(records, "outcome"):
+        if r.get("op_id") in ops:
             outcomes.setdefault((r.get("op_id"), r.get("attempt")), []).append(r)
     interval, slew = interval_s * 1000, accounting.DELTA_MS
     counts, seen, previous = {"ack": 0, "refused": 0}, set(), None
@@ -1411,7 +1413,9 @@ class Run:
             return False
         if not self.run_step(dict(d1, stage="4"), deadline) or self._stopped("4"):
             return False
-        before_hold = [r.copy() for r in self.c.ledger_records()]
+        # A copy that does not grow (``ledger.Records``: never a list of a
+        # dict per record, L-T5; a view of the read ledger is one already).
+        before_hold = ledger_mod.Records.of(self.c.ledger_records())
         window = rehearsal_d1_window(before_hold, d1["keys"], tl["d1_start_ms"], self.host_ms())
         if window is None:
             return False
@@ -1468,9 +1472,13 @@ class Run:
                 if tl["hold_live_limit"] == 0:
                     records = self.c.ledger_records()
                     offset = len(before_hold)
-                    prior_ids = {r.get("op_id") for r in before_hold if r.get("type") == "intent"}
                     tail = records[offset:]
-                    if (records[:offset] != before_hold or not rehearsal_hold_complete(
+                    # Only the tail's op_ids looked for before the hold (L-T5).
+                    ids = {r.get("op_id") for r in tail}
+                    prior_ids = {r.get("op_id") for r in ledger_mod.of_type(before_hold, "intent")
+                                 if r.get("op_id") in ids}
+                    if (len(records) < offset or any(a != b for a, b in zip(records, before_hold))
+                            or not rehearsal_hold_complete(
                             tail, result, hold_start, hold_end, self.host_ms(),
                             hold["interval"], hold["prefix"]) or any(r["op_id"] in prior_ids for r in tail)):
                         tl["hold_live_limit"] = None
@@ -2123,7 +2131,7 @@ def m9(man, ledger, samples, n_targets):
     attempt and the samples' bytes per round; None where not known."""
     files = {f["path"]: f for f in (man or {}).get("files", []) if "size" in f}
     led, smp = files.get("run/load/ledger.jsonl"), files.get("run/samples.jsonl")
-    attempts = sum(1 for r in ledger or [] if r.get("type") == "intent") if ledger is not None else None
+    attempts = ledger_mod.count(ledger, "intent") if ledger is not None else None
     rounds = (len(samples) / n_targets) if samples is not None and n_targets else None
     return {"manifest_complete": bool(man and man.get("complete")),
             "ledger_bytes": led["size"] if led else None, "attempts": attempts,

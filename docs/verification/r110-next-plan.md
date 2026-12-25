@@ -4618,3 +4618,64 @@ value changes; the load's 0.3 GB is unchanged.
    a list of a dict per record) and reads the samples as today; tests show
    the ledger's part does not grow per record beyond its packed form, and
    LM checks the operator's peak against 2.5 GiB.
+
+### 2026-12-26, L-T5 (the operator's side): the ledger never kept as a list of a dict per record (no run)
+
+[r110-l-plan.md](r110-l-plan.md) §7, L-T5, the operator's side, under the
+operator's limit of 2.5 GiB (the entry above). No judging rule, value or
+verdict changes: every helper gives what it gave, on the same records.
+
+1. **The operator's copy of a ledger** (`ledger.Records`): the records'
+   JSON in zlib-compressed chunks of 4,096, and per record its type and
+   `(op_id, attempt)` in typed arrays; read as a sequence of dicts, decoded
+   when read. `lookup(type)` is the dict `{(op_id, attempt): record}` (the
+   later record of a pair wins, as before) from sorted arrays; a pair that
+   is not two small non-negative ints, a key that may equal one (`1.0`,
+   `True`), or a record that is not an object falls back to the plain
+   dict or list, raising as before.
+2. **The host's ledger read incrementally** (`SshCluster.ledger_records`):
+   only the bytes written since the last read, at most 16 MiB an ssh call,
+   checked as `ledger.read` checks them; once the host shows the bytes
+   already read unchanged (the sha256 of as many of its first bytes the
+   same as theirs; a shorter file's is not), else from its first byte
+   again, as the whole file was read before. A read that fails raises and the next starts again.
+3. **`ledger.json`**: written a record at a time, the same bytes as
+   `json.dump`'s; read back (`ledger.read_json_array`) whole into a list
+   as before when at most 16 MiB (at most about 0.1 GB parsed; the tests'
+   ledgers, kept at their former speed), else a piece at a time into
+   `Records`; its sha256 from the same bytes (`gate.Run`, `cap.report`,
+   `campaign.check_rejudge`; `accounting.read_smoke` reads the smoke
+   ledgers as `Records`).
+4. **The helpers** (`ledger.acknowledged`, `judge._attempts`,
+   `churn_windows`, `cap._deletes`/`cohort_ops`,
+   `accounting.retiring_events`/`Bound`/`proven_retired`/`cohort_retired`,
+   `driver.hold_ledger_complete`, the CAP rehearsal's ledger before the
+   hold, `m9`, the gate's counts) join through the lookup and keep only the
+   fields they use (`Bound`'s events as arrays of their times). Where the
+   old code read a field of every record (an outcome's result, an intent's
+   time and pair, a DELETE's key and time), a record without it still
+   raises `KeyError`.
+5. **Tests** (`tests/test_ledger_records.py`): the helpers before L-T5,
+   kept as oracles, against the new on random ledgers (every stage, kind
+   and result, retries, late and missing outcomes), with pairs recorded
+   twice and irregular records, as lists and as `Records`; malformed
+   records raising as before; `ledger.json` byte for byte and read back in
+   pieces of 1 byte to 1 MiB with its digest; the incremental read (new
+   lines only, a torn line read again, pieces, corruption, a shrunk or
+   rewritten ledger read again whole); a rehearsal test for the ledger
+   before the hold changed (`test_cap`). Mutation entries for each.
+6. **Measured on HOST_C** (r110-c7 S1's evidence, read only; tools copied
+   to `~/r110-dev/l-t5-check`): S1's 855,778 records as `Records` from
+   `ledger.jsonl` in 4.1 s, peak RSS 48 MB (21 MB compressed), against
+   943–966 MB parsed whole; `ledger.json` written back byte for byte;
+   `gate.Run` of S1's evidence (with `samples.json`) peak RSS 329 MB, and
+   with `acknowledged`, `c3a`, `churn_windows`, `_deletes` and
+   `proven_retired` run on it 369 MB, each in at most 4.3 s; `Bound`'s
+   97,460 events from S1's ledger alone, peak RSS 81 MB (53 MB before).
+7. **Reviewed independently once:** one blocking finding (a shrunk or
+   rewritten host ledger not seen by the incremental read) fixed as in 2;
+   the should-fix findings addressed (keys equal to an int one, malformed
+   records raising as before, `Bound`'s events in arrays, oracles for
+   `churn_windows` and `hold_ledger_complete`, pairs recorded twice and
+   irregular records in the tests), and two mutation entries that could
+   not change a result (memory only) removed.

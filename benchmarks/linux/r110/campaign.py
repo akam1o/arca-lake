@@ -67,7 +67,7 @@ import math
 import os
 import re
 
-from . import budget, candidate, common, judge
+from . import budget, candidate, common, judge, ledger as ledger_mod
 
 CAMPAIGN = "r110-c3"
 RUN_ID = re.compile(r"r110-c3-(m[12]|s[123]|cap[12])-([0-9]{8}T[0-9]{6}Z)")
@@ -1934,7 +1934,7 @@ def check_rejudge(entries, run_id, d):
         saved = common.read_json(os.path.join(d, "config.json"))
         tl = common.read_json(os.path.join(d, "timeline.json"))
         samples = common.read_json(os.path.join(d, "samples.json"))
-        records = common.read_json(os.path.join(d, "ledger.json"))
+        records = ledger_mod.read_json_array(os.path.join(d, "ledger.json"))
         with open(os.path.join(d, "private", "manifest.json"), "rb") as f:
             man_raw = f.read()
         man = json.loads(man_raw)

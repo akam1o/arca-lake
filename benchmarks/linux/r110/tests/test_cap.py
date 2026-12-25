@@ -1214,6 +1214,16 @@ class RefusalFirst(td.EngineBase):
         self.c.step_done = reuse_id
         self.assertIsNone(self.rehearse(False)["hold_live_limit"])
 
+    def test_the_ledger_before_the_hold_must_stay_as_read(self):
+        done = self.c.step_done
+
+        def rewrite_first(n):
+            done(n)
+            self.c.led.records[0]["wall_ms"] += 1
+
+        self.c.step_done = rewrite_first
+        self.assertIsNone(self.rehearse(False)["hold_live_limit"])
+
     def test_last_hold_outcome_must_be_observed_by_result_collection(self):
         ledger = Ledger()
         ledger.op_("4", "op", "PUT", "h000000", 100)
