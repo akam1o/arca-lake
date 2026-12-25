@@ -494,7 +494,7 @@ muts = [
  ('H: the precheck for a fixed campaign', 'r110/candidate.py', '    camp = c3.campaign_of(cfg["run_id"]) or c3.CAMPAIGN', '    camp = c3.CAMPAIGN', 'test_c3_binary'),
  ("H: another campaign's directories taken for this one's", 'r110/candidate.py', 'glob.glob(os.path.join(mount, campaign + "-*"))', 'glob.glob(os.path.join(mount, "r110-c*"))', 'test_c3_binary'),
  ("H: this campaign's run directories not seen", 'r110/candidate.py', 'glob.glob(os.path.join(mount, campaign + "-*"))', 'glob.glob(os.path.join(mount, "r110-c3-*"))', 'test_c3_binary'),
- ("H: another campaign's live process not seen", 'r110/candidate.py', 'if argv and (re.search(r"r110-c[0-9]+-", text) or', 'if argv and ("r110-c5-" in text or', 'test_c3_binary'),
+ ("H: another campaign's live process not seen", 'r110/candidate.py', 'if argv and (re.search(r"r110-(c[0-9]+|l)-", text) or', 'if argv and ("r110-c5-" in text or', 'test_c3_binary'),
  ('binary: a missing service taken as shown', 'r110/judge.py', '    if unknown:\n        return f"services\' binaries not read: {unknown}"', '    if False:\n        return f"services\' binaries not read: {unknown}"', 'test_c3_binary'),
  ('binary: the expected services not required', 'r110/judge.py', '    if not ours or other is None:', '    if False:', 'test_c3_binary'),
  # R_b's derivation from M (§15 "R_b derivation fixed").
@@ -999,6 +999,7 @@ muts = [
  ('l: five slots in an approval', 'r110/campaign.py', '    if camp == CAMPAIGN_L:\n        top = L_MAX_RUNS\n', '', 'test_l'),
  ('l: five slots in the ledger', 'r110/campaign.py', '    top = L_MAX_RUNS if camp == CAMPAIGN_L else C5_MAX_RUNS', '    top = C5_MAX_RUNS', 'test_l'),
  ('l: LCAP1 and L1 claimed before their gates', 'r110/campaign.py', '        if campaign_of(rid) == CAMPAIGN_L and kind(rid) in S_KINDS:\n            # The check', '        if False:\n            # The check', 'test_l'),
+ ('l: an r110-l live process not seen', 'r110/candidate.py', 'r"r110-(c[0-9]+|l)-"', 'r"r110-(c[0-9]+)-"', 'test_c3_binary'),
  ('l: the gate computed before L-T8', 'r110/gate.py', '    if c3.campaign_of(s1.get("run_id")) == c3.CAMPAIGN_L:', '    if False:', 'test_l'),
 ]
 
@@ -1025,6 +1026,7 @@ LINUX_ONLY = {
     "H: another campaign's directories taken for this one's": "test_c3_binary's /proc tests (skipped elsewhere)",
     "H: this campaign's run directories not seen": "test_c3_binary's /proc tests (skipped elsewhere)",
     "H: another campaign's live process not seen": "test_c3_binary's /proc tests (skipped elsewhere)",
+    "l: an r110-l live process not seen": "test_c3_binary's /proc tests (skipped elsewhere)",
     "finish: watching ended with stops unconfirmed": "test_integration.FinalStops, whose real sentinel does not "
                                                      "start on macOS (both its tests fail there without a mutant)",
 }

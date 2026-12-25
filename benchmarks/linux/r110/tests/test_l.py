@@ -6,7 +6,10 @@ r110-c7's observation and collection minimums), and every run refused until
 its values and gates are in the tools. Local tests only, never a host
 measurement."""
 
+import io
+import json
 import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -68,7 +71,7 @@ class RunIds(unittest.TestCase):
 
 class Ledger(unittest.TestCase):
     def test_its_own_ledger(self):
-        with __import__("tempfile").TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "attempts.jsonl")
             c3.init(p, t5.NOW, c3.CAMPAIGN_L)
             self.assertEqual(len(c3.read(p, campaign=c3.CAMPAIGN_L)[0]), 1)
@@ -81,6 +84,22 @@ class Pending(Base):
         for _, lb, _k in NAMES:
             with self.subTest(lb=lb), self.assertRaisesRegex(driver.ConfigError, "L-T6"):
                 driver.validate(self.raw(lb))
+
+    def test_no_command_reaches_a_host(self):
+        def factory(cfg):
+            raise AssertionError("a cluster for an r110-l run")
+        for _, lb, _k in NAMES:
+            p = os.path.join(self.tmp.name, f"{lb}.json")
+            with open(p, "w") as f:
+                json.dump(self.raw(lb), f)
+            for command in ("check", "preflight", "run", "collect", "teardown", "init-ledger", "close",
+                            "repair-orphan-sidecar", "build-candidate", "rejudge"):
+                with self.subTest(lb=lb, command=command), \
+                        mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                    rc = driver.main([command, p, "--approval", os.path.join(self.tmp.name, "none.json"),
+                                      "--execute", "--evidence", self.root], cluster_factory=factory)
+                    self.assertEqual(rc, 2)
+                    self.assertIn("L-T6", err.getvalue())
 
     def test_the_gate_is_not_computed_yet(self):
         with self.assertRaisesRegex(ValueError, "L-T8"):
@@ -120,7 +139,7 @@ class Slots(Base):
 
     def test_lm2_refused_after_a_complete_lm1(self):
         self.done("m1", c3.COMPLETE)
-        self.refused(self.cfg("m2"), "")
+        self.refused(self.cfg("m2"), "m2 only after an M1 recorded as not Complete")
 
     def test_lcap1_and_l1_never_claimed_yet(self):
         self.done("m1", c3.COMPLETE)

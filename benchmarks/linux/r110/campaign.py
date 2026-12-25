@@ -258,7 +258,8 @@ def run_name(run_id):
 
 
 def campaign_of(run_id):
-    """``r110-c3`` or ``r110-c4`` for a run ID of that campaign, else None."""
+    """The campaign (``r110-c3`` to ``r110-c7``, ``r110-l``) of a run ID of
+    it, else None."""
     return _parse(run_id)[0]
 
 
