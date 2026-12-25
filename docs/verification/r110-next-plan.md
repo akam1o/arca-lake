@@ -4423,3 +4423,50 @@ no LCAP2, LM's scale and the step rates. Next, before any host contact
 (its §9): the dated record of r110-c7's measurements, then the tooling
 changes L-T1, L-T4, L-T5, L-T6, L-T8, L-T9, L-T10 and L-T13, each its own
 reviewed PR. Every preflight and run waits for the maintainer's go.
+
+### 2026-12-25, L: r110-c7's measurements, dated (record only, no run)
+
+[r110-l-plan.md](r110-l-plan.md) §9 item 2 (the design's precondition 3).
+Read on 2026-12-25 from r110-c7's evidence on HOST_C and HOST_B's sysstat
+files; no run, no process started. E's of the plan are not moved by it;
+where a figure differs from the plan's E it is named here.
+
+1. **M1** (`r110-c7-m1-20261221T161344Z`): `c_r` 5,120,256/625 =
+   8,192.4096 B, R_b 105,876, off the line by 4,096 B against a tolerance
+   of 4,096,205 B; shard bytes 1,536 measured; manifests 0.25 s and the
+   scrub 28.7 s at about 2 × 10⁴ objects.
+2. **Memory** (peak RSS, MB, M1 → S1): node0 and node1 60 → 108, node2 and
+   node3 40–44 → 92, FoundationDB 128 → 167, controller 89 → 98, gateway
+   50 → 51, load 131 → 684, sampler 32 (r110-l-design.md §0.4 uses these).
+3. **Stages** (CAP1, s): 3: 3,315; 4: 5,847; 5: 5,558; 6: 5,405; 7: 6,680;
+   the run 26,967 (7.49 h).
+4. **The reclaim** (CAP1, under the cohort accounting): P1R, 7,940 deletes,
+   lower bound 23,820 records, within-pass rate median 1,244 records/s,
+   drain 52 records/s, row 13 at 533 s (limit 1,200), row 14 at 1,329 s
+   (limit 3,000); row 13a's bracket 1,410 s with passes of 3,099 and 3,621
+   records against 2,382 needed, **margin 1.30**. P2, 61,986 deletes,
+   lower bound 185,958, lower-bound capacity 220 records/s (pass median
+   293/s), drain 58/s. P3, 27,545 deletes, 185 records/s, drain 15/s.
+   **Against the plan's E:** r110-l-plan.md §3 takes one pass at L as
+   1.8–2.35 times C1a's 10 % from r110-c6's passes (4,178–5,409 records at
+   S). r110-c7's passes were smaller: scaled to 100/s (3,099 and 3,621
+   records are about 52 and 60 s of deletes) they give about 15,500–18,100
+   records against 11,500, **1.35–1.57**. Row 13a stays as approved; LCAP1
+   measures it.
+5. **Passes** (S1, largest last value, s): GC 11.9, reclaim 20.1, reconcile
+   23.5.
+6. **FoundationDB**: the data file 218 MB allocated in every run
+   (preallocated: its size at 10⁶ is still LM's M7); traces 97 MB in M1's
+   1.84 h, 394 MB in CAP1's and S1's 7.45 h, about 53–56 MB/h.
+7. **Directories** (S1 peak): node0 and node1 423 MB, node2 and node3
+   260 MB; the load's directory 177 MB.
+8. **Evidence**: CAP1 1.00 GB and S1 1.00 GB for about 856,000 ledger
+   lines each (about 1,170 B per line, 2,240 B per planned attempt); at L's
+   3.46 × 10⁶ attempts about 7.7 GB before the traces, inside the plan's
+   16 GiB with them.
+9. **The load average around the stalls** (r110-l-plan.md §6): HOST_B's
+   sysstat (10-minute samples) during S1: load1 at most 2.44, `blocked` 5
+   at 16:10:00 (inside the 16:09:50–16:10:12 stall), against the watchdog's
+   16 (4.0 × 4 CPUs). `hostio` shows at most 6 I/Os in flight on HOST_B in
+   any of S1's five stalls (58 at other times). The rule is kept as
+   approved; nothing is loosened. At L's rate it is LM's to record.
