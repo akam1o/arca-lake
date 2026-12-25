@@ -4596,3 +4596,25 @@ is the next change. No host contact; no rule changed.
    findings addressed (one pass instead of one per part, stopped parts only
    counted, the JSON checked, the load's memory beyond the verification
    named).
+
+### 2026-12-26, L: the operator's memory limit raised to 2.5 GiB (the maintainer's decision; no run)
+
+[r110-l-plan.md](r110-l-plan.md) §7, L-T5's P "the operator's processes at
+most 1 GiB" is replaced, by the maintainer's decision of 2026-12-25/26,
+with **at most 2.5 GiB**. Decided before LM and never changed after it;
+the pre-LCAP1 check (§5) reads the operator's memory against it. No other
+value changes; the load's 0.3 GB is unchanged.
+
+1. **Why:** read on HOST_C (r110-c7 S1's evidence, read only), the
+   sampler's records (`samples.json`) took 268 MB parsed whole over 7.45 h,
+   about 0.72 GB at L's 20 h, and the ledger, even packed (the operator's
+   side of L-T5), about 0.5 GB at L's 3.46 × 10⁶ attempts: together about
+   1.3 GB, above 1 GiB.
+2. **The value:** about 1.3 GB, plus the driver's and the watchdog's own
+   memory and a margin, about 1.2 GB: 2.5 GiB. HOST_C has about 7.3 GB
+   available against its 1 GiB floor; the only other test process there is
+   `hostio`'s sessions.
+3. **What follows for L-T5:** the operator's side packs the ledger (never
+   a list of a dict per record) and reads the samples as today; tests show
+   the ledger's part does not grow per record beyond its packed form, and
+   LM checks the operator's peak against 2.5 GiB.
