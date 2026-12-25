@@ -4505,3 +4505,34 @@ changed.
    blocking finding; the should-fix findings addressed: the precheck above,
    a test that no driver command of an `r110-l` configuration reaches a
    host, a stricter test of LM2's refusal).
+
+### 2026-12-25, L-T4: the load at L's rate and without its scan of the live list (no run)
+
+[r110-l-plan.md](r110-l-plan.md) §7, L-T4 (O1: one load process, one
+gateway endpoint). No host contact; no rule changed.
+
+1. **The live list:** `load.py` kept its live keys in a list, and a PUT
+   step looked each key up in it (about 1.8 × 10¹¹ comparisons over stage
+   3's 600,000 keys at L). They are now kept in an ordered mapping, oldest
+   first: membership, adding, removing and the churn's oldest unprotected
+   key without a scan, each change under the load's lock. The order and
+   the churn's choice are as before (the oldest key that is not
+   protected); a key acknowledged again while live keeps its place instead
+   of appearing twice.
+2. **L's rate, burst and concurrency:** the load is bounded by the
+   budget's limits (`budget.CEILINGS`) and each step's `rate`, both L-T6's
+   for `r110-l` (today the driver's 20/s and 10/s step rates); the hold,
+   the probes and the churn run on their own fixed schedules, one request
+   at a time. A local test holds about 100 starts a second on the budget's
+   limits alone (as the verification's reads run), the burst of 25 used and
+   never passed in any second, with 32 requests in flight against a client
+   answering in 0.2 s and the ledger's `fsync` not timed. This is the
+   tool's own pacing, not a host's: every ledger record is still written
+   and `fsync`ed under one lock (the intent before its request, the outcome
+   after its answer; unchanged), about 200 serialized `fsync`s a second at
+   100/s, 5 ms or less each on average. Whether HOST_B sustains that, and
+   the load's CPU for its bodies (about 1.5 ms per 256 KiB PUT), is LM's
+   M4.
+3. Reviewed independently once: no blocking finding; the rate test now
+   exercises the burst on the budget alone, this item corrected, and a
+   step is tested never to go over the live keys once per key.

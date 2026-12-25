@@ -30,6 +30,7 @@ the oldest live key per second, for ``seconds``); ``list`` (pages);
 """
 
 import argparse
+import collections
 import hashlib
 import json
 import math
@@ -75,7 +76,13 @@ class Load:
         self._key_locks = {}
         self._versions = {}
         self.may_exist = set()
-        self.live_order = []
+        # The live keys oldest first (r110-l-plan.md L-T4: membership, adding
+        # and removing a key, and the oldest key, without scanning the list;
+        # at L it holds 10^6 keys). Changed under ``_lock``. An OrderedDict,
+        # not a dict: the churn takes the oldest key again and again, and a
+        # dict's iteration passes over the slots of the keys deleted before
+        # it.
+        self.live_order = collections.OrderedDict()
         self.counts = {}
         self.rng = rng or random.Random(1)
         self._closed = False
@@ -411,21 +418,22 @@ class Load:
         elif kind in ("put", "delete", "get"):
             method = kind.upper()
             if method == "PUT":
-                for k in s["keys"]:
-                    if k not in self.live_order:
-                        self.live_order.append(k)
+                with self._lock:
+                    for k in s["keys"]:
+                        self.live_order.setdefault(k)
             keys = s["keys"]
             if method == "DELETE":
                 with self._lock:
-                    kept = [k for k in keys if k in self.protected]
+                    kept = {k for k in keys if k in self.protected}
                 if kept:
-                    out["protected_not_deleted"] = kept
+                    out["protected_not_deleted"] = sorted(kept)
                 keys = [k for k in keys if k not in kept]
             self._pool(keys, lambda k: self.operation(stage, "op", method, k, deadline),
                        s.get("rate"), deadline)
             if method == "DELETE":
-                gone = set(s["keys"]) - self.may_exist
-                self.live_order = [k for k in self.live_order if k not in gone]
+                with self._lock:
+                    for k in set(s["keys"]) - self.may_exist:
+                        self.live_order.pop(k, None)
         elif kind == "put-until-refused":
             prefix, max_new = s["prefix"], s["max_new"]
             state = {"refused_since": None, "reached": False, "headroom_reached": False}
@@ -451,7 +459,8 @@ class Load:
                         state["reached"] = True
                 elif r == "ack":
                     state["refused_since"] = None
-                    self.live_order.append(k)
+                    with self._lock:
+                        self.live_order.setdefault(k)
                 return r
 
             self._pool((f"{prefix}{i:06d}" for i in range(max_new)), put_new, s.get("rate"),
@@ -518,13 +527,16 @@ class Load:
                     else:
                         k = f"{prefix}{i:06d}"
                     put = self.operation(stage, "op", "PUT", k, deadline)
-                    if put == "ack":
-                        self.live_order.append(k)
                     with self._lock:
-                        # The oldest live key that is not protected.
-                        idx = next((j for j, key in enumerate(self.live_order) if key not in self.protected), None)
-                        old = self.live_order.pop(idx) if (
-                            idx is not None and len(self.live_order) > s.get("min_live", 0)) else None
+                        if put == "ack":
+                            self.live_order.setdefault(k)
+                        # The oldest live key that is not protected (only the
+                        # protected keys before it are passed over).
+                        old = next((key for key in self.live_order if key not in self.protected), None)
+                        if old is not None and len(self.live_order) > s.get("min_live", 0):
+                            del self.live_order[old]
+                        else:
+                            old = None
                     if old is not None:
                         self.operation(stage, "op", "DELETE", old, deadline)
                     else:
