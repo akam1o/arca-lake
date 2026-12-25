@@ -143,18 +143,34 @@ RUN_ID6 = re.compile(r"r110-c6-(m[12]|cap[12]|s1)-([0-9]{8}T[0-9]{6}Z)")
 CAMPAIGN7 = "r110-c7"
 C7_RECORD = "2026-12-21, r110-c7 approved"
 RUN_ID7 = re.compile(r"r110-c7-(m[12]|cap[12]|s1)-([0-9]{8}T[0-9]{6}Z)")
-RUN_IDS = {CAMPAIGN: RUN_ID, CAMPAIGN4: RUN_ID4, CAMPAIGN5: RUN_ID5, CAMPAIGN6: RUN_ID6, CAMPAIGN7: RUN_ID7}
-# The campaigns with their own M, up to two CAPs and S1 (r110-c5's slots).
-OWN_M = (CAMPAIGN5, CAMPAIGN6, CAMPAIGN7)
+# R-110's 10^6-object step L (docs/verification/r110-l-plan.md, approved
+# 2026-12-25; L-T1): its own M (LM1, LM2 after an LM1 not Complete), one CAP
+# (LCAP1) and L1, four slots at most and no LCAP2 (§4); r110-c6's
+# refusal-first order and accounting with stage 4's D1 = 3/80 of R_b, the
+# closure on every CAP and S run, r110-c7's observation. Its run labels name
+# the kind of run as the earlier campaigns' do (``L_LABELS``), so that their
+# slot rules apply. Until its values (L-T6) and its gates (L-T8) are in the
+# tools, no run of it is configured or claimed (``L_PENDING``).
+CAMPAIGN_L = "r110-l"
+L_RECORD = "2026-12-25, L approved"
+RUN_ID_L = re.compile(r"r110-l-(lm[12]|lcap1|l1)-([0-9]{8}T[0-9]{6}Z)")
+L_LABELS = {"lm1": "m1", "lm2": "m2", "lcap1": "cap1", "l1": "s1"}
+L_MAX_RUNS = 4
+L_PENDING = "r110-l's values (L-T6) and gates (L-T8) are not in these tools yet (r110-l-plan.md §7)"
+RUN_IDS = {CAMPAIGN: RUN_ID, CAMPAIGN4: RUN_ID4, CAMPAIGN5: RUN_ID5, CAMPAIGN6: RUN_ID6, CAMPAIGN7: RUN_ID7,
+           CAMPAIGN_L: RUN_ID_L}
+# The campaigns with their own M, up to two CAPs and S1 (r110-c5's slots;
+# r110-l's at most four, no CAP2).
+OWN_M = (CAMPAIGN5, CAMPAIGN6, CAMPAIGN7, CAMPAIGN_L)
 # The campaigns under r110-c6's rules (refusal-first, D1 = 3/40, the cohort
 # accounting on CAP and S, CAP2 after a row-13a miss, S1 on the last CAP).
 C6_RULES = (CAMPAIGN6, CAMPAIGN7)
 # The campaigns whose runs observe stalls (r110-c7-plan.md §1).
-OBSERVED = (CAMPAIGN7,)
+OBSERVED = (CAMPAIGN7, CAMPAIGN_L)
 # Stage 4's refusal-first order (cap.REFUSAL_FIRST, not imported here: cap
 # imports this module; test_c6 checks they are equal): required by these
 # campaigns' CAP and S runs, refused everywhere else.
-STAGE4_ORDER = {CAMPAIGN6: "refusal-first", CAMPAIGN7: "refusal-first"}
+STAGE4_ORDER = {CAMPAIGN6: "refusal-first", CAMPAIGN7: "refusal-first", CAMPAIGN_L: "refusal-first"}
 # The test's FoundationDB traces kept for the whole run (r110-c7-plan.md
 # §1): its ``--maxlogssize``, and the collection's total limit that leaves
 # room for them beside the logs.
@@ -168,11 +184,13 @@ COLLECT_S7 = 5400
 def campaign_record(camp):
     """The plan record a campaign's approvals name (None: r110-c3's name
     none)."""
-    return {CAMPAIGN4: C4_RECORD, CAMPAIGN5: C5_RECORD, CAMPAIGN6: C6_RECORD, CAMPAIGN7: C7_RECORD}.get(camp)
+    return {CAMPAIGN4: C4_RECORD, CAMPAIGN5: C5_RECORD, CAMPAIGN6: C6_RECORD, CAMPAIGN7: C7_RECORD,
+            CAMPAIGN_L: L_RECORD}.get(camp)
 
 
 def observed_run(run_id):
-    """Whether the run observes stalls (``OBSERVED``): every run of r110-c7."""
+    """Whether the run observes stalls (``OBSERVED``): every run of r110-c7
+    and r110-l."""
     return campaign_of(run_id) in OBSERVED
 
 
@@ -210,9 +228,10 @@ INHERITED_FILES = ("config.json", "timeline.json", "samples.json", "ledger.json"
 PREFLIGHT_FILE = "{run_id}.preflight.json"
 
 
-def _parse(run_id):
-    """``(campaign, label)`` of a run ID of r110-c3 to r110-c7, else ``(None,
-    None)``."""
+def _parse(run_id, named=False):
+    """``(campaign, label)`` of a run ID of r110-c3 to r110-c7 or r110-l,
+    else ``(None, None)``; r110-l's label as its kind of run (``L_LABELS``)
+    unless ``named``."""
     for camp, rx in RUN_IDS.items():
         m = rx.fullmatch(run_id) if isinstance(run_id, str) else None
         if not m:
@@ -221,7 +240,8 @@ def _parse(run_id):
             datetime.datetime.strptime(m.group(2), "%Y%m%dT%H%M%SZ")
         except ValueError:
             return None, None
-        return camp, m.group(1)
+        lb = m.group(1)
+        return camp, (lb if named or camp != CAMPAIGN_L else L_LABELS[lb])
     return None, None
 
 
@@ -229,6 +249,12 @@ def label(run_id):
     """``m1`` … ``s3`` or ``cap1`` for a run ID of r110-c3 (``cap1``,
     ``cap2`` or ``s1`` of r110-c4), else None."""
     return _parse(run_id)[1]
+
+
+def run_name(run_id):
+    """The label as the run ID writes it (r110-l: ``lm1``, ``lm2``,
+    ``lcap1``, ``l1``; as ``label`` for the other campaigns), else None."""
+    return _parse(run_id, named=True)[1]
 
 
 def campaign_of(run_id):
@@ -296,16 +322,17 @@ def kind(run_id):
 
 def accounted_run(run_id):
     """Whether the run is under the cohort accounting revision: r110-c5's
-    CAP runs, r110-c6's and r110-c7's CAP and S runs."""
+    CAP runs, r110-c6's, r110-c7's and r110-l's CAP and S runs."""
     camp, k = campaign_of(run_id), kind(run_id)
-    return (camp == CAMPAIGN5 and k == CAP) or (camp in C6_RULES and k in S_KINDS)
+    return (camp == CAMPAIGN5 and k == CAP) or (camp in C6_RULES + (CAMPAIGN_L,) and k in S_KINDS)
 
 
 def closure_run(run_id):
     """Whether the run takes the closure revision (``CLOSURE_REVISION``):
-    r110-c6's CAP2 and S1 (it came after CAP1), r110-c7's CAP and S runs."""
+    r110-c6's CAP2 and S1 (it came after CAP1), r110-c7's and r110-l's CAP
+    and S runs."""
     camp = campaign_of(run_id)
-    if camp == CAMPAIGN7:
+    if camp in (CAMPAIGN7, CAMPAIGN_L):
         return kind(run_id) in S_KINDS
     return camp == CAMPAIGN6 and label(run_id) in ("cap2", "s1")
 
@@ -358,6 +385,9 @@ S_FRACTIONS = {"l0": fractions.Fraction(3, 5), "d1": fractions.Fraction(3, 20),
 # r110-c6 (D14a, docs/verification/r110-refusal-first-p1.md §3): D1 halved;
 # every other fraction and every ceiling as above.
 S_FRACTIONS_BY_CAMPAIGN = {c: dict(S_FRACTIONS, d1=fractions.Fraction(3, 40)) for c in C6_RULES}
+# r110-l (r110-l-plan.md D13): stage 4's D1 = 3/80 of R_b, so that one reclaim
+# pass at 100/s covers about S's share of it.
+S_FRACTIONS_BY_CAMPAIGN[CAMPAIGN_L] = dict(S_FRACTIONS, d1=fractions.Fraction(3, 80))
 S_CEILINGS = {"l0": 69_000, "d1": 17_000, "stage4_max_new": 69_000, "l1": 34_000}
 S_LIVE_CEILING = 138_000
 S_CHURN_SECONDS = 5400
@@ -826,6 +856,8 @@ def validate(cfg, error):
     formulas; ``error(text)`` raises. Fills the limits left out with the
     plan's. A rehearsal's are its own fixed values (``REHEARSAL_*``)."""
     rid = cfg["run_id"]
+    if campaign_of(rid) == CAMPAIGN_L:
+        error(L_PENDING)
     k = kind(rid)
     rh = rehearsal(rid)
     # The cohort accounting revision: r110-c5's CAP runs and r110-c6's and
@@ -1044,12 +1076,14 @@ def check_approval(a, cfg, tools_tree):
     computed now (T6), the plan's commit, C2's shard bytes, and a rerun
     record from the second run of a kind on. The ledger's rules are
     ``claim``'s."""
-    lb, camp = label(cfg["run_id"]), campaign_of(cfg["run_id"])
+    lb, camp = run_name(cfg["run_id"]), campaign_of(cfg["run_id"])
     if lb is None:
-        raise Refused(f"{cfg['run_id']} is not a run of the {CAMPAIGN}, {CAMPAIGN4}, {CAMPAIGN5}, {CAMPAIGN6} or "
-                      f"{CAMPAIGN7} campaign")
+        raise Refused(f"{cfg['run_id']} is not a run of the {CAMPAIGN}, {CAMPAIGN4}, {CAMPAIGN5}, {CAMPAIGN6}, "
+                      f"{CAMPAIGN7} or {CAMPAIGN_L} campaign")
     if a.get("campaign") != camp or a.get("campaign_run") != lb:
         raise Refused(f"the approval is not for run {lb} of the {camp} campaign")
+    # From here on r110-l's run by its kind of run (``L_LABELS``).
+    lb = label(cfg["run_id"])
     c4, c5 = camp == CAMPAIGN4, camp in OWN_M
     # r110-c4's to r110-c7's approvals name their plan record; r110-c3's never
     # do.
@@ -1057,7 +1091,7 @@ def check_approval(a, cfg, tools_tree):
     if rec is not None and a.get("campaign_record") != rec:
         raise Refused(f"campaign_record: {rec!r} ({camp}'s approvals)")
     if rec is None and "campaign_record" in a:
-        raise Refused(f"campaign_record: {CAMPAIGN4}'s to {CAMPAIGN7}'s approvals only")
+        raise Refused(f"campaign_record: {CAMPAIGN4}'s to {CAMPAIGN7}'s and {CAMPAIGN_L}'s approvals only")
     # r110-c5's CAP approvals and r110-c6's and r110-c7's CAP and S approvals
     # name the cohort accounting revision, as their configuration does; no
     # other approval names it.
@@ -1115,6 +1149,8 @@ def check_approval(a, cfg, tools_tree):
             raise Refused(f"campaign_revision: {REVISION}, in the approval and the configuration alike (CAP2 and S1 "
                           "only; §15 \"after CAP1: corrected rules\")")
     top = C4_MAX_RUNS if c4 else C5_MAX_RUNS if c5 else REVISION["max_runs"] if revised else MAX_RUNS
+    if camp == CAMPAIGN_L:
+        top = L_MAX_RUNS
     if type(a.get("campaign_slot")) is not int or not 1 <= a["campaign_slot"] <= top:
         raise Refused(f"campaign_slot: the slot (1 to {top}) the run takes in the attempt ledger (§7)")
     if revised and a["campaign_slot"] != REVISION["slots"][lb]:
@@ -1640,13 +1676,14 @@ def _slot_c5(entries, rs, lb, camp=CAMPAIGN5):
     ran); CAP2 only after a CAP1 recorded as not Complete (r110-c6, r110-c7:
     or Complete, the claim then
     requiring its row 13a not passed, ``check_c6_cap2``); S1 only after a
-    Complete CAP (its gate is ``check_gate``'s). Five at most, a consumed
-    slot never returned."""
+    Complete CAP (its gate is ``check_gate``'s). Five at most (r110-l: four;
+    its run IDs name no CAP2), a consumed slot never returned."""
     by = {r["label"]: rid for rid, r in rs.items()}
     if lb in by:
         raise Refused(f"{camp}'s run {lb} took its slot as {by[lb]}: a new run ID adds none")
-    if len(rs) >= C5_MAX_RUNS:
-        raise Refused(f"the {camp} campaign's {C5_MAX_RUNS} runs are used")
+    top = L_MAX_RUNS if camp == CAMPAIGN_L else C5_MAX_RUNS
+    if len(rs) >= top:
+        raise Refused(f"the {camp} campaign's {top} runs are used")
     m = c5_m(entries, by)
     m_done = m is not None and verdict(entries, m) == COMPLETE
     if lb == "m1":
@@ -1801,6 +1838,10 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
         lb = label(rid)
         if campaign_of(rid) == CAMPAIGN4:
             check_inherited_m(cfg)
+        if campaign_of(rid) == CAMPAIGN_L and kind(rid) in S_KINDS:
+            # The check before LCAP1 and the gate after it (r110-l-plan.md §5)
+            # are L-T8's: until then neither LCAP1 nor L1 is claimed.
+            raise Refused(L_PENDING)
         if campaign_of(rid) in OWN_M and kind(rid) == CAP:
             check_c5_scale(entries, cfg)
         if campaign_of(rid) in C6_RULES and lb == "cap2":

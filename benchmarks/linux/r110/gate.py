@@ -452,6 +452,9 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None
     sha256: also the claim's recomputation (``campaign.check_gate``, which
     passes the mapping's bytes it hashed as ``identity_raw`` and the CAP it
     chose as ``cap_run_id``: another run's evidence there is refused)."""
+    if c3.campaign_of(s1.get("run_id")) == c3.CAMPAIGN_L:
+        # r110-l's gates are L-T8's (r110-l-plan.md §5), never S's.
+        raise ValueError(c3.L_PENDING)
     m, k = Run(m_dir), Run(cap_dir)
     if cap_run_id is not None and k.run_id != cap_run_id:
         raise ValueError(f"the CAP's evidence is {k.run_id}'s, not {cap_run_id}'s")
