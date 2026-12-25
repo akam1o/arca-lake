@@ -1252,29 +1252,44 @@ class StreamedLedger(Base):
                 ledger.complete_end(p)
 
     def test_a_parts_memory_does_not_grow_with_the_ledger(self):
-        """The same 2,000 keys in 10 parts from a ledger of 6,000 operations
-        and of 60,000 (few without an outcome, as the load's): about the same
-        peak of the Python heap, where the whole ledger's parse grows ten
-        times. What stays is a part's keys and the writes still without an
-        outcome."""
+        """The same writes of 2,000 keys in 10 parts, from a ledger of them
+        alone and from one ten times longer with reads, checks and the
+        bucket's requests between them (as the verification's and the
+        probe's): about the same peak of the Python heap, where the whole
+        ledger's parse grows ten times. What stays is a part's writes and
+        those still without an outcome."""
         import tracemalloc
-        peaks = []
-        for ops in (6_000, 60_000):
-            p = os.path.join(self.dir, f"l{ops}.jsonl")
-            random_ledger(p, 2_000, ops, lost=0.002)
+        base = os.path.join(self.dir, "base.jsonl")
+        random_ledger(base, 2_000, 6_000, lost=0.002)
+        long_ = os.path.join(self.dir, "long.jsonl")
+        with open(base) as f, open(long_, "w") as g:
+            op = 10_000_000
+            for line in f:
+                g.write(line)
+                for _ in range(6):
+                    op += 1
+                    g.write(ledger._line({"type": "intent", "op_id": op, "attempt": 1, "op": "GET", "key": "k000001",
+                                          "stage": "7", "kind": "verify", "wall_ms": op}))
+                    g.write(ledger._line({"type": "outcome", "op_id": op, "attempt": 1, "result": "found",
+                                          "status": 200, "wall_ms": op}))
+                g.write(ledger._line({"type": "check", "op_id": op, "key": "k000001", "result": "match"}))
+        self.assertGreater(os.path.getsize(long_), 8 * os.path.getsize(base))
+        peaks, states = [], []
+        for p in (base, long_):
             end, _ = ledger.complete_end(p)
-            work = os.path.join(self.dir, f"w{ops}")
+            work = os.path.join(self.dir, "w" + os.path.basename(p))
             os.mkdir(work)
             tracemalloc.start()
             try:
-                n = 0
+                got = {}
                 for _j, st, _un in ledger.expected_parts(p, end, 10, work):
-                    n = max(n, len(st))
+                    got.update((k, len(v)) for k, v in st.items())
                 peaks.append(tracemalloc.get_traced_memory()[1])
             finally:
                 tracemalloc.stop()
-            self.assertGreater(n, 150)
-        self.assertLess(peaks[1], 2 * peaks[0], peaks)
+            states.append(got)
+        self.assertEqual(states[0], states[1])
+        self.assertLess(peaks[1], 1.5 * peaks[0], peaks)
 
     def test_the_verification_in_parts(self):
         """Against a fake S3: the verification in parts of 7 keys (8 parts)
