@@ -4519,11 +4519,20 @@ gateway endpoint). No host contact; no rule changed.
    the churn's choice are as before (the oldest key that is not
    protected); a key acknowledged again while live keeps its place instead
    of appearing twice.
-2. **L's rate, burst and concurrency:** nothing in `load.py` bounds them
-   but the budget's limits, which L-T6 sets for `r110-l`
-   (`budget.CEILINGS`). A local test holds 100 starts a second with a
-   burst of 25 and 32 requests in flight against a client answering in
-   0.2 s, never above rate plus burst in any second. This is the tool's
-   own speed, not a host's: the ledger still writes and `fsync`s every
-   record before the request it describes (unchanged), and whether 100/s
-   holds on HOST_B is LM's M4.
+2. **L's rate, burst and concurrency:** the load is bounded by the
+   budget's limits (`budget.CEILINGS`) and each step's `rate`, both L-T6's
+   for `r110-l` (today the driver's 20/s and 10/s step rates); the hold,
+   the probes and the churn run on their own fixed schedules, one request
+   at a time. A local test holds about 100 starts a second on the budget's
+   limits alone (as the verification's reads run), the burst of 25 used and
+   never passed in any second, with 32 requests in flight against a client
+   answering in 0.2 s and the ledger's `fsync` not timed. This is the
+   tool's own pacing, not a host's: every ledger record is still written
+   and `fsync`ed under one lock (the intent before its request, the outcome
+   after its answer; unchanged), about 200 serialized `fsync`s a second at
+   100/s, 5 ms or less each on average. Whether HOST_B sustains that, and
+   the load's CPU for its bodies (about 1.5 ms per 256 KiB PUT), is LM's
+   M4.
+3. Reviewed independently once: no blocking finding; the rate test now
+   exercises the burst on the budget alone, this item corrected, and a
+   step is tested never to go over the live keys once per key.

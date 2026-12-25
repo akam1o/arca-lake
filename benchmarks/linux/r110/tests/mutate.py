@@ -1012,8 +1012,8 @@ muts = [
 # Entries whose removal makes the code under test wait for ever: their
 # timeout is the detection (name -> why).
 TIMEOUT_DETECTS = {
-    "L-T4: a PUT step's keys scanned per key": "the live list scanned for every key of a 2 x 10^5-key step: "
-                                                "minutes where the test allows 10 s",
+    "L-T4: a PUT step's keys scanned per key": "LScale counts the scan at once, but test_load's 10^5-key "
+                                                "heartbeat step then takes minutes",
     "load group not stopped": "the group's stop faked as confirmed: the guard then reaps the load with no timeout, "
                               "and the load, never stopped, never ends",
     "F3: the load reaped before its group is stopped": "the guard waits for the load before stopping it: the load "

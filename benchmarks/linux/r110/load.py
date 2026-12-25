@@ -78,7 +78,10 @@ class Load:
         self.may_exist = set()
         # The live keys oldest first (r110-l-plan.md L-T4: membership, adding
         # and removing a key, and the oldest key, without scanning the list;
-        # at L it holds 10^6 keys). Changed under ``_lock``.
+        # at L it holds 10^6 keys). Changed under ``_lock``. An OrderedDict,
+        # not a dict: the churn takes the oldest key again and again, and a
+        # dict's iteration passes over the slots of the keys deleted before
+        # it.
         self.live_order = collections.OrderedDict()
         self.counts = {}
         self.rng = rng or random.Random(1)
@@ -421,9 +424,9 @@ class Load:
             keys = s["keys"]
             if method == "DELETE":
                 with self._lock:
-                    kept = [k for k in keys if k in self.protected]
+                    kept = {k for k in keys if k in self.protected}
                 if kept:
-                    out["protected_not_deleted"] = kept
+                    out["protected_not_deleted"] = sorted(kept)
                 keys = [k for k in keys if k not in kept]
             self._pool(keys, lambda k: self.operation(stage, "op", method, k, deadline),
                        s.get("rate"), deadline)

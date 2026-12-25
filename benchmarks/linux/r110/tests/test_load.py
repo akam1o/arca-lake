@@ -5,6 +5,7 @@ limits stand for the plan's; nothing here is a capacity-test result.
 """
 
 import argparse
+import collections
 import json
 import os
 import tempfile
@@ -1072,31 +1073,51 @@ class ChurnEnd(Base):
         self.assertGreater(windows(times, 1.0), 2)  # it did catch up (two requests an iteration)
 
 
-
 class LScale(Base):
     """L-T4 (r110-l-plan.md §7): the load at L's rate, burst and concurrency
     (100/s, 25, 32), and its live keys kept without a scan per key."""
 
     def test_l_rate_held_with_l_burst_and_concurrency(self):
-        """Real time: requests of 0.2 s each (32 in flight hold up to 160/s):
-        about 100 starts a second, never more than the rate and the burst in
-        any second, never more than 32 in flight."""
+        """Real time, the budget's limits alone (no step rate, as the
+        verification's reads): requests of 0.2 s each (32 in flight hold up to
+        160/s) start at about 100 a second, the burst used and never passed in
+        any second, never more than 32 in flight. The ledger's ``fsync`` is
+        not timed here (the disk is LM's M4, not the tool's pacing)."""
         c = fakes.Scripted(common.Clock(), fakes.ok, hold=0.2)
         ld = self.load(c, {"rate_per_s": 100.0, "burst": 25, "concurrency": 32, "max_attempts": 10_000},
                        clock=common.Clock())
-        out = ld.step({"kind": "put", "stage": "5", "keys": [f"k{i:05d}" for i in range(400)], "rate": 100})
+        with mock.patch.object(ledger.os, "fsync", lambda fd: None):
+            out = ld.step({"kind": "put", "stage": "5", "keys": [f"k{i:05d}" for i in range(400)]})
         times = [t for t, *_ in c.sent]
         self.assertEqual(len(times), 400)
         span = max(times) - min(times)
         self.assertGreaterEqual(400 / span, 90, out)
+        self.assertGreater(windows(times, 1.0), 100)
         self.assertLessEqual(windows(times, 1.0), 100 + 25)
         self.assertLessEqual(c.max_inflight, 32)
         self.assertGreater(c.max_inflight, 4)
 
     def test_a_large_put_step_is_not_quadratic(self):
-        """The bookkeeping of a PUT step of 2 x 10^5 keys (requests not sent):
-        a scan of the live list per key took about 2 x 10^10 comparisons."""
+        """No step goes over the live keys once per key; and the bookkeeping
+        of a PUT step of 2 x 10^5 keys (requests not sent) is quick, where a
+        scan of the live list per key took about 2 x 10^10 comparisons."""
         ld = self.load(fakes.Scripted(common.FakeClock(), fakes.ok))
+
+        class Counted(collections.OrderedDict):
+            scans = 0
+
+            def __iter__(self):
+                Counted.scans += 1
+                return super().__iter__()
+        old = [f"o{i:04d}" for i in range(2000)]
+        ld.live_order = Counted.fromkeys(old)
+        with mock.patch.object(ld, "_pool", lambda *a, **k: None):
+            ld.step({"kind": "put", "stage": "3", "keys": [f"n{i:04d}" for i in range(2000)]})
+            ld.may_exist.clear()
+            ld.step({"kind": "delete", "stage": "7", "keys": old})
+        self.assertEqual(Counted.scans, 0)
+        self.assertEqual(len(ld.live_order), 2000)
+        ld.live_order = collections.OrderedDict()
         keys = [f"k{i:06d}" for i in range(200_000)]
         t0 = time.monotonic()
         with mock.patch.object(ld, "_pool", lambda *a, **k: None):
@@ -1117,6 +1138,7 @@ class LScale(Base):
         # Deleted by a step: out of the order, as the churn's are.
         ld.step({"kind": "delete", "stage": "7", "keys": ["d", "n000001"]})
         self.assertEqual(list(ld.live_order), ["base", "n000000", "n000002"])
+
 
 class BaselineProbeStall(Base):
     """Review of #88: a probe that hangs (here in a request held by the
