@@ -1,7 +1,9 @@
-# R-110 L (10⁶ objects): plan for approval (draft, not run)
+# R-110 L (10⁶ objects): plan (approved, not run)
 
-Status: **draft for the maintainer's approval; not approved, not run, no
-host contacted for it** (written 2026-12-25 against main `3689d55a`). It
+Status: **approved by the maintainer on 2026-12-25** with D20 (the v0.4.0
+archive), D19's hours and every P value as written (this text as merged
+in #253; r110-next-plan.md §15 "2026-12-25, L approved"). Not run; no
+host contacted for it. Written 2026-12-25 against main `3689d55a`. It
 turns [r110-l-design.md](r110-l-design.md) (as revised in its §0) into a
 plan, with the maintainer's decisions of 2026-12-25 (§2). Nothing here
 moves a value of r110-next-plan.md or of an earlier campaign. After
