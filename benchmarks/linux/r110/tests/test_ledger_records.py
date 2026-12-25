@@ -460,15 +460,18 @@ class SavedLedger(unittest.TestCase):
         p = os.path.join(self.tmp.name, "l.json")
         common.atomic_write_json(p, self.list)
         raw = open(p, "rb").read()
-        for piece in (1, 3, 17, 4096, 1 << 20):
+        for piece, whole in ((1, 0), (3, 0), (17, 0), (4096, 0), (1 << 20, 0), (1 << 20, 1 << 24)):
             h = hashlib.sha256()
-            with self.subTest(piece=piece):
-                self.assertEqual(list(ledger.read_json_array(p, h, piece=piece)), self.list)
+            with self.subTest(piece=piece, whole=whole):
+                got = ledger.read_json_array(p, h, piece=piece, whole=whole)
+                self.assertIsInstance(got, ledger.Records if not whole else list)
+                self.assertEqual(list(got), self.list)
                 self.assertEqual(h.hexdigest(), hashlib.sha256(raw).hexdigest())
         for text in ("[]", " [ ] ", "[ {\"a\": 1} ]"):
             with open(p, "w") as f:
                 f.write(text)
-            self.assertEqual(list(ledger.read_json_array(p, piece=2)), json.loads(text))
+            for whole in (0, 1 << 24):
+                self.assertEqual(list(ledger.read_json_array(p, piece=2, whole=whole)), json.loads(text))
 
     def test_anything_else_is_refused(self):
         p = os.path.join(self.tmp.name, "bad.json")
@@ -476,12 +479,13 @@ class SavedLedger(unittest.TestCase):
                      "[{\"a\": 1}, [2]]"):
             with open(p, "w") as f:
                 f.write(text)
-            with self.subTest(text=text), self.assertRaises(ValueError):
-                ledger.read_json_array(p, piece=3)
+            for whole in (0, 1 << 24):
+                with self.subTest(text=text, whole=whole), self.assertRaises(ValueError):
+                    ledger.read_json_array(p, piece=3, whole=whole)
         with open(p, "w") as f:
             f.write("[{\"a\": \"" + "x" * 5000 + "\"}]")
         with self.assertRaisesRegex(ValueError, "limit"):
-            ledger.read_json_array(p, piece=100, most=1000)
+            ledger.read_json_array(p, piece=100, most=1000, whole=0)
 
     def test_the_gate_reads_it_with_its_digest(self):
         from r110 import gate

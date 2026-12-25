@@ -406,8 +406,7 @@ class Records:
         n = len(self)
         for c in range(0, (n + _CHUNK - 1) // _CHUNK):
             lines = self._lines(c)
-            for j in range(min(_CHUNK, n - c * _CHUNK)):
-                yield json.loads(lines[j])
+            yield from _decode(lines[:min(_CHUNK, n - c * _CHUNK)])
 
     def of_type(self, t):
         """The records of type ``t`` (``intent``, ``outcome``, ``check``),
@@ -422,9 +421,7 @@ class Records:
             if code not in types[lo:hi]:
                 continue
             lines = self._lines(c)
-            for i in range(lo, hi):
-                if types[i] == code:
-                    yield json.loads(lines[i - lo])
+            yield from _decode([lines[i - lo] for i in range(lo, hi) if types[i] == code])
 
     def __eq__(self, other):
         try:
@@ -451,6 +448,12 @@ class Records:
                 f.write(", ")
             f.write(json.dumps(r, sort_keys=True))
         f.write("]")
+
+
+def _decode(bodies):
+    """The records of JSON texts (each a whole JSON value, as parsed when
+    appended), decoded in one call: each what its own ``json.loads`` gives."""
+    return json.loads(b"[" + b",".join(bodies) + b"]") if bodies else []
 
 
 class _Lookup:
@@ -580,11 +583,24 @@ def _fill(out, f, path, first_line=1):
     return None
 
 
-def read_json_array(path, sha=None, piece=1 << 20, most=64 << 20):
-    """``Records`` of a saved ``ledger.json`` (a JSON array of the records),
-    parsed a piece at a time, never whole; ``sha``: a hashlib object the
-    file's bytes are fed to. Anything but an array of objects raises
-    ``ValueError`` (so does a record longer than ``most`` characters)."""
+def read_json_array(path, sha=None, piece=1 << 20, most=64 << 20, whole=16 << 20):
+    """The records of a saved ``ledger.json`` (a JSON array of them); ``sha``:
+    a hashlib object the file's bytes are fed to. A file of at most
+    ``whole`` bytes is parsed whole into a list, as before L-T5 (at most
+    about 0.1 GB); a longer one into ``Records``, a piece at a time, never
+    whole. Anything but an array of objects raises ``ValueError`` (so does
+    a record longer than ``most`` characters)."""
+    if os.path.getsize(path) <= whole:
+        with open(path, "rb") as f:
+            raw = f.read()
+        if sha is not None:
+            sha.update(raw)
+        recs = json.loads(raw)
+        if not isinstance(recs, list):
+            raise ValueError("ledger.json: not a JSON array")
+        if not all(isinstance(r, dict) for r in recs):
+            raise ValueError("ledger.json: a record that is not an object")
+        return recs
     import codecs
     dec, utf8 = json.JSONDecoder(), codecs.getincrementaldecoder("utf-8")()
     out = Records()
@@ -631,7 +647,8 @@ def read_json_array(path, sha=None, piece=1 << 20, most=64 << 20):
                         more()
                 if not isinstance(rec, dict):
                     raise ValueError("ledger.json: a record that is not an object")
-                out.append(rec)
+                # Its text as read (the record's JSON, never re-encoded).
+                out.append_body(st["buf"][st["pos"]:end].encode(), rec)
                 st["pos"] = end
                 c = peek()
                 st["pos"] += 1

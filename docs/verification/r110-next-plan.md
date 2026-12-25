@@ -4640,8 +4640,10 @@ verdict changes: every helper gives what it gave, on the same records.
    same as theirs; a shorter file's is not), else from its first byte
    again, as the whole file was read before. A read that fails raises and the next starts again.
 3. **`ledger.json`**: written a record at a time, the same bytes as
-   `json.dump`'s; read back a piece at a time (`ledger.read_json_array`),
-   its sha256 from the same bytes (`gate.Run`, `cap.report`,
+   `json.dump`'s; read back (`ledger.read_json_array`) whole into a list
+   as before when at most 16 MiB (at most about 0.1 GB parsed; the tests'
+   ledgers, kept at their former speed), else a piece at a time into
+   `Records`; its sha256 from the same bytes (`gate.Run`, `cap.report`,
    `campaign.check_rejudge`; `accounting.read_smoke` reads the smoke
    ledgers as `Records`).
 4. **The helpers** (`ledger.acknowledged`, `judge._attempts`,
