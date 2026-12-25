@@ -140,7 +140,7 @@ muts = [
  ("judge: C3b no-outcome PUTs pass", "r110/judge.py", "        if acked + open_ >= v[\"c3b_ack_fraction\"] * len(ops) and not refused:", "        if acked + open_ >= v[\"c3b_ack_fraction\"] * len(ops):", "test_driver"),
  # F1-F8 (the third review round's findings).
  ("F1: background steps run in line", "r110/load.py", "            if s.get(\"background\"):", "            if False:", "test_integration"),
- ("F2: the churn deletes a protected key", "r110/load.py", "idx = next((j for j, key in enumerate(self.live_order) if key not in self.protected), None)", "idx = 0 if self.live_order else None", "test_integration"),
+ ("F2: the churn deletes a protected key", "r110/load.py", "old = next((key for key in self.live_order if key not in self.protected), None)", "old = next(iter(self.live_order), None)", "test_integration"),
  ("F2: the probe does not protect its key", "r110/load.py", "        with self._lock:\n            self.protected.add(key)\n        self._probe_end.clear()", "        self._probe_end.clear()", "test_integration"),
  ("F2: no dedicated baseline object", "r110/driver.py", "                   {\"kind\": \"put\", \"keys\": [BASE_KEY]}]},", "                   ]},", "test_integration"),
  ("F3: an unreadable process table is empty", "r110/proc.py", "    except Unknown:\n        return \"unknown\"\n    return \"alive\"", "    except Unknown:\n        return \"empty\"\n    return \"alive\"", "test_guard"),
@@ -1001,11 +1001,19 @@ muts = [
  ('l: LCAP1 and L1 claimed before their gates', 'r110/campaign.py', '        if campaign_of(rid) == CAMPAIGN_L and kind(rid) in S_KINDS:\n            # The check', '        if False:\n            # The check', 'test_l'),
  ('l: an r110-l live process not seen', 'r110/candidate.py', 'r"r110-(c[0-9]+|l)-"', 'r"r110-(c[0-9]+)-"', 'test_c3_binary'),
  ('l: the gate computed before L-T8', 'r110/gate.py', '    if c3.campaign_of(s1.get("run_id")) == c3.CAMPAIGN_L:', '    if False:', 'test_l'),
+ ("L-T4: a PUT step's keys scanned per key", 'r110/load.py', '                    for k in s["keys"]:\n                        self.live_order.setdefault(k)', '                    for k in s["keys"]:\n                        if k not in list(self.live_order):\n                            self.live_order.setdefault(k)', 'test_load'),
+ ("L-T4: a PUT step's keys not live", 'r110/load.py', '                    for k in s["keys"]:\n                        self.live_order.setdefault(k)', '                    for k in s["keys"][:1]:\n                        self.live_order.setdefault(k)', 'test_load'),
+ ("L-T4: the churn's acknowledged key not live", 'r110/load.py', '                        if put == "ack":\n                            self.live_order.setdefault(k)', '                        if False:\n                            self.live_order.setdefault(k)', 'test_load'),
+ ('L-T4: the churn deletes the newest key', 'r110/load.py', 'old = next((key for key in self.live_order if key not in self.protected), None)', 'old = next((key for key in reversed(self.live_order) if key not in self.protected), None)', 'test_load'),
+ ("L-T4: the churn's deleted key kept live", 'r110/load.py', '                            del self.live_order[old]\n', '                            pass\n', 'test_load'),
+ ("L-T4: a step's deleted keys kept live", 'r110/load.py', '                        self.live_order.pop(k, None)\n', '                        pass\n', 'test_load'),
 ]
 
 # Entries whose removal makes the code under test wait for ever: their
 # timeout is the detection (name -> why).
 TIMEOUT_DETECTS = {
+    "L-T4: a PUT step's keys scanned per key": "the live list scanned for every key of a 2 x 10^5-key step: "
+                                                "minutes where the test allows 10 s",
     "load group not stopped": "the group's stop faked as confirmed: the guard then reaps the load with no timeout, "
                               "and the load, never stopped, never ends",
     "F3: the load reaped before its group is stopped": "the guard waits for the load before stopping it: the load "

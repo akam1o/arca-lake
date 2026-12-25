@@ -4505,3 +4505,25 @@ changed.
    blocking finding; the should-fix findings addressed: the precheck above,
    a test that no driver command of an `r110-l` configuration reaches a
    host, a stricter test of LM2's refusal).
+
+### 2026-12-25, L-T4: the load at L's rate and without its scan of the live list (no run)
+
+[r110-l-plan.md](r110-l-plan.md) §7, L-T4 (O1: one load process, one
+gateway endpoint). No host contact; no rule changed.
+
+1. **The live list:** `load.py` kept its live keys in a list, and a PUT
+   step looked each key up in it (about 1.8 × 10¹¹ comparisons over stage
+   3's 600,000 keys at L). They are now kept in an ordered mapping, oldest
+   first: membership, adding, removing and the churn's oldest unprotected
+   key without a scan, each change under the load's lock. The order and
+   the churn's choice are as before (the oldest key that is not
+   protected); a key acknowledged again while live keeps its place instead
+   of appearing twice.
+2. **L's rate, burst and concurrency:** nothing in `load.py` bounds them
+   but the budget's limits, which L-T6 sets for `r110-l`
+   (`budget.CEILINGS`). A local test holds 100 starts a second with a
+   burst of 25 and 32 requests in flight against a client answering in
+   0.2 s, never above rate plus burst in any second. This is the tool's
+   own speed, not a host's: the ledger still writes and `fsync`s every
+   record before the request it describes (unchanged), and whether 100/s
+   holds on HOST_B is LM's M4.

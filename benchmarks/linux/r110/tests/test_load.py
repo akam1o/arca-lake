@@ -1072,6 +1072,52 @@ class ChurnEnd(Base):
         self.assertGreater(windows(times, 1.0), 2)  # it did catch up (two requests an iteration)
 
 
+
+class LScale(Base):
+    """L-T4 (r110-l-plan.md §7): the load at L's rate, burst and concurrency
+    (100/s, 25, 32), and its live keys kept without a scan per key."""
+
+    def test_l_rate_held_with_l_burst_and_concurrency(self):
+        """Real time: requests of 0.2 s each (32 in flight hold up to 160/s):
+        about 100 starts a second, never more than the rate and the burst in
+        any second, never more than 32 in flight."""
+        c = fakes.Scripted(common.Clock(), fakes.ok, hold=0.2)
+        ld = self.load(c, {"rate_per_s": 100.0, "burst": 25, "concurrency": 32, "max_attempts": 10_000},
+                       clock=common.Clock())
+        out = ld.step({"kind": "put", "stage": "5", "keys": [f"k{i:05d}" for i in range(400)], "rate": 100})
+        times = [t for t, *_ in c.sent]
+        self.assertEqual(len(times), 400)
+        span = max(times) - min(times)
+        self.assertGreaterEqual(400 / span, 90, out)
+        self.assertLessEqual(windows(times, 1.0), 100 + 25)
+        self.assertLessEqual(c.max_inflight, 32)
+        self.assertGreater(c.max_inflight, 4)
+
+    def test_a_large_put_step_is_not_quadratic(self):
+        """The bookkeeping of a PUT step of 2 x 10^5 keys (requests not sent):
+        a scan of the live list per key took about 2 x 10^10 comparisons."""
+        ld = self.load(fakes.Scripted(common.FakeClock(), fakes.ok))
+        keys = [f"k{i:06d}" for i in range(200_000)]
+        t0 = time.monotonic()
+        with mock.patch.object(ld, "_pool", lambda *a, **k: None):
+            ld.step({"kind": "put", "stage": "3", "keys": keys})
+            ld.step({"kind": "put", "stage": "3", "keys": keys[:10]})
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertEqual(list(ld.live_order), keys)
+
+    def test_the_churn_deletes_the_oldest_unprotected_keys_in_order(self):
+        ld = self.load(fakes.Scripted(common.FakeClock(), fakes.ok), {"max_live": 100})
+        ld.step({"kind": "put", "stage": "3", "keys": ["base", "a", "b", "c", "d"]})
+        ld.step({"kind": "protect", "keys": ["base"]})
+        out = ld.step({"kind": "churn", "stage": "6", "prefix": "n", "seconds": 3, "rate": 1.0, "min_live": 2})
+        self.assertEqual(out["iterations"], 3)
+        self.assertEqual(list(ld.live_order), ["base", "d", "n000000", "n000001", "n000002"])
+        deleted = [path for _, m, path, _ in ld._client().sent if m == "DELETE"]
+        self.assertEqual(deleted, ["/r110/a", "/r110/b", "/r110/c"])
+        # Deleted by a step: out of the order, as the churn's are.
+        ld.step({"kind": "delete", "stage": "7", "keys": ["d", "n000001"]})
+        self.assertEqual(list(ld.live_order), ["base", "n000000", "n000002"])
+
 class BaselineProbeStall(Base):
     """Review of #88: a probe that hangs (here in a request held by the
     test) stops the run once its last tick is older than
