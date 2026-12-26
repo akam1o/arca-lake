@@ -4839,3 +4839,82 @@ no other campaign's value or record changes.
    negative not known, the recomputation's memory recorded as L-T8b's),
    and the NITs (row 7's value, the configuration's run time, two
    surviving reviewer mutants killed by new cases).
+
+### 2026-12-26, L-T8b: the gate after LCAP1 and L1's claim in the tools (no run)
+
+[r110-l-plan.md](r110-l-plan.md) §5 "After LCAP1" and §7, L-T8, second
+part (the first: L-T8a above). No judging rule of any run changes; no
+other campaign's value, gate row or record changes.
+
+1. **The maintainer's decisions** (2026-12-26, before LM, never changed
+   after it), where the plan gives a row without its formula:
+   - **The operator's memory**: row OP the larger of LM's peak scaled (as
+     before LCAP1) and LCAP1's measured, within 2.5 GiB; and LCAP1's and
+     L1's claims, just after computing their check or gate again in the
+     driver's process, read the driver's own peak RSS and refuse above
+     2.5 GiB, before any host contact (L-T8a item 8).
+   - **E**: LCAP1's collection (every file of its manifest, the traces
+     included) and its `hostio` files (one per host) scaled to 20 h by
+     LCAP1's span, or LM's estimate (as before LCAP1), the larger within
+     16 GiB; row 8 takes twice E as L1's evidence on the operator (S's
+     took twice B3: stricter).
+   - **Row 11's stage 5**: the largest of LM's M5 chain (as before LCAP1),
+     LCAP1's P2 (reading A: its first reclaim + 3 × L's stage-5 deletes /
+     its drain rate) and L's deletes at LM's delete rate + 1,500 s, plus
+     the tail; each stage the larger of LM's and LCAP1's (+ 75 s for
+     stages 4 and 5); the total, each stage maximum, D19's 22 h and
+     `cap.gate`'s row 11 all met.
+2. **The rows** (`gate.evaluate_l`; the command line as S's gate, with LM,
+   LCAP1 and L1): 1, 2, 3, 5 and M4 as before LCAP1; 4 L1's values and
+   LCAP1's R_b LM's; CAP LCAP1 Complete, never judged, every phase
+   evaluable, stage 4 refusal-first; 6 and T with the larger of LM's and
+   LCAP1's data and traces to 20 h (LCAP1's traces not known at 90 % of its
+   own limit); 7 with LCAP1's peak directories (S's form), within 46 GiB
+   and L1's cap; B3 and E; 8 as S's (fix B), L1's headroom from LCAP1's
+   preflight; 9 the roots of HOST_A and HOST_B; 10 the larger of LM's line
+   and LCAP1's summed peaks, against the smallest available memory of both
+   runs' first samples and preflights, less 2 GiB; 11 and 12; 13, 13a and
+   14 from LCAP1's P1R by `cap.gate`; 15 the churn (LM's M4 and LCAP1's);
+   B1 and B2 against L's limits; OP. Anything unknown is not met; `MET`
+   only with all 24 rows passed. S's gate (`evaluate_cfg`) refuses r110-l.
+3. **`cap.gate` at L's limits** (`cap.limits`): an r110-l CAP's row 11 at
+   its stage 5's 18,000 s and its run's 20 h; rows 13 and 14 as S's
+   (1,200 s, 3,000 s); every other campaign's `LIMITS` unchanged.
+4. **L1's claim** (`campaign.check_gate_l`): the ledger's Complete LM
+   (M2's when it ran) and Complete LCAP1, LCAP1's recorded result the
+   approval's `cap_result_sha256`; the approval's record read once, its
+   sha256 the approval's, every row `PASS` and `MET`, naming this run, its
+   configuration's sha256, LM, LCAP1 and their result sha256; the capacity
+   identity mapping read and hashed; the whole record exactly the one
+   computed again from both runs' evidence, the configuration and the
+   mapping's bytes; then the claim's own memory. S's `check_gate` is never
+   applied to r110-l.
+5. **Still refused**: every r110-l configuration, with `L_PENDING` now
+   naming L-T13 only; no host is contacted until L-T9, L-T10 and L-T13 are
+   merged and the tools pinned.
+6. **What the tests showed of the hosts**: L1's headroom on HOST_B's data
+   mount counts LCAP1's run directories as kept unless shown removed (S's
+   rule): with 106 GB free and L1's 46 GiB above the 22.76 GB floor, the
+   kept directories may take at most about 34 GB (above that row 8 is
+   not met); LCAP1's are removed before L1's gate only at the
+   maintainer's decision.
+7. **Tests** (`tests/test_l_gate.py`): every row against its limit and its
+   unknowns from LM's and LCAP1's evidence written by the test (LCAP1's
+   phases `cap.analyse`'s shape, the model itself tested in `test_cap`);
+   `cap.gate` at L's limits and S's; L1's claim on a record computed
+   again, refused on each difference, an edited LCAP1 evidence, a CAP not
+   Complete and the claim's own memory; LCAP1's claim on its memory.
+   Mutation entries for each; S's entries given the context that keeps
+   them unique where L's code repeats their lines.
+8. **Reviewed independently once:** no blocking finding; the should-fix
+   findings addressed (a sample of LCAP1's that is not a finite number not
+   below zero makes its peak not known, never skipped; a test for each
+   part the reviewer's mutants showed untested: B2, the CAP row's order,
+   each of row 11's parts alone, row 7's 46 GiB, row 9's roles, row 10's
+   preflight, row 15's unknown, the claim's mapping bytes, path and CAP),
+   and the NITs (a stage ending before its start not known, an unused
+   value removed); its review of those changes found no blocking finding,
+   and its one further point is addressed (row 7's peak of LCAP1's
+   directories not known when any of their readings is bad, never a round
+   skipped). S's `headroom` reads LCAP1's last directory sizes as S's does
+   (a negative one is not refused there); unchanged here, as S's code.
