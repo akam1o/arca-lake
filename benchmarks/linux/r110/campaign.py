@@ -150,16 +150,15 @@ RUN_ID7 = re.compile(r"r110-c7-(m[12]|cap[12]|s1)-([0-9]{8}T[0-9]{6}Z)")
 # closure on every CAP and S run, r110-c7's observation. Its run labels name
 # the kind of run as the earlier campaigns' do (``L_LABELS``), so that their
 # slot rules apply. Its values are L-T6's (``SCALE_L``); LCAP1's claim takes
-# the check before it (``check_pre_lcap1``, L-T8a); until its judgement
-# values (L-T13) and its gate after LCAP1 (L-T8b) are in the tools, no run
-# of it is configured, and L1 is never claimed (``L_PENDING``).
+# the check before it (``check_pre_lcap1``), L1's the gate after LCAP1
+# (``check_gate_l``); until its judgement values (L-T13) are in the tools,
+# no run of it is configured (``L_PENDING``).
 CAMPAIGN_L = "r110-l"
 L_RECORD = "2026-12-25, L approved"
 RUN_ID_L = re.compile(r"r110-l-(lm[12]|lcap1|l1)-([0-9]{8}T[0-9]{6}Z)")
 L_LABELS = {"lm1": "m1", "lm2": "m2", "lcap1": "cap1", "l1": "s1"}
 L_MAX_RUNS = 4
-L_PENDING = ("r110-l's judgement values (L-T13) and its gate after LCAP1 (L-T8b) are not in these tools yet "
-             "(r110-l-plan.md §7)")
+L_PENDING = "r110-l's judgement values (L-T13) are not in these tools yet (r110-l-plan.md §7)"
 RUN_IDS = {CAMPAIGN: RUN_ID, CAMPAIGN4: RUN_ID4, CAMPAIGN5: RUN_ID5, CAMPAIGN6: RUN_ID6, CAMPAIGN7: RUN_ID7,
            CAMPAIGN_L: RUN_ID_L}
 # The campaigns with their own M, up to two CAPs and S1 (r110-c5's slots;
@@ -1746,6 +1745,79 @@ def check_pre_lcap1(entries, approval, run_id, cfg):
     norm = lambda x: json.loads(json.dumps(x, sort_keys=True, default=str))  # noqa: E731
     if norm(again) != norm(rec):
         raise Refused("the check before LCAP1's record differs from the check computed again from LM's evidence")
+    check_own_memory("the check before LCAP1")
+
+
+def check_own_memory(what):
+    """The operator's limit (2.5 GiB, r110-l-plan.md §5) on this process's
+    peak so far, read just after the claim computed ``what`` again: above
+    it the claim is refused before any host contact. Raises ``Refused``."""
+    from . import gate
+    peak = gate.own_peak_rss()
+    if peak > gate.OPERATOR_MAX:
+        raise Refused(f"the operator's memory: {peak} bytes after computing {what} again, above "
+                      f"{gate.OPERATOR_MAX} (r110-l-plan.md §5)")
+
+
+def check_gate_l(entries, approval, run_id, cfg):
+    """r110-l's L1 (r110-l-plan.md §5): the approval's record of the gate
+    after LCAP1 (``gate.evaluate_l``) read again, its sha256 the
+    approval's, its verdict ``MET`` with every row passed, naming this run,
+    its configuration, the ledger's Complete LM (M2's when it ran) and
+    Complete LCAP1 with their recorded result digests (LCAP1's the
+    approval's ``cap_result_sha256``) and the capacity identity mapping
+    (path and sha256, read again); and the whole record exactly the one
+    computed again now from those runs' evidence directories, this
+    configuration and the mapping's bytes as read; then the claim's own
+    memory (``check_own_memory``). Raises ``Refused``."""
+    from . import gate
+    rs = runs(entries)
+    by = {r["label"]: rid for rid, r in rs.items()}
+    sha = {e["run_id"]: e["result_sha256"] for e in entries if e["event"] == "verdict"}
+    m, k = c5_m(entries, by), by.get("cap1")
+    for name, rid in (("LM", m), ("LCAP1", k)):
+        if rid is None or verdict(entries, rid) != COMPLETE or sha.get(rid) is None:
+            raise Refused(f"the gate after LCAP1 takes a Complete {name} of the campaign")
+    if sha[k] != approval.get("cap_result_sha256"):
+        raise Refused("cap_result_sha256: not LCAP1's result as the attempt ledger recorded it")
+    try:
+        with open(approval["gate_record"], "rb") as f:
+            raw = f.read()
+        rec = json.loads(raw)
+    except (OSError, ValueError, KeyError) as e:
+        raise Refused(f"the gate after LCAP1: its record not read: {e}") from None
+    if _sha(raw) != approval.get("gate_record_sha256"):
+        raise Refused("gate_record_sha256: the gate after LCAP1's record differs from the approved one")
+    rows = rec.get("rows") if isinstance(rec, dict) else None
+    if not isinstance(rows, list) or [r.get("n") if isinstance(r, dict) else None for r in rows] != list(gate.L_ORDER) \
+            or any(r.get("result") != "PASS" for r in rows) or rec.get("verdict") != "MET" \
+            or rec.get("gate") != gate.L_GATE:
+        raise Refused(f"the gate after LCAP1 is not met (every one of its rows {', '.join(gate.L_ORDER)} PASS)")
+    for key, v in (("s1_run_id", run_id), ("s1_config_sha256", approval.get("config_sha256")), ("m_run_id", m),
+                   ("m_result_sha256", sha[m]), ("cap_run_id", k), ("cap_result_sha256", sha[k])):
+        if v is None or rec.get(key) != v:
+            raise Refused(f"the gate after LCAP1: its record's {key} is not this run's, its configuration's or the "
+                          "ledger's")
+    ident = rec.get("capacity_identity")
+    if not isinstance(ident, dict) or not isinstance(ident.get("path"), str) or not os.path.isabs(ident["path"]):
+        raise Refused("the gate after LCAP1's record names no capacity identity mapping (its path and sha256)")
+    try:
+        with open(ident["path"], "rb") as f:
+            ident_raw = f.read()
+    except OSError as e:
+        raise Refused(f"the capacity identity mapping not read: {e}") from None
+    if _sha(ident_raw) != ident.get("sha256"):
+        raise Refused("the capacity identity mapping differs from the one the gate after LCAP1's record names")
+    try:
+        again = gate.evaluate_l(rs[m]["evidence_dir"], rs[k]["evidence_dir"], cfg, approval["config_sha256"],
+                                ident["path"], ident_raw, cap_run_id=k)
+    except Exception as e:  # noqa: BLE001 - anything not recomputed is not met
+        raise Refused(f"the gate after LCAP1 not computed again from the ledger's evidence: {type(e).__name__}: "
+                      f"{e}"[:300]) from None
+    norm = lambda x: json.loads(json.dumps(x, sort_keys=True, default=str))  # noqa: E731
+    if norm(again) != norm(rec):
+        raise Refused("the gate after LCAP1's record differs from the gate computed again from the evidence")
+    check_own_memory("the gate after LCAP1")
 
 
 def check_slot(entries, run_id, command, revised=False):
@@ -2046,16 +2118,15 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
         if campaign_of(rid) == CAMPAIGN4:
             check_inherited_m(cfg)
         if campaign_of(rid) == CAMPAIGN_L and lb == "s1":
-            # The gate after LCAP1 (r110-l-plan.md §5) is L-T8b's: until then
-            # L1 is never claimed.
-            raise Refused(L_PENDING)
+            # The gate after LCAP1 (r110-l-plan.md §5), never S's.
+            check_gate_l(entries, approval, rid, cfg)
         if campaign_of(rid) == CAMPAIGN_L and lb == "cap1":
             check_pre_lcap1(entries, approval, rid, cfg)
         if campaign_of(rid) in OWN_M and kind(rid) == CAP:
             check_c5_scale(entries, cfg)
         if campaign_of(rid) in C6_RULES and lb == "cap2":
             check_c6_cap2(entries)
-        if lb == "s1":
+        if lb == "s1" and campaign_of(rid) != CAMPAIGN_L:
             check_gate(entries, approval, rid, cfg)
         prev = previous(rid)
         if lb in prev:

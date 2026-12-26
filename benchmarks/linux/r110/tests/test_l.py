@@ -159,8 +159,8 @@ class Pending(Base):
                     self.assertEqual(rc, 2)
                     self.assertIn("L-T13", err.getvalue())
 
-    def test_the_gate_is_not_computed_yet(self):
-        with self.assertRaisesRegex(ValueError, "L-T8"):
+    def test_never_s_gate(self):
+        with self.assertRaisesRegex(ValueError, "evaluate_l"):
             gate.evaluate_cfg("/nonexistent-m", "/nonexistent-cap", {"run_id": l_id("l1")}, "0" * 64, "/x")
 
 
@@ -464,14 +464,14 @@ class Slots(Base):
         self.done("m1", c3.COMPLETE)
         self.refused(self.cfg("m2"), "m2 only after an M1 recorded as not Complete")
 
-    def test_lcap1_on_its_check_and_l1_never_claimed_yet(self):
+    def test_lcap1_on_its_check_and_l1_on_its_gate(self):
         self.done("m1", c3.COMPLETE)
         # LCAP1 on the check before it (test_l_gate), here its record unread.
         self.refused(self.cfg("cap1"), "the check before LCAP1: its record not read",
                      pre_lcap1_record="/nonexistent/pre.json", pre_lcap1_record_sha256="0" * 64)
-        # L1 even where its slot were free.
+        # L1 even where its slot were free: its gate takes a Complete LCAP1.
         with mock.patch.object(c3, "check_slot", lambda entries, rid, command, revised=False: 2):
-            self.refused(self.cfg("s1"), "L-T8b", gate_record="/x", gate_record_sha256="0" * 64,
+            self.refused(self.cfg("s1"), "Complete LCAP1", gate_record="/x", gate_record_sha256="0" * 64,
                          cap_result_sha256="0" * 64)
         self.assertEqual(list(self.by()), ["m1"])
 

@@ -8,7 +8,9 @@ measurement: LM's evidence written here, each row's inputs chosen."""
 import copy
 import hashlib
 import json
+import math
 import os
+import shutil
 import types
 import unittest
 from unittest import mock
@@ -92,7 +94,8 @@ def write_lm(root, parts):
     cfg = parts["config"]["config"]
     d = os.path.join(root, cfg["run_id"])
     os.makedirs(os.path.join(d, "private"), exist_ok=True)
-    os.makedirs(os.path.join(d, "hostio"), exist_ok=True)
+    shutil.rmtree(os.path.join(d, "hostio"), ignore_errors=True)
+    os.makedirs(os.path.join(d, "hostio"))
     for name in ("config", "timeline", "samples", "ledger", "result"):
         common.atomic_write_json(os.path.join(d, f"{name}.json"), parts[name])
     common.atomic_write_json(os.path.join(d, "private", "manifest.json"), parts["manifest"])
@@ -566,6 +569,17 @@ class Claim(Base):
             self.claim_lcap1(p, **x)
         self.assertEqual(list(self.by()), ["m1"])
 
+    def test_refused_on_the_claims_own_memory(self):
+        p = self.lm_done()
+        x = self.record(self.computed(p))
+        with mock.patch.object(gate, "own_peak_rss", lambda: gate.OPERATOR_MAX + 1), \
+                self.assertRaisesRegex(c3.Refused, "operator's memory"):
+            self.claim_lcap1(p, **x)
+        self.assertEqual(list(self.by()), ["m1"])
+        with mock.patch.object(gate, "own_peak_rss", lambda: gate.OPERATOR_MAX):
+            self.assertEqual(self.claim_lcap1(p, **x)["label"], "cap1")
+        self.assertGreater(gate.own_peak_rss(), 0)
+
     def test_refused_without_a_complete_lm(self):
         cfg = self.cfg("m1")
         self.claim(cfg)
@@ -597,11 +611,569 @@ class Claim(Base):
             c3.check_approval(c7.approval(k, pre_lcap1_record="/x", pre_lcap1_record_sha256="0" * 64), k,
                               c7.tools)
 
-    def test_l1_still_never_claimed(self):
+    def test_l1_never_claimed_without_a_complete_lcap1(self):
         self.lm_done()
         with mock.patch.object(c3, "check_slot", lambda entries, rid, command, revised=False: 2), \
-                self.assertRaisesRegex(c3.Refused, "L-T8b"):
+                self.assertRaisesRegex(c3.Refused, "Complete LCAP1"):
             self.claim(self.raw("s1"), gate_record="/x", gate_record_sha256="0" * 64, cap_result_sha256="0" * 64)
+
+
+# -- the gate after LCAP1 (L-T8b) ----------------------------------------------
+
+# LCAP1's stages (s): each within L's maxima, the run about 16.4 h.
+K_STAGES = {"1": 600, "2": 600, "3": 9000, "4": 15000, "5": 12000, "6": 5600, "7": 16000}
+
+
+def lcap1_parts(cfg):
+    """LCAP1's evidence as parts, every row of the gate after it passing."""
+    tl, t = {}, T0
+    for st in "1234567":
+        tl[st] = {"start_ms": t, "end_ms": t + K_STAGES[st] * 1000}
+        t += K_STAGES[st] * 1000
+    tl["4"]["order"] = cap.REFUSAL_FIRST
+    tl["6"]["completed"] = True
+    smp = []
+
+    def sample(target, at, **values):
+        smp.append({"target": target, "status": "ok", "ended_wall_ms": T0 + at,
+                    "values": {k: {"value": v} for k, v in values.items()}})
+    for at in (1_000, 30_000_000):
+        sample("host", at, mem_available_bytes=MEM)
+        sample("controller", at, up=1)
+        for n in NODES:
+            sample(f"proc-{n}", at, rss_bytes=600e6)
+            sample(f"{n}-dir", at, allocated_bytes=6 * GIB)
+        for x, v in (("fdb", 1.2e9), ("load", 250e6), ("controller", 100e6), ("gateway0", 60e6), ("sampler", 32e6)):
+            sample(f"proc-{x}", at, rss_bytes=v)
+        sample("fdb-data", at, allocated_bytes=500e6)
+        sample("fdb-trace", at, allocated_bytes=1.5e9)
+    led = [{"type": "intent", "op_id": i, "attempt": 1, "op": "PUT", "stage": "3", "kind": "op", "key": f"b{i}",
+            "wall_ms": T0 + 700_000 + i} for i in range(1, 101)]
+    return {
+        "config": {"config": cfg}, "timeline": tl, "samples": smp, "ledger": led,
+        "result": {"outcome": c3.COMPLETE, "kind": c3.CAP, "judged": False, "operator_memory": {"bytes": 1_000_000_000}},
+        "manifest": {"complete": True, "attempt": 1, "files": [{"path": "run/logs/gateway0.log", "size": 500_000_000},
+                                                                {"path": "run/load/ledger.jsonl", "size": 4_000_000_000},
+                                                                {"path": "fdb/trace.xml", "size": 1_500_000_000}]},
+        "preflight": None, "hostio": {h: 20_000_000 for h in ("host1", "host2", "host3")},
+    }
+
+
+def analysis(**over):
+    """LCAP1's reclaim phases (``cap.analyse``'s shape, tested in test_cap)."""
+    p1 = {"evaluable": True, "problems": [], "window_s": 600, "end_ms": T0 + 20_000_000,
+          "last_ack_ms": T0 + 20_000_000 - 1_500_000, "refusal_bracket_s": 1_400, "bracket_passes": [],
+          "progress": {"evaluable": True, "found": True, "lower_bound": 15_000, "needed": 11_000}}
+    p2 = {"evaluable": True, "problems": [], "drain_rate_records_per_s": 400.0,
+          "first_reclaim_after_first_delete_s": 1_300.0, "records_expected": 3 * 640_000}
+    p3 = {"evaluable": True, "problems": [], "churn_trend": {"holds": True}}
+    out = {"P1": p1, "P2": p2, "P3": p3}
+    for k, v in over.items():
+        out[k].update(v)
+    return out
+
+
+# HOST_B's data mount at the preflights: room for LCAP1's directories, kept,
+# and L1's 46 GiB above its floor.
+DATA = {"HOST_B": {"free_data": 120 << 30, "total_data": 140 << 30}}
+
+
+class After(Base):
+    def setUp(self):
+        super().setUp()
+        self.parts["timeline"]["6"]["churn"] = {"done": True}
+        from r110.tests import test_gate as tg
+        self.tg = tg
+        self.l1 = self.raw("s1")
+        self.kparts = lcap1_parts(self.lcap1)
+        self.rep = analysis()
+        self.ident = os.path.join(self.tmp.name, "identity.json")
+        with open(self.ident, "w") as f:
+            json.dump({"kind": gate.IDENTITY_KIND, "record": "r", "runs": {}}, f)
+
+    def write(self, parts=None, kparts=None):
+        parts, kparts = parts or self.parts, kparts or self.kparts
+        m_dir = write_lm(self.root, parts)
+        k_dir = write_lm(self.root, dict(kparts, preflight={}))
+        for cfg in (parts["config"]["config"], kparts["config"]["config"]):
+            self.tg._preflight(self.root, cfg, mem=MEM, ev_free=110 << 30, hosts=DATA)
+        return m_dir, k_dir
+
+    def patches(self, parts=None, rep=None):
+        parts = parts or self.parts
+        rep = rep or self.rep
+        return (mock.patch.object(c3, "derive_r_b", lambda *a, **k: copy.deepcopy(parts["derived"])),
+                mock.patch.object(gate.cap, "analyse", lambda *a, **k: copy.deepcopy(rep)))
+
+    def evaluate_l(self, parts=None, kparts=None, rep=None, l1=None):
+        m_dir, k_dir = self.write(parts, kparts)
+        a, b = self.patches(parts, rep)
+        with a, b:
+            return gate.evaluate_l(m_dir, k_dir, l1 or self.l1, "c" * 64, self.ident)
+
+    def rows_l(self, **kw):
+        return {r["n"]: r for r in self.evaluate_l(**kw)["rows"]}
+
+    def changed_k(self, fn):
+        k = copy.deepcopy(self.kparts)
+        fn(k)
+        return self.rows_l(kparts=k)
+
+
+class AfterRecord(After):
+    def test_every_row_passes_and_names_its_runs(self):
+        rec = self.evaluate_l()
+        self.assertEqual([r["n"] for r in rec["rows"]], list(gate.L_ORDER))
+        self.assertEqual({r["n"]: (r["result"], r.get("inputs", {}).get("reason")) for r in rec["rows"]
+                          if r["result"] != gate.PASS}, {})
+        self.assertEqual(rec["verdict"], gate.MET)
+        self.assertEqual((rec["gate"], rec["m_run_id"], rec["cap_run_id"], rec["s1_run_id"], rec["s1_config_sha256"]),
+                         (gate.L_GATE, self.lm["run_id"], self.lcap1["run_id"], self.l1["run_id"], "c" * 64))
+        with open(os.path.join(self.root, self.lcap1["run_id"], "result.json"), "rb") as f:
+            self.assertEqual(rec["cap_result_sha256"], hashlib.sha256(f.read()).hexdigest())
+
+    def test_only_r110_ls_runs(self):
+        m_dir, k_dir = self.write()
+        a, b = self.patches()
+        with a, b:
+            for args, text in (((m_dir, k_dir, self.lcap1), "L1"), ((m_dir, m_dir, self.l1), "LCAP1"),
+                               ((k_dir, k_dir, self.l1), "own LM")):
+                with self.subTest(text=text), self.assertRaisesRegex(ValueError, text):
+                    gate.evaluate_l(*args, "c" * 64, self.ident)
+            with self.assertRaisesRegex(ValueError, "not"):
+                gate.evaluate_l(m_dir, k_dir, self.l1, "c" * 64, self.ident, cap_run_id=tl.l_id("lcap1", 2))
+        # evaluate (the command line) dispatches L1 to it; S's gate refuses it.
+        p = os.path.join(self.tmp.name, "l1.json")
+        with open(p, "w") as f:
+            json.dump(self.l1, f)
+        a, b = self.patches()
+        with a, b:
+            self.assertEqual(gate.evaluate(m_dir, k_dir, p, self.ident)["gate"], gate.L_GATE)
+        with self.assertRaisesRegex(ValueError, "evaluate_l"):
+            gate.evaluate_cfg(m_dir, k_dir, self.l1, "c" * 64, self.ident)
+        k = copy.deepcopy(self.kparts)
+        k["config"]["config"].pop("cohort_accounting")
+        with self.assertRaisesRegex(ValueError, "cohort accounting"):
+            self.evaluate_l(kparts=k)
+
+    def test_met_only_with_every_row_passed(self):
+        m = types.SimpleNamespace(run_id=self.lm["run_id"], result_sha256="0" * 64)
+        rows = [gate.row(n, "c", gate.PASS) for n in gate.L_ORDER]
+        self.assertEqual(gate._record_l(m, m, "c" * 64, self.l1, {}, rows)["verdict"], gate.MET)
+        self.assertEqual(gate._record_l(m, m, "c" * 64, self.l1, {}, rows[:-1])["verdict"], gate.NOT_MET)
+
+    def test_without_ls_values_and_lcap1_at_another_r_b(self):
+        p = copy.deepcopy(self.parts)
+        p["derived"]["r_b"] = 849_999
+        rec = self.evaluate_l(parts=p)
+        r = {x["n"]: x["result"] for x in rec["rows"]}
+        self.assertTrue(all(r[n] == gate.UNKNOWN for n in gate.L_ORDER if n not in ("1", "2", "3", "5", "M4")), r)
+        self.assertEqual(rec["verdict"], gate.NOT_MET)
+        k = copy.deepcopy(self.kparts)
+        k["config"]["config"]["settings"]["r_b"] += 1
+        self.assertEqual(self.rows_l(kparts=k)["4"]["result"], gate.FAIL)
+
+    def test_lcap1_not_valid(self):
+        for fn in (lambda k: k["result"].update(outcome=c3.INCOMPLETE), lambda k: k["result"].update(judged=True),
+                   lambda k: k["timeline"]["4"].pop("order"), lambda k: k["config"]["config"].update(stage4_order="x")):
+            self.assertEqual(self.changed_k(fn)["CAP"]["result"], gate.FAIL)
+        self.assertEqual(self.rows_l(rep=analysis(P3={"evaluable": False}))["CAP"]["result"], gate.FAIL)
+        k = copy.deepcopy(self.kparts)
+        k["timeline"]["7"]["end_ms"] = k["timeline"]["1"]["start_ms"]
+        with self.assertRaisesRegex(ValueError, "span"):
+            self.evaluate_l(kparts=k)
+
+
+class AfterInputs(After):
+    def test_a_bad_sample_never_skipped(self):
+        """LCAP1's series: one sample not a finite number not below zero, not
+        the first, makes the peak not known (never the others' maximum)."""
+        for target, key, rows in (("fdb-data", "allocated_bytes", ("6", "T")), ("proc-fdb", "rss_bytes", ("10",)),
+                                  ("node2-dir", "allocated_bytes", ("7",)),
+                                  ("fdb-trace", "allocated_bytes", ("6", "T"))):
+            for v in (float("nan"), -1):
+                k = copy.deepcopy(self.kparts)
+                k["samples"].append({"target": target, "status": "ok", "ended_wall_ms": T0 + 40_000_000,
+                                     "values": {key: {"value": v}}})
+                r = self.rows_l(kparts=k)
+                with self.subTest(target=target, v=v):
+                    self.assertEqual([r[n]["result"] for n in rows], [gate.UNKNOWN] * len(rows))
+
+    def test_a_stage_ending_before_its_start(self):
+        def back(k):
+            k["timeline"]["3"]["end_ms"] = k["timeline"]["3"]["start_ms"] - 1
+        r = self.changed_k(back)
+        self.assertEqual((r["11"]["result"], r["12"]["result"]), (gate.UNKNOWN, gate.UNKNOWN))
+
+
+class AfterRows(After):
+    def test_6_and_t_the_larger_of_lm_and_lcap1(self):
+        r = self.rows_l()
+        k_h = sum(K_STAGES.values()) / 3600
+        self.assertAlmostEqual(r["6"]["inputs"]["lcap1"]["traces"], 1.5e9 * 20 / k_h)
+        self.assertEqual(r["6"]["inputs"]["lcap1"]["data"], 500e6)
+        lm = r["6"]["inputs"]["lm"]
+        want = max(lm["data"], 500e6) + max(lm["traces"], 1.5e9 * 20 / k_h)
+        self.assertEqual(r["6"]["value"], math.ceil(1.5 * want))
+        # LCAP1's traces at 90 % of its own limit: not known.
+        k = copy.deepcopy(self.kparts)
+        for x in k["samples"]:
+            if x["target"] == "fdb-trace":
+                x["values"]["allocated_bytes"]["value"] = 0.9 * 4 * GIB + 1
+        r = self.rows_l(kparts=k)
+        self.assertEqual((r["6"]["result"], r["T"]["result"]), (gate.UNKNOWN, gate.UNKNOWN))
+        # LCAP1's data large: the larger taken; row 7's rows above 46 GiB with
+        # the projected use within L1's cap.
+        k = copy.deepcopy(self.kparts)
+        for x in k["samples"]:
+            if x["target"] == "fdb-data":
+                x["values"]["allocated_bytes"]["value"] = 3 * GIB
+        r = self.rows_l(kparts=k)
+        self.assertEqual((r["6"]["result"], r["T"]["result"], r["7"]["result"]), (gate.FAIL, gate.FAIL, gate.FAIL))
+        self.assertGreater(r["7"]["value"]["rows"], 46 * GIB)
+        self.assertLessEqual(r["7"]["value"]["projected_use"], r["7"]["limit"]["l1_cap"])
+
+    def test_7_b3_and_e(self):
+        r = self.rows_l()
+        k_h = sum(K_STAGES.values()) / 3600
+        hio = 60_000_000
+        self.assertAlmostEqual(r["E"]["inputs"]["lcap1"], (6_000_000_000 + hio) * 20 / k_h)
+        self.assertAlmostEqual(r["B3"]["inputs"]["lcap1"], 4_500_000_000 * 20 / k_h)
+        self.assertEqual(r["E"]["value"], max(r["E"]["inputs"]["lm"], r["E"]["inputs"]["lcap1"]))
+        self.assertEqual(r["7"]["inputs"]["lcap1_peak_dirs"], 4 * 6 * GIB + 500e6 + 1.5e9)
+        self.assertEqual(r["7"]["limit"]["rows"], 46 * GIB)
+        # LCAP1's collection larger: B3 and E above their limits.
+        k = copy.deepcopy(self.kparts)
+        k["manifest"]["files"][1]["size"] = 13_000_000_000
+        r = self.rows_l(kparts=k)
+        self.assertEqual((r["B3"]["result"], r["E"]["result"]), (gate.FAIL, gate.FAIL))
+        # A host's hostio file missing: E not known.
+        k = copy.deepcopy(self.kparts)
+        del k["hostio"]["host2"]
+        self.assertEqual(self.rows_l(kparts=k)["E"]["result"], gate.UNKNOWN)
+        # LCAP1's directories at their peak above the allotments: its peak taken.
+        def full(k):
+            for x in k["samples"]:
+                if x["target"].endswith("-dir") and x["target"].startswith("node"):
+                    x["values"]["allocated_bytes"]["value"] = 10 * GIB
+        r = self.changed_k(full)
+        self.assertGreater(r["7"]["value"]["projected_use"], 46 * GIB)
+        self.assertEqual(r["7"]["result"], gate.FAIL)
+        # The directories at their peak above L1's cap.
+        l1 = copy.deepcopy(self.l1)
+        l1["stop_rules"]["max_test_dir_bytes"] = 30 * GIB
+        self.assertEqual(self.rows_l(l1=l1)["7"]["result"], gate.FAIL)
+
+    def test_8_takes_twice_e_as_l1s_evidence(self):
+        r = self.rows_l()
+        evc = r["E"]["value"]
+        op = r["8"]["inputs"]["s1_headroom"]["operator"]
+        self.assertEqual([c["added_after"]["s1_evidence"] for c in op if c["added_after"]["s1_evidence"]],
+                         [2 * math.ceil(evc)])
+        k = copy.deepcopy(self.kparts)
+        k["hostio"] = {h: 10_000_000_000 for h in ("host1", "host2", "host3")}
+        self.assertEqual(self.rows_l(kparts=k)["8"]["result"], gate.FAIL)
+
+    def test_9_the_roots(self):
+        r = self.rows_l()
+        self.assertEqual(r["9"]["result"], gate.PASS)
+        m_dir, k_dir = self.write()
+        p = os.path.join(self.root, c3.PREFLIGHT_FILE.format(run_id=self.lcap1["run_id"]))
+        pf = common.read_json(p)
+        pf["checks"]["host host2"]["machine_id"] = "d" * 32
+        common.atomic_write_json(p, pf)
+        a, b = self.patches()
+        with a, b:
+            rec = gate.evaluate_l(m_dir, k_dir, self.l1, "c" * 64, self.ident)
+        self.assertEqual({x["n"]: x for x in rec["rows"]}["9"]["result"], gate.UNKNOWN)
+        pf["checks"]["host host2"].update(machine_id="b" * 32, free_root=1 << 30)
+        common.atomic_write_json(p, pf)
+        with a, b:
+            rec = gate.evaluate_l(m_dir, k_dir, self.l1, "c" * 64, self.ident)
+        self.assertEqual({x["n"]: x for x in rec["rows"]}["9"]["result"], gate.FAIL)
+
+    def test_9_lcap1s_roles_two_machines(self):
+        m_dir, k_dir = self.write()
+        for rid in (self.lm["run_id"], self.lcap1["run_id"]):
+            p = os.path.join(self.root, c3.PREFLIGHT_FILE.format(run_id=rid))
+            pf = common.read_json(p)
+            pf["checks"]["host host1"]["machine_id"] = "b" * 32
+            common.atomic_write_json(p, pf)
+        a, b = self.patches()
+        with a, b:
+            rec = gate.evaluate_l(m_dir, k_dir, self.l1, "c" * 64, self.ident)
+        r9 = {x["n"]: x for x in rec["rows"]}["9"]
+        self.assertTrue(all(v is not None for v in r9["value"].values()), r9)
+        self.assertEqual(r9["result"], gate.UNKNOWN)
+
+    def test_10_lcap1s_preflight(self):
+        m_dir, k_dir = self.write()
+        p = os.path.join(self.root, c3.PREFLIGHT_FILE.format(run_id=self.lcap1["run_id"]))
+        pf = common.read_json(p)
+        pf["checks"]["host host2"]["mem_available"] = 6e9
+        common.atomic_write_json(p, pf)
+        a, b = self.patches()
+        with a, b:
+            rec = gate.evaluate_l(m_dir, k_dir, self.l1, "c" * 64, self.ident)
+        r10 = {x["n"]: x for x in rec["rows"]}["10"]
+        self.assertEqual((r10["result"], r10["limit"]), (gate.FAIL, 6e9 - 2 * GIB))
+
+    def test_10_lcap1s_peaks(self):
+        r = self.rows_l()["10"]
+        k_mem = 4 * 600e6 + 1.2e9 + 250e6 + 100e6 + 60e6 + 32e6 + 256 * 2 ** 20
+        self.assertEqual(r["inputs"]["lcap1"], k_mem)
+        self.assertEqual(r["value"], max(r["inputs"]["lm"], k_mem))
+
+        def big(k):
+            for x in k["samples"]:
+                if x["target"] == "proc-fdb":
+                    x["values"]["rss_bytes"]["value"] = 3e9
+        self.assertEqual(self.changed_k(big)["10"]["result"], gate.FAIL)
+
+        def low(k):
+            k["samples"][0]["values"]["mem_available_bytes"]["value"] = 6e9
+        self.assertEqual(self.changed_k(low)["10"]["result"], gate.FAIL)
+
+    def test_11_stage_5_the_largest_model(self):
+        r = self.rows_l()["11"]
+        sv = c3.s_values(tl.R_B, c3.CAMPAIGN_L)
+        dels = sv["stage4_max_new"] + sv["l0"] - sv["l1"] - sv["d1"]
+        a5 = 1_300 + 3 * dels / 400.0 + cap.STAGE5_TAIL_S
+        pre = self.rows()["11"]["value"]["stages_s"]
+        self.assertEqual(r["inputs"]["lm"]["5"], max(pre["5"], a5))
+        self.assertEqual(r["inputs"]["lcap1"]["5"], 12_000 + 75)
+        self.assertEqual(r["value"]["stages_s"]["5"], max(pre["5"], a5, 12_075))
+        self.assertEqual(r["result"], gate.PASS)
+        # LCAP1's P2 slow: reading A above stage 5's 5 h.
+        r = self.rows_l(rep=analysis(P2={"drain_rate_records_per_s": 100.0}))["11"]
+        self.assertGreater(r["value"]["stages_s"]["5"], 18_000)
+        self.assertEqual(r["result"], gate.FAIL)
+        self.assertEqual(self.rows_l(rep=analysis(P2={"drain_rate_records_per_s": 0}))["11"]["result"], gate.UNKNOWN)
+
+    def test_11_cap_gates_11_read(self):
+        # cap.gate's reading A of LCAP1's own cohort above 5 h, L's model within.
+        r = self.rows_l(rep=analysis(P2={"records_expected": 10_000_000}))["11"]
+        self.assertEqual(r["inputs"]["cap_gate_11"]["result"], gate.FAIL)
+        self.assertLessEqual(r["value"]["stages_s"]["5"], 18_000)
+        self.assertEqual(r["result"], gate.FAIL)
+
+    def test_11_lcap1s_stages_and_cap_gates_11(self):
+        def slow(k):
+            k["timeline"]["7"]["end_ms"] += 8_000_000
+        r = self.changed_k(slow)
+        self.assertEqual((r["11"]["result"], r["12"]["result"]), (gate.FAIL, gate.FAIL))
+        self.assertEqual(r["11"]["inputs"]["cap_gate_11"]["stage5_limit_s"], 18_000)
+        self.assertEqual(r["11"]["inputs"]["cap_gate_11"]["run_limit_s"], 20 * 3600)
+        l1 = copy.deepcopy(self.l1)
+        l1["limits"] = dict(l1.get("limits") or {}, run_seconds=50_000)
+        self.assertEqual(self.rows_l(l1=l1)["11"]["result"], gate.FAIL)
+
+    def test_11_each_part_alone(self):
+        base = self.rows_l()["11"]
+        # L1's stage maximum: LCAP1's own (cap.gate) still passing.
+        l1 = copy.deepcopy(self.l1)
+        l1["stage_max_s"] = {"3": base["value"]["stages_s"]["3"] - 1}
+        r = self.rows_l(l1=l1)["11"]
+        self.assertEqual((r["result"], r["inputs"]["cap_gate_11"]["result"]), (gate.FAIL, gate.PASS))
+        # D19's window alone.
+        whole = base["value"]["window_s"]
+        with mock.patch.object(c3, "COLLECT_S7", c3.COLLECT_S7 + 22 * 3600 - whole + 1):
+            r = self.rows_l()["11"]
+        self.assertLessEqual(r["value"]["total_s"], r["limit"]["total_s"])
+        self.assertEqual((r["result"], r["inputs"]["cap_gate_11"]["result"]), (gate.FAIL, gate.PASS))
+        # LCAP1's span longer than LM's sum: the total takes it.
+        lm_total = sum(base["inputs"]["lm"].values()) + gate.TRANSITIONS_S
+
+        def gap(k):
+            for st in "234567":
+                for e in ("start_ms", "end_ms"):
+                    k["timeline"][st][e] += 9_000_000
+        r = self.changed_k(gap)["11"]
+        k_total = (sum(K_STAGES.values()) + 9_000) + 150
+        self.assertEqual(r["value"]["total_s"], max(lm_total, k_total))
+        self.assertGreater(k_total, lm_total)
+        l1 = copy.deepcopy(self.l1)
+        l1["limits"] = dict(l1.get("limits") or {}, run_seconds=(lm_total + k_total) // 2)
+        k = copy.deepcopy(self.kparts)
+        gap(k)
+        r = self.rows_l(kparts=k, l1=l1)["11"]
+        self.assertEqual((r["result"], r["inputs"]["cap_gate_11"]["result"]), (gate.FAIL, gate.PASS))
+
+    def test_13_to_15(self):
+        r = self.rows_l(rep=analysis(P1={"window_s": 1_200}))
+        self.assertEqual(r["13"]["result"], gate.FAIL)
+        r = self.rows_l(rep=analysis(P1={"progress": {"evaluable": True, "found": False, "lower_bound": 9_000,
+                                                      "last_inside_lower_bound": 9_000, "needed": 11_000}}))
+        self.assertEqual(r["13a"]["result"], gate.FAIL)
+        r = self.rows_l(rep=analysis(P1={"last_ack_ms": T0 + 20_000_000 - 3_000_000}))
+        self.assertEqual(r["14"]["result"], gate.FAIL)
+        r = self.rows_l(rep=analysis(P3={"churn_trend": {"holds": False}}))
+        self.assertEqual(r["15"]["result"], gate.FAIL)
+        r = self.rows_l(rep=analysis(P3={"churn_trend": {"holds": None, "reason": "r"}}))
+        self.assertEqual(r["15"]["result"], gate.UNKNOWN)
+        p = copy.deepcopy(self.parts)
+        p["timeline"]["6"]["churn"] = {"done": False}
+        self.assertEqual(self.rows_l(parts=p)["15"]["result"], gate.FAIL)
+
+    def test_b1_b2_and_op(self):
+        r = self.rows_l()
+        self.assertEqual((r["B1"]["value"], r["B1"]["limit"]), (c3.planned_attempts(self.l1), 3_900_000))
+        sv = c3.s_values(tl.R_B, c3.CAMPAIGN_L)
+        puts = sv["l0"] + 1 + sv["stage4_max_new"] + 27_000 + 3_600 + 360 + 1_020
+        self.assertEqual((r["B2"]["value"], r["B2"]["limit"]), (puts * 1024, 2 * GIB))
+        l1 = copy.deepcopy(self.l1)
+        l1["limits"] = dict(l1.get("limits") or {}, max_attempts=3_000_000)
+        self.assertEqual(self.rows_l(l1=l1)["B1"]["result"], gate.FAIL)
+        l1 = copy.deepcopy(self.l1)
+        l1["limits"] = dict(l1.get("limits") or {}, max_body_bytes=puts * 1024 - 1)
+        self.assertEqual(self.rows_l(l1=l1)["B2"]["result"], gate.FAIL)
+        self.assertEqual(r["OP"]["value"], max(r["OP"]["inputs"]["lm"], 1e9))
+        self.assertEqual(self.changed_k(lambda k: k["result"]["operator_memory"].update(bytes=3 * GIB))["OP"]["result"],
+                         gate.FAIL)
+        self.assertEqual(self.changed_k(lambda k: k["result"].pop("operator_memory"))["OP"]["result"], gate.UNKNOWN)
+
+
+class CapLimits(unittest.TestCase):
+    def test_cap_gates_11_at_ls_limits(self):
+        self.assertEqual(cap.limits(tl.l_id("lcap1")), dict(cap.LIMITS, stage5=18_000, run=72_000))
+        self.assertIs(cap.limits(tl.t7.c7_id("cap1")), cap.LIMITS)
+        self.assertEqual(cap.LIMITS, {"13": 1200, "14": 3000, "stage5": 9000, "run": 15 * 3600})
+        tl_ = lcap1_parts({})["timeline"]
+        for rid, want in ((tl.l_id("lcap1"), gate.PASS), (tl.t7.c7_id("cap1"), gate.FAIL)):
+            cfg = {"run_id": rid}
+            with self.subTest(rid=rid):
+                self.assertEqual(cap.gate(analysis(), tl_, cfg)["11"]["result"], want)
+
+
+class ClaimL1(After):
+    def lcap1_done(self):
+        lm = self.cfg("m1")
+        self.claim(lm)
+        p = copy.deepcopy(self.parts)
+        p["config"]["config"] = lm
+        m_dir = write_lm(self.root, p)
+        c3.record_verdict(lm, c3.COMPLETE, os.path.join(m_dir, "result.json"))
+        a = self.approval(self.lcap1, pre_lcap1_record="/x", pre_lcap1_record_sha256="0" * 64)
+        with mock.patch.object(c3, "check_pre_lcap1", lambda *x: None), \
+                mock.patch.object(c3, "check_c5_scale", lambda *x: None):
+            c3.claim(self.lcap1, "run", a, self.tools, "a" * 64, "2027-01-01T08:00:00+00:00", self.root)
+        k = copy.deepcopy(self.kparts)
+        k_dir = write_lm(self.root, dict(k, preflight={}))
+        for cfg in (lm, self.lcap1):
+            self.tg._preflight(self.root, cfg, mem=MEM, ev_free=110 << 30, hosts=DATA)
+        c3.record_verdict(self.lcap1, c3.COMPLETE, os.path.join(k_dir, "result.json"))
+        self.parts = p
+        return m_dir, k_dir
+
+    def computed(self, m_dir, k_dir):
+        a, b = self.patches()
+        with a, b:
+            return gate.evaluate_l(m_dir, k_dir, self.l1, "c" * 64, self.ident)
+
+    def record(self, rec, k_dir):
+        raw = json.dumps(rec).encode()
+        path = os.path.join(self.tmp.name, f"gate-{hashlib.sha256(raw).hexdigest()}.json")
+        with open(path, "wb") as f:
+            f.write(raw)
+        with open(os.path.join(k_dir, "result.json"), "rb") as f:
+            k_sha = hashlib.sha256(f.read()).hexdigest()
+        return {"gate_record": path, "gate_record_sha256": hashlib.sha256(raw).hexdigest(), "cap_result_sha256": k_sha,
+                "config_sha256": "c" * 64}
+
+    def claim_l1(self, **extra):
+        a = self.approval(self.l1, **extra)
+        c3.check_approval(a, self.l1, self.tools)
+        p, q = self.patches()
+        with p, q:
+            return c3.claim(self.l1, "run", a, self.tools, "a" * 64, "2027-01-02T07:00:00+00:00", self.root)
+
+    def test_l1_claimed_on_the_gate_computed_again(self):
+        m_dir, k_dir = self.lcap1_done()
+        rec = self.computed(m_dir, k_dir)
+        self.assertEqual(rec["verdict"], gate.MET)
+        e = self.claim_l1(**self.record(rec, k_dir))
+        self.assertEqual((e["label"], e["slot"]), ("s1", 3))
+
+    def test_refused_unless_met_its_own_and_unchanged(self):
+        m_dir, k_dir = self.lcap1_done()
+        rec = self.computed(m_dir, k_dir)
+        bad = copy.deepcopy(rec)
+        bad["rows"][-1]["result"], bad["verdict"] = gate.FAIL, gate.NOT_MET
+        edited = copy.deepcopy(rec)
+        edited["rows"][0]["value"] = "x"
+        cases = [(bad, "not met"), (dict(rec, rows=rec["rows"][:-1]), "not met"), (dict(rec, gate="x"), "not met"),
+                 (dict(rec, s1_run_id=tl.l_id("l1", 2)), "s1_run_id"),
+                 (dict(rec, s1_config_sha256="d" * 64), "s1_config_sha256"),
+                 (dict(rec, m_result_sha256="0" * 64), "m_result_sha256"),
+                 (dict(rec, cap_run_id=tl.l_id("lcap1", 2)), "cap_run_id"),
+                 (dict(rec, campaign_record="x"), "differs from the gate computed again"),
+                 (edited, "differs from the gate computed again"),
+                 (dict(rec, capacity_identity={"path": self.ident, "sha256": "0" * 64}), "identity mapping differs")]
+        for r, text in cases:
+            with self.subTest(text=text), self.assertRaisesRegex(c3.Refused, text):
+                self.claim_l1(**self.record(r, k_dir))
+        x = self.record(rec, k_dir)
+        for change, text in (({"gate_record_sha256": "0" * 64}, "differs from the approved one"),
+                             ({"cap_result_sha256": "0" * 64}, "cap_result_sha256")):
+            with self.subTest(text=text), self.assertRaisesRegex(c3.Refused, text):
+                self.claim_l1(**dict(x, **change))
+        # LCAP1's evidence changed after the record: computed again, not met.
+        sp = os.path.join(k_dir, "samples.json")
+        smp = common.read_json(sp)
+        for s in smp:
+            if s["target"] == "proc-controller":
+                s["values"]["rss_bytes"]["value"] += 1
+        common.atomic_write_json(sp, smp)
+        with self.assertRaisesRegex(c3.Refused, "differs from the gate computed again"):
+            self.claim_l1(**x)
+        self.assertEqual(list(self.by()), ["m1", "cap1"])
+
+    def test_the_recomputation_takes_the_mappings_bytes_and_the_ledgers_lcap1(self):
+        m_dir, k_dir = self.lcap1_done()
+        x = self.record(self.computed(m_dir, k_dir), k_dir)
+        seen, real = [], gate.evaluate_l
+
+        def spy(*a, **kw):
+            seen.append((a[4:], kw))
+            return real(*a, **kw)
+        with mock.patch.object(gate, "evaluate_l", spy):
+            self.claim_l1(**x)
+        with open(self.ident, "rb") as f:
+            self.assertEqual(seen, [((self.ident, f.read()), {"cap_run_id": self.lcap1["run_id"]})])
+
+    def test_the_mappings_path_absolute(self):
+        m_dir, k_dir = self.lcap1_done()
+        rec = self.computed(m_dir, k_dir)
+        rec["capacity_identity"] = dict(rec["capacity_identity"], path="identity.json")
+        with self.assertRaisesRegex(c3.Refused, "names no capacity identity mapping"):
+            self.claim_l1(**self.record(rec, k_dir))
+
+    def test_refused_on_the_claims_own_memory(self):
+        m_dir, k_dir = self.lcap1_done()
+        x = self.record(self.computed(m_dir, k_dir), k_dir)
+        with mock.patch.object(gate, "own_peak_rss", lambda: gate.OPERATOR_MAX + 1), \
+                self.assertRaisesRegex(c3.Refused, "operator's memory"):
+            self.claim_l1(**x)
+        with mock.patch.object(gate, "own_peak_rss", lambda: gate.OPERATOR_MAX):
+            self.assertEqual(self.claim_l1(**x)["label"], "s1")
+
+    def test_lcap1_recorded_not_complete(self):
+        m_dir, k_dir = self.lcap1_done()
+        x = self.record(self.computed(m_dir, k_dir), k_dir)
+        k, real = self.lcap1["run_id"], c3.verdict
+        a = self.approval(self.l1, **x)
+        with mock.patch.object(c3, "verdict", lambda e, r: c3.INCOMPLETE if r == k else real(e, r)), \
+                self.assertRaisesRegex(c3.Refused, "Complete LCAP1"):
+            c3.check_gate_l(self.entries(), a, self.l1["run_id"], self.l1)
+
+    def test_l1_needs_a_complete_lcap1(self):
+        lm = self.cfg("m1")
+        self.claim(lm)
+        c3.record_verdict(lm, c3.COMPLETE, os.path.join(write_lm(self.root, dict(self.parts, config={"config": lm})),
+                                                        "result.json"))
+        with mock.patch.object(c3, "check_slot", lambda entries, rid, command, revised=False: 2), \
+                self.assertRaisesRegex(c3.Refused, "Complete LCAP1"):
+            self.claim_l1(gate_record="/x", gate_record_sha256="0" * 64, cap_result_sha256="0" * 64)
 
 
 if __name__ == "__main__":

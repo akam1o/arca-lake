@@ -153,6 +153,14 @@ TREND_PASSES = 10
 # C2's settle (180 s) and C3a's window (600 s) after stage 5's reclaim.
 STAGE5_TAIL_S = 780
 LIMITS = {"13": 1200, "14": 3000, "stage5": 9000, "run": 15 * 3600}
+# r110-l's (r110-l-plan.md §5, L-T8b): its stage 5's and run's maxima.
+L_LIMITS = dict(LIMITS, stage5=c3.SCALE_L["stage_max_s"]["5"], run=c3.SCALE_L["run_max_s"][c3.CAP])
+
+
+def limits(run_id):
+    """The CAP rows' limits of the run's campaign (``LIMITS``; r110-l's
+    ``L_LIMITS``)."""
+    return L_LIMITS if c3.campaign_of(run_id) == c3.CAMPAIGN_L else LIMITS
 # Each phase's stages: P3's cohort also has the probe keys stage 5 deletes
 # after C3a (stage "5-tail"), just before the churn.
 PHASES = {"P1": ("4",), "P2": ("5",), "P3": ("5-tail", "6")}
@@ -768,7 +776,7 @@ def analyse(samples, records, tl, cfg, nodes, gateways=("gateway0",), smoke=None
            for name, st in PHASES.items()}
     out["P3"]["churn_trend"] = churn_trend(ix, nodes, out["P3"], tl, v)
     out["rules"] = {"pass_n_min": PASS_N_MIN, "gc_bunch_records": GC_BUNCH_RECORDS, "trend_passes": TREND_PASSES,
-                    "allowance_s": RECLAIM_INTERVAL_S + judge.VALUES["interval_s"], "limits": LIMITS}
+                    "allowance_s": RECLAIM_INTERVAL_S + judge.VALUES["interval_s"], "limits": limits(cfg["run_id"])}
     return out
 
 
@@ -780,13 +788,14 @@ def gate(analysis, tl, cfg):
     """R8: the gate's reclaim conditions (11, 13, 14 / C1b, the churn's
     reclaim) from CAP1's evidence only; any unknown is not evaluable."""
     add = RECLAIM_INTERVAL_S + judge.VALUES["interval_s"]
+    lim = limits(cfg["run_id"])
     p1, p2, p3 = (analysis or {}).get("P1") or {}, (analysis or {}).get("P2") or {}, (analysis or {}).get("P3") or {}
     out = {"allowance_s": add}
     if p1.get("evaluable"):
         t13 = p1["window_s"] + add
-        out["13"] = _verdict(t13 <= LIMITS["13"], t13_s=t13, limit_s=LIMITS["13"])
+        out["13"] = _verdict(t13 <= lim["13"], t13_s=t13, limit_s=lim["13"])
         t14 = (p1["end_ms"] - p1["last_ack_ms"]) / 1000 + add if p1.get("last_ack_ms") is not None else None
-        out["14"] = _verdict(None if t14 is None else t14 <= LIMITS["14"], t14_s=t14, limit_s=LIMITS["14"])
+        out["14"] = _verdict(None if t14 is None else t14 <= lim["14"], t14_s=t14, limit_s=lim["14"])
     else:
         out["13"] = out["14"] = _verdict(None, reason="P1 not evaluable", problems=p1.get("problems"))
     if refusal_first(tl):
@@ -821,10 +830,11 @@ def gate(analysis, tl, cfg):
                 + STAGE5_TAIL_S
         over = [k for k, s in stages.items() if s > mx[k]]
         # Stage 5's own maximum is in ``over`` (its maximum is at most
-        # LIMITS["stage5"]); reading A against the same 9,000 s.
-        ok = None if a is None else (not over and run_s <= LIMITS["run"] and a <= LIMITS["stage5"])
-        out["11"] = _verdict(ok, stages_s=stages, stage_max_s=mx, over=over, run_s=run_s, run_limit_s=LIMITS["run"],
-                             stage5_reading_a_s=a, stage5_limit_s=LIMITS["stage5"])
+        # the limit's stage 5); reading A against the same limit (S's
+        # 9,000 s, r110-l's 18,000 s).
+        ok = None if a is None else (not over and run_s <= lim["run"] and a <= lim["stage5"])
+        out["11"] = _verdict(ok, stages_s=stages, stage_max_s=mx, over=over, run_s=run_s, run_limit_s=lim["run"],
+                             stage5_reading_a_s=a, stage5_limit_s=lim["stage5"])
     s6 = tl.get("6") or {}
     trend = p3.get("churn_trend") or {}
     if not p3.get("evaluable") or trend.get("holds") is None or s6.get("completed") is None:

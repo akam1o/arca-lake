@@ -39,8 +39,9 @@ digest of its files as read here; anything else is refused), and the
 campaign's own Complete CAP1 or CAP2 as the CAP.
 
 r110-l (r110-l-plan.md §5): the check before LCAP1 (``evaluate_pre``, the
-command ``before-lcap1``) from LM's evidence alone, its rules below; the
-gate after LCAP1 is L-T8b's (``evaluate_cfg`` refuses r110-l until then).
+command ``before-lcap1``) from LM's evidence alone, and the gate after
+LCAP1 (``evaluate_l``; the command as S's, with LM, LCAP1 and L1), their
+rules below; ``evaluate_cfg`` refuses r110-l.
 """
 
 import bisect
@@ -460,7 +461,11 @@ def evaluate(m_dir, cap_dir, s1_cfg_path, identity_path):
     """The record of the gate (rows, inputs and verdict)."""
     with open(s1_cfg_path, "rb") as f:
         s1_raw = f.read()
-    return evaluate_cfg(m_dir, cap_dir, json.loads(s1_raw), hashlib.sha256(s1_raw).hexdigest(), identity_path)
+    s1 = json.loads(s1_raw)
+    if c3.campaign_of(s1.get("run_id")) == c3.CAMPAIGN_L:
+        # r110-l's L1: the gate after LCAP1 (r110-l-plan.md §5).
+        return evaluate_l(m_dir, cap_dir, s1, hashlib.sha256(s1_raw).hexdigest(), identity_path)
+    return evaluate_cfg(m_dir, cap_dir, s1, hashlib.sha256(s1_raw).hexdigest(), identity_path)
 
 
 def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None, cap_run_id=None):
@@ -469,8 +474,8 @@ def evaluate_cfg(m_dir, cap_dir, s1, s1_sha256, identity_path, identity_raw=None
     passes the mapping's bytes it hashed as ``identity_raw`` and the CAP it
     chose as ``cap_run_id``: another run's evidence there is refused)."""
     if c3.campaign_of(s1.get("run_id")) == c3.CAMPAIGN_L:
-        # r110-l's gates are L-T8's (r110-l-plan.md §5), never S's.
-        raise ValueError(c3.L_PENDING)
+        # r110-l's gate is ``evaluate_l`` (r110-l-plan.md §5), never S's.
+        raise ValueError("r110-l's L1 takes the gate after LCAP1 (gate.evaluate_l), never S's")
     m, k = Run(m_dir), Run(cap_dir)
     if cap_run_id is not None and k.run_id != cap_run_id:
         raise ValueError(f"the CAP's evidence is {k.run_id}'s, not {cap_run_id}'s")
@@ -861,6 +866,14 @@ def evaluate_pre(lm_dir, cfg, cfg_sha256):
     m = Run(lm_dir)
     if c3.campaign_of(m.run_id) != c3.CAMPAIGN_L or c3.label(m.run_id) not in ("m1", "m2"):
         raise ValueError(f"the check before LCAP1 takes r110-l's own LM ({m.run_id})")
+    return _pre(m, cfg, cfg_sha256)[0]
+
+
+def _pre(m, cfg, cfg_sha256):
+    """The check's record of LM (``m``, a ``Run``) against an LCAP1's or an
+    L1's configuration, and its terms (the gate after LCAP1 takes LM's
+    side from them): ``(record, terms)``; the terms None without L's
+    values."""
     camp, sc = c3.CAMPAIGN_L, c3.scale(c3.CAMPAIGN_L)
     ss, sr = cfg["settings"], cfg["stop_rules"]
     rows = []
@@ -900,7 +913,8 @@ def evaluate_pre(lm_dir, cfg, cfg_sha256):
                     "95/s", _ok(None if low is None or not (meas.get("M4") or {}).get("measured") else low >= RATE_MIN),
                     value=low, limit=RATE_MIN, windows=win))
     if sv is None:
-        return _record_pre(m, cfg, cfg_sha256, rows + [row(x, "needs L's values", UNKNOWN) for x in PRE_ORDER[6:]])
+        return _record_pre(m, cfg, cfg_sha256, rows + [row(x, "needs L's values", UNKNOWN)
+                                                       for x in PRE_ORDER[6:]]), None
 
     from . import remote
     L0, D1, S4, L1 = sv["l0"], sv["d1"], sv["stage4_max_new"], sv["l1"]
@@ -1051,7 +1065,10 @@ def evaluate_pre(lm_dir, cfg, cfg_sha256):
                     value=op, limit=OPERATOR_MAX, lm=om, scale=scale_op,
                     formula="LM's peak (the driver + its largest child) x max(L's attempts / LM's, 20 h / LM's "
                             "span)"))
-    return _record_pre(m, cfg, cfg_sha256, rows)
+    terms = dict(r_b=r_b, d=d, sv=sv, L0=L0, D1=D1, S4=S4, L1=L1, churn_n=churn_n, st5_del=st5_del, ver=ver,
+                 distinct=distinct, att=att, m_h=m_h, max_logs=max_logs, data=data, traces=traces, ev=ev, evc=evc,
+                 mem=mem, avail=avail, t=t, rates=(r3, rd, rg), scrub=scrub, op=op, rows={r["n"]: r for r in rows})
+    return _record_pre(m, cfg, cfg_sha256, rows), terms
 
 
 def _record_pre(m, cfg, cfg_sha256, rows):
@@ -1061,6 +1078,262 @@ def _record_pre(m, cfg, cfg_sha256, rows):
             "lcap1_config_sha256": cfg_sha256, "rows": rows,
             "verdict": MET if [r["n"] for r in rows] == list(PRE_ORDER) and all(r["result"] == PASS for r in rows)
             else NOT_MET}
+
+
+# -- r110-l: the gate after LCAP1 (r110-l-plan.md §5; L-T8b) -----------------
+#
+# S's gate with L's values, every row from LM's and LCAP1's evidence and
+# L1's configuration; anything unknown is not met; the larger of LM's side
+# (the check before LCAP1's terms, ``_pre``) and LCAP1's measurement at L.
+# The maintainer's decisions of 2026-12-26 (r110-next-plan.md §15):
+# - E: LCAP1's collection (every file of its manifest) and its ``hostio``
+#   files to 20 h, or LM's; row 8 takes twice E as L1's evidence;
+# - 11: stage 5 the largest of LM's chain, LCAP1's P2 (reading A) and the
+#   deletes at LM's rate (+ 1,500 s), with the tail; each stage the larger
+#   of LM's and LCAP1's (+ 75 s for stages 4 and 5); cap.gate's 11 at L's
+#   limits;
+# - OP: the larger of LM's scaled and LCAP1's measured; and the claim's own
+#   peak after it computed the gate again (``campaign.check_gate_l``).
+
+L_GATE = "after LCAP1 (r110-l-plan.md §5)"
+L_ORDER = ("1", "2", "3", "4", "5", "M4", "CAP", "6", "T", "7", "B3", "E", "8", "9", "10", "11", "12", "13",
+           "13a", "14", "15", "B1", "B2", "OP")
+
+
+def own_peak_rss():
+    """This process's peak RSS so far (bytes)."""
+    import resource
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+
+
+def _roots(runs, roles):
+    """Row 9's value: HOST_A's and HOST_B's roots, the smaller free share
+    of the runs' preflights, each role the same machine in every one that
+    records it and different machines in the last (``(pct, same, last)``;
+    a value None when not known)."""
+    pre = [(r, r.preflight) for r in runs if r.preflight]
+    if len(pre) < len(runs):
+        return None, {"reason": "a preflight record missing"}, None
+    checks = lambda p, role: (p.get("checks") or {}).get(f"host {roles[role]}") or {}  # noqa: E731
+    last = {role: checks(pre[-1][1], role).get("machine_id") for role in sorted(roles)}
+    known = [x for x in last.values() if isinstance(x, str) and x]
+    last_ok = all(isinstance(last.get(r), str) and last[r] for r in ("HOST_A", "HOST_B")) \
+        and len(set(known)) == len(known)
+    pct, same = {}, {}
+    for role in ("HOST_A", "HOST_B"):
+        vals = [checks(p, role) for _, p in pre]
+        ids = {r.run_id: v.get("machine_id") if isinstance(v.get("machine_id"), str) else None
+               for (r, _), v in zip(pre, vals)}
+        seen = {x for x in ids.values() if x is not None}
+        same[roles[role]] = {"machine_ids": ids, "contradictory": len(seen) > 1}
+        shares = [100 * v["free_root"] / v["total_root"] if _known(v.get("free_root"), v.get("total_root"))
+                  and v["total_root"] > 0 else None for v in vals]
+        pct[roles[role]] = None if len(seen) > 1 or None in shares else min(shares)
+    return pct, same, {"machine_ids": last, "result": _ok(last_ok)} if last_ok else None
+
+
+def _peak(run, target, key):
+    """The largest of the run's samples of ``key``, or None when there are
+    none or any is not a finite number not below zero (never skipped)."""
+    xs = [v for _, v in run.ix.series(target, key)]
+    return max(xs) if xs and _known(*xs) else None
+
+
+def evaluate_l(m_dir, cap_dir, l1, l1_sha256, identity_path, identity_raw=None, cap_run_id=None):
+    """The gate after LCAP1: LM's evidence (``m_dir``), LCAP1's
+    (``cap_dir``) and L1's configuration as read (``l1``) with its file's
+    sha256 and the capacity identity mapping (its bytes ``identity_raw`` as
+    the claim read them; ``cap_run_id``: the CAP the claim chose)."""
+    if c3.campaign_of(l1.get("run_id")) != c3.CAMPAIGN_L or c3.label(l1.get("run_id")) != "s1":
+        raise ValueError(f"the gate after LCAP1 takes r110-l's L1 ({l1.get('run_id')})")
+    m, k = Run(m_dir), Run(cap_dir)
+    if c3.campaign_of(m.run_id) != c3.CAMPAIGN_L or c3.label(m.run_id) not in ("m1", "m2"):
+        raise ValueError(f"the gate after LCAP1 takes r110-l's own LM ({m.run_id})")
+    if c3.campaign_of(k.run_id) != c3.CAMPAIGN_L or c3.label(k.run_id) != "cap1" or not cap.accounted(k.cfg):
+        raise ValueError(f"the gate after LCAP1 takes r110-l's LCAP1 under the cohort accounting ({k.run_id})")
+    if cap_run_id is not None and k.run_id != cap_run_id:
+        raise ValueError(f"the CAP's evidence is {k.run_id}'s, not {cap_run_id}'s")
+    identity, identity_sha = load_identity(identity_path, identity_raw)
+    ident = {"path": os.path.abspath(identity_path), "sha256": identity_sha}
+    pre, T = _pre(m, l1, l1_sha256)
+    rows = [dict(r) for r in pre["rows"] if r["n"] in ("1", "2", "3", "5", "M4")]
+    r4 = dict(next(r for r in pre["rows"] if r["n"] == "4"))
+    cap_r_b = (k.cfg.get("settings") or {}).get("r_b")
+    r4.update(condition="L's values by their formula, within their ceilings, L1's configuration's; LCAP1's R_b LM's",
+              result=_ok(None if T is None or r4["result"] == UNKNOWN else r4["result"] == PASS
+                         and cap_r_b == T["r_b"]))
+    r4["inputs"] = dict(r4["inputs"], cap_r_b=cap_r_b)
+    rows.append(r4)
+    if T is None:
+        return _record_l(m, k, l1_sha256, l1, ident, rows + [row(x, "needs L's values", UNKNOWN) for x in L_ORDER
+                                                             if x not in ("1", "2", "3", "4", "5", "M4")])
+    sc, ss, sr = c3.scale(c3.CAMPAIGN_L), l1["settings"], l1["stop_rules"]
+    k_h = k.span_h()
+    if not _known(k_h) or k_h == 0:
+        raise ValueError(f"LCAP1's span {k_h!r} h: not a positive time")
+    to20 = lambda x: x * L_HOURS / k_h if _known(x) else None  # noqa: E731
+    add = cap.RECLAIM_INTERVAL_S + judge.VALUES["interval_s"]
+
+    # LCAP1's own validity and its reclaim rows (one model, L's limits).
+    rep = cap.analyse(k.samples, k.records, k.tl, k.cfg, tuple(f"node{i}" for i in range(k.cfg["settings"]["nodes"])),
+                      smoke=accounting.read_smoke(k.dir))
+    cg = cap.gate(rep, k.tl, k.cfg)
+    kres = k.result
+    valid = kres.get("outcome") == c3.COMPLETE and kres.get("kind") == c3.CAP and kres.get("judged") is False \
+        and all(rep[p]["evaluable"] for p in cap.PHASES) and k.cfg.get("stage4_order") == c3.stage4_order(k.run_id) \
+        and cap.refusal_first(k.tl)
+    rows.append(row("CAP", "LCAP1 Complete (a valid measurement), every phase evaluable, stage 4 refusal-first",
+                    _ok(valid), value=kres.get("outcome"), cap_result_sha256=k.result_sha256,
+                    problems={p: rep[p]["problems"] for p in cap.PHASES}))
+
+    # 6 and T: the private FoundationDB, LM's terms or LCAP1's to 20 h.
+    kd, kt = _peak(k, "fdb-data", "allocated_bytes"), _peak(k, "fdb-trace", "allocated_bytes")
+    k_logs = _parse_size(c3.fdb_max_logs(k.cfg))
+    k_traces = to20(kt) if _known(kt) and kt <= TRACE_KNOWN_SHARE * k_logs else None
+    k_data = kd if _known(kd) else None
+    data, traces = _max(T["data"], k_data), _max(T["traces"], k_traces)
+    fdb = None if None in (data, traces) else data + traces
+    fdb15 = None if fdb is None else math.ceil(1.5 * fdb)
+    cap6 = min(c3.FDB_DIR_CAP_MAX, sr["fdb_dir_cap_bytes"])
+    rows.append(row("6", "the private FoundationDB x 1.5 within 6 GiB and L1's cap",
+                    _ok(None if fdb15 is None else fdb15 <= cap6), value=fdb15, limit=cap6,
+                    formula="ceil(1.5 x (max(LM's data at L, LCAP1's) + max(LM's traces, LCAP1's) to 20 h))",
+                    lm={"data": T["data"], "traces": T["traces"]}, lcap1={"data": k_data, "traces": k_traces}))
+    ml = T["max_logs"]
+    rows.append(row("T", "the traces to 20 h within L1's trace limit; the data with that whole limit within its cap",
+                    _ok(None if None in (data, traces) else traces <= ml and data + ml <= sr["fdb_dir_cap_bytes"]),
+                    value={"traces": traces, "data_and_limit": None if data is None else data + ml},
+                    limit={"fdb_max_logs": ml, "fdb_dir_cap": sr["fdb_dir_cap_bytes"]}))
+
+    # 7, B3, E: the test directories and the evidence.
+    ev = _max(T["ev"], to20(k.run_bytes))
+    hio = _hostio_bytes(k.dir, k.cfg["hosts"])
+    k_all = None if k.operator_bytes is None or hio is None else to20(k.operator_bytes // 2 + sum(hio.values()))
+    evc = _max(T["evc"], k_all)
+    nodes_k = [f"node{i}-dir" for i in range(k.cfg["settings"]["nodes"])] + ["fdb-data", "fdb-trace"]
+    dirs_peak = None
+    # Every reading of the directories known (``_peak``), never a round
+    # skipped for a bad one.
+    for at_ms, _ in k.ix.rows("controller") if all(_peak(k, x, "allocated_bytes") is not None for x in nodes_k) \
+            else ():
+        got = [k.ix.before(x, "allocated_bytes", at_ms, 30_000) for x in nodes_k]
+        if _known(*got):
+            dirs_peak = max(dirs_peak or 0, sum(got))
+    allot, extra = ss["nodes"] * ss["allotment_bytes"], sc["test_dir_extra"]
+    form = None if fdb15 is None else allot + fdb15 + extra
+    use = None if None in (dirs_peak, fdb, ev) else max(dirs_peak + ev, allot + fdb + ev)
+    rows.append(row("7", "the test directories: the plan's rows within 46 GiB, the projected use within L1's cap",
+                    _ok(None if None in (form, use) else form <= 46 * GIB and use <= sr["max_test_dir_bytes"]),
+                    value={"rows": form, "projected_use": use},
+                    limit={"rows": 46 * GIB, "l1_cap": sr["max_test_dir_bytes"]}, lcap1_peak_dirs=dirs_peak))
+    rows.append(row("B3", "the evidence (ledger, samples, logs) within the 8 GiB row",
+                    _ok(None if ev is None else ev <= extra), value=ev, limit=extra,
+                    lm=T["ev"], lcap1=to20(k.run_bytes)))
+    rows.append(row("E", "the evidence with the traces and hostio's files within 16 GiB",
+                    _ok(None if evc is None else evc <= EVIDENCE_CAP), value=evc, limit=EVIDENCE_CAP,
+                    lm=T["evc"], lcap1=k_all, lcap1_hostio=hio))
+
+    # 8, 9: the free floors (L1's evidence twice E) and the roots.
+    r8 = floors(m, k, l1, identity, evc)
+    rows.append(row("8", "free floors: each past run on its own machines, L1's headroom on the machines it writes",
+                    r8["result"], value={x: r8[x]["result"] for x in ("m_fitness", "cap_fitness", "s1_headroom")},
+                    **{x: r8[x] for x in ("m_fitness", "cap_fitness", "s1_headroom")}))
+    pct, same, last = _roots((m, k), l1["host_roles"])
+    rows.append(row("9", "the roots of HOST_A and HOST_B at least 10 % free", _ok(
+        None if pct is None or last is None or None in pct.values() else
+        all(v >= c3.ROOT_PREFLIGHT_PCT for v in pct.values())), value=pct, limit=c3.ROOT_PREFLIGHT_PCT,
+        same_machines=same, cap_machines=last))
+
+    # 10: HOST_B's memory: LM's line or LCAP1's peaks.
+    kp = [_peak(k, f"proc-{p}", "rss_bytes") for p in [f"node{i}" for i in range(k.cfg["settings"]["nodes"])]
+          + ["load", "controller", "gateway0", "fdb", "sampler"]]
+    k_mem = sum(kp) + UNSAMPLED_ALLOWANCE if _known(*kp) else None
+    mem = _max(T["mem"], k_mem)
+    first = k.ix.series("host", "mem_available_bytes")[:1]
+    avail = list(T["avail"]) + [first[0][1] if first else None, ((((k.preflight or {}).get("checks") or {}).get(
+        f"host {l1['host_roles']['HOST_B']}")) or {}).get("mem_available")]
+    limit10 = min(avail) - 2 * GIB if _known(*avail) else None
+    rows.append(row("10", "memory at L within HOST_B's available memory less 2 GiB",
+                    _ok(None if None in (mem, limit10) else mem <= limit10), value=mem, limit=limit10,
+                    lm=T["mem"], lcap1=k_mem))
+
+    # 11, 12: the stages, LM's at L or LCAP1's.
+    p2 = rep["P2"]
+    t_m = None
+    if T["t"] is not None and p2.get("evaluable") and _known(p2.get("first_reclaim_after_first_delete_s"),
+                                                             p2.get("drain_rate_records_per_s")) \
+            and p2["drain_rate_records_per_s"] > 0:
+        a5 = p2["first_reclaim_after_first_delete_s"] + 3 * T["st5_del"] / p2["drain_rate_records_per_s"] \
+            + cap.STAGE5_TAIL_S
+        t_m = dict(T["t"], **{"5": max(T["t"]["5"], a5)})
+    t_k = None
+    if all(_known((k.tl.get(x) or {}).get("start_ms"), (k.tl.get(x) or {}).get("end_ms"))
+           and k.tl[x]["end_ms"] >= k.tl[x]["start_ms"] for x in "1234567"):
+        t_k = {x: (k.tl[x]["end_ms"] - k.tl[x]["start_ms"]) / 1000 + (add if x in "45" else 0) for x in "1234567"}
+    mx = {x: min(v, (l1.get("stage_max_s") or {}).get(x, v)) for x, v in sc["stage_max_s"].items()}
+    stages = None if None in (t_m, t_k) else {x: max(t_m[x], t_k[x]) for x in "1234567"}
+    total = None if stages is None else max(sum(t_m.values()) + TRANSITIONS_S, k_h * 3600 + 2 * add)
+    w = c3.START_WINDOW[c3.CAMPAIGN_L]
+    window = ((24 + w[2][0] - w[1][0]) * 60 + w[2][1] - w[1][1]) * 60
+    run_lim = min(L_HOURS * 3600, c3.run_max_s(l1), (l1.get("limits") or {}).get("run_seconds", L_HOURS * 3600))
+    c11 = (cg.get("11") or {}).get("result")
+    ok11 = None if stages is None or c11 not in (PASS, FAIL) else (
+        all(stages[x] <= mx[x] for x in stages) and total <= run_lim
+        and total + DRAIN_S + c3.COLLECT_S7 <= window and c11 == PASS)
+    rows.append(row("11", "L within 20 h; each stage within its maximum; with the drain and the collection within "
+                    "D19's window; stage 5 by LM's chain, LCAP1's P2 and cap.gate's 11", _ok(ok11),
+                    value={"stages_s": stages, "total_s": total,
+                           "window_s": None if total is None else total + DRAIN_S + c3.COLLECT_S7},
+                    limit={"stages_s": mx, "total_s": run_lim, "window_s": window},
+                    lm=t_m, lcap1=t_k, cap_gate_11=cg.get("11")))
+    rows.append(row("12", "stage 7 within its maximum", _ok(None if stages is None else stages["7"] <= mx["7"]),
+                    value=None if stages is None else stages["7"], limit=mx["7"]))
+    for n, cond in (("13", "D1's records reclaimed within 1,200 s (LCAP1's P1R)"),
+                    ("13a", "D1's progress inside the refusal (LCAP1's P1R)"),
+                    ("14", "C1b's 3,000 s from D1's last acknowledgement (LCAP1's P1R)")):
+        rows.append(row(n, cond, (cg.get(n) or {}).get("result", UNKNOWN), value=cg.get(n)))
+    m_churn = bool(((m.result.get("measurements") or {}).get("M4") or {}).get("measured")
+                   and ((m.tl.get("6") or {}).get("churn") or {}).get("done"))
+    k_churn = (cg.get("churn") or {}).get("result")
+    rows.append(row("15", "the churn sustained (LM's M4 and LCAP1's, the reclaim keeping pace)",
+                    UNKNOWN if k_churn not in (PASS, FAIL) else PASS if k_churn == PASS and m_churn else FAIL,
+                    value={"m": m_churn, "cap": cg.get("churn")}))
+
+    # B1, B2: the attempts and the PUT bytes within L1's limits.
+    lim = {x: min(v, l1.get("limits", {}).get(x, v)) for x, v in budget.CEILINGS[c3.ceilings_name(l1["run_id"])].items()}
+    att = max(T["att"], k.intents())
+    rows.append(row("B1", "attempts within L's limit", _ok(att <= lim["max_attempts"]), value=att,
+                    limit=lim["max_attempts"], planned=T["att"], lcap1=k.intents()))
+    puts = T["L0"] + 1 + T["S4"] + T["churn_n"] + c3.HOLD_ATTEMPTS + c3.PROBE_ATTEMPTS + c3.SMOKE_ATTEMPTS
+    pb = max(puts, k.intents("PUT")) * ss["object_size"]
+    rows.append(row("B2", "PUT bytes within L's limit", _ok(pb <= lim["max_body_bytes"]), value=pb,
+                    limit=lim["max_body_bytes"], planned=puts * ss["object_size"],
+                    lcap1=k.intents("PUT") * ss["object_size"]))
+
+    # OP: the operator, LM's scaled or LCAP1's measured.
+    ko = (kres.get("operator_memory") or {}).get("bytes")
+    ko = ko if _bytes(ko) is not None else None
+    op = _max(T["op"], ko)
+    rows.append(row("OP", "the operator's memory at L within 2.5 GiB", _ok(None if op is None else op <= OPERATOR_MAX),
+                    value=op, limit=OPERATOR_MAX, lm=T["op"], lcap1=ko))
+    return _record_l(m, k, l1_sha256, l1, ident, rows)
+
+
+def _parse_size(text):
+    """Bytes of a FoundationDB size (``remote.parse_memory``)."""
+    from . import remote
+    return remote.parse_memory(text)
+
+
+def _record_l(m, k, l1_sha256, l1, ident, rows):
+    rows = sorted(rows, key=lambda r: L_ORDER.index(r["n"]))
+    return {"campaign_record": c3.campaign_record(c3.CAMPAIGN_L), "gate": L_GATE, "campaign": c3.CAMPAIGN_L,
+            "m_run_id": m.run_id, "m_result_sha256": m.result_sha256, "cap_run_id": k.run_id,
+            "cap_result_sha256": k.result_sha256, "s1_run_id": l1["run_id"], "s1_config_sha256": l1_sha256,
+            "capacity_identity": ident, "rows": rows,
+            "verdict": MET if [r["n"] for r in rows] == list(L_ORDER) and all(r["result"] == PASS for r in rows)
+            else NOT_MET,
+            "note": "LCAP1's data is used for this gate only, never for L's results"}
 
 
 def write(record, path):
