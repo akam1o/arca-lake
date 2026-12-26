@@ -6,8 +6,8 @@ r110-c7's observation and collection minimums); its values (L-T6: the 8 GiB
 allotment, the fractions' band and ceilings, LM's work, the budget's limits,
 the stage and run maxima, the test directories, the private FoundationDB's
 memory, cache and traces, the steps' rates, D19's hours and the planned
-attempts); and every run refused until its judgement values and gates are
-in the tools. Local tests only, never a host measurement."""
+attempts); its judgement values (L-T13: the 8 GiB allotment at S's
+absolute limits). Local tests only, never a host measurement."""
 
 import copy
 import datetime
@@ -42,6 +42,9 @@ def to_l(cfg):
         cfg["fdb_max_logs"] = "4GiB"
     cfg.update(fdb_memory="3GiB", fdb_cache_memory="1GiB")
     cfg["stop_rules"]["max_test_dir_bytes"] = 46 * GIB
+    cfg["judgement"].update(judge.L_JUDGEMENT)
+    cfg["binary"] = dict(c3.L_BINARY, features=["fdb"])
+    cfg["remote"]["archive_path"] = "/home/ubuntu/r110-dev/r110-l-bin/arca-lake-0.4.0.tar.gz"
     return cfg
 
 
@@ -60,13 +63,11 @@ class Base(t5.Base):
             return to_l(super().raw(lb, day))
 
     def cfg(self, lb, day=1):
-        # Never validated: every run of r110-l is refused until L-T8 and
-        # L-T13.
+        # As written (``why`` validates it).
         return self.raw(lb, day)
 
     def why(self, cfg):
-        """The first refusal of ``cfg`` (``L_PENDING``: every value of it is
-        L's)."""
+        """The first refusal of ``cfg``, or None when it validates."""
         try:
             driver.validate(cfg)
         except driver.ConfigError as e:
@@ -137,32 +138,166 @@ class Ledger(unittest.TestCase):
                 c3.read(p, campaign=c3.CAMPAIGN7)
 
 
-class Pending(Base):
-    def test_no_run_validates_yet(self):
+class Configured(Base):
+    """L-T13: every run of r110-l validates with its judgement values (the
+    8 GiB allotment at S's absolute limits, D11), and none without them."""
+
+    def test_every_run_validates(self):
         for _, lb, _k in NAMES:
             with self.subTest(lb=lb):
-                self.assertEqual(self.why(self.raw(lb)), c3.L_PENDING)
-        self.assertIn("L-T13", c3.L_PENDING)
+                self.assertIsNone(self.why(self.raw(lb)))
+                cfg = driver.validate(self.raw(lb))
+                self.assertEqual({k: cfg["judgement"][k] for k in judge.L_JUDGEMENT}, judge.L_JUDGEMENT)
+                self.assertEqual(judge.limits_basis(c3.judgement_values(cfg)), 1 << 30)
+        self.assertEqual(judge.L_JUDGEMENT, {"allotment_bytes": 8 * GIB, "limits_basis_bytes": GIB})
+        # The judgement's allotment is the settings' (L-T6).
+        self.assertEqual(judge.L_JUDGEMENT["allotment_bytes"], c3.SCALE_L["settings"]["allotment_bytes"])
 
-    def test_no_command_reaches_a_host(self):
+    def test_the_judgement_values_stated_and_the_plans(self):
+        self.c7 = t7.Base("run")
+        self.c7.setUp()
+        self.addCleanup(self.c7.tmp.cleanup)
+        for _, lb, _k in NAMES:
+            for name, change in (("no allotment", lambda j: j.pop("allotment_bytes")),
+                                 ("no basis", lambda j: j.pop("limits_basis_bytes")),
+                                 ("S's allotment", lambda j: j.update(allotment_bytes=GIB)),
+                                 ("the basis at 8 GiB", lambda j: j.update(limits_basis_bytes=8 * GIB)),
+                                 ("the basis at 768 MiB", lambda j: j.update(limits_basis_bytes=768 << 20)),
+                                 ("C4 looser", lambda j: j.update(c4_range_fraction=0.8)),
+                                 ("C2 looser", lambda j: j.update(c2_reclaimable_max_fraction=0.8))):
+                with self.subTest(lb=lb, change=name):
+                    cfg = self.raw(lb)
+                    change(cfg["judgement"])
+                    self.assertRegex(self.why(cfg) or "", "judgement")
+        # Another campaign's: S's allotment only, no basis.
+        for make in (t3.s_cfg, t3.m_cfg, lambda: t7.Base.raw(self.c7, "s1")):
+            raw = make()
+            self.assertIsNone(self.why(copy.deepcopy(raw)))
+            raw["judgement"].update(judge.L_JUDGEMENT)
+            self.assertRegex(self.why(copy.deepcopy(raw)) or "", "judgement value allotment_bytes")
+            raw["judgement"].pop("allotment_bytes")
+            self.assertRegex(self.why(raw) or "", "judgement value limits_basis_bytes")
+
+    def test_d20s_binary_only(self):
+        self.assertEqual(c3.L_BINARY["archive_sha256"][:8], "8677a633")
+        for _, lb, _k in NAMES:
+            for name in ("commit", "sha256", "archive_sha256"):
+                with self.subTest(lb=lb, name=name):
+                    cfg = self.raw(lb)
+                    cfg["binary"][name] = "1" * len(cfg["binary"][name])
+                    self.assertRegex(self.why(cfg) or "", f"binary.{name}")
+            with self.subTest(lb=lb, name="the unpublished candidate"):
+                # The earlier campaigns' candidate H, with its build record.
+                cfg = self.raw(lb)
+                cfg["binary"] = {"kind": "unpublished-candidate", "commit": "0" * 40, "features": ["fdb"],
+                                 "sha256": "0" * 64, "record_sha256": "0" * 64}
+                del cfg["remote"]["archive_path"]
+                self.assertRegex(self.why(cfg) or "", "binary.kind")
+
+    def test_no_command_reaches_a_host_unapproved(self):
+        # check is offline; every other command is refused before any host:
+        # those that take an approval at it, the others by their own rules
+        # (build-candidate: D20's published archive is no candidate to build).
         def factory(cfg):
             raise AssertionError("a cluster for an r110-l run")
-        for _, lb, _k in NAMES:
+        for _, lb, k in NAMES:
             p = os.path.join(self.tmp.name, f"{lb}.json")
             with open(p, "w") as f:
                 json.dump(self.raw(lb), f)
+            caps = ["--log-cap", "256M", "--log-total-cap", "3G"] if k == "m" else \
+                ["--log-cap", "2G", "--log-total-cap", "10G"]
             for command in ("check", "preflight", "run", "collect", "teardown", "init-ledger", "close",
                             "repair-orphan-sidecar", "build-candidate", "rejudge"):
                 with self.subTest(lb=lb, command=command), \
-                        mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                        mock.patch("sys.stderr", new_callable=io.StringIO) as err, \
+                        mock.patch("sys.stdout", new_callable=io.StringIO):
                     rc = driver.main([command, p, "--approval", os.path.join(self.tmp.name, "none.json"),
-                                      "--execute", "--evidence", self.root], cluster_factory=factory)
-                    self.assertEqual(rc, 2)
-                    self.assertIn("L-T13", err.getvalue())
+                                      "--execute", "--evidence", self.raw(lb)["evidence_root"], *caps],
+                                     now=datetime.datetime(2027, 1, 1, 7, 0, tzinfo=datetime.timezone.utc),
+                                     cluster_factory=factory)
+                    self.assertEqual(rc, 0 if command == "check" else 2, err.getvalue())
+                    reason = {"preflight": "approval unreadable", "run": "approval unreadable",
+                              "collect": "approval unreadable", "teardown": "approval unreadable",
+                              "init-ledger": "the attempt ledger is created once",
+                              "close": "no run contact in the attempt ledger",
+                              "repair-orphan-sidecar": "no repair", "build-candidate": "unpublished candidate",
+                              "rejudge": "r110-c6's CAP runs only"}.get(command)
+                    if reason:
+                        self.assertIn(reason, err.getvalue())
 
     def test_never_s_gate(self):
         with self.assertRaisesRegex(ValueError, "evaluate_l"):
             gate.evaluate_cfg("/nonexistent-m", "/nonexistent-cap", {"run_id": l_id("l1")}, "0" * 64, "/x")
+
+
+class JudgedAtSsBytes(unittest.TestCase):
+    """L-T13 (D11): at the 8 GiB allotment C4 and C2 keep S's absolute
+    limits (C4 10.7 MB/h and 107 MB per node; C2's reclaimable within
+    max(2 segments, 10 % of allocated up to 1 GiB)), never their fractions
+    of 8 GiB (85.9 MB/h, 859 MB) or of a node's allocated bytes."""
+
+    L = dict(judge.VALUES, **judge.L_JUDGEMENT)
+    MB = 1_000_000
+
+    def c4(self, v, retained):
+        from r110.tests import test_c3_churn as tc
+        t1 = tc.S + 5_400_000
+        sm = tc.samples(tc.S, t1)
+        for i, t in enumerate(range(t1 - 3_600_000, t1 + 1, 15_000)):
+            sm.append({"target": "node0", "status": "ok", "ended_wall_ms": t, "values": {
+                "arca_node_reclaim_retained_bytes": {"value": retained(i, (t - (t1 - 3_600_000)) / 3_600_000)},
+                'arca_node_capacity_bytes{kind="allocated"}': {"value": 6 * GIB}}})
+        return judge.c4(sm, tc.full().records, tc.timeline(), v, ("node0",))
+
+    def test_c4_at_s_bytes(self):
+        base = 4 * GIB
+        for name, retained, want in (
+                ("flat", lambda i, h: base, judge.PASSED),
+                ("5 MB/h", lambda i, h: base + int(5 * self.MB * h), judge.PASSED),
+                ("20 MB/h, under 8 GiB's 85.9", lambda i, h: base + int(20 * self.MB * h), judge.FAILED),
+                ("a 150 MB rise and fall, under 8 GiB's 859", lambda i, h: base + (150 * self.MB if i == 120 else 0),
+                 judge.FAILED)):
+            with self.subTest(name):
+                r = self.c4(self.L, retained)
+                self.assertEqual(r["outcome"], want, r["reasons"])
+                self.assertEqual(self.c4(judge.VALUES, retained)["outcome"], want)
+
+    def c2(self, v, allocated, reclaimable):
+        from r110.tests import test_driver as tdr
+        S, R, tl = tdr.C2().build()
+        for x in S:
+            vals = x["values"]
+            if 'arca_node_capacity_bytes{kind="allocated"}' in vals:
+                vals['arca_node_capacity_bytes{kind="allocated"}']["value"] = allocated
+                vals['arca_node_capacity_bytes{kind="reclaimable"}']["value"] = reclaimable
+        return judge.c2(S, R, tl, v, ["node0", "node1"])
+
+    def test_c2_at_s_bytes(self):
+        seg2 = 2 * judge.VALUES["segment_bytes"]
+        for allocated, reclaimable, s_want, l_want in (
+                (4 * GIB, seg2, judge.PASSED, judge.PASSED),
+                (4 * GIB, seg2 + 1, judge.PASSED, judge.FAILED),
+                (4 * GIB, 400 * self.MB, judge.PASSED, judge.FAILED),
+                (4 * GIB, 430 * self.MB, judge.FAILED, judge.FAILED),
+                (GIB // 2, seg2 + 1, judge.FAILED, judge.FAILED)):
+            with self.subTest(allocated=allocated, reclaimable=reclaimable):
+                # S's limit unchanged: 10 % of the node's allocated bytes.
+                self.assertEqual(self.c2(judge.VALUES, allocated, reclaimable)["outcome"], s_want)
+                self.assertEqual(self.c2(self.L, allocated, reclaimable)["outcome"], l_want)
+
+    def test_any_other_combination_refused(self):
+        for over in ({"allotment_bytes": 8 * GIB}, {"limits_basis_bytes": GIB},
+                     {"allotment_bytes": 8 * GIB, "limits_basis_bytes": 8 * GIB},
+                     {"allotment_bytes": 768 << 20}):
+            v = dict(judge.VALUES, **over)
+            with self.subTest(over=over):
+                for f in (lambda: judge.limits_basis(v), lambda: judge.judge([], [], {}, values=over),
+                          lambda: judge.judge_m([], [], {}, values=over),
+                          lambda: self.c4(v, lambda i, h: 4 * GIB), lambda: self.c2(v, 4 * GIB, 0)):
+                    with self.assertRaisesRegex(ValueError, "L-T13"):
+                        f()
+        self.assertEqual(judge.limits_basis(judge.VALUES), GIB)
+        self.assertEqual(judge.limits_basis(self.L), GIB)
 
 
 class Values(Base):
@@ -172,7 +307,7 @@ class Values(Base):
         cfg = self.raw(lb)
         change(cfg)
         why = self.why(cfg)
-        self.assertNotEqual(why, c3.L_PENDING, text)
+        self.assertIsNotNone(why, text)
         self.assertRegex(why or "", text)
 
     def test_the_allotment_is_8_gib(self):
@@ -228,7 +363,7 @@ class Values(Base):
                 self.refused("s1", lambda c: c["stage_max_s"].update({st: v + 1}), f"stage {st} maximum")
         ok = self.raw("s1")
         ok["stage_max_s"]["3"] = 10_800
-        self.assertEqual(self.why(ok), c3.L_PENDING)
+        self.assertIsNone(self.why(ok))
         self.assertEqual([c3.run_max_s(self.raw(lb)) for lb in ("m1", "cap1", "s1")], [6 * 3600, 20 * 3600, 20 * 3600])
         self.assertEqual(driver.stage_max(self.raw("s1"), "7"), 23400)
 
@@ -239,7 +374,7 @@ class Values(Base):
                              "8 GiB")
                 ok = self.raw(lb)
                 ok["stop_rules"]["max_test_dir_bytes"] = 46 * GIB
-                self.assertEqual(self.why(ok), c3.L_PENDING)
+                self.assertIsNone(self.why(ok))
 
     def test_the_foundationdbs_memory_cache_and_traces(self):
         for lb in ("m1", "s1"):
@@ -252,7 +387,7 @@ class Values(Base):
         for v in ("2GiB", "6GiB", "3000MiB"):
             ok = self.raw("s1")
             ok["fdb_max_logs"] = v
-            self.assertEqual(self.why(ok), c3.L_PENDING, v)
+            self.assertIsNone(self.why(ok), v)
             self.assertEqual(c3.fdb_max_logs(ok), v)
         self.refused("m1", lambda c: c.update(fdb_max_logs="4GiB"), "LCAP1's and L1's only")
         # Never above the FoundationDB directory's own cap.
@@ -263,7 +398,7 @@ class Values(Base):
         ok = self.raw("s1")
         ok["stop_rules"].update(fdb_dir_cap_bytes=4 * GIB, max_test_dir_bytes=44 * GIB)
         ok["fdb_max_logs"] = "4GiB"
-        self.assertEqual(self.why(ok), c3.L_PENDING)
+        self.assertIsNone(self.why(ok))
         self.assertEqual(c3.fdb_max_logs(self.raw("m1")), "2GiB")
         self.assertEqual(c3.fdb_max_logs({"run_id": t7.c7_id("s1")}), "2GiB")
         from r110 import remote
@@ -371,12 +506,12 @@ class Values(Base):
         top = self.raw("s1")
         top["settings"].update(r_b=1_100_000, **{k: v for k, v in c3.s_values(1_100_000, c3.CAMPAIGN_L).items()
                                                 if k != "max_live"})
-        self.assertEqual(self.why(top), c3.L_PENDING)
+        self.assertIsNone(self.why(top))
         self.assertLess(c3.planned_attempts(top), 3_900_000 / 1.04)
         self.refused("s1", lambda c: c["limits"].update(max_attempts=3_477_599), "planned attempts 3477600")
         ok = self.raw("s1")
         ok["limits"]["max_attempts"] = 3_477_600
-        self.assertEqual(self.why(ok), c3.L_PENDING)
+        self.assertIsNone(self.why(ok))
         self.refused("m1", lambda c: c["limits"].update(max_attempts=484_339), "planned attempts 484340")
 
 
@@ -408,13 +543,6 @@ class StartHours(Base):
         p = os.path.join(self.tmp.name, "l1.json")
         with open(p, "w") as f:
             json.dump(self.raw("s1"), f)
-        real = c3.validate
-
-        def past_pending(cfg, error):
-            def err(text):
-                if text != c3.L_PENDING:
-                    error(text)
-            real(cfg, err)
 
         def factory(cfg):
             raise AssertionError("a cluster outside D19's hours")
@@ -425,8 +553,7 @@ class StartHours(Base):
                                 (self.at(8, 0), "--collect-deadline of at most 5400 s",
                                  ["--collect-deadline", "5401"])):
             for command in ("run", "preflight"):
-                with self.subTest(when=when, command=command), mock.patch.object(c3, "validate", past_pending), \
-                        mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                with self.subTest(when=when, command=command), mock.patch("sys.stderr", new_callable=io.StringIO) as err:
                     rc = driver.main([command, p, "--approval", os.path.join(self.tmp.name, "none.json"),
                                       "--execute", "--evidence", self.root, "--log-cap", "2G",
                                       "--log-total-cap", "10G", *more], now=when, cluster_factory=factory)
@@ -434,6 +561,22 @@ class StartHours(Base):
                     for x in ("D19", "--collect-deadline"):
                         self.assertEqual(x in err.getvalue(), command == "run" and why is not None and x in why,
                                          err.getvalue())
+        # The window is asked for the whole run: its maximum, the drain and
+        # the collection's deadline (at the deadline's maximum no start in
+        # the hours can pass 06:30Z, so only the duration given shows it).
+        real, seen = c3.start_problem, []
+
+        def start_problem(rid, now, duration_s=0):
+            seen.append(duration_s)
+            return real(rid, now, duration_s)
+        for more, deadline in (([], 5400), (["--collect-deadline", "600"], 600)):
+            seen.clear()
+            with self.subTest(deadline=deadline), mock.patch.object(c3, "start_problem", start_problem), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO):
+                driver.main(["run", p, "--approval", os.path.join(self.tmp.name, "none.json"), "--execute",
+                             "--evidence", self.root, "--log-cap", "2G", "--log-total-cap", "10G", *more],
+                            now=self.at(7, 0), cluster_factory=factory)
+                self.assertEqual(seen, [20 * 3600 + driver.DRAIN_OBSERVE_S + deadline])
 
 
 class Reached(Exception):
@@ -447,18 +590,9 @@ class Collection(Base):
         p = os.path.join(self.tmp.name, "cfg.json")
         with open(p, "w") as f:
             json.dump(cfg, f)
-        real = c3.validate
-
-        def past_pending(cfg, error):
-            def err(text):
-                if text != c3.L_PENDING:
-                    error(text)
-            real(cfg, err)
-
         def factory(cfg):
             raise Reached
-        with mock.patch.object(c3, "validate", past_pending), \
-                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
             try:
                 rc = driver.main([command, p, "--approval", os.path.join(self.tmp.name, "none.json"), "--execute",
                                   "--evidence", cfg["evidence_root"], *args],

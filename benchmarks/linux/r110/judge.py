@@ -67,6 +67,26 @@ VALUES = {
 }
 
 
+# The allotment C4's and C2's limits are fractions of (r110-l-plan.md D11,
+# L-T13): S's 1 GiB. A run at another allotment states it with
+# ``limits_basis_bytes``, S's bytes: r110-l's 8 GiB judged at S's absolute
+# limits (C4 10.7 MB/h and 107 MB per node, C2's reclaimable within
+# max(2 segments, 10 % of the node's allocated bytes up to 1 GiB)).
+LIMITS_BASIS = 1 << 30
+L_JUDGEMENT = {"allotment_bytes": 8 << 30, "limits_basis_bytes": LIMITS_BASIS}
+
+
+def limits_basis(v):
+    """The bytes C4's and C2's fractions are taken of: S's allotment, for
+    S's (``allotment_bytes`` 1 GiB, no basis stated) and r110-l's
+    (``L_JUDGEMENT``); any other combination refused (ValueError)."""
+    got = (v.get("allotment_bytes"), v.get("limits_basis_bytes"))
+    if got not in ((LIMITS_BASIS, None), tuple(L_JUDGEMENT.values())):
+        raise ValueError(f"judgement allotment_bytes={got[0]}, limits_basis_bytes={got[1]}: S's 1 GiB, or "
+                         f"8 GiB at S's limits (L-T13)")
+    return LIMITS_BASIS
+
+
 def shard_bytes_per_object(b, k, m, a):
     """C2's unit (r110-next-plan.md §12.1): the live payload bytes one
     object of ``b`` bytes in one chunk of a ``k`` + ``m`` group adds over
@@ -539,6 +559,10 @@ def c2(samples, records, tl, v, nodes):
         if queued is None or queued > 0:
             probe_puts = len(_attempts(records, "5", "probe", "PUT", t_s, t_j))
     shard = v["shard_bytes_per_object"] // 3
+    # S's: 10 % of the node's allocated bytes as sampled; r110-l's of them up
+    # to S's 1 GiB (107 MB, below 2 segments: the limit 2 segments, S's).
+    limits_basis(v)
+    basis = None if v.get("limits_basis_bytes") is None else LIMITS_BASIS
     reasons, per, freed_total = [], {}, 0
     for n in nodes:
         k = lambda kind: f'arca_node_capacity_bytes{{kind="{kind}"}}'  # noqa: E731
@@ -569,7 +593,8 @@ def c2(samples, records, tl, v, nodes):
             al, rc = at(alloc, t, iv), at(recl, t, iv)
             if al is None or rc is None:
                 return verdict("C2", INCONCLUSIVE, [f"{n}: allocated or reclaimable missing in the hold"])
-            limit = max(v["c2_reclaimable_max_segments"] * v["segment_bytes"], v["c2_reclaimable_max_fraction"] * al)
+            limit = max(v["c2_reclaimable_max_segments"] * v["segment_bytes"],
+                        v["c2_reclaimable_max_fraction"] * (al if basis is None else min(al, basis)))
             if rc > limit:
                 reasons.append(f"{n}: reclaimable {rc} above {limit:.0f} at {t}")
                 break
@@ -917,7 +942,7 @@ def c4(samples, records, tl, v, nodes, gateways=("gateway0",)):
     t0 = t1 - v["c4_window_s"] * 1000
     iv = v["interval_s"] * 1000
     reasons, ev = [], {}
-    a = v["allotment_bytes"]
+    a = limits_basis(v)
     for n in nodes:
         for key in ("arca_node_reclaim_retained_bytes", 'arca_node_capacity_bytes{kind="allocated"}'):
             pts = series(samples, n, key, t0, t1)
@@ -1104,6 +1129,7 @@ def judge(samples, records, tl, stop=None, values=None, nodes=("node0", "node1",
         # CAP1 (r110-next-plan.md §15 "CAP1") is never judged for R-110.
         raise ValueError("a CAP run is never judged against C1 to C5 (cap.judge_cap)")
     v = dict(VALUES, **(values or {}))
+    limits_basis(v)
     if refusal_first(tl):
         c1 = [ticks_sent(c1a_refusal_first(samples, records, tl, v, nodes, cfg, smoke), tl),
               c1b_refusal_first(samples, records, tl, v, nodes, cfg, smoke)]
@@ -1250,6 +1276,7 @@ def judge_m(samples, records, tl, stop=None, values=None, nodes=("node0", "node1
     judged against C1 to C5. Missing samples or ledger are never taken as
     measured."""
     v = dict(VALUES, **(values or {}))
+    limits_basis(v)
     iv, gap = v["interval_s"] * 1000, v["max_gap_factor"]
     have_samples, have_records = samples is not None, records is not None
     samples, records = samples or [], records or []

@@ -993,7 +993,7 @@ muts = [
  ('l: not accounted', 'r110/campaign.py', '(camp in C6_RULES + (CAMPAIGN_L,) and k in S_KINDS)', '(camp in C6_RULES and k in S_KINDS)', 'test_l'),
  ('l: no closure', 'r110/campaign.py', '    if camp in (CAMPAIGN7, CAMPAIGN_L):\n        return kind(run_id) in S_KINDS', '    if camp in (CAMPAIGN7,):\n        return kind(run_id) in S_KINDS', 'test_l'),
  ('l: D1 at 3/40', 'r110/campaign.py', 'S_FRACTIONS_BY_CAMPAIGN[CAMPAIGN_L] = dict(S_FRACTIONS, d1=fractions.Fraction(3, 80))', 'S_FRACTIONS_BY_CAMPAIGN[CAMPAIGN_L] = dict(S_FRACTIONS, d1=fractions.Fraction(3, 40))', 'test_l'),
- ('l: validated before its judgement values and gates', 'r110/campaign.py', '        _validate_l(cfg, k, error)\n        error(L_PENDING)', '        _validate_l(cfg, k, error)', 'test_l'),
+ ('l: validated without its own values', 'r110/campaign.py', '    if campaign_of(rid) == CAMPAIGN_L:\n        _validate_l(cfg, k, error)\n', '    if False:\n        _validate_l(cfg, k, error)\n', 'test_l'),
  ("l: the approval by its kind's label", 'r110/campaign.py', '    lb, camp = run_name(cfg["run_id"]), campaign_of(cfg["run_id"])', '    lb, camp = label(cfg["run_id"]), campaign_of(cfg["run_id"])', 'test_l'),
  ("l: the approval's name kept after the check", 'r110/campaign.py', '    # From here on r110-l\'s run by its kind of run (``L_LABELS``).\n    lb = label(cfg["run_id"])\n', '', 'test_l'),
  ('l: five slots in an approval', 'r110/campaign.py', '    if camp == CAMPAIGN_L:\n        top = L_MAX_RUNS\n', '', 'test_l'),
@@ -1253,6 +1253,23 @@ muts = [
  ("L-T10: a CAP base at the gauge's cap", 'r110/cap.py', '    if backlog != 0 or any(p != 0 for p in base_pending.values()):', '    if backlog not in (0, 200_000) or any(p != 0 for p in base_pending.values()):', 'test_cap'),
  ("L-T10: C2's baseline quiet at the gauge's cap", 'r110/judge.py', '    if gc0 > 0:', '    if gc0 > 0 and gc0 != 200_000:', 'test_driver'),
  ("L-T10: an M point at the gauge's cap", 'r110/campaign.py', 'value("controller", "arca_controller_gc_backlog", p) != 0:', 'value("controller", "arca_controller_gc_backlog", p) not in (0, 200_000):', 'test_c3_rb'),
+ # L-T13: the 8 GiB allotment judged at S's absolute limits (D11), D20's binary.
+ ("L-T13: C4 at the allotment's fraction", 'r110/judge.py', '    a = limits_basis(v)\n    for n in nodes:', '    a = v["allotment_bytes"]\n    for n in nodes:', 'test_l'),
+ ("L-T13: C2 at the allocated bytes' fraction", 'r110/judge.py', '(al if basis is None else min(al, basis))', 'al', 'test_l'),
+ ("L-T13: S's C2 capped at 1 GiB", 'r110/judge.py', '    basis = None if v.get("limits_basis_bytes") is None else LIMITS_BASIS', '    basis = LIMITS_BASIS', 'test_l'),
+ ("L-T13: C2 not checking the combination", 'r110/judge.py', ' below 2 segments: the limit 2 segments, S\'s).\n    limits_basis(v)\n', ' below 2 segments: the limit 2 segments, S\'s).\n', 'test_l'),
+ ("L-T13: LM's judge not refusing", 'r110/judge.py', '    measured."""\n    v = dict(VALUES, **(values or {}))\n    limits_basis(v)\n', '    measured."""\n    v = dict(VALUES, **(values or {}))\n', 'test_l'),
+ ("L-T13: the basis the allotment", 'r110/judge.py', '        raise ValueError(f"judgement allotment_bytes={got[0]}, limits_basis_bytes={got[1]}: S\'s 1 GiB, or "\n                         f"8 GiB at S\'s limits (L-T13)")\n    return LIMITS_BASIS', '        raise ValueError(f"judgement allotment_bytes={got[0]}, limits_basis_bytes={got[1]}: S\'s 1 GiB, or "\n                         f"8 GiB at S\'s limits (L-T13)")\n    return v["allotment_bytes"]', 'test_l'),
+ ("L-T13: any combination taken", 'r110/judge.py', '    if got not in ((LIMITS_BASIS, None), tuple(L_JUDGEMENT.values())):', '    if False:', 'test_l'),
+ ("L-T13: 8 GiB without a basis taken", 'r110/judge.py', '    if got not in ((LIMITS_BASIS, None), tuple(L_JUDGEMENT.values())):', '    if got not in ((LIMITS_BASIS, None), tuple(L_JUDGEMENT.values()), (8 << 30, None)):', 'test_l'),
+ ("L-T13: L's basis 8 GiB", 'r110/judge.py', 'L_JUDGEMENT = {"allotment_bytes": 8 << 30, "limits_basis_bytes": LIMITS_BASIS}', 'L_JUDGEMENT = {"allotment_bytes": 8 << 30, "limits_basis_bytes": 8 << 30}', 'test_l'),
+ ("L-T13: the judge not refusing up front", 'r110/judge.py', '    limits_basis(v)\n    if refusal_first(tl):', '    if refusal_first(tl):', 'test_l'),
+ ("L-T13: r110-l's judgement values not stated", 'r110/campaign.py', '        for name, v in judge.L_JUDGEMENT.items():\n            if j.get(name) != v:', '        for name, v in ():\n            if j.get(name) != v:', 'test_l'),
+ ("L-T13: r110-l's judgement values not the plan's", 'r110/campaign.py', '        want_j.update(judge.L_JUDGEMENT)\n', '', 'test_l'),
+ ("L-T13: every campaign's judgement at L's", 'r110/campaign.py', '    if campaign_of(rid) == CAMPAIGN_L:\n        # D11', '    if True:\n        # D11', 'test_l'),
+ ("L-T13: D20's binary not pinned", 'r110/campaign.py', '    for name, v in L_BINARY.items():\n        if cfg["binary"].get(name) != v:', '    for name, v in ():\n        if cfg["binary"].get(name) != v:', 'test_l'),
+ ("L-T13: D20's archive not pinned", 'r110/campaign.py', '            "archive_sha256": "8677a633102f3b453baf6c781217460626df2740fb10001adf0268ad1bdbd312"}', '}', 'test_l'),
+ ("L-T13: an unpublished candidate for L", 'r110/campaign.py', 'L_BINARY = {"kind": "published-archive", "commit"', 'L_BINARY = {"commit"', 'test_l'),
 ]
 
 # Entries whose removal makes the code under test wait for ever: their
