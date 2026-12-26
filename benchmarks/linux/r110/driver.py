@@ -2088,6 +2088,8 @@ class Run:
             # CAP1's too, as S's budget evidence.
             self.tl["m9"] = m9(man if isinstance(man, dict) else None, parts["ledger"], parts["samples"],
                                len(self.c.targets()))
+            if c3.campaign_of(self.cfg["run_id"]) in c3.TIMED_COLLECTION:
+                self.tl["m9"]["collection"] = collection_time(man if isinstance(man, dict) else None)
         self.ev.save("timeline.json", self.tl)
         for name in ("samples", "ledger"):
             if parts[name] is not None:
@@ -2161,6 +2163,20 @@ def m9(man, ledger, samples, n_targets):
             "ledger_bytes_per_attempt": (led["size"] / attempts) if led and attempts else None,
             "samples_bytes": smp["size"] if smp else None, "sample_rounds": rounds,
             "samples_bytes_per_round": (smp["size"] / rounds) if smp and rounds else None}
+
+
+def collection_time(man):
+    """r110-l's collection at the run's end (L-T9): its attempt, whether it
+    was complete, its seconds and the bytes it saved (the files carried from
+    an earlier attempt not counted); None where not known."""
+    if not man:
+        return {"attempt": None, "complete": False, "seconds": None, "bytes": None}
+    t0, t1 = man.get("started_wall_ms"), man.get("ended_wall_ms")
+    saved = [f.get("saved_bytes") for f in man.get("files", []) if "link" not in f and "host" not in f]
+    return {"attempt": man.get("attempt"), "complete": bool(man.get("complete")),
+            "started_wall_ms": t0, "ended_wall_ms": t1,
+            "seconds": (t1 - t0) / 1000 if isinstance(t0, int) and isinstance(t1, int) and t1 >= t0 else None,
+            "bytes": sum(saved) if all(isinstance(b, int) for b in saved) else None}
 
 
 def size_arg(s):
@@ -2316,6 +2332,12 @@ def main(argv=None, now=None, cluster_factory=None):
         # r110-c7's CAP and S runs: with the test's FoundationDB traces.
         print(f"not approved: {cfg['run_id']} needs --log-cap of at least {least[0] >> 20}M and --log-total-cap of "
               f"at least {least[1] >> 20}M", file=sys.stderr)
+        return 2
+    if a.command in ("run", "collect", "teardown") and c3.campaign_of(cfg["run_id"]) == c3.CAMPAIGN_L \
+            and not collect_kw["deadline_s"] <= c3.COLLECT_MAX_L:
+        # r110-l: the collection within D19's 1.5 h (L-T9).
+        print(f"not approved: {cfg['run_id']} takes --collect-deadline of at most {c3.COLLECT_MAX_L} s",
+              file=sys.stderr)
         return 2
     now = now or datetime.datetime.now(datetime.timezone.utc)
     campaign = a.command in ("preflight", "run") and (campaign_run(cfg["run_id"]) is not None or third)

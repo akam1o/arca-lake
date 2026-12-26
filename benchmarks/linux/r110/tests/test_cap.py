@@ -1544,12 +1544,12 @@ class StagePaths(td.EngineBase):
 
     SMALL = {"l0": 600, "d1": 150, "stage4_max_new": 600, "l1": 300}
 
-    def run_kind(self, cfg):
+    def run_kind(self, cfg, cluster=None):
         cfg["local_dir"] = self.cfg["local_dir"]
         cfg["fdb_memory"] = "3GiB"
         cfg = driver.validate(cfg)
         cfg["settings"].update(self.SMALL)
-        c = SimCluster(cfg, self.clock)
+        c = (cluster or SimCluster)(cfg, self.clock)
         c.tools_transferred = {"verified": True}
         ev = driver.Evidence(os.path.join(self.dir, "evidence"), cfg["run_id"])
         res = driver.Run(cfg, c, ev, self.clock, poll_s=15).execute()
@@ -1628,6 +1628,27 @@ class StagePaths(td.EngineBase):
         self.assertTrue(rep["c1_timing"]["diagnostic_only"])
         self.assertEqual(json.loads(json.dumps(rep["gate"])), json.loads(json.dumps(g)))
         self.assertEqual(tl["m9"]["manifest_complete"], True)
+        # r110-l's only (L-T9): this campaign's M9 unchanged.
+        self.assertNotIn("collection", tl["m9"])
+
+    def test_a_timed_campaigns_cap_records_its_collection(self):
+        # L-T9: r110-l's CAP (here this campaign's, its rules otherwise
+        # this one's) records its collection's time and bytes in M9.
+        clock = self.clock
+
+        class Timed(SimCluster):
+            def collect_evidence(self, dest, meta=None, **kw):
+                man = super().collect_evidence(dest, meta, **kw)
+                t0 = clock.wall_ms()
+                clock.advance(90)
+                return dict(man, started_wall_ms=t0, ended_wall_ms=clock.wall_ms(), files=[
+                    {"path": "run/logs/gateway0.log", "class": "log", "size": 300, "saved_bytes": 300},
+                    {"path": "run/x", "link": "y"},
+                    {"path": "run/old.log", "class": "log", "size": 50, "saved_bytes": 50, "host": "gone"}])
+        with patch.object(c3, "TIMED_COLLECTION", (c3.campaign_of(CAP_ID),)):
+            res, tl, c, ev = self.run_kind(cap_cfg(), cluster=Timed)
+        self.assertEqual({k: tl["m9"]["collection"][k] for k in ("attempt", "complete", "seconds", "bytes")},
+                         {"attempt": 1, "complete": True, "seconds": 90.0, "bytes": 300})
 
     def test_a_refusal_before_d1_drained_leaves_cap_incomplete(self):
         cfg = cap_cfg()

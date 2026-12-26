@@ -88,7 +88,8 @@ class RunIds(unittest.TestCase):
             self.assertEqual(c3.stage4_order(rid), None if k == "m" else cap.REFUSAL_FIRST)
             self.assertEqual(c3.closure_run(rid), k != "m")
             self.assertTrue(c3.observed_run(rid))
-            self.assertEqual(c3.collection_minimum(rid), (256 << 20, 3 << 30))
+            self.assertEqual(c3.collection_minimum(rid), (256 << 20, 3 << 30) if k == "m" else (2 << 30, 10 << 30))
+            self.assertEqual(c3.evidence_min_free(rid), 32 << 30)
         for name in ("lcap2", "lm3", "l2", "m1", "cap1", "s1", "lcap"):
             self.assertIsNone(c3.label(l_id(name)), name)
             self.assertIsNone(c3.run_name(l_id(name)), name)
@@ -417,16 +418,113 @@ class StartHours(Base):
 
         def factory(cfg):
             raise AssertionError("a cluster outside D19's hours")
-        for when, d19, more in ((self.at(5, 0), True, []), (self.at(7, 0), False, []),
-                                (self.at(8, 0), True, ["--collect-deadline", "10800"])):
+        # The collection's deadline at its maximum still ends a 20 h run
+        # started at 08:30Z inside D19's hours; a longer one is refused.
+        for when, why, more in ((self.at(5, 0), "D19", []), (self.at(7, 0), None, []),
+                                (self.at(8, 30), None, ["--collect-deadline", "5400"]),
+                                (self.at(8, 0), "--collect-deadline of at most 5400 s",
+                                 ["--collect-deadline", "5401"])):
             for command in ("run", "preflight"):
                 with self.subTest(when=when, command=command), mock.patch.object(c3, "validate", past_pending), \
                         mock.patch("sys.stderr", new_callable=io.StringIO) as err:
                     rc = driver.main([command, p, "--approval", os.path.join(self.tmp.name, "none.json"),
-                                      "--execute", "--evidence", self.root, "--log-cap", "256M",
-                                      "--log-total-cap", "3072M", *more], now=when, cluster_factory=factory)
+                                      "--execute", "--evidence", self.root, "--log-cap", "2G",
+                                      "--log-total-cap", "10G", *more], now=when, cluster_factory=factory)
                     self.assertEqual(rc, 2)
-                    self.assertEqual("D19" in err.getvalue(), d19 and command == "run", err.getvalue())
+                    for x in ("D19", "--collect-deadline"):
+                        self.assertEqual(x in err.getvalue(), command == "run" and why is not None and x in why,
+                                         err.getvalue())
+
+
+class Reached(Exception):
+    pass
+
+
+class Collection(Base):
+    """L-T9: the collection's limits and deadline at L's scale."""
+
+    def main(self, cfg, command, *args, validate=None):
+        p = os.path.join(self.tmp.name, "cfg.json")
+        with open(p, "w") as f:
+            json.dump(cfg, f)
+        real = c3.validate
+
+        def past_pending(cfg, error):
+            def err(text):
+                if text != c3.L_PENDING:
+                    error(text)
+            real(cfg, err)
+
+        def factory(cfg):
+            raise Reached
+        with mock.patch.object(c3, "validate", past_pending), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            try:
+                rc = driver.main([command, p, "--approval", os.path.join(self.tmp.name, "none.json"), "--execute",
+                                  "--evidence", cfg["evidence_root"], *args],
+                                 now=datetime.datetime(2027, 1, 1, 7, 0, tzinfo=datetime.timezone.utc),
+                                 cluster_factory=factory)
+            except Reached:
+                rc = None
+        return rc, err.getvalue()
+
+    def test_the_log_limits(self):
+        # MiB: LM r110-c7's, LCAP1 and L1 L's.
+        for lb, (cap_m, total_m) in (("m1", (256, 3072)), ("cap1", (2048, 10240)), ("s1", (2048, 10240))):
+            cfg = self.raw(lb)
+            for command in ("run", "collect", "teardown"):
+                for caps, refused in (((cap_m, total_m), False), ((cap_m - 1, total_m), True),
+                                      ((cap_m, total_m - 1), True)):
+                    with self.subTest(lb=lb, command=command, caps=caps):
+                        rc, err = self.main(cfg, command, "--log-cap", f"{caps[0]}M", "--log-total-cap",
+                                            f"{caps[1]}M")
+                        self.assertEqual("needs --log-cap of at least" in err, refused, err)
+                        if refused:
+                            self.assertEqual(rc, 2)
+                            self.assertIn(f"at least {cap_m}M and --log-total-cap of at least {total_m}M", err)
+
+    def test_the_deadline(self):
+        for lb in ("m1", "cap1", "s1"):
+            cfg = self.raw(lb)
+            caps = ("256M", "3G") if lb == "m1" else ("2G", "10G")
+            for command in ("run", "collect", "teardown"):
+                for deadline, refused in ((None, False), ("5400", False), ("60", False), ("5400.5", True),
+                                          ("10800", True)):
+                    with self.subTest(lb=lb, command=command, deadline=deadline):
+                        more = ["--collect-deadline", deadline] if deadline else []
+                        rc, err = self.main(cfg, command, "--log-cap", caps[0], "--log-total-cap", caps[1], *more)
+                        self.assertEqual("--collect-deadline of at most 5400 s" in err, refused, err)
+                        if refused:
+                            self.assertEqual(rc, 2)
+        # Another campaign's deadline is its own: past this check, to its
+        # approval.
+        c7 = t7.Base("run")
+        c7.setUp()
+        self.addCleanup(c7.tmp.cleanup)
+        rc, err = self.main(c7.raw("cap1"), "collect", "--log-cap", "256M", "--log-total-cap", "3G",
+                            "--collect-deadline", "10800")
+        self.assertNotIn("--collect-deadline", err)
+        self.assertIn("approval unreadable", err)
+
+    def test_collection_time(self):
+        man = {"attempt": 1, "complete": True, "started_wall_ms": 1_000, "ended_wall_ms": 61_000,
+               "files": [{"path": "a", "saved_bytes": 10}, {"path": "b", "saved_bytes": 5},
+                         {"path": "c", "link": "x"}, {"path": "d", "saved_bytes": 7, "host": "gone"}]}
+        self.assertEqual(driver.collection_time(man), {"attempt": 1, "complete": True, "started_wall_ms": 1_000,
+                                                       "ended_wall_ms": 61_000, "seconds": 60.0, "bytes": 15})
+        for change, key in (({"ended_wall_ms": 500}, "seconds"), ({"started_wall_ms": None}, "seconds"),
+                            ({"ended_wall_ms": 61_000.5}, "seconds"),
+                            ({"files": [{"path": "a", "saved_bytes": None}]}, "bytes"),
+                            ({"files": [{"path": "a"}]}, "bytes")):
+            with self.subTest(change):
+                self.assertIsNone(driver.collection_time(dict(man, **change))[key])
+        self.assertEqual(driver.collection_time(dict(man, complete=False))["complete"], False)
+        self.assertEqual(driver.collection_time(None), {"attempt": None, "complete": False, "seconds": None,
+                                                        "bytes": None})
+        self.assertEqual(c3.TIMED_COLLECTION, (c3.CAMPAIGN_L,))
+        self.assertEqual((c3.MIN_LOG_CAP_L, c3.MIN_LOG_TOTAL_L, c3.COLLECT_MAX_L), (2 << 30, 10 << 30, 5400))
+        # The deadline's maximum is the collection row 11 takes in D19's window.
+        self.assertEqual(c3.COLLECT_MAX_L, c3.COLLECT_S7)
 
 
 class Approval(Base):

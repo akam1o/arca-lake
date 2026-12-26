@@ -511,12 +511,13 @@ class SshCluster:
     def _local_space(self):
         """T4: the operator's file systems the run writes (its watchdog
         directory, the evidence root) above the floor, and the evidence
-        root with at least 20 GiB (§9)."""
+        root with at least 20 GiB (§9; r110-l's 32 GiB,
+        ``campaign.evidence_min_free``)."""
         g = self.cfg["stop_rules"]["guard"]
         res, ok = {}, True
         paths = [("local_dir", self.cfg["local_dir"], 0)]
         if getattr(self, "evidence_root", None):
-            paths.append(("evidence", self.evidence_root, c3.EVIDENCE_MIN_FREE_GIB << 30))
+            paths.append(("evidence", self.evidence_root, c3.evidence_min_free(self.cfg["run_id"])))
         else:
             ok = False
             res["evidence"] = {"ok": False, "detail": "the evidence root not known"}

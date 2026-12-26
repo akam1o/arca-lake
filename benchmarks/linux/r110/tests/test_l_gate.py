@@ -28,6 +28,7 @@ S3, S4, S5, S7 = 3_000_000, 3_200_000, 4_000_000, 6_000_000
 DELETES_DONE, QUIET = 4_070_000, 5_070_000
 N, RATE = 7_000, 100
 SPAN_H = 5
+TRACE_FILE = 10 << 20
 # Per-node records at the points, and each process's RSS at them.
 RECORDS = (1_000, 51_000, 101_000)
 RSS = {"node": (50e6, 80e6, 110e6), "fdb": (100e6, 130e6, 160e6), "controller": (89e6,) * 3,
@@ -76,11 +77,16 @@ def lm_parts(cfg):
                      "m_points": [{"label": lb, "ms": T0 + t, "live": live}
                                   for lb, t, live in (("0", P0, 0), ("1", P1, 100_000), ("2", P2, 200_000))],
                      "m9": {"ledger_bytes_per_attempt": 200, "samples_bytes_per_round": 20_000, "attempts": 480_000,
-                            "manifest_complete": True}},
+                            "manifest_complete": True,
+                            "collection": {"attempt": 1, "complete": True, "seconds": 60.0,
+                                           "bytes": 100_000_000 + 2 * TRACE_FILE}}},
         "samples": smp, "ledger": led,
         "result": {"outcome": c3.COMPLETE, "kind": "m", "measurements": meas,
                    "operator_memory": {"bytes": 20_000_000}},
-        "manifest": {"complete": True, "attempt": 1, "files": [{"path": "run/logs/gateway0.log", "size": 100_000_000}]},
+        "manifest": {"complete": True, "attempt": 1, "files": [
+            {"path": "run/logs/gateway0.log", "class": "log", "size": 100_000_000},
+            {"path": "fdb/l/trace.1.xml", "class": "log", "size": TRACE_FILE},
+            {"path": "fdb/l/trace.2.xml", "class": "log", "size": TRACE_FILE}]},
         "preflight": {"run_id": rid, "checks": {f"host {roles['HOST_B']}": {"mem_available": MEM}}},
         "hostio": {h: 1_000_000 for h in ("host1", "host2", "host3")},
         "derived": {"r_b": tl.R_B, "nodes": {n: {lb: {"records": RECORDS[i]} for i, lb in enumerate("012")}
@@ -322,7 +328,97 @@ class Directories(Base):
         p = copy.deepcopy(self.parts)
         p["manifest"]["complete"] = False
         r = self.rows(parts=p)
-        self.assertEqual([r[n]["result"] for n in ("7", "B3", "E")], [gate.UNKNOWN] * 3)
+        self.assertEqual([r[n]["result"] for n in ("7", "B3", "E", "C")], [gate.UNKNOWN] * 4)
+
+
+class Collection(Base):
+    """Row C (L-T9): LM's collection at L within LCAP1's and L1's limits."""
+
+    def add_logs(self, p, n, size):
+        p["manifest"]["files"] += [{"path": f"run/logs/node{i}.log", "class": "log", "size": size} for i in range(n)]
+
+    def test_the_figures(self):
+        r = self.rows()["C"]
+        att = c3.planned_attempts(self.lcap1)
+        k = max(20 / SPAN_H, att / 480_000)
+        logs = 4 * GIB
+        self.assertEqual(r["result"], gate.PASS)
+        self.assertEqual(r["inputs"]["scale"], k)
+        self.assertEqual(r["limit"], {"largest_log": 2 * GIB, "logs_total": 10 * GIB, "seconds": 5400})
+        nbytes = 100_000_000 * k + logs
+        self.assertEqual(r["value"], {"largest_log": 100_000_000 * k, "logs_total": 100_000_000 * k + logs + TRACE_FILE,
+                                      "bytes": nbytes, "seconds": 60.0 * nbytes / (100_000_000 + 2 * TRACE_FILE)})
+        self.assertEqual(r["inputs"]["lm_sizes"], {"largest": 100_000_000, "logs": 100_000_000,
+                                                   "trace_largest": TRACE_FILE, "traces": 2 * TRACE_FILE,
+                                                   "all": 100_000_000 + 2 * TRACE_FILE})
+
+    def test_what_counts(self):
+        # A record scaled into the bytes, never into the logs; a log outside
+        # run/logs/ by its class; a trace file as it is, never scaled.
+        p = copy.deepcopy(self.parts)
+        p["manifest"]["files"] += [{"path": "run/load/ledger.jsonl", "class": "record", "size": 50_000_000},
+                                   {"path": "run/load/load.log", "class": "log", "size": 200_000_000},
+                                   {"path": "fdb/l/trace.3.xml", "class": "log", "size": 300_000_000}]
+        r = self.rows(parts=p)["C"]
+        k = r["inputs"]["scale"]
+        self.assertEqual(r["value"]["largest_log"], 200_000_000 * k)
+        self.assertEqual(r["value"]["logs_total"], 300_000_000 * k + 4 * GIB + 300_000_000)
+        self.assertEqual(r["value"]["bytes"], 350_000_000 * k + 4 * GIB)
+        p["manifest"]["files"][-1]["size"] = 2 * GIB + 1
+        r = self.rows(parts=p)["C"]
+        self.assertEqual((r["result"], r["value"]["largest_log"]), (gate.FAIL, 2 * GIB + 1))
+
+    def test_each_against_its_limit(self):
+        # (a) one log above the per-log minimum at L.
+        p = copy.deepcopy(self.parts)
+        p["manifest"]["files"][0]["size"] = 300_000_000
+        r = self.rows(parts=p)["C"]
+        self.assertGreater(r["value"]["largest_log"], 2 * GIB)
+        self.assertLess(r["value"]["logs_total"], 10 * GIB)
+        self.assertEqual(r["result"], gate.FAIL)
+        # (b) the logs with the traces' limit above the total's minimum.
+        p = copy.deepcopy(self.parts)
+        self.add_logs(p, 8, 100_000_000)
+        p["timeline"]["m9"]["collection"]["seconds"] = 1.0
+        r = self.rows(parts=p)["C"]
+        self.assertLess(r["value"]["largest_log"], 2 * GIB)
+        self.assertGreater(r["value"]["logs_total"], 10 * GIB)
+        self.assertEqual(r["result"], gate.FAIL)
+        # (c) the collection past the deadline's maximum at LM's rate.
+        p = copy.deepcopy(self.parts)
+        p["timeline"]["m9"]["collection"]["seconds"] = 140.0
+        r = self.rows(parts=p)["C"]
+        self.assertGreater(r["value"]["seconds"], 5400)
+        self.assertEqual(r["result"], gate.FAIL)
+        # LCAP1's larger trace limit counts in the total and the bytes.
+        cfg = copy.deepcopy(self.lcap1)
+        cfg["fdb_max_logs"] = "6GiB"
+        r = self.rows(cfg=cfg)["C"]
+        self.assertEqual(r["value"]["logs_total"], 100_000_000 * r["inputs"]["scale"] + 6 * GIB + TRACE_FILE)
+
+    def test_unknowns(self):
+        def c(fn):
+            p = copy.deepcopy(self.parts)
+            fn(p)
+            return self.rows(parts=p)["C"]["result"]
+        col = lambda **kw: lambda p: p["timeline"]["m9"]["collection"].update(kw)  # noqa: E731
+        for name, fn in (("no collection recorded", lambda p: p["timeline"]["m9"].pop("collection")),
+                         ("not a record", lambda p: p["timeline"]["m9"].update(collection=[60.0])),
+                         ("not complete", col(complete=False)), ("complete as a string", col(complete="true")),
+                         ("a later attempt", col(attempt=2)), ("the attempt a bool", col(attempt=True)),
+                         ("no attempt", col(attempt=None)), ("zero seconds", col(seconds=0.0)),
+                         ("a size negative", lambda p: p["manifest"]["files"][1].update(size=-1)),
+                         ("a size a bool", lambda p: p["manifest"]["files"][0].update(size=True)),
+                         ("no seconds", col(seconds=None)), ("negative seconds", col(seconds=-1.0)),
+                         ("seconds a bool", col(seconds=True)), ("no bytes", col(bytes=None)),
+                         ("zero bytes", col(bytes=0)), ("no attempts", lambda p: p["timeline"]["m9"].pop("attempts")),
+                         ("a size missing", lambda p: p["manifest"]["files"][1].pop("size")),
+                         ("a link", lambda p: p["manifest"]["files"].append({"path": "run/x", "link": "y"}))):
+            with self.subTest(name):
+                self.assertEqual(c(fn), gate.UNKNOWN)
+        p = copy.deepcopy(self.parts)
+        p["timeline"]["m9"]["collection"]["seconds"] = None
+        self.assertEqual(self.evaluate(parts=p)["verdict"], gate.NOT_MET)
 
 
 class Memory(Base):
@@ -632,6 +728,7 @@ def lcap1_parts(cfg):
         t += K_STAGES[st] * 1000
     tl["4"]["order"] = cap.REFUSAL_FIRST
     tl["6"]["completed"] = True
+    tl["m9"] = {"collection": {"attempt": 1, "complete": True, "seconds": 2_500.0, "bytes": 6_000_000_000}}
     smp = []
 
     def sample(target, at, **values):
@@ -652,9 +749,10 @@ def lcap1_parts(cfg):
     return {
         "config": {"config": cfg}, "timeline": tl, "samples": smp, "ledger": led,
         "result": {"outcome": c3.COMPLETE, "kind": c3.CAP, "judged": False, "operator_memory": {"bytes": 1_000_000_000}},
-        "manifest": {"complete": True, "attempt": 1, "files": [{"path": "run/logs/gateway0.log", "size": 500_000_000},
-                                                                {"path": "run/load/ledger.jsonl", "size": 4_000_000_000},
-                                                                {"path": "fdb/trace.xml", "size": 1_500_000_000}]},
+        "manifest": {"complete": True, "attempt": 1, "files": [
+            {"path": "run/logs/gateway0.log", "class": "log", "size": 500_000_000},
+            {"path": "run/load/ledger.jsonl", "class": "record", "size": 4_000_000_000},
+            {"path": "fdb/l/trace.xml", "class": "log", "size": 1_500_000_000}]},
         "preflight": None, "hostio": {h: 20_000_000 for h in ("host1", "host2", "host3")},
     }
 
@@ -870,9 +968,52 @@ class AfterRows(After):
         op = r["8"]["inputs"]["s1_headroom"]["operator"]
         self.assertEqual([c["added_after"]["s1_evidence"] for c in op if c["added_after"]["s1_evidence"]],
                          [2 * math.ceil(evc)])
+        # The evidence root's floor as L1's preflight asks it (L-T9).
+        self.assertEqual([c["floor_inputs"]["evidence_root"] for c in op if c["added_after"]["s1_evidence"]],
+                         [32 * GIB])
         k = copy.deepcopy(self.kparts)
         k["hostio"] = {h: 10_000_000_000 for h in ("host1", "host2", "host3")}
         self.assertEqual(self.rows_l(kparts=k)["8"]["result"], gate.FAIL)
+
+    def test_c_the_larger_of_lms_and_lcap1s(self):
+        r = self.rows_l()["C"]
+        k_h = sum(K_STAGES.values()) / 3600
+        ml = 4 * GIB
+        nbytes = (6_000_000_000 - 1_500_000_000) * 20 / k_h + ml
+        lcap1 = {"largest_log": max(500_000_000 * 20 / k_h, 1_500_000_000),
+                 "logs_total": 500_000_000 * 20 / k_h + ml + 1_500_000_000, "bytes": nbytes,
+                 "seconds": 2_500.0 * nbytes / 6_000_000_000}
+        self.assertEqual(r["inputs"]["lcap1"], lcap1)
+        self.assertEqual(r["inputs"]["lm"], self.rows()["C"]["value"])
+        self.assertEqual(r["value"], {x: max(r["inputs"]["lm"][x], lcap1[x]) for x in lcap1})
+        self.assertEqual(r["result"], gate.PASS)
+        # LM's figure the larger: taken.
+        p = copy.deepcopy(self.parts)
+        p["manifest"]["files"][0]["size"] = 280_000_000
+        r = self.rows_l(parts=p)["C"]
+        self.assertEqual(r["value"]["largest_log"], r["inputs"]["lm"]["largest_log"])
+        self.assertGreater(r["value"]["largest_log"], lcap1["largest_log"])
+        # LCAP1's collection slower: its time taken, past the maximum.
+        k = copy.deepcopy(self.kparts)
+        k["timeline"]["m9"]["collection"]["seconds"] = 3_500.0
+        r = self.rows_l(kparts=k)["C"]
+        self.assertEqual((r["result"], r["value"]["seconds"]), (gate.FAIL, r["inputs"]["lcap1"]["seconds"]))
+        self.assertLess(r["inputs"]["lm"]["seconds"], 5400)
+        # L1's trace limit, never LCAP1's.
+        l1 = copy.deepcopy(self.l1)
+        l1["fdb_max_logs"] = "6GiB"
+        r = self.rows_l(l1=l1)["C"]
+        self.assertEqual(r["inputs"]["lcap1"]["logs_total"], 500_000_000 * 20 / k_h + 6 * GIB + 1_500_000_000)
+
+    def test_c_unknowns(self):
+        for name, fn in (("no collection recorded", lambda k: k["timeline"].pop("m9")),
+                         ("not complete", lambda k: k["timeline"]["m9"]["collection"].update(complete=False)),
+                         ("its manifest not complete", lambda k: k["manifest"].update(complete=False))):
+            with self.subTest(name):
+                self.assertEqual(self.changed_k(fn)["C"]["result"], gate.UNKNOWN)
+        p = copy.deepcopy(self.parts)
+        p["timeline"]["m9"].pop("collection")
+        self.assertEqual(self.rows_l(parts=p)["C"]["result"], gate.UNKNOWN)
 
     def test_9_the_roots(self):
         r = self.rows_l()

@@ -4918,3 +4918,67 @@ other campaign's value, gate row or record changes.
    directories not known when any of their readings is bad, never a round
    skipped). S's `headroom` reads LCAP1's last directory sizes as S's does
    (a negative one is not refused there); unchanged here, as S's code.
+
+### 2026-12-26, L-T9: r110-l's collection limits, deadline and row C in the tools (no run)
+
+[r110-l-plan.md](r110-l-plan.md) §5 and §7, L-T9. No judging rule of any
+run changes; no other campaign's value, gate row or record changes.
+
+1. **The maintainer's decisions** (2026-12-26, before LM, never changed
+   after it), where the plan leaves the values open:
+   - **The collection's limits**: LCAP1's and L1's `run`, `collect` and
+     `teardown` need `--log-cap` of at least 2 GiB (a gateway log of about
+     1 GB never capped) and `--log-total-cap` of at least 10 GiB (the logs
+     beside traces of up to 6 GiB); LM keeps r110-c7's 256 MiB and 3 GiB
+     (its logs about 0.1 GB, its traces at 2 GiB).
+   - **Row C**, before LCAP1 (from LM) and after it (the larger of LM's and
+     LCAP1's to 20 h): (a) the largest log at L (LM's scaled as B3's logs,
+     by the larger of L's attempts over LM's and 20 h over LM's span; the
+     largest trace file as it is) within 2 GiB; (b) the logs at L, the
+     trace limit and one trace file within 10 GiB; (c) the collection's
+     time at L, at the measured run's own rate (its seconds over the bytes
+     it saved) for L's bytes (every file but the traces scaled, the traces
+     at the limit), within 5,400 s. Anything unknown is not met. LM's
+     traces are never scaled: at L they are bounded by LCAP1's (L1's)
+     `fdb_max_logs` (row T), so (b) and (c) take that whole limit in their
+     place; and (c) times the run's first collection only (a later attempt
+     saves again only what changed: too fast a rate).
+   - **The deadline and the evidence root**: an r110-l `--collect-deadline`
+     above 5,400 s is refused (a shorter one allowed); the evidence root's
+     free space at the preflight 32 GiB for r110-l (twice the 16 GiB
+     evidence cap), 20 GiB for every other campaign.
+2. **The collection's time** (`driver.collection_time`): r110-l's LM and
+   CAP record their own collection in M9 (`timeline.json`'s
+   `m9.collection`: its attempt, whether it was complete, its start, end
+   and seconds, and the bytes it saved, carried files not counted); the
+   manifest keeps only the last attempt's start (teardown collects again),
+   so the driver's own collection is timed when it ends. Only the
+   campaigns in `campaign.TIMED_COLLECTION` (r110-l) record it: every
+   other campaign's M9 is unchanged.
+3. **The rows**: C added to the check before LCAP1 (`PRE_ORDER`, after E)
+   and to the gate after LCAP1 (`L_ORDER`, after E), with L1's trace limit
+   after LCAP1 (never LCAP1's own); the sizes from the manifest as
+   collected (`gate.log_sizes`, read from the same bytes as B3's; a log by
+   the manifest's class, a trace by `fdb/l/`), not known when the manifest
+   is not complete or lacks a size. Row 8's evidence-root floor for L1 is
+   32 GiB, as L1's preflight will ask (S's rows: 20 GiB, unchanged).
+4. **Still refused**: every r110-l configuration (`L_PENDING`, L-T13); no
+   host is contacted until L-T10 and L-T13 are merged and the tools pinned.
+5. **Tests** (`tests/test_l.py`, `tests/test_l_gate.py`,
+   `tests/test_c3_hosts.py`, `tests/test_cap.py`): the driver's limits and
+   deadline for each L run and command, another campaign's deadline its
+   own; `collection_time`; the preflight's 32 GiB for r110-l and 20 GiB
+   otherwise; row C's figures, each part against its limit, what counts as
+   a log and a trace, and its unknowns, before and after LCAP1; row 8's
+   floor; a CAP's simulated run recording its collection only when its
+   campaign is timed. Mutation entries for each (S's T4 entry follows its
+   line).
+6. **Reviewed independently once:** no blocking finding; the should-fix
+   finding addressed (row C's time taken from the run's first collection
+   only, its attempt an integer 1: a later one skips the files already
+   saved and would make the rate too fast), and the NITs (a collection of
+   no time not taken; a size that is not a count of bytes makes row C's
+   sizes not known; `COLLECT_MAX_L` pinned equal to the collection row 11
+   takes in D19's window; S's T4 entry renamed for its floor). This entry
+   records the decisions, as the reviewer asked; the trace treatment of
+   (b) and (c) above is the one implemented.
