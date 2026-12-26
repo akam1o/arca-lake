@@ -4751,3 +4751,91 @@ changes (C4's and C2's values at 8 GiB are L-T13's).
    sends untested), the should-fix ones addressed (L's ceilings pinned by a
    test, D19 with the run's end, the trace limit within the directory's
    cap, row 11 recorded as L-T8's), one duplicated mutation entry removed.
+
+### 2026-12-26, L-T8a: the check before LCAP1 in the tools (no run)
+
+[r110-l-plan.md](r110-l-plan.md) §5 "Before LCAP1" and §7, L-T8, first
+part. L-T8 is split in two reviewed changes: L-T8a (this one: the check
+before LCAP1, the operator's memory it reads, LCAP1's claim) and L-T8b
+(the gate after LCAP1 and L1's claim). No judging rule of any run changes;
+no other campaign's value or record changes.
+
+1. **The maintainer's decisions** (2026-12-26, before LM, never changed
+   after it), where the plan gives a row without its formula:
+   - **M4, the rate held**: each of LM's fills (stages 3, 4) and bulk
+     deletes (stage 5) cut into 600 s windows from its first request, each
+     window at least 95/s of new attempts (retries not counted); a last
+     window by its own length, left out under 60 s.
+   - **Row 10's axes and targets**: a node by its own records to R_b; the
+     FoundationDB, the controller and the gateway by live objects to L's
+     live set (2 × L0); the load by attempts to L's planned attempts.
+   - **The operator's memory**: LM's peak scaled by the larger of L's
+     planned attempts over LM's and 20 h over LM's span, within 2.5 GiB.
+   - **The trace limit**: LM's trace rate to 20 h within LCAP1's
+     `fdb_max_logs` (none rotated away), and the data at L with that whole
+     limit within LCAP1's FoundationDB directory cap; LM's rate not known
+     when its traces reached 90 % of LM's 2GiB.
+   - **Stage 5's reclaim before LCAP1**: LM's M5 chain, 3 records per bulk
+     delete over the time from the bulk deletes' end to the quiet point, as
+     a rate; stage 5 the larger of L's deletes' records at that rate and
+     the deletes at LM's delete rate plus 1,500 s, plus the tail.
+2. **The rows** (`gate.evaluate_pre`, `python3 -I -m r110.gate
+   before-lcap1 <LM evidence> <LCAP1 configuration> <record>`), from LM's
+   evidence and LCAP1's configuration, L's values at LM's R_b; anything
+   unknown is not met, and the verdict is `MET` only with every row passed:
+   1 LM Complete; 2 R_b derived; 3 R_b in L's band; 4 LCAP1's values those
+   of L's fractions at LM's R_b; 5 C2's unit; M4; 6 ceil(1.5 × (LM's data
+   × L's distinct keys / 200,000 + LM's traces to 20 h)) within 6 GiB and
+   LCAP1's cap; T the trace limit; 7 the plan's rows (the allotments, row
+   6, 8 GiB) within 46 GiB and the projected use within LCAP1's cap; B3 the
+   ledger, samples and logs (S's form to L's attempts and 20 h) within
+   8 GiB; E the evidence (B3, the traces at their whole limit, `hostio`'s
+   files to 20 h and the drain) within 16 GiB; 10 HOST_B's memory (each
+   process on the line through LM's points 1 and 2, its slope never below
+   that of points 0 to 1 nor below zero, never below its own peak; the
+   FoundationDB with its 1 GiB cache; the sampler; 256 MiB) within the
+   available memory less 2 GiB; 11 L's stages at LM's rates (the fill to
+   the refusal at the smaller of LM's fill rate and 50/s) within L's and
+   the configuration's stage maxima, the total with 3,000 s of transitions
+   within 20 h, and with the drain (1,800 s) and the collection (5,400 s)
+   within D19's 22 h; 12 stage 7 within its maximum; OP the operator.
+   Where the plan leaves a choice the rows take the stricter one: the slope
+   floored at zero, a process never below its own peak, the window of
+   row 11 checked though 20 h implies it at today's collection deadline.
+3. **The operator's memory**: an r110-l run's `result.json` names it
+   (`operator_memory`), read after the judge: the driver's peak RSS plus
+   its largest waited-for child's (the watchdog among them); not known
+   unless the watchdog was stopped and waited for.
+4. **LCAP1's claim**: its approval names the record (`pre_lcap1_record`,
+   absolute, and `pre_lcap1_record_sha256`); no other approval may. The
+   claim reads it again, its sha256 the approval's, every row `PASS` and
+   `MET`, naming this run, its configuration's sha256, the ledger's
+   Complete LM (M2's when it ran) and its recorded result sha256; and the
+   whole record exactly the one computed again now from that LM's evidence
+   directory and this configuration.
+5. **Still refused**: every r110-l configuration (`L_PENDING`, now naming
+   L-T13 and L-T8b), L1's claim and the gate after LCAP1 (L-T8b). The
+   gate's S constants and CAP's row 11 limits stay L-T8b's.
+6. **Tests** (`tests/test_l_gate.py`): every row against its limit and
+   unknown inputs, from an LM evidence directory written by the test; the
+   windows; the line; the driver's record of the operator's memory on an
+   r110-l run and not on another; the approval's fields; the claim on a
+   record computed again, and refused on each difference, an edited LM
+   evidence and an LM not Complete. Mutation entries for each; the
+   entries of S's gate given the context that keeps them unique.
+7. **Inputs not known**: every value the rows read from LM's evidence is
+   a finite number not below zero or it is not known (a process's samples,
+   the FoundationDB's directories, M9's figures, the available memory);
+   LM's span must be positive; E takes one `hostio` file per host of LM's
+   configuration, a missing one not known. Row 7's rows are against the
+   plan's 46 GiB as a value; row 11's total also within the configuration's
+   `limits.run_seconds` where it is lower.
+8. **Left to L-T8b**: the claim runs in the driver's process, so LCAP1's
+   and L1's operator peaks include the claim's own recomputation (LCAP1's
+   of LM's evidence, L1's of LCAP1's), which LM's peak, the basis of row
+   OP, does not; L-T8b records the recomputation's memory or bounds it.
+9. **Reviewed independently once:** no blocking finding; the should-fix
+   findings addressed (`hostio`'s files per host, values not finite or
+   negative not known, the recomputation's memory recorded as L-T8b's),
+   and the NITs (row 7's value, the configuration's run time, two
+   surviving reviewer mutants killed by new cases).
