@@ -527,6 +527,68 @@ class Collection(Base):
         self.assertEqual(c3.COLLECT_MAX_L, c3.COLLECT_S7)
 
 
+class GcLimits(unittest.TestCase):
+    """L-T10 (r110-l-design.md §5.5): H's GC snapshot and backlog gauge at
+    L's queue sizes. The snapshot counts each range up to 10,000 (truncated
+    above it; at L a steady delete rate before a base holds about 60,000):
+    the cohort accounting takes no truncated snapshot and a base an older
+    one or none (``test_accounting.SnapshotCap``), the M points none
+    (``driver._snapshot_quiet``). The gauge counts up to 200,000 (exact
+    below it, a lower bound at it; H exports no sign of its truncation):
+    the tools read it only against 0, which the cap leaves exact (each
+    site's test at 200,000 in its own module; a value printed at the cap,
+    in a CAP base's or C2's reasons, is at least that; the backlog's bytes,
+    capped alike, are only sampled). A product change of either, or another
+    read of the gauge, needs this reviewed again; the pin below counts the
+    family's literal name only (a read through a constant is not seen)."""
+
+    ROOT = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")
+    TOOLS = os.path.join(os.path.dirname(__file__), "..")
+
+    def src(self, path):
+        p = os.path.join(self.ROOT, path)
+        if not os.path.exists(p):
+            self.skipTest(f"{path} not in this checkout")
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+
+    def test_hs_caps(self):
+        s = self.src("crates/controller/src/process.rs")
+        for line in ("const GC_BACKLOG_CAP: usize = 200_000;", "const GC_SNAPSHOT_CAP: usize = 10_000;",
+                     "const GC_SNAPSHOT_CHECK: usize = 256;",
+                     "arca_lake_metadata::ops::gc::backlog_bytes(meta, GC_BACKLOG_CAP)",
+                     "arca_lake_metadata::ops::gc::queue_counts(meta, GC_SNAPSHOT_CAP, GC_SNAPSHOT_CHECK)",
+                     ".store(b.entries as u64, Ordering::Relaxed);"):
+            self.assertIn(line, s)
+        g = self.src("crates/metadata/src/ops/gc.rs")
+        for line in ("retired: retired.len().min(cap),", "pending: pending.min(cap),",
+                     "truncated: retired.len() > cap || pending > cap,",
+                     "for (k, _) in retired.iter().take(check.min(cap)) {", "while out.entries < cap {"):
+            self.assertIn(line, g)
+        self.assertIn("truncated: q.truncated,", self.src("crates/controller/src/metrics.rs"))
+
+    def test_the_gauge_read_only_against_zero(self):
+        reads = {}
+        for name in sorted(os.listdir(self.TOOLS)):
+            if name.endswith(".py"):
+                with open(os.path.join(self.TOOLS, name), encoding="utf-8") as f:
+                    n = f.read().count('"arca_controller_gc_backlog"')
+                if n:
+                    reads[name] = n
+        # Each: the families sampled or required, or a test against 0.
+        self.assertEqual(reads, {"campaign.py": 1, "cap.py": 2, "driver.py": 2, "judge.py": 3, "remote.py": 1})
+        tests = {"campaign.py": ['value("controller", "arca_controller_gc_backlog", p) != 0:'],
+                 "cap.py": ["    if backlog != 0 or any(p != 0 for p in base_pending.values()):"],
+                 "driver.py": ['        g = self._fresh(s, "controller", "arca_controller_gc_backlog")\n'
+                               '        if g != 0:'],
+                 "judge.py": ["    if gc != 0 or any(p != 0 for p in pend.values()):"] * 2 + ["    if gc0 > 0:"]}
+        for name, lines in tests.items():
+            with open(os.path.join(self.TOOLS, name), encoding="utf-8") as f:
+                s = f.read()
+            for line in set(lines):
+                self.assertEqual(s.count(line), lines.count(line), (name, line))
+
+
 class Approval(Base):
     def test_its_own_record_name_and_slots(self):
         cfg = self.cfg("m1")

@@ -1247,6 +1247,12 @@ muts = [
  ("L-T9: LCAP1's collection at its own trace limit", 'r110/gate.py', '_collection(k.log_sizes, L_HOURS / k_h, ml, k_col)', '_collection(k.log_sizes, L_HOURS / k_h, _parse_size(c3.fdb_max_logs(k.cfg)), k_col)', 'test_l_gate'),
  ("L-T9: LCAP1's collection only", 'r110/gate.py', '    coll = None if None in (lm_coll, k_coll) else {x: _max(lm_coll[x], k_coll[x]) for x in k_coll}', '    coll = k_coll', 'test_l_gate'),
  ("L-T9: LM's collection only", 'r110/gate.py', '    coll = None if None in (lm_coll, k_coll) else {x: _max(lm_coll[x], k_coll[x]) for x in k_coll}', '    coll = lm_coll', 'test_l_gate'),
+ # L-T10: the backlog gauge at its cap (200,000) never read as quiet (each
+ # site's behaviour test; test_l.GcLimits pins the sites' text besides).
+ ("L-T10: the driver's quiet point at the gauge's cap", 'r110/driver.py', '        if g != 0:\n            self._block(f"controller arca_controller_gc_backlog:', '        if g not in (0, 200_000):\n            self._block(f"controller arca_controller_gc_backlog:', 'test_driver'),
+ ("L-T10: a CAP base at the gauge's cap", 'r110/cap.py', '    if backlog != 0 or any(p != 0 for p in base_pending.values()):', '    if backlog not in (0, 200_000) or any(p != 0 for p in base_pending.values()):', 'test_cap'),
+ ("L-T10: C2's baseline quiet at the gauge's cap", 'r110/judge.py', '    if gc0 > 0:', '    if gc0 > 0 and gc0 != 200_000:', 'test_driver'),
+ ("L-T10: an M point at the gauge's cap", 'r110/campaign.py', 'value("controller", "arca_controller_gc_backlog", p) != 0:', 'value("controller", "arca_controller_gc_backlog", p) not in (0, 200_000):', 'test_c3_rb'),
 ]
 
 # Entries whose removal makes the code under test wait for ever: their

@@ -320,10 +320,13 @@ class Analysis(unittest.TestCase):
         self.assertIn("reconcile_deleted not sampled over the window", p["problems"])
 
     def test_a_gc_backlog_at_the_base_is_not_evaluable(self):
-        s = Synthetic()
-        s.edit("controller", 0, 90, arca_controller_gc_backlog=4)
-        p = s.p1()
-        self.assertTrue(any("the base not quiet" in x for x in p["problems"]), p["problems"])
+        # And the gauge at H's cap (L-T10: at least 200,000, never quiet).
+        for backlog in (4, 200_000):
+            with self.subTest(backlog=backlog):
+                s = Synthetic()
+                s.edit("controller", 0, 90, arca_controller_gc_backlog=backlog)
+                p = s.p1()
+                self.assertTrue(any("the base not quiet" in x for x in p["problems"]), p["problems"])
 
     def test_a_count_risen_before_the_chains_floor_is_not_evaluable(self):
         # Other records in the count: it reaches 3n at 300 s, before any of

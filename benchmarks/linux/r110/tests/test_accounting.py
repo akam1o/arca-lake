@@ -666,6 +666,119 @@ class Oracle(unittest.TestCase):
                                     read_s=(0.01, rng.choice((0.5, 3.0)))), evaluable=False)
 
 
+class SnapshotCap(unittest.TestCase):
+    """L-T10 (r110-l-design.md §5.5): H's GC snapshot counts each range up
+    to its cap (10,000; here 100 at the model's scale) and is truncated
+    above it, the shardless generations among the first 256 of the queue
+    only. At L a steady delete rate before a base truncates it (about
+    60,000 entries at 100 deletes/s): the bound never stands on a truncated
+    snapshot; it takes an older one, the events since it subtracted, or
+    none."""
+
+    check = Oracle.check
+    CAP = 100
+
+    def stream(self, start, until, rate=2.0):
+        """Deletes of their own keys at ``rate`` from ``start`` to ``until``."""
+        def extra(m):
+            for i in range(int((until - start) * rate)):
+                m.put(start + i / rate - 5, f"w{i:05d}")
+                m.delete(start + i / rate, f"w{i:05d}", stage="5")
+        return extra
+
+    def snapshots(self, m):
+        """``{(started, finished): truncated}`` of the leader's snapshots."""
+        out = {}
+        for x in m.samples:
+            v = x["values"]
+            if x["target"] == "controller" and v.get(accounting.SNAP["finished"], {}).get("value"):
+                out[(v[accounting.SNAP["started"]]["value"], v[accounting.SNAP["finished"]]["value"])] = \
+                    v[accounting.SNAP["truncated"]]["value"]
+        return out
+
+    def taken(self, m, b):
+        """The snapshots the bound took at each controller sample after the
+        cohort's first delete."""
+        out = set()
+        for x in m.samples:
+            if x["target"] == "controller" and x["ended_wall_ms"] >= am.ms(T_S):
+                lb, parts, _ = b.at(x["ended_wall_ms"], x["values"][accounting.RECLAIMED]["value"])
+                if lb is not None:
+                    out.add((parts["snapshot"]["started"], parts["snapshot"]["finished"]))
+        return out
+
+    def test_the_model_counts_as_h(self):
+        # Shard-free failed writes first in the queue, then the stream.
+        def extra(m):
+            for i in range(10):
+                m.put(T_S - 1560 + i, f"f{i}", how="failure", stage="4",
+                      counter="arca_gateway_meta_txn_exhausted_total", appended=False)
+            self.stream(T_S - 1500, T_S - 700)(m)
+        m = scenario(extra=extra, snapshot_cap=self.CAP, snapshot_check=3)
+        snaps = [x["values"] for x in m.samples if x["target"] == "controller"
+                 and x["values"][accounting.SNAP["truncated"]]["value"] == 1]
+        self.assertTrue(snaps)
+        self.assertTrue(all(v[accounting.SNAP["retired"]]["value"] == self.CAP for v in snaps))
+        shardless = [x["values"][accounting.SNAP["shardless"]]["value"] for x in m.samples
+                     if x["target"] == "controller"]
+        self.assertEqual(max(shardless), 3)
+
+    def test_a_stream_of_deletes_before_the_base(self):
+        # Truncated while the stream's entries are in their grace; quiet
+        # again before the base: the bound reaches 3n on a later snapshot.
+        m = scenario(extra=self.stream(T_S - 1500, T_S - 700), snapshot_cap=self.CAP)
+        snaps = self.snapshots(m)
+        self.assertIn(1, snaps.values())
+        _, b = self.check(m, late_s=600)
+        used = self.taken(m, b)
+        self.assertTrue(used)
+        self.assertEqual({snaps[x] for x in used}, {0})
+
+    def test_a_stream_of_deletes_up_to_the_base(self):
+        # Every snapshot from the stream's first grace to the base
+        # truncated: an older snapshot, the stream's deletes subtracted as
+        # events after it; never above the truth.
+        m = scenario(extra=self.stream(T_S - 1500, T_S - 5), snapshot_cap=self.CAP)
+        snaps = self.snapshots(m)
+        late = [k for k, tr in snaps.items() if T_S - 700 <= (k[1] * 1000 - am.WALL0) / 1000 <= T_S]
+        self.assertTrue(late)
+        self.assertEqual({snaps[k] for k in late}, {1})
+        _, b = self.check(m, evaluable=False)
+        self.assertEqual({snaps[x] for x in self.taken(m, b)}, {0})
+        self.assertTrue(all((x[1] * 1000 - am.WALL0) / 1000 < T_S - 1400 for x in self.taken(m, b)))
+
+    def test_a_stream_through_the_whole_run(self):
+        # Truncated from about 110 s to the run's end: only a snapshot from
+        # before the queue passed the cap is ever taken, never above the
+        # truth (every snapshot truncated: no bound, as
+        # Unknown.test_a_truncated_or_follower_snapshot).
+        m = scenario(extra=self.stream(10, T_S + 2600, rate=1.0), snapshot_cap=self.CAP)
+        snaps = self.snapshots(m)
+        self.assertEqual({tr for k, tr in snaps.items() if k[0] * 1000 - am.WALL0 >= 700_000}, {1})
+        _, b = self.check(m, evaluable=False)
+        used = self.taken(m, b)
+        self.assertEqual({snaps[x] for x in used}, {0})
+        self.assertTrue(all(x[1] * 1000 - am.WALL0 < 700_000 for x in used))
+
+    def test_the_shardless_generations_counted_among_the_first_only(self):
+        # Shard-free failed writes in the queue at the base: counted among
+        # the first 3 only, the rest subtracted as generations: lower, never
+        # above the truth.
+        def extra(m):
+            for i in range(20):
+                m.put(T_S - 300 + i, f"f{i}", how="failure", stage="4",
+                      counter="arca_gateway_meta_txn_exhausted_total", appended=False)
+        full = scenario(extra=extra, snapshot_cap=self.CAP)
+        part = scenario(extra=extra, snapshot_cap=self.CAP, snapshot_check=3)
+        s_full, _ = self.check(full, evaluable=False)
+        s_part, _ = self.check(part, evaluable=False)
+        lbs = {t: lb for t, lb, _, why in s_full if why is None}
+        pairs = [(lb, lbs[t]) for t, lb, _, why in s_part if why is None and t in lbs]
+        self.assertTrue(pairs)
+        self.assertTrue(all(a <= b for a, b in pairs))
+        self.assertTrue(any(a < b for a, b in pairs))
+
+
 def intent(op_id, key, op, t, attempt=1):
     return {"type": "intent", "op_id": op_id, "attempt": attempt, "key": key, "op": op, "stage": "5", "kind": "op",
             "wall_ms": t}
