@@ -323,6 +323,15 @@ class Preflight(td.Base):
         with mock.patch.object(remote.os, "statvfs", lambda p: mock.Mock(f_bavail=19, f_blocks=40, f_frsize=GIB)):
             r = c.preflight()["local_space"]
         self.assertEqual((r["local_dir"]["ok"], r["evidence"]["ok"]), (True, False))
+        # r110-l's 32 GiB (L-T9); every other campaign's 20 GiB.
+        for rid, least in (("r110-l-lcap1-20270101T000000Z", 32), (c.cfg["run_id"], 20)):
+            c.cfg = dict(c.cfg, run_id=rid)
+            for avail in (least - 1, least):
+                with self.subTest(rid=rid, avail=avail), mock.patch.object(
+                        remote.os, "statvfs", lambda p, a=avail: mock.Mock(f_bavail=a, f_blocks=40, f_frsize=GIB)):
+                    r = c._local_space()
+                self.assertEqual((r["local_dir"]["ok"], r["evidence"]["ok"], r["evidence"]["floor"]),
+                                 (True, avail == least, least * GIB))
         c, _ = self.cluster(20 * GIB, 30 * GIB, 32 * GIB, evidence=False)
         self.assertFalse(c.preflight()["local_space"]["ok"])
         self.assertIn("local_space", c.required_checks())

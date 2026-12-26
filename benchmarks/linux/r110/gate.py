@@ -88,6 +88,23 @@ def manifest_bytes(d, raw=None):
     return size("run/logs/"), size("run/"), size("")
 
 
+def log_sizes(raw):
+    """Row C's sizes from the collection's manifest (its bytes as read; as
+    ``manifest_bytes``, None when it is not complete or lacks a size): the
+    largest log and the logs' total but the FoundationDB's traces
+    (``fdb/l/``), the largest trace file and the traces' total, and every
+    file's total; None too when a size is not a count of bytes."""
+    if manifest_bytes(None, raw)[0] is None:
+        return None
+    files = json.loads(raw)["files"]
+    if any(_bytes(f["size"]) is None for f in files):
+        return None
+    trace = [f["size"] for f in files if f["path"].startswith("fdb/l/")]
+    logs = [f["size"] for f in files if f.get("class") == "log" and not f["path"].startswith("fdb/l/")]
+    return {"largest": max(logs, default=0), "logs": sum(logs), "trace_largest": max(trace, default=0),
+            "traces": sum(trace), "all": sum(f["size"] for f in files)}
+
+
 class Run:
     """One run's saved evidence (``evidence/<run ID>``)."""
 
@@ -123,6 +140,7 @@ class Run:
         man = self._load("private/manifest.json", missing=True, parse=False)
         self.logs_bytes, self.run_bytes, total = manifest_bytes(d, man) if man is not None else (None, None, None)
         self.operator_bytes = None if total is None else 2 * total
+        self.log_sizes = log_sizes(man) if man is not None else None
         self.ix = cap.Index(self.samples)
 
     def _load(self, name, path=None, missing=False, parse=True):
@@ -420,9 +438,9 @@ def headroom(k, s1, ev):
             return {"result": UNKNOWN, "reason": "an operator file system's size not recorded"}
         ev_here = fs in ev_fs
         # Never below the recorded floor; S1's guard and the evidence root's
-        # 20 GiB as S1's preflight will ask them.
+        # free space as S1's preflight will ask them.
         bases = {"recorded": g["floor"], "s1_guard": _guard_floor(g["total"], s1),
-                 "evidence_root": c3.EVIDENCE_MIN_FREE_GIB << 30 if ev_here else None}
+                 "evidence_root": c3.evidence_min_free(s1.get("run_id")) if ev_here else None}
         floor = max(v for v in bases.values() if v is not None)
         added = {"cap2_evidence": k.operator_bytes if ev_here else 0, "s1_evidence": 2 * math.ceil(ev) if ev_here
                  else 0}
@@ -799,9 +817,19 @@ def _record(m, k, s1_sha256, s1, ident, rows):
 # - OP: the operator's peak (the driver and its largest child, the
 #   watchdog among them) scaled by the larger of L's attempts over LM's and
 #   20 h over LM's span, within 2.5 GiB.
+# C, the collection at L (L-T9; the user's decisions of 2026-12-26), LM's
+# collection scaled as B3's logs (the larger of L's attempts over LM's and
+# 20 h over LM's span), the traces at LCAP1's whole limit:
+# - the largest log (the traces' largest file as it is) within LCAP1's
+#   ``--log-cap`` minimum (``campaign.MIN_LOG_CAP_L``);
+# - the logs, the traces' limit and one trace file within the
+#   ``--log-total-cap`` minimum (``campaign.MIN_LOG_TOTAL_L``);
+# - LM's collection time (``driver.collection_time``, complete) at its own
+#   rate for L's bytes (every file but the traces scaled, the traces at the
+#   limit) within the deadline's maximum (``campaign.COLLECT_MAX_L``).
 
 PRE_LCAP1 = "before LCAP1 (r110-l-plan.md §5)"
-PRE_ORDER = ("1", "2", "3", "4", "5", "M4", "6", "T", "7", "B3", "E", "10", "11", "12", "OP")
+PRE_ORDER = ("1", "2", "3", "4", "5", "M4", "6", "T", "7", "B3", "E", "C", "10", "11", "12", "OP")
 L_HOURS = 20
 RATE_WINDOW_S, RATE_MIN, RATE_TAIL_MIN_S = 600, 95, 60
 TRACE_KNOWN_SHARE = 0.9
@@ -849,6 +877,29 @@ def _hostio_bytes(d, hosts):
         return {h: os.path.getsize(os.path.join(d, "hostio", f"{h}.jsonl")) for h in sorted(hosts)} or None
     except OSError:
         return None
+
+
+def _collection(ls, k, max_logs, col):
+    """Row C's figures at L from one run's collection: ``ls`` its manifest's
+    sizes (``log_sizes``), ``k`` its scale to L, ``max_logs`` L's trace
+    limit, ``col`` its collection's time (``driver.collection_time``); the
+    seconds None unless that collection was the run's first (a later one
+    saves again only what changed) and complete, its time and bytes known
+    and above zero."""
+    nbytes = (ls["all"] - ls["traces"]) * k + max_logs
+    timed = type(col.get("attempt")) is int and col["attempt"] == 1 and col.get("complete") is True \
+        and _known(col.get("seconds"), col.get("bytes")) and col["seconds"] > 0 and col["bytes"] > 0
+    return {"largest_log": max(ls["largest"] * k, ls["trace_largest"]),
+            "logs_total": ls["logs"] * k + max_logs + ls["trace_largest"], "bytes": nbytes,
+            "seconds": col["seconds"] * nbytes / col["bytes"] if timed else None}
+
+
+def _c_row(coll, **inputs):
+    """Row C from its figures (``_collection``'s keys; None not known)."""
+    lim = {"largest_log": c3.MIN_LOG_CAP_L, "logs_total": c3.MIN_LOG_TOTAL_L, "seconds": c3.COLLECT_MAX_L}
+    ok = None if coll is None or any(coll[x] is None for x in lim) else all(coll[x] <= lim[x] for x in lim)
+    return row("C", "the collection at L: no log capped, the logs and the traces within the total, within the "
+               "deadline's 1.5 h", _ok(ok), value=coll, limit=lim, **inputs)
 
 
 def _known(*xs):
@@ -980,6 +1031,14 @@ def _pre(m, cfg, cfg_sha256):
     rows.append(row("E", "the evidence with the traces at their limit and hostio's files within 16 GiB", _ok(
         None if evc is None else evc <= EVIDENCE_CAP), value=evc, limit=EVIDENCE_CAP,
         formula="B3 + fdb_max_logs + LM's hostio files to 20 h and the drain", hostio=hio, hostio_l=hio_l))
+    # B3's scale of the logs (known with B3: LM's attempts known, above 0).
+    k9 = None if ev is None else max(L_HOURS / m_h, att / m9["attempts"])
+    m_col = m9.get("collection") if isinstance(m9.get("collection"), dict) else {}
+    coll = None if None in (k9, m.log_sizes) else _collection(m.log_sizes, k9, max_logs, m_col)
+    rows.append(_c_row(coll, formula="largest: LM's largest log x k (the largest trace file as it is); total: LM's "
+                       "logs x k + fdb_max_logs + one trace file; seconds: LM's collection x L's bytes (LM's files "
+                       "but the traces x k + fdb_max_logs) / its bytes; k as B3's logs", scale=k9,
+                       lm_sizes=m.log_sizes, lm_collection=m_col))
 
     # 10: HOST_B's memory at L.
     pts = {p.get("label"): p for p in m.tl.get("m_points") or []}
@@ -1067,7 +1126,8 @@ def _pre(m, cfg, cfg_sha256):
                             "span)"))
     terms = dict(r_b=r_b, d=d, sv=sv, L0=L0, D1=D1, S4=S4, L1=L1, churn_n=churn_n, st5_del=st5_del, ver=ver,
                  distinct=distinct, att=att, m_h=m_h, max_logs=max_logs, data=data, traces=traces, ev=ev, evc=evc,
-                 mem=mem, avail=avail, t=t, rates=(r3, rd, rg), scrub=scrub, op=op, rows={r["n"]: r for r in rows})
+                 mem=mem, avail=avail, t=t, rates=(r3, rd, rg), scrub=scrub, op=op, coll=coll,
+                 rows={r["n"]: r for r in rows})
     return _record_pre(m, cfg, cfg_sha256, rows), terms
 
 
@@ -1088,6 +1148,7 @@ def _record_pre(m, cfg, cfg_sha256, rows):
 # The maintainer's decisions of 2026-12-26 (r110-next-plan.md §15):
 # - E: LCAP1's collection (every file of its manifest) and its ``hostio``
 #   files to 20 h, or LM's; row 8 takes twice E as L1's evidence;
+# - C (L-T9): the larger of LM's row C and LCAP1's collection to 20 h;
 # - 11: stage 5 the largest of LM's chain, LCAP1's P2 (reading A) and the
 #   deletes at LM's rate (+ 1,500 s), with the tail; each stage the larger
 #   of LM's and LCAP1's (+ 75 s for stages 4 and 5); cap.gate's 11 at L's
@@ -1096,7 +1157,7 @@ def _record_pre(m, cfg, cfg_sha256, rows):
 #   peak after it computed the gate again (``campaign.check_gate_l``).
 
 L_GATE = "after LCAP1 (r110-l-plan.md §5)"
-L_ORDER = ("1", "2", "3", "4", "5", "M4", "CAP", "6", "T", "7", "B3", "E", "8", "9", "10", "11", "12", "13",
+L_ORDER = ("1", "2", "3", "4", "5", "M4", "CAP", "6", "T", "7", "B3", "E", "C", "8", "9", "10", "11", "12", "13",
            "13a", "14", "15", "B1", "B2", "OP")
 
 
@@ -1232,6 +1293,14 @@ def evaluate_l(m_dir, cap_dir, l1, l1_sha256, identity_path, identity_raw=None, 
     rows.append(row("E", "the evidence with the traces and hostio's files within 16 GiB",
                     _ok(None if evc is None else evc <= EVIDENCE_CAP), value=evc, limit=EVIDENCE_CAP,
                     lm=T["evc"], lcap1=k_all, lcap1_hostio=hio))
+    k_col = (k.tl.get("m9") or {}).get("collection")
+    k_col = k_col if isinstance(k_col, dict) else {}
+    k_coll = None if k.log_sizes is None else _collection(k.log_sizes, L_HOURS / k_h, ml, k_col)
+    lm_coll = T["coll"]
+    coll = None if None in (lm_coll, k_coll) else {x: _max(lm_coll[x], k_coll[x]) for x in k_coll}
+    rows.append(_c_row(coll, formula="the larger of LM's row C (L1's trace limit) and LCAP1's collection to 20 h "
+                       "(the same terms, k = 20 h / LCAP1's span)", lm=lm_coll, lcap1=k_coll,
+                       lcap1_sizes=k.log_sizes, lcap1_collection=k_col))
 
     # 8, 9: the free floors (L1's evidence twice E) and the roots.
     r8 = floors(m, k, l1, identity, evc)

@@ -181,6 +181,17 @@ MIN_LOG_TOTAL7 = 3 << 30
 # The collection's deadline when none is given (s): about 200 trace files of
 # 10 MiB, four calls each, beside the logs.
 COLLECT_S7 = 5400
+# r110-l's collection (L-T9; the user's decisions of 2026-12-26,
+# r110-next-plan.md §15): LCAP1's and L1's limits, a log of about 1 GB
+# never capped and the logs beside traces of up to 6 GiB (LM keeps
+# r110-c7's); every run's deadline at most D19's 1.5 h; the evidence root
+# at the preflight twice the evidence cap.
+MIN_LOG_CAP_L, MIN_LOG_TOTAL_L = 2 << 30, 10 << 30
+COLLECT_MAX_L = 5400
+EVIDENCE_MIN_FREE_GIB_L = 32
+# The campaigns whose M and CAP runs record their collection's time and
+# bytes in M9 (``driver.collection_time``; row C, ``gate._pre``).
+TIMED_COLLECTION = (CAMPAIGN_L,)
 
 
 def campaign_record(camp):
@@ -200,7 +211,10 @@ def collection_minimum(run_id):
     """``(log cap, total cap)`` the run's ``run``, ``collect`` and
     ``teardown`` need at least, or None: r110-c6's CAP2 and S1 the limits of
     S's scale; every run of r110-c7 (its M too: its traces no longer rotate)
-    those with a total that holds the test's FoundationDB traces."""
+    those with a total that holds the test's FoundationDB traces; r110-l's
+    LCAP1 and L1 L's (L-T9)."""
+    if campaign_of(run_id) == CAMPAIGN_L and kind(run_id) in S_KINDS:
+        return (MIN_LOG_CAP_L, MIN_LOG_TOTAL_L)
     if observed_run(run_id):
         return (MIN_LOG_CAP, MIN_LOG_TOTAL7)
     if not closure_run(run_id):
@@ -475,10 +489,18 @@ SMOKE_ATTEMPTS, HOLD_ATTEMPTS, PROBE_ATTEMPTS, BASELINE_INTERVAL_S = 1_020, 3_60
 # GiB, 20 % of its size) (the run stops below it; the preflight also asks
 # the test-directory cap above it on the load host's data mount); the root
 # of a host with a system FoundationDB keeps 7 % (10 % at the preflight);
-# the evidence root at least 20 GiB at the preflight.
+# the evidence root at least 20 GiB at the preflight (r110-l's 32 GiB,
+# ``evidence_min_free``).
 FREE_FLOOR_GIB, FREE_FLOOR_PCT = 10, 20
 ROOT_STOP_PCT, ROOT_PREFLIGHT_PCT = 7, 10
 EVIDENCE_MIN_FREE_GIB = 20
+
+
+def evidence_min_free(run_id):
+    """The evidence root's free bytes the run's preflight asks: r110-l's
+    ``EVIDENCE_MIN_FREE_GIB_L``, every other ``EVIDENCE_MIN_FREE_GIB``."""
+    gib = EVIDENCE_MIN_FREE_GIB_L if campaign_of(run_id) == CAMPAIGN_L else EVIDENCE_MIN_FREE_GIB
+    return gib << 30
 
 
 def shard_bytes_per_object(cfg_settings):
