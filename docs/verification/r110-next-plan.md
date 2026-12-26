@@ -5099,3 +5099,34 @@ row or record of any other campaign changes.
    reviewer notes that `min(allocated, 1 GiB)` never decides at L (the
    limit is 2 segments either way); kept as the plan's formula, with no
    mutation entry for it.
+
+### 2026-12-27, r110-l: before LM1 (record only)
+
+[r110-l-plan.md](r110-l-plan.md) §8, preconditions 3 to 5. No run, no
+preflight; only the operator's own areas under `~/r110-dev/` touched.
+
+1. **Tools pinned:** main `636b2e80` (#265, CI passing), `tools_sha256`
+   `7ed01e63bbe3a80e99a96d485963fc05324330475e9bd61d3d354e614c2db290`,
+   from a `git archive` of the commit in HOST_C's
+   `~/r110-dev/r110-l-operator/tools-636b2e80`, checked there by the
+   operator's wrapper `run-driver-636b2e80.sh` (r110-c7's, with the
+   campaign, commit and pin changed) before every command.
+2. **D20's binary on HOST_B:** `~/r110-dev/r110-l-bin/`, a copy of
+   r110-c6's v0.4.0 archive (sha256 `8677a633…d312`, checked) and the
+   binary extracted from it (sha256 `81f9a528…a948`, checked; the same
+   bytes as r110-c6's copy; `BUILD-INFO.txt` names source `ec27c6e5…`),
+   both read only.
+3. **LM1** `r110-l-lm1-20261226T160109Z`: r110-c7 M1's configuration with
+   L's values (LM's work 99,999 + 100,000 objects and 70,000 deletes; L's
+   M limits, 100/s, burst 25, concurrency 32, 600,000 attempts, 6 h; the
+   8 GiB allotment and the judgement at S's limits, D11; 46 GiB test
+   directories; D20's binary); configuration sha256 `d6a13a4a…59fa`,
+   `check` passed on HOST_C. Ledger
+   `~/r110-dev/r110-l-operator/ledger/attempts.jsonl` initialised (seq 1,
+   `ac27bcf4…f355`). The approval (slot 1, scope preflight to teardown,
+   window 2026-12-27 06:00Z to 2026-12-28 06:00Z, sha256 `99f42fc3…2593`)
+   written by the coordinator under the plan's approval and checked by the
+   driver's own function inside and outside its window; not a per-run
+   approval: the user confirms again before LM1's preflight and run. D19's
+   hours, as the tools apply them to every r110-l run, put LM1's start
+   between 06:45Z and 08:30Z.
