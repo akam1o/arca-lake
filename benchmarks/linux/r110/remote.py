@@ -435,7 +435,7 @@ class SshCluster:
         c["fdb_memory"] = {"ok": mem not in ("", "0")}
         if c3.observed_run(self.cfg["run_id"]):
             logs = self.ssh("fdbserver --help 2>&1 | grep -c -- '--maxlogssize' || true", check=False).strip()
-            c["fdb_maxlogssize"] = {"ok": logs not in ("", "0"), "value": c3.FDB_MAX_LOGS}
+            c["fdb_maxlogssize"] = {"ok": logs not in ("", "0"), "value": c3.fdb_max_logs(self.cfg)}
         for h in self.cfg["hosts"]:
             raw = self.ssh(f"python3 -I - {Q(self.mount)}", stdin=HOST_CHECK, check=False, host=h, timeout=60)
             try:
@@ -782,7 +782,7 @@ class SshCluster:
     def fdb_trace_args(self):
         """The test's FoundationDB traces kept for the whole run (r110-c7:
         ``--maxlogssize``; the default keeps the last 100 MiB)."""
-        return ["--maxlogssize", c3.FDB_MAX_LOGS] if c3.observed_run(self.cfg["run_id"]) else []
+        return ["--maxlogssize", c3.fdb_max_logs(self.cfg)] if c3.observed_run(self.cfg["run_id"]) else []
 
     def sampler_config(self):
         p, n = self.ports, self.cfg["settings"]["nodes"]

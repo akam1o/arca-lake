@@ -149,14 +149,15 @@ RUN_ID7 = re.compile(r"r110-c7-(m[12]|cap[12]|s1)-([0-9]{8}T[0-9]{6}Z)")
 # refusal-first order and accounting with stage 4's D1 = 3/80 of R_b, the
 # closure on every CAP and S run, r110-c7's observation. Its run labels name
 # the kind of run as the earlier campaigns' do (``L_LABELS``), so that their
-# slot rules apply. Until its values (L-T6) and its gates (L-T8) are in the
-# tools, no run of it is configured or claimed (``L_PENDING``).
+# slot rules apply. Its values are L-T6's (``SCALE_L``); until its judgement
+# values (L-T13) and its gates (L-T8) are in the tools, no run of it is
+# configured or claimed (``L_PENDING``).
 CAMPAIGN_L = "r110-l"
 L_RECORD = "2026-12-25, L approved"
 RUN_ID_L = re.compile(r"r110-l-(lm[12]|lcap1|l1)-([0-9]{8}T[0-9]{6}Z)")
 L_LABELS = {"lm1": "m1", "lm2": "m2", "lcap1": "cap1", "l1": "s1"}
 L_MAX_RUNS = 4
-L_PENDING = "r110-l's values (L-T6) and gates (L-T8) are not in these tools yet (r110-l-plan.md §7)"
+L_PENDING = "r110-l's judgement values (L-T13) and gates (L-T8) are not in these tools yet (r110-l-plan.md §7)"
 RUN_IDS = {CAMPAIGN: RUN_ID, CAMPAIGN4: RUN_ID4, CAMPAIGN5: RUN_ID5, CAMPAIGN6: RUN_ID6, CAMPAIGN7: RUN_ID7,
            CAMPAIGN_L: RUN_ID_L}
 # The campaigns with their own M, up to two CAPs and S1 (r110-c5's slots;
@@ -346,6 +347,10 @@ def stage4_order(run_id):
 
 def ceilings_name(run_id):
     """The name of this run's limits in ``budget.CEILINGS``."""
+    if campaign_of(run_id) == CAMPAIGN_L:
+        # r110-l's own (r110-l-plan.md §3, L-T6): LM's, and L's for LCAP1
+        # and L1.
+        return f"{CAMPAIGN_L}-{'m' if kind(run_id) == 'm' else 's'}"
     if kind(run_id) == CAP:
         # CAP1 runs within S's limits (§15 "CAP1"), on the host as S does.
         return f"{CAMPAIGN}-s"
@@ -421,6 +426,50 @@ REHEARSAL_RUN_S = 1800
 # FoundationDB's cap (at most 6 GiB) and 2 GiB of logs, samples and ledger.
 FDB_DIR_CAP_MAX = 6 * GIB
 TEST_DIR_EXTRA = 2 * GIB
+# The steps' rates (requests/s): stage 3's fill, stage 4's D1, the fill to
+# the refusal, stage 5's deletes and M's fills and deletes.
+STEP_RATES = {"fill": 20, "d1": 20, "refused": 10, "drain": 20, "m": 20}
+
+# The values every campaign but r110-l runs with (r110-next-plan.md, as
+# above).
+SCALE_S = {"settings": {}, "r_b_band": R_B_BAND, "s_ceilings": S_CEILINGS, "live_ceiling": S_LIVE_CEILING,
+           "m_settings": M_SETTINGS, "m_max": (M_MAX_OBJECTS, M_MAX_DELETES, M_MAX_LIVE),
+           "stage_max_s": STAGE_MAX_S, "run_max_s": RUN_MAX_S, "test_dir_extra": TEST_DIR_EXTRA,
+           "rates": STEP_RATES, "fdb": None}
+# r110-l's (r110-l-plan.md §3, §6, §7 L-T6; r110-l-design.md §5.2, §5.3): an
+# 8 GiB allotment per node; S's fractions of R_b (stage 4's D1 3/80) with
+# their ceilings at R_b 1.1 x 10^6 and the re-approval band [0.85, 1.1] x
+# 10^6; L's stage maxima and 20 h; 8 GiB of the load's files and the
+# evidence beside the allotments and the FoundationDB's cap (46 GiB in all);
+# the steps at 100/s, the fill to the refusal at 50/s; the private
+# FoundationDB at --memory 3GiB and --cache-memory 1GiB. LM (the maintainer's
+# decision of 2026-12-26, r110-next-plan.md §15): r110-c3's M ten times,
+# 2 x 10^5 objects, 10^5 deletes and live set 2 x 10^5, 6 h, every step at
+# 100/s, its traces at r110-c7's 2GiB.
+SCALE_L = {"settings": {"allotment_bytes": 8 * GIB}, "r_b_band": (850_000, 1_100_000),
+           "s_ceilings": {"l0": 660_000, "d1": 41_250, "stage4_max_new": 660_000, "l1": 330_000},
+           "live_ceiling": 1_320_000,
+           "m_settings": {"m_fill1": 99_999, "m_fill2": 100_000, "m_delete": 70_000, "churn_seconds": 600},
+           "m_max": (200_000, 100_000, 200_000),
+           "stage_max_s": {"1": 1800, "2": 1800, "3": 10800, "4": 19800, "5": 18000, "6": 6000, "7": 23400},
+           "run_max_s": {"m": 6 * 3600, "s": 20 * 3600, CAP: 20 * 3600}, "test_dir_extra": 8 * GIB,
+           "rates": {"fill": 100, "d1": 100, "refused": 50, "drain": 100, "m": 100},
+           "fdb": {"fdb_memory": "3GiB", "fdb_cache_memory": "1GiB"}}
+SCALES = {CAMPAIGN_L: SCALE_L}
+# The private FoundationDB's trace limit of r110-l's LCAP1 and L1: the
+# configuration's (``fdb_max_logs``), from 2GiB up to the directory's cap;
+# whether it holds the traces of the whole run at LM's M7 with the data in
+# the cap is the gate's before LCAP1 (r110-l-plan.md §5, row 6; L-T8).
+FDB_MAX_LOGS_RANGE = (2 * GIB, FDB_DIR_CAP_MAX)
+# D19 (r110-l-plan.md §2): r110-l's runs start between 06:45Z and 08:30Z,
+# just after the shared storage's daily stall near 06:37Z, and the run at
+# its maximum, its drain and its collection end by 06:30Z the next day,
+# before the next stall.
+START_WINDOW = {CAMPAIGN_L: ((6, 45), (8, 30), (6, 30))}
+# The planned attempts' fixed parts (r110-l-design.md §5.2): the smoke, the
+# hold, the probes, the baseline probe's GET every 5 s over the run's
+# maximum.
+SMOKE_ATTEMPTS, HOLD_ATTEMPTS, PROBE_ATTEMPTS, BASELINE_INTERVAL_S = 1_020, 3_600, 360, 5
 # Free space (§9; T4, T5): every file system the run writes keeps max(10
 # GiB, 20 % of its size) (the run stops below it; the preflight also asks
 # the test-directory cap above it on the load host's data mount); the root
@@ -438,6 +487,72 @@ def shard_bytes_per_object(cfg_settings):
     return judge.shard_bytes_per_object(s["object_size"], s["k"], s["m"], EC_ALIGNMENT)
 
 
+def scale(camp):
+    """The campaign's values (``SCALES``; ``SCALE_S`` for every other)."""
+    return SCALES.get(camp, SCALE_S)
+
+
+def run_settings(camp):
+    """The settings every run of ``camp`` holds exactly."""
+    return dict(SETTINGS, **scale(camp)["settings"])
+
+
+def plan_stage_max_s(run_id):
+    """The plan's stage maxima of the run's campaign (a rehearsal's own)."""
+    return REHEARSAL_STAGE_MAX_S if rehearsal(run_id) else scale(campaign_of(run_id))["stage_max_s"]
+
+
+def step_rate(cfg, name):
+    """The rate of a step of the run's stages (``STEP_RATES`` by campaign)."""
+    return scale(campaign_of(cfg["run_id"]))["rates"][name]
+
+
+def fdb_max_logs(cfg):
+    """The private FoundationDB's ``--maxlogssize`` of an observed run:
+    r110-l's LCAP1 and L1 the configuration's, every other ``FDB_MAX_LOGS``."""
+    rid = cfg["run_id"]
+    if campaign_of(rid) == CAMPAIGN_L and kind(rid) in S_KINDS:
+        return cfg["fdb_max_logs"]
+    return FDB_MAX_LOGS
+
+
+def start_problem(run_id, now, duration_s=0):
+    """Why the run may not start at ``now`` (UTC) and take up to
+    ``duration_s`` (its maximum, the drain, the collection), or None:
+    r110-l's runs only in D19's hours (``START_WINDOW``), ending by its
+    end the next day."""
+    w = START_WINDOW.get(campaign_of(run_id))
+    if w is None:
+        return None
+    now = now.astimezone(datetime.timezone.utc)
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    first, last = (day + datetime.timedelta(hours=h, minutes=m) for h, m in w[:2])
+    if not first <= now <= last:
+        return (f"{run_id} starts only between {w[0][0]:02d}:{w[0][1]:02d}Z and {w[1][0]:02d}:{w[1][1]:02d}Z "
+                f"(D19), not at {now.isoformat()}")
+    end = day + datetime.timedelta(days=1, hours=w[2][0], minutes=w[2][1])
+    if now + datetime.timedelta(seconds=duration_s) > end:
+        return (f"{run_id} started at {now.isoformat()} may end after {end.isoformat()} ({duration_s} s with the "
+                "drain and the collection; D19)")
+    return None
+
+
+def planned_attempts(cfg):
+    """The run's planned attempts (r110-l-design.md §5.2): S's and CAP's
+    3 L0 + 3 stage-4 maximum - L1 (the fill, D1, stage 4, stage 5's deletes
+    and the verification of the live keys and every acknowledged delete),
+    M's fills, deletes and the verification of every key; plus the smoke,
+    the hold and the probes (S and CAP), the churn's PUTs and DELETEs and
+    its deletes verified, and the baseline probe over the run's maximum."""
+    s, k = cfg["settings"], kind(cfg["run_id"])
+    churn = s["churn_seconds"] * s["churn_rate"]
+    base = SMOKE_ATTEMPTS + 3 * churn + run_max_s(cfg) // BASELINE_INTERVAL_S
+    if k in S_KINDS:
+        return 3 * s["l0"] + 3 * s["stage4_max_new"] - s["l1"] + HOLD_ATTEMPTS + PROBE_ATTEMPTS + base
+    keys = s["m_fill1"] + 1 + s["m_fill2"]
+    return keys + s["m_delete"] + keys + base
+
+
 def s_fractions(camp=None):
     """S's fractions of R_b for the campaign ``camp`` (``S_FRACTIONS`` but
     for the campaigns ``S_FRACTIONS_BY_CAMPAIGN`` names)."""
@@ -451,19 +566,20 @@ def s_values(r_b, camp=None):
     value above its ceiling."""
     if isinstance(r_b, bool) or not isinstance(r_b, int):
         raise ValueError(f"r_b={r_b!r}: an integer count of records")
-    lo, hi = R_B_BAND
+    sc = scale(camp)
+    lo, hi = sc["r_b_band"]
     if not lo <= r_b <= hi:
         raise ValueError(f"r_b={r_b} outside [{lo}, {hi}]: back to the maintainer (§5.3)")
     out = {}
     for k, f in s_fractions(camp).items():
         v = f * r_b
         out[k] = v.numerator // v.denominator
-        if out[k] > S_CEILINGS[k]:
-            raise ValueError(f"{k}={out[k]} from r_b={r_b} is above its ceiling {S_CEILINGS[k]} (§5.3): "
+        if out[k] > sc["s_ceilings"][k]:
+            raise ValueError(f"{k}={out[k]} from r_b={r_b} is above its ceiling {sc['s_ceilings'][k]} (§5.3): "
                              "refused, never clamped")
     out["max_live"] = 2 * out["l0"]
-    if out["max_live"] > S_LIVE_CEILING:
-        raise ValueError(f"live set {out['max_live']} above {S_LIVE_CEILING}")
+    if out["max_live"] > sc["live_ceiling"]:
+        raise ValueError(f"live set {out['max_live']} above {sc['live_ceiling']}")
     return out
 
 
@@ -857,34 +973,33 @@ def validate(cfg, error):
     formulas; ``error(text)`` raises. Fills the limits left out with the
     plan's. A rehearsal's are its own fixed values (``REHEARSAL_*``)."""
     rid = cfg["run_id"]
-    if campaign_of(rid) == CAMPAIGN_L:
-        error(L_PENDING)
     k = kind(rid)
     rh = rehearsal(rid)
+    sc = scale(campaign_of(rid))
     # The cohort accounting revision: r110-c5's CAP runs and r110-c6's and
     # r110-c7's CAP and S runs only, and always (r110-c3 and r110-c4 are
     # closed; r110-c5's S verdict never reads it, r110-c6's does: its C1a
     # and C1b).
     acct = accounted_run(rid)
     if acct and cfg.get("cohort_accounting") != ACCT_REVISION:
-        error(f"cohort_accounting: {ACCT_REVISION} ({CAMPAIGN5}'s CAP runs and {CAMPAIGN6}'s and {CAMPAIGN7}'s "
-              "CAP and S runs, exactly)")
+        error(f"cohort_accounting: {ACCT_REVISION} ({CAMPAIGN5}'s CAP runs and {CAMPAIGN6}'s, {CAMPAIGN7}'s and "
+              f"{CAMPAIGN_L}'s CAP and S runs, exactly)")
     if not acct and "cohort_accounting" in cfg:
-        error(f"cohort_accounting: {CAMPAIGN5}'s CAP runs only ({CAMPAIGN6}'s and {CAMPAIGN7}'s: their CAP and S "
-              "runs)")
+        error(f"cohort_accounting: {CAMPAIGN5}'s CAP runs only ({CAMPAIGN6}'s, {CAMPAIGN7}'s and {CAMPAIGN_L}'s: "
+              "their CAP and S runs)")
     closed = closure_run(rid)
     if closed and cfg.get("cohort_closure") != CLOSURE_REVISION:
-        error(f"cohort_closure: {CLOSURE_REVISION} ({CAMPAIGN6}'s CAP2 and S1, {CAMPAIGN7}'s CAP and S runs, "
-              "exactly)")
+        error(f"cohort_closure: {CLOSURE_REVISION} ({CAMPAIGN6}'s CAP2 and S1, {CAMPAIGN7}'s and {CAMPAIGN_L}'s "
+              "CAP and S runs, exactly)")
     if not closed and "cohort_closure" in cfg:
-        error(f"cohort_closure: {CAMPAIGN6}'s CAP2 and S1 and {CAMPAIGN7}'s CAP and S runs only")
+        error(f"cohort_closure: {CAMPAIGN6}'s CAP2 and S1 and {CAMPAIGN7}'s and {CAMPAIGN_L}'s CAP and S runs only")
     # Stage 4's refusal-first order (docs/verification/r110-refusal-first-p1.md):
     # r110-c6's and r110-c7's CAP and S runs, exactly; refused everywhere else.
     order = stage4_order(rid)
     if order is not None and cfg.get("stage4_order") != order:
         error(f"stage4_order: {order!r} ({campaign_of(rid)}'s CAP and S runs)")
     if order is None and "stage4_order" in cfg:
-        error(f"stage4_order: {CAMPAIGN6}'s and {CAMPAIGN7}'s CAP and S runs only")
+        error(f"stage4_order: {CAMPAIGN6}'s, {CAMPAIGN7}'s and {CAMPAIGN_L}'s CAP and S runs only")
     if rh:
         # Never the campaign's: no attempt ledger to write, its own
         # campaign name, its run's directories outside the campaign's.
@@ -932,7 +1047,7 @@ def validate(cfg, error):
     if cfg["binary"].get("kind") not in candidate.KINDS:
         error(f"binary.kind: one of {candidate.KINDS}")
     s = cfg["settings"]
-    for name, v in (REHEARSAL_SETTINGS if rh else SETTINGS).items():
+    for name, v in (REHEARSAL_SETTINGS if rh else run_settings(campaign_of(rid))).items():
         got = s.get(name)
         if not _num(got) or got != v:
             error(f"setting {name}={got!r}: the plan's is {v}")
@@ -954,14 +1069,14 @@ def validate(cfg, error):
             error(f"churn_window_s: {CHURN_WINDOW_S} (T8)")
         live_max = want["max_live"]
     else:
-        for name, v in (REHEARSAL_M if rh else M_SETTINGS).items():
+        for name, v in (REHEARSAL_M if rh else sc["m_settings"]).items():
             if not _num(s.get(name)) or s.get(name) != v:
                 error(f"setting {name}={s.get(name)!r}: M's is {v}")
         churn = s["churn_seconds"] * s["churn_rate"]
-        if s["m_fill1"] + 1 + s["m_fill2"] > M_MAX_OBJECTS or churn > s["m_delete"] \
-                or s["m_delete"] + churn > M_MAX_DELETES:
-            error("M's work outside §6.2: 2 x 10^4 objects, 10^4 deletes")
-        live_max = budget.CEILINGS[ceilings_name(rid)]["max_live"] if rh else M_MAX_LIVE
+        objects, deletes, live = sc["m_max"]
+        if s["m_fill1"] + 1 + s["m_fill2"] > objects or churn > s["m_delete"] or s["m_delete"] + churn > deletes:
+            error(f"M's work outside the plan: {objects} objects, {deletes} deletes")
+        live_max = budget.CEILINGS[ceilings_name(rid)]["max_live"] if rh else live
     extra = set(s) - set(SETTINGS) - (set(M_SETTINGS) if k == "m" else set(S_FRACTIONS) | {"r_b", "churn_seconds", "churn_window_s"})
     if extra:
         error(f"settings not in the plan: {sorted(extra)}")
@@ -982,7 +1097,7 @@ def validate(cfg, error):
         error(f"limit max_live={lim['max_live']} above {live_max} (2 x L0, §5.1)" if k in S_KINDS
               else f"limit max_live={lim['max_live']} above M's {live_max}")
     mx = cfg["stage_max_s"]
-    for st, v in (REHEARSAL_STAGE_MAX_S if rh else STAGE_MAX_S).items():
+    for st, v in plan_stage_max_s(rid).items():
         if not budget.valid_limit(mx.get(st, v)) or mx.get(st, v) > v:
             error(f"stage {st} maximum above the plan's {v} s")
     if set(mx) - set(STAGE_MAX_S):
@@ -1026,9 +1141,43 @@ def validate(cfg, error):
     fcap = sr.get("fdb_dir_cap_bytes")
     if not (isinstance(fcap, int) and not isinstance(fcap, bool) and 0 < fcap <= FDB_DIR_CAP_MAX):
         error(f"stop_rules.fdb_dir_cap_bytes: the private FoundationDB's cap, at most {FDB_DIR_CAP_MAX}")
-    cap = s["nodes"] * s["allotment_bytes"] + fcap + TEST_DIR_EXTRA
+    extra = sc["test_dir_extra"]
+    cap = s["nodes"] * s["allotment_bytes"] + fcap + extra
     if not (isinstance(sr.get("max_test_dir_bytes"), int) and 0 < sr["max_test_dir_bytes"] <= cap):
-        error(f"stop_rules.max_test_dir_bytes: at most the allotments, the FoundationDB cap and 2 GiB ({cap})")
+        error(f"stop_rules.max_test_dir_bytes: at most the allotments, the FoundationDB cap and {extra >> 30} GiB "
+              f"({cap})")
+    if campaign_of(rid) == CAMPAIGN_L:
+        _validate_l(cfg, k, error)
+        error(L_PENDING)
+
+
+def _validate_l(cfg, k, error):
+    """r110-l's own (r110-l-plan.md §6, §7 L-T6): the private FoundationDB's
+    memory and cache pinned, its trace limit (LM's r110-c7's, LCAP1's and
+    L1's the configuration's, within ``FDB_MAX_LOGS_RANGE``), and the
+    planned attempts within the approved limit."""
+    from . import remote
+    for name, v in SCALE_L["fdb"].items():
+        if cfg.get(name) != v:
+            error(f"{name}: {v} (r110-l-plan.md §6)")
+    if k in S_KINDS:
+        try:
+            n = remote.parse_memory(cfg.get("fdb_max_logs"))
+        except ValueError:
+            n = None
+        lo, hi = FDB_MAX_LOGS_RANGE
+        if n is None or not lo <= n <= hi:
+            error(f"fdb_max_logs: the private FoundationDB's trace limit, {lo >> 30}GiB to {hi >> 30}GiB "
+                  "(r110-l-plan.md §5, row 6)")
+        if n > cfg["stop_rules"]["fdb_dir_cap_bytes"]:
+            error(f"fdb_max_logs: {cfg['fdb_max_logs']} above the FoundationDB directory's cap "
+                  f"({cfg['stop_rules']['fdb_dir_cap_bytes']})")
+    elif "fdb_max_logs" in cfg:
+        error(f"fdb_max_logs: LCAP1's and L1's only (LM's is {FDB_MAX_LOGS})")
+    want = planned_attempts(cfg)
+    if want > cfg["limits"]["max_attempts"]:
+        error(f"the planned attempts {want} above the limit max_attempts={cfg['limits']['max_attempts']} "
+              "(r110-l-design.md §5.2)")
 
 
 def judgement_values(cfg):
@@ -1038,7 +1187,9 @@ def judgement_values(cfg):
 
 
 def run_max_s(cfg):
-    return REHEARSAL_RUN_S if rehearsal(cfg["run_id"]) else RUN_MAX_S[kind(cfg["run_id"])]
+    if rehearsal(cfg["run_id"]):
+        return REHEARSAL_RUN_S
+    return scale(campaign_of(cfg["run_id"]))["run_max_s"][kind(cfg["run_id"])]
 
 
 def smoke_shares(cfg):

@@ -812,7 +812,8 @@ def gate(analysis, tl, cfg):
         out["11"] = _verdict(None, reason="P2 not evaluable" if not p2.get("evaluable") else "a stage not recorded",
                              problems=p2.get("problems"))
     else:
-        mx = {k: min(v, cfg.get("stage_max_s", {}).get(k, v)) for k, v in c3.STAGE_MAX_S.items()}
+        mx = {k: min(v, cfg.get("stage_max_s", {}).get(k, v))
+              for k, v in c3.plan_stage_max_s(cfg["run_id"]).items()}
         run_s = (tl["7"]["end_ms"] - tl["1"]["start_ms"]) / 1000 + 2 * add
         a = None
         if p2.get("drain_rate_records_per_s") and p2.get("first_reclaim_after_first_delete_s") is not None:

@@ -2,9 +2,15 @@
 L-T1): its run IDs (LM1, LM2, LCAP1, L1), its ledger and approvals, four
 slots and no LCAP2, its place in the campaign-keyed rules (refusal-first,
 D1 = 3/80 of R_b, the cohort accounting and closure on LCAP1 and L1,
-r110-c7's observation and collection minimums), and every run refused until
-its values and gates are in the tools. Local tests only, never a host
-measurement."""
+r110-c7's observation and collection minimums); its values (L-T6: the 8 GiB
+allotment, the fractions' band and ceilings, LM's work, the budget's limits,
+the stage and run maxima, the test directories, the private FoundationDB's
+memory, cache and traces, the steps' rates, D19's hours and the planned
+attempts); and every run refused until its judgement values and gates are
+in the tools. Local tests only, never a host measurement."""
+
+import copy
+import datetime
 
 import io
 import json
@@ -13,11 +19,30 @@ import tempfile
 import unittest
 from unittest import mock
 
-from r110 import cap, campaign as c3, driver, gate, judge
+from r110 import budget, cap, campaign as c3, driver, gate, judge
+from r110.tests import test_c3 as t3
 from r110.tests import test_c5 as t5
 from r110.tests import test_c7 as t7
 
 NAMES = (("lm1", "m1", "m"), ("lm2", "m2", "m"), ("lcap1", "cap1", c3.CAP), ("l1", "s1", "s"))
+# The planning R_b at 8 GiB (r110-l-plan.md §3).
+R_B = 1_023_400
+GIB = 1 << 30
+
+
+def to_l(cfg):
+    """An r110-c3 example configuration at r110-l's values (L-T6)."""
+    cfg = copy.deepcopy(cfg)
+    s, rid = cfg["settings"], cfg["run_id"]
+    s["allotment_bytes"] = 8 * GIB
+    if c3.kind(rid) == "m":
+        s.update(c3.SCALE_L["m_settings"])
+    else:
+        s.update(r_b=R_B, **{k: v for k, v in c3.s_values(R_B, c3.CAMPAIGN_L).items() if k != "max_live"})
+        cfg["fdb_max_logs"] = "4GiB"
+    cfg.update(fdb_memory="3GiB", fdb_cache_memory="1GiB")
+    cfg["stop_rules"]["max_test_dir_bytes"] = 46 * GIB
+    return cfg
 
 
 def l_id(name, day=1):
@@ -30,9 +55,23 @@ class Base(t5.Base):
     def run_id(self, lb, day=1):
         return l_id({k: n for n, k, _ in NAMES}[lb], day)
 
+    def raw(self, lb, day=1):
+        with mock.patch.object(t5, "R_B", R_B):
+            return to_l(super().raw(lb, day))
+
     def cfg(self, lb, day=1):
-        # Never validated: every run of r110-l is refused until L-T6.
+        # Never validated: every run of r110-l is refused until L-T8 and
+        # L-T13.
         return self.raw(lb, day)
+
+    def why(self, cfg):
+        """The first refusal of ``cfg`` (``L_PENDING``: every value of it is
+        L's)."""
+        try:
+            driver.validate(cfg)
+        except driver.ConfigError as e:
+            return str(e)
+        return None
 
     def approval(self, cfg, **extra):
         return dict(super().approval(cfg, **extra), **({"campaign_run": c3.run_name(cfg["run_id"])}
@@ -64,9 +103,27 @@ class RunIds(unittest.TestCase):
         self.assertIsNone(c3.run_name("x"))
 
     def test_d1_is_three_eightieths(self):
-        mine, c7 = c3.s_values(105_876, c3.CAMPAIGN_L), c3.s_values(105_876, c3.CAMPAIGN7)
-        self.assertEqual(mine["d1"], 3_970)
-        self.assertEqual({k: v for k, v in mine.items() if k != "d1"}, {k: v for k, v in c7.items() if k != "d1"})
+        self.assertEqual(c3.s_values(R_B, c3.CAMPAIGN_L),
+                         {"l0": 614_040, "d1": 38_377, "stage4_max_new": 614_040, "l1": 307_020, "max_live": 1_228_080})
+        self.assertEqual(c3.s_values(105_876, c3.CAMPAIGN7)["d1"], 7_940)
+
+    def test_the_band_and_the_ceilings_at_l(self):
+        self.assertEqual(c3.SCALE_L["s_ceilings"], {"l0": 660_000, "d1": 41_250, "stage4_max_new": 660_000,
+                                                    "l1": 330_000})
+        self.assertEqual((c3.SCALE_L["r_b_band"], c3.SCALE_L["live_ceiling"]), ((850_000, 1_100_000), 1_320_000))
+        self.assertEqual(c3.s_values(1_100_000, c3.CAMPAIGN_L),
+                         {"l0": 660_000, "d1": 41_250, "stage4_max_new": 660_000, "l1": 330_000, "max_live": 1_320_000})
+        self.assertEqual(c3.s_values(850_000, c3.CAMPAIGN_L)["l0"], 510_000)
+        for r_b in (849_999, 1_100_001, 105_876):
+            with self.subTest(r_b=r_b), self.assertRaisesRegex(ValueError, "outside"):
+                c3.s_values(r_b, c3.CAMPAIGN_L)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            c3.s_values(R_B, c3.CAMPAIGN7)
+        with mock.patch.dict(c3.SCALE_L, s_ceilings=dict(c3.SCALE_L["s_ceilings"], l1=329_999)), \
+                self.assertRaisesRegex(ValueError, "ceiling"):
+            c3.s_values(1_100_000, c3.CAMPAIGN_L)
+        with mock.patch.dict(c3.SCALE_L, live_ceiling=1_319_999), self.assertRaisesRegex(ValueError, "live set"):
+            c3.s_values(1_100_000, c3.CAMPAIGN_L)
 
 
 class Ledger(unittest.TestCase):
@@ -82,8 +139,9 @@ class Ledger(unittest.TestCase):
 class Pending(Base):
     def test_no_run_validates_yet(self):
         for _, lb, _k in NAMES:
-            with self.subTest(lb=lb), self.assertRaisesRegex(driver.ConfigError, "L-T6"):
-                driver.validate(self.raw(lb))
+            with self.subTest(lb=lb):
+                self.assertEqual(self.why(self.raw(lb)), c3.L_PENDING)
+        self.assertIn("L-T13", c3.L_PENDING)
 
     def test_no_command_reaches_a_host(self):
         def factory(cfg):
@@ -99,11 +157,276 @@ class Pending(Base):
                     rc = driver.main([command, p, "--approval", os.path.join(self.tmp.name, "none.json"),
                                       "--execute", "--evidence", self.root], cluster_factory=factory)
                     self.assertEqual(rc, 2)
-                    self.assertIn("L-T6", err.getvalue())
+                    self.assertIn("L-T13", err.getvalue())
 
     def test_the_gate_is_not_computed_yet(self):
         with self.assertRaisesRegex(ValueError, "L-T8"):
             gate.evaluate_cfg("/nonexistent-m", "/nonexistent-cap", {"run_id": l_id("l1")}, "0" * 64, "/x")
+
+
+class Values(Base):
+    """L-T6: each of L's values refused when it is not the plan's."""
+
+    def refused(self, lb, change, text):
+        cfg = self.raw(lb)
+        change(cfg)
+        why = self.why(cfg)
+        self.assertNotEqual(why, c3.L_PENDING, text)
+        self.assertRegex(why or "", text)
+
+    def test_the_allotment_is_8_gib(self):
+        for lb in ("m1", "cap1", "s1"):
+            with self.subTest(lb=lb):
+                self.refused(lb, lambda c: c["settings"].update(allotment_bytes=GIB), "allotment_bytes")
+        self.assertEqual(c3.run_settings(c3.CAMPAIGN_L)["allotment_bytes"], 8 * GIB)
+        self.assertEqual(c3.run_settings(c3.CAMPAIGN7)["allotment_bytes"], GIB)
+
+    def test_lms_work(self):
+        self.assertEqual(c3.SCALE_L["m_settings"], {"m_fill1": 99_999, "m_fill2": 100_000, "m_delete": 70_000,
+                                                     "churn_seconds": 600})
+        for name, v in (("m_fill1", 9_999), ("m_fill2", 100_001), ("m_delete", 7_000), ("churn_seconds", 1200)):
+            with self.subTest(name=name):
+                self.refused("m1", lambda c: c["settings"].update({name: v}), name)
+        with mock.patch.dict(c3.SCALE_L, m_max=(199_999, 100_000, 200_000)):
+            self.refused("m1", lambda c: None, "199999 objects")
+        with mock.patch.dict(c3.SCALE_L, m_max=(200_000, 72_999, 200_000)):
+            self.refused("m1", lambda c: None, "72999 deletes")
+        self.refused("m1", lambda c: c["limits"].update(max_live=200_001), "max_live")
+
+    def test_ls_values_from_r_b(self):
+        for lb in ("cap1", "s1"):
+            with self.subTest(lb=lb):
+                self.refused(lb, lambda c: c["settings"].update(d1=c["settings"]["d1"] + 1), "d1")
+                self.refused(lb, lambda c: c["settings"].update(r_b=105_876), "outside")
+                self.refused(lb, lambda c: c["limits"].update(max_live=1_228_081), "max_live")
+
+    def test_the_budgets_limits(self):
+        self.assertEqual(c3.ceilings_name(l_id("lm1")), "r110-l-m")
+        for name in ("lcap1", "l1"):
+            self.assertEqual(c3.ceilings_name(l_id(name)), "r110-l-s")
+        m, s = budget.CEILINGS["r110-l-m"], budget.CEILINGS["r110-l-s"]
+        self.assertEqual(s, {"rate_per_s": 100.0, "burst": 25, "concurrency": 32, "max_attempts": 3_900_000,
+                             "max_body_bytes": 2 * GIB, "max_live": 1_320_000, "run_seconds": 20 * 3600})
+        self.assertEqual(m, {"rate_per_s": 100.0, "burst": 25, "concurrency": 32, "max_attempts": 600_000,
+                             "max_body_bytes": GIB, "max_live": 200_000, "run_seconds": 6 * 3600})
+        cfg = driver.limit_ceilings(self.raw("s1"))
+        self.assertEqual(cfg, s)
+        for lb, ceil in (("m1", m), ("s1", s)):
+            for name, v in ceil.items():
+                with self.subTest(lb=lb, name=name):
+                    self.refused(lb, lambda c: c["limits"].update({name: v * 2}), f"limit {name}")
+        # The other campaigns keep r110-c3's.
+        self.assertEqual(c3.ceilings_name(t7.c7_id("s1")), "r110-c3-s")
+
+    def test_the_stage_and_run_maxima(self):
+        want = {"1": 1800, "2": 1800, "3": 10800, "4": 19800, "5": 18000, "6": 6000, "7": 23400}
+        self.assertEqual(c3.plan_stage_max_s(l_id("l1")), want)
+        self.assertEqual(c3.plan_stage_max_s(t7.c7_id("s1")), c3.STAGE_MAX_S)
+        for st, v in want.items():
+            with self.subTest(stage=st):
+                self.refused("s1", lambda c: c["stage_max_s"].update({st: v + 1}), f"stage {st} maximum")
+        ok = self.raw("s1")
+        ok["stage_max_s"]["3"] = 10_800
+        self.assertEqual(self.why(ok), c3.L_PENDING)
+        self.assertEqual([c3.run_max_s(self.raw(lb)) for lb in ("m1", "cap1", "s1")], [6 * 3600, 20 * 3600, 20 * 3600])
+        self.assertEqual(driver.stage_max(self.raw("s1"), "7"), 23400)
+
+    def test_the_test_directories(self):
+        for lb in ("m1", "s1"):
+            with self.subTest(lb=lb):
+                self.refused(lb, lambda c: c["stop_rules"].update(max_test_dir_bytes=46 * GIB + 1),
+                             "8 GiB")
+                ok = self.raw(lb)
+                ok["stop_rules"]["max_test_dir_bytes"] = 46 * GIB
+                self.assertEqual(self.why(ok), c3.L_PENDING)
+
+    def test_the_foundationdbs_memory_cache_and_traces(self):
+        for lb in ("m1", "s1"):
+            with self.subTest(lb=lb):
+                self.refused(lb, lambda c: c.update(fdb_memory="4GiB"), "fdb_memory")
+                self.refused(lb, lambda c: c.pop("fdb_cache_memory"), "fdb_cache_memory")
+        for v in (None, "1GiB", "7GiB", "4 GiB", 4 << 30):
+            with self.subTest(v=v):
+                self.refused("cap1", lambda c: c.update(fdb_max_logs=v), "fdb_max_logs")
+        for v in ("2GiB", "6GiB", "3000MiB"):
+            ok = self.raw("s1")
+            ok["fdb_max_logs"] = v
+            self.assertEqual(self.why(ok), c3.L_PENDING, v)
+            self.assertEqual(c3.fdb_max_logs(ok), v)
+        self.refused("m1", lambda c: c.update(fdb_max_logs="4GiB"), "LCAP1's and L1's only")
+        # Never above the FoundationDB directory's own cap.
+        def small_cap(c):
+            c["stop_rules"].update(fdb_dir_cap_bytes=3 * GIB, max_test_dir_bytes=43 * GIB)
+            c["fdb_max_logs"] = "4GiB"
+        self.refused("s1", small_cap, "directory's cap")
+        ok = self.raw("s1")
+        ok["stop_rules"].update(fdb_dir_cap_bytes=4 * GIB, max_test_dir_bytes=44 * GIB)
+        ok["fdb_max_logs"] = "4GiB"
+        self.assertEqual(self.why(ok), c3.L_PENDING)
+        self.assertEqual(c3.fdb_max_logs(self.raw("m1")), "2GiB")
+        self.assertEqual(c3.fdb_max_logs({"run_id": t7.c7_id("s1")}), "2GiB")
+        from r110 import remote
+        for lb, want in (("m1", "2GiB"), ("s1", "4GiB")):
+            c = remote.SshCluster(self.raw(lb), runner=lambda *a: (0, "", ""))
+            self.assertEqual(c.fdb_trace_args(), ["--maxlogssize", want])
+
+    def test_the_steps_rates(self):
+        st = {x["stage"]: x["steps"] for x in driver.stages(self.raw("s1"))}
+        self.assertEqual([x.get("rate") for x in st["3"]], [None, 100, None])
+        self.assertEqual([x.get("rate") for x in st["4"]], [100, 50, None])
+        self.assertEqual(st["5"][1]["rate"], 100)
+        m = {x["stage"]: x["steps"] for x in driver.stages(self.raw("m1"))}
+        self.assertEqual([m["3"][1]["rate"], m["4"][0]["rate"], m["5"][0]["rate"]], [100, 100, 100])
+        c7 = {x["stage"]: x["steps"] for x in driver.stages(t3.s_cfg(t7.c7_id("s1"), r_b=106_000))}
+        self.assertEqual([c7["3"][1]["rate"], c7["4"][0]["rate"], c7["4"][1]["rate"], c7["5"][1]["rate"]],
+                         [20, 20, 10, 20])
+        for name in ("d1", "drain", "m"):
+            self.assertEqual(c3.step_rate(self.raw("s1"), name), 100)
+            self.assertEqual(c3.step_rate({"run_id": t7.c7_id("s1")}, name), 20)
+
+    def bare_run(self, lb, sent):
+        """A ``driver.Run`` of ``lb`` with nothing but its steps: every step it
+        runs recorded in ``sent`` and acknowledged, C2's and C3a's waits and
+        the judge stubbed."""
+        class Clock:
+            t = 0.0
+
+            def monotonic(self):
+                return self.t
+
+            def wall_ms(self):
+                return int(self.t * 1000)
+
+            def sleep(self, x):
+                self.t += x
+
+        class C:
+            def send_step(self, step):
+                return 1
+
+            def step_done(self, n):
+                pass
+
+            def wait_step(self, n, deadline):
+                return {"counts": {}}
+
+            def stage4_keys(self):
+                return ["p000000"]
+
+            def samples(self):
+                return []
+
+            def ledger_records(self):
+                return [{"type": "intent", "op_id": 1, "attempt": 1, "op": "PUT", "stage": "5", "kind": "probe",
+                         "key": "q000000", "wall_ms": 1},
+                        {"type": "outcome", "op_id": 1, "attempt": 1, "result": "ack", "wall_ms": 2}]
+
+            def gateways(self):
+                return ["gateway0"]
+
+        r = object.__new__(driver.Run)
+        r.cfg, r.c, r.clock, r.poll_s, r.offset_ms = self.raw(lb), C(), Clock(), 1.0, 0
+        r.tl = {"5": {}}
+        r.run_step = lambda step, deadline: sent.append(step) or {"counts": {"op-DELETE-ack": len(step["keys"])}}
+        r._stopped = lambda stage: False
+        r.wait = lambda stage, deadline, cond: False
+        r._admission = lambda samples, n: True
+        return r
+
+    def test_the_steps_sent_at_ls_rates(self):
+        """The deletes the driver builds when it runs them (LM's, stage 5's and
+        its tail's), not only the stages' descriptions."""
+        sent = []
+        self.bare_run("m1", sent).m5({"steps": []}, 10 ** 9)
+        sent_s = []
+        run = self.bare_run("s1", sent_s)
+        with mock.patch.object(judge, "c3a", lambda *a, **k: {"outcome": judge.PASSED}):
+            self.assertTrue(run.s5({"steps": [{"kind": "probe"}, {}]}, 10 ** 9))
+        self.assertEqual([(x["stage"], x["rate"]) for x in sent], [("5", 100)])
+        self.assertEqual([(x["stage"], x["rate"]) for x in sent_s], [("5", 100), ("5-tail", 100)])
+        self.assertEqual(sent_s[1]["keys"], ["q000000"])
+
+    def test_the_guard_keeps_its_floor(self):
+        from r110 import guard
+        for name in ("r110-l-m", "r110-l-s"):
+            base = ["--run-dir", "/x", "--heartbeat", "/x/h", "--data-dir", "/x", "--campaign", name,
+                    "--max-seconds", str(budget.CEILINGS[name]["run_seconds"])]
+            with mock.patch.object(guard.Guard, "__init__", lambda *a, **k: None), \
+                    mock.patch.object(guard.Guard, "run", lambda self, cmd: 0), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO):
+                for extra in (["--min-free-gib", "9", "--min-free-pct", "20"], ["--min-free-gib", "10",
+                                                                                "--min-free-pct", "19"]):
+                    with self.subTest(name=name, extra=extra), self.assertRaises(SystemExit):
+                        guard.main(["run", *base, *extra, "--", "true"])
+                self.assertEqual(guard.main(["run", *base, "--min-free-gib", "10", "--min-free-pct", "20", "--",
+                                             "true"]), 0)
+
+    def test_the_planned_attempts(self):
+        self.assertEqual(c3.planned_attempts(self.raw("s1")), 3_477_600)
+        self.assertEqual(c3.planned_attempts(self.raw("cap1")), 3_477_600)
+        self.assertEqual(c3.planned_attempts(self.raw("m1")), 484_340)
+        # At the band's top it still fits the 3.9 x 10^6 (about 4.4 % for
+        # retries, r110-l-design.md §5.2).
+        top = self.raw("s1")
+        top["settings"].update(r_b=1_100_000, **{k: v for k, v in c3.s_values(1_100_000, c3.CAMPAIGN_L).items()
+                                                if k != "max_live"})
+        self.assertEqual(self.why(top), c3.L_PENDING)
+        self.assertLess(c3.planned_attempts(top), 3_900_000 / 1.04)
+        self.refused("s1", lambda c: c["limits"].update(max_attempts=3_477_599), "planned attempts 3477600")
+        ok = self.raw("s1")
+        ok["limits"]["max_attempts"] = 3_477_600
+        self.assertEqual(self.why(ok), c3.L_PENDING)
+        self.refused("m1", lambda c: c["limits"].update(max_attempts=484_339), "planned attempts 484340")
+
+
+class StartHours(Base):
+    """D19: r110-l's runs start between 06:45Z and 08:30Z."""
+
+    def at(self, h, m, s=0):
+        return datetime.datetime(2027, 1, 1, h, m, s, tzinfo=datetime.timezone.utc)
+
+    def test_the_window(self):
+        rid = l_id("l1")
+        for t, ok in (((6, 44, 59), False), ((6, 45), True), ((8, 30), True), ((8, 30, 1), False),
+                      ((0, 0), False), ((23, 59, 59), False), ((7, 30), True)):
+            with self.subTest(t=t):
+                self.assertEqual(c3.start_problem(rid, self.at(*t)) is None, ok)
+        self.assertIn("D19", c3.start_problem(rid, self.at(5, 0)))
+        self.assertIsNotNone(c3.start_problem(rid, self.at(8, 30).replace(microsecond=1)))
+        # The whole run, its drain and its collection end by 06:30Z the next day.
+        full = 20 * 3600 + 1800 + 5400
+        self.assertIsNone(c3.start_problem(rid, self.at(8, 30), full))
+        self.assertIn("may end after", c3.start_problem(rid, self.at(8, 30), full + 1))
+        self.assertIn("may end after", c3.start_problem(rid, self.at(7, 0), full + 3 * 3600))
+        jst = datetime.timezone(datetime.timedelta(hours=9))
+        self.assertIsNone(c3.start_problem(rid, datetime.datetime(2027, 1, 1, 16, 0, tzinfo=jst)))
+        for other in (t7.c7_id("s1"), "r110-c3-s1-20270101T000000Z"):
+            self.assertIsNone(c3.start_problem(other, self.at(3, 0)))
+
+    def test_the_driver_refuses_a_run_outside_it(self):
+        p = os.path.join(self.tmp.name, "l1.json")
+        with open(p, "w") as f:
+            json.dump(self.raw("s1"), f)
+        real = c3.validate
+
+        def past_pending(cfg, error):
+            def err(text):
+                if text != c3.L_PENDING:
+                    error(text)
+            real(cfg, err)
+
+        def factory(cfg):
+            raise AssertionError("a cluster outside D19's hours")
+        for when, d19, more in ((self.at(5, 0), True, []), (self.at(7, 0), False, []),
+                                (self.at(8, 0), True, ["--collect-deadline", "10800"])):
+            for command in ("run", "preflight"):
+                with self.subTest(when=when, command=command), mock.patch.object(c3, "validate", past_pending), \
+                        mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                    rc = driver.main([command, p, "--approval", os.path.join(self.tmp.name, "none.json"),
+                                      "--execute", "--evidence", self.root, "--log-cap", "256M",
+                                      "--log-total-cap", "3072M", *more], now=when, cluster_factory=factory)
+                    self.assertEqual(rc, 2)
+                    self.assertEqual("D19" in err.getvalue(), d19 and command == "run", err.getvalue())
 
 
 class Approval(Base):

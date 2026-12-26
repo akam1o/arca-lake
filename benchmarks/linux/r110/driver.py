@@ -108,8 +108,7 @@ def run_max_s(cfg):
 
 
 def stage_max(cfg, stage):
-    plan = (c3.REHEARSAL_STAGE_MAX_S if c3.rehearsal(cfg["run_id"]) else c3.STAGE_MAX_S) \
-        if c3.third(cfg["run_id"]) else STAGE_MAX_S
+    plan = c3.plan_stage_max_s(cfg["run_id"]) if c3.third(cfg["run_id"]) else STAGE_MAX_S
     return cfg["stage_max_s"].get(stage, plan[stage])
 
 
@@ -686,18 +685,18 @@ def m_stages(cfg):
     so 2 x 10^4 objects in all), the 10^4 deletes' reclaim chain (M5), the
     verification of every key, the manifests and the scrub of every group
     (M4, M6)."""
-    s = cfg["settings"]
+    s, rate = cfg["settings"], c3.step_rate(cfg, "m")
     a, b = s["m_fill1"], s["m_fill1"] + s["m_fill2"]
     return [
         {"stage": "1", "name": "preflight", "max_s": stage_max(cfg, "1"), "steps": []},
         {"stage": "2", "name": "smoke", "max_s": stage_max(cfg, "2"), "steps": []},
         {"stage": "3", "name": "M: fill to 10^4 objects", "max_s": stage_max(cfg, "3"),
-         "steps": [{"kind": "create-bucket"}, {"kind": "put", "keys": [f"b{i:05d}" for i in range(a)], "rate": 20},
+         "steps": [{"kind": "create-bucket"}, {"kind": "put", "keys": [f"b{i:05d}" for i in range(a)], "rate": rate},
                    {"keys": [BASE_KEY], "kind": "put"}]},
         {"stage": "4", "name": "M: fill", "max_s": stage_max(cfg, "4"),
-         "steps": [{"kind": "put", "keys": [f"b{i:05d}" for i in range(a, b)], "rate": 20}]},
+         "steps": [{"kind": "put", "keys": [f"b{i:05d}" for i in range(a, b)], "rate": rate}]},
         {"stage": "5", "name": "M: deletes", "max_s": stage_max(cfg, "5"),
-         "steps": [{"kind": "delete", "keys": f"the {s['m_delete']} oldest fill keys", "rate": 20}]},
+         "steps": [{"kind": "delete", "keys": f"the {s['m_delete']} oldest fill keys", "rate": rate}]},
         {"stage": "6", "name": "M: churn and the deletes' reclaim", "max_s": stage_max(cfg, "6"),
          "steps": [{"kind": "churn", "keys": f"the first {s['churn_seconds'] * s['churn_rate']} keys deleted",
                     "seconds": s["churn_seconds"], "rate": s["churn_rate"], "min_live": 0}]},
@@ -719,21 +718,23 @@ def stages(cfg):
         {"stage": "1", "name": "preflight", "max_s": mx.get("1", STAGE_MAX_S["1"]), "steps": []},
         {"stage": "2", "name": "smoke", "max_s": mx.get("2", STAGE_MAX_S["2"]), "steps": []},
         {"stage": "3", "name": "fill and baseline", "max_s": mx.get("3", STAGE_MAX_S["3"]),
-         "steps": [{"kind": "create-bucket"}, {"kind": "put", "keys": l0, "rate": 20},
+         "steps": [{"kind": "create-bucket"}, {"kind": "put", "keys": l0, "rate": c3.step_rate(cfg, "fill")},
                    # The baseline probe's own object: never deleted by the test.
                    {"kind": "put", "keys": [BASE_KEY]}]},
         {"stage": "4", "name": "pressure", "max_s": mx.get("4", STAGE_MAX_S["4"]),
-         "steps": [{"kind": "delete", "keys": d1, "rate": 20},
+         "steps": [{"kind": "delete", "keys": d1, "rate": c3.step_rate(cfg, "d1")},
                    # The live set's last slots kept for the hold's and the probes'
                    # attempts (one per worker), inside the plan's 8,000.
-                   {"kind": "put-until-refused", "prefix": "p", "max_new": s["stage4_max_new"], "rate": 10,
+                   {"kind": "put-until-refused", "prefix": "p", "max_new": s["stage4_max_new"],
+                    "rate": c3.step_rate(cfg, "refused"),
                     "live_headroom": 4,
                     "refused_for": 30},
                    {"kind": "hold", "prefix": "h", "interval": 1.0, "until": "driver"}]},
         {"stage": "5", "name": "drain and recovery", "max_s": mx.get("5", STAGE_MAX_S["5"]),
          "steps": [{"kind": "probe", "prefix": "q", "put": True, "interval": 10.0,
                     "until": "driver", "background": True},
-                   {"kind": "delete", "keys": "stage-4 keys + " + str(len(more)) + " baseline", "rate": 20}]},
+                   {"kind": "delete", "keys": "stage-4 keys + " + str(len(more)) + " baseline",
+                    "rate": c3.step_rate(cfg, "drain")}]},
         {"stage": "6", "name": "steady churn", "max_s": mx.get("6", STAGE_MAX_S["6"]),
          "steps": [{"kind": "churn", "prefix": "c", "seconds": s["churn_seconds"], "rate": s["churn_rate"],
                     "min_live": s["l1"]}]},
@@ -1297,7 +1298,8 @@ class Run:
         s = self.cfg["settings"]
         keys = [f"b{i:05d}" for i in range(s["m_delete"])]  # the oldest fill keys
         tl["deletes_planned"] = len(keys)
-        r = self.run_step({"kind": "delete", "keys": keys, "rate": 20, "stage": "5"}, deadline)
+        r = self.run_step({"kind": "delete", "keys": keys, "rate": c3.step_rate(self.cfg, "m"), "stage": "5"},
+                          deadline)
         if not r or self._stopped("5"):
             return False
         counts = r.get("counts", {})
@@ -1684,7 +1686,8 @@ class Run:
         try:
             s = self.cfg["settings"]
             keys = self.c.stage4_keys() + [f"b{i:05d}" for i in range(s["d1"], s["l0"] - s["l1"])]
-            if not self.run_step({"kind": "delete", "keys": keys, "rate": 20, "stage": "5"}, deadline) \
+            if not self.run_step({"kind": "delete", "keys": keys, "rate": c3.step_rate(self.cfg, "drain"),
+                                  "stage": "5"}, deadline) \
                     or self._stopped("5"):
                 return False
             dels_done = self.clock.monotonic()
@@ -1748,7 +1751,8 @@ class Run:
         # C2's deletes): stage 6 starts at L1 (plan §7: within 5 % of it).
         probes = sorted(set(ledger_mod.acknowledged(records, "PUT", stage="5")) - {BASE_KEY})
         tl["probe_keys_deleted"] = len(probes)
-        if probes and not self.run_step({"kind": "delete", "keys": probes, "rate": 20, "stage": "5-tail"},
+        if probes and not self.run_step({"kind": "delete", "keys": probes, "rate": c3.step_rate(self.cfg, "drain"),
+                                         "stage": "5-tail"},
                                         deadline):
             return False
         return True
@@ -2301,6 +2305,11 @@ def main(argv=None, now=None, cluster_factory=None):
         # third campaign's: and the collection of its evidence).
         duration = (min(run_max_s(cfg), cfg["limits"]["run_seconds"]) + DRAIN_OBSERVE_S
                     + (collect_kw.get("deadline_s", COLLECT_S) if third else 0)) if a.command == "run" else 0
+        # r110-l's runs start in D19's hours only and end before the next
+        # stall (r110-l-plan.md §2).
+        why = c3.start_problem(cfg["run_id"], now, duration) if a.command == "run" else None
+        if why:
+            raise NotApproved(why)
         approval = check_approval(a.approval, sha, a.command, now, duration,
                                   campaign=(cfg, a.evidence) if campaign else None,
                                   tools_tree=tools["tree"] if tools else None)
