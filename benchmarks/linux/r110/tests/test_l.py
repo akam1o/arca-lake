@@ -445,7 +445,7 @@ class Approval(Base):
 
     def test_lcap1_names_the_accounting_and_the_closure(self):
         cfg = self.cfg("cap1")
-        good = self.approval(cfg)
+        good = self.approval(cfg, pre_lcap1_record="/x", pre_lcap1_record_sha256="0" * 64)
         self.assertEqual((good["campaign_run"], good["kind"]), ("lcap1", c3.CAP))
         c3.check_approval(good, cfg, self.tools)
         for field in ("cohort_accounting", "cohort_closure"):
@@ -464,12 +464,14 @@ class Slots(Base):
         self.done("m1", c3.COMPLETE)
         self.refused(self.cfg("m2"), "m2 only after an M1 recorded as not Complete")
 
-    def test_lcap1_and_l1_never_claimed_yet(self):
+    def test_lcap1_on_its_check_and_l1_never_claimed_yet(self):
         self.done("m1", c3.COMPLETE)
-        self.refused(self.cfg("cap1"), "L-T8")
+        # LCAP1 on the check before it (test_l_gate), here its record unread.
+        self.refused(self.cfg("cap1"), "the check before LCAP1: its record not read",
+                     pre_lcap1_record="/nonexistent/pre.json", pre_lcap1_record_sha256="0" * 64)
         # L1 even where its slot were free.
         with mock.patch.object(c3, "check_slot", lambda entries, rid, command, revised=False: 2):
-            self.refused(self.cfg("s1"), "L-T8", gate_record="/x", gate_record_sha256="0" * 64,
+            self.refused(self.cfg("s1"), "L-T8b", gate_record="/x", gate_record_sha256="0" * 64,
                          cap_result_sha256="0" * 64)
         self.assertEqual(list(self.by()), ["m1"])
 

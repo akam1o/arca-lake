@@ -149,15 +149,17 @@ RUN_ID7 = re.compile(r"r110-c7-(m[12]|cap[12]|s1)-([0-9]{8}T[0-9]{6}Z)")
 # refusal-first order and accounting with stage 4's D1 = 3/80 of R_b, the
 # closure on every CAP and S run, r110-c7's observation. Its run labels name
 # the kind of run as the earlier campaigns' do (``L_LABELS``), so that their
-# slot rules apply. Its values are L-T6's (``SCALE_L``); until its judgement
-# values (L-T13) and its gates (L-T8) are in the tools, no run of it is
-# configured or claimed (``L_PENDING``).
+# slot rules apply. Its values are L-T6's (``SCALE_L``); LCAP1's claim takes
+# the check before it (``check_pre_lcap1``, L-T8a); until its judgement
+# values (L-T13) and its gate after LCAP1 (L-T8b) are in the tools, no run
+# of it is configured, and L1 is never claimed (``L_PENDING``).
 CAMPAIGN_L = "r110-l"
 L_RECORD = "2026-12-25, L approved"
 RUN_ID_L = re.compile(r"r110-l-(lm[12]|lcap1|l1)-([0-9]{8}T[0-9]{6}Z)")
 L_LABELS = {"lm1": "m1", "lm2": "m2", "lcap1": "cap1", "l1": "s1"}
 L_MAX_RUNS = 4
-L_PENDING = "r110-l's judgement values (L-T13) and gates (L-T8) are not in these tools yet (r110-l-plan.md §7)"
+L_PENDING = ("r110-l's judgement values (L-T13) and its gate after LCAP1 (L-T8b) are not in these tools yet "
+             "(r110-l-plan.md §7)")
 RUN_IDS = {CAMPAIGN: RUN_ID, CAMPAIGN4: RUN_ID4, CAMPAIGN5: RUN_ID5, CAMPAIGN6: RUN_ID6, CAMPAIGN7: RUN_ID7,
            CAMPAIGN_L: RUN_ID_L}
 # The campaigns with their own M, up to two CAPs and S1 (r110-c5's slots;
@@ -1278,6 +1280,13 @@ def check_approval(a, cfg, tools_tree):
                           "CAP2's result and the gate's record")
     elif any(x in a for x in GATE_FIELDS):
         raise Refused(f"{', '.join(GATE_FIELDS)}: S1's approval fields only")
+    if camp == CAMPAIGN_L and lb == "cap1":
+        if not (re.fullmatch(r"[0-9a-f]{64}", str(a.get("pre_lcap1_record_sha256", "")))
+                and isinstance(a.get("pre_lcap1_record"), str) and os.path.isabs(a["pre_lcap1_record"])):
+            raise Refused("pre_lcap1_record (absolute path), pre_lcap1_record_sha256: LCAP1's approval names the "
+                          "record of the check before it (r110-l-plan.md §5)")
+    elif any(x in a for x in PRE_FIELDS):
+        raise Refused(f"{', '.join(PRE_FIELDS)}: r110-l's LCAP1's approval fields only")
     b = cfg["binary"]
     if b.get("kind") == candidate.KIND:
         # Candidate H (§3, §15): the approval names the same binary and its
@@ -1596,6 +1605,9 @@ def verdict(entries, run_id):
 
 
 GATE_FIELDS = ("cap_result_sha256", "gate_record", "gate_record_sha256")
+# r110-l's LCAP1: its approval names the record of the check before it
+# (r110-l-plan.md §5; ``check_pre_lcap1``).
+PRE_FIELDS = ("pre_lcap1_record", "pre_lcap1_record_sha256")
 
 
 def check_gate(entries, approval, run_id, cfg):
@@ -1691,6 +1703,49 @@ def check_gate(entries, approval, run_id, cfg):
     for k, v in want.items():
         if again.get(k) != v:
             raise Refused(f"the gate computed again: its {k} is not the ledger's or the pin's")
+
+
+def check_pre_lcap1(entries, approval, run_id, cfg):
+    """r110-l's LCAP1 (r110-l-plan.md §5): the approval's record of the
+    check before LCAP1 (``gate.evaluate_pre``) read again, its sha256 the
+    approval's, its verdict ``MET`` with every row passed, naming this run,
+    its configuration and the ledger's Complete LM (M2's when it ran) with
+    its recorded result digest; and its rows and verdict exactly those
+    computed again now from that LM's evidence directory and this
+    configuration. Raises ``Refused``."""
+    from . import gate
+    rs = runs(entries)
+    by = {r["label"]: rid for rid, r in rs.items()}
+    m = c5_m(entries, by)
+    m_sha = next((e["result_sha256"] for e in reversed(entries) if e["event"] == "verdict" and e["run_id"] == m), None)
+    if m is None or verdict(entries, m) != COMPLETE or m_sha is None:
+        raise Refused("the check before LCAP1 takes a Complete LM of the campaign")
+    try:
+        with open(approval["pre_lcap1_record"], "rb") as f:
+            raw = f.read()
+        rec = json.loads(raw)
+    except (OSError, ValueError, KeyError) as e:
+        raise Refused(f"the check before LCAP1: its record not read: {e}") from None
+    if _sha(raw) != approval.get("pre_lcap1_record_sha256"):
+        raise Refused("pre_lcap1_record_sha256: the record differs from the approved one")
+    rows = rec.get("rows") if isinstance(rec, dict) else None
+    if not isinstance(rows, list) or [r.get("n") if isinstance(r, dict) else None for r in rows] != list(gate.PRE_ORDER) \
+            or any(r.get("result") != "PASS" for r in rows) or rec.get("verdict") != "MET" \
+            or rec.get("gate") != gate.PRE_LCAP1:
+        raise Refused(f"the check before LCAP1 is not met (every one of its rows {', '.join(gate.PRE_ORDER)} PASS)")
+    for k, v in (("lcap1_run_id", run_id), ("lcap1_config_sha256", approval.get("config_sha256")), ("m_run_id", m),
+                 ("m_result_sha256", m_sha)):
+        if v is None or rec.get(k) != v:
+            raise Refused(f"the check before LCAP1: its record's {k} is not this run's, its configuration's or the "
+                          "ledger's")
+    try:
+        again = gate.evaluate_pre(rs[m]["evidence_dir"], cfg, approval["config_sha256"])
+    except Exception as e:  # noqa: BLE001 - anything not recomputed is not met
+        raise Refused(f"the check before LCAP1 not computed again from LM's evidence: {type(e).__name__}: {e}"[:300]) \
+            from None
+    norm = lambda x: json.loads(json.dumps(x, sort_keys=True, default=str))  # noqa: E731
+    if norm(again) != norm(rec):
+        raise Refused("the check before LCAP1's record differs from the check computed again from LM's evidence")
 
 
 def check_slot(entries, run_id, command, revised=False):
@@ -1990,10 +2045,12 @@ def claim(cfg, command, approval, tools_tree, approval_sha256, now_iso, evidence
         lb = label(rid)
         if campaign_of(rid) == CAMPAIGN4:
             check_inherited_m(cfg)
-        if campaign_of(rid) == CAMPAIGN_L and kind(rid) in S_KINDS:
-            # The check before LCAP1 and the gate after it (r110-l-plan.md §5)
-            # are L-T8's: until then neither LCAP1 nor L1 is claimed.
+        if campaign_of(rid) == CAMPAIGN_L and lb == "s1":
+            # The gate after LCAP1 (r110-l-plan.md §5) is L-T8b's: until then
+            # L1 is never claimed.
             raise Refused(L_PENDING)
+        if campaign_of(rid) == CAMPAIGN_L and lb == "cap1":
+            check_pre_lcap1(entries, approval, rid, cfg)
         if campaign_of(rid) in OWN_M and kind(rid) == CAP:
             check_c5_scale(entries, cfg)
         if campaign_of(rid) in C6_RULES and lb == "cap2":

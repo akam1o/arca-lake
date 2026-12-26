@@ -2127,7 +2127,26 @@ class Run:
                 self.result.setdefault("missing", []).append("evidence: " + "; ".join(self.ev.failures)[:300])
         if self.tl.get("binary"):
             self.result["binary"] = self.tl["binary"]
+        if c3.campaign_of(self.cfg["run_id"]) == c3.CAMPAIGN_L:
+            # Read by the check before LCAP1 (r110-l-plan.md §5): after the
+            # judge, so with its reading of the evidence.
+            self.result["operator_memory"] = operator_memory((self.tl.get("final_stops") or {}).get("stop_watchdog"))
         self.ev.save("result.json", self.result)
+
+
+def operator_memory(watchdog, rusage=None):
+    """The operator's peak memory so far (r110-l-plan.md §5, the operator's
+    row): this process's peak RSS and its largest waited-for child's (the
+    watchdog among them), summed; ``bytes`` None unless the watchdog was
+    stopped and waited for (its peak then counted)."""
+    import resource
+    get = rusage or resource.getrusage
+    unit = 1 if sys.platform == "darwin" else 1024  # ru_maxrss: bytes on macOS, KiB on Linux
+    own = get(resource.RUSAGE_SELF).ru_maxrss * unit
+    kids = get(resource.RUSAGE_CHILDREN).ru_maxrss * unit
+    waited = isinstance(watchdog, dict) and watchdog.get("verdict") == "stopped"
+    return {"driver_peak_rss_bytes": own, "children_peak_rss_bytes": kids, "watchdog": watchdog,
+            "bytes": own + kids if waited else None}
 
 
 def m9(man, ledger, samples, n_targets):
