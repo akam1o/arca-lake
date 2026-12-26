@@ -569,14 +569,9 @@ class Operator(Base):
         """A run's result.json (here an LM stopped early on the M fake) names
         the operator's memory; another campaign's does not."""
         small = dict(c3.SCALE_L, m_settings=dict(c3.M_SETTINGS), m_max=(20_000, 10_000, 20_000))
-        real = c3.validate
-
-        def past_pending(cfg, error):
-            real(cfg, lambda t: error(t) if t != c3.L_PENDING else None)
         got = {}
         for name in ("l", "c3"):
-            with mock.patch.dict(c3.SCALES, {c3.CAMPAIGN_L: small}), mock.patch.object(c3, "SCALE_L", small), \
-                    mock.patch.object(c3, "validate", past_pending):
+            with mock.patch.dict(c3.SCALES, {c3.CAMPAIGN_L: small}), mock.patch.object(c3, "SCALE_L", small):
                 raw = tl.to_l(t3.m_cfg(tl.l_id("lm1"))) if name == "l" else t3.m_cfg()
                 raw.update(local_dir=os.path.join(self.tmp.name, f"op-{name}"),
                            **({"campaign": c3.CAMPAIGN_L} if name == "l" else {}))

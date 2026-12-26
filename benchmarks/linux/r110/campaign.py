@@ -151,14 +151,18 @@ RUN_ID7 = re.compile(r"r110-c7-(m[12]|cap[12]|s1)-([0-9]{8}T[0-9]{6}Z)")
 # the kind of run as the earlier campaigns' do (``L_LABELS``), so that their
 # slot rules apply. Its values are L-T6's (``SCALE_L``); LCAP1's claim takes
 # the check before it (``check_pre_lcap1``), L1's the gate after LCAP1
-# (``check_gate_l``); until its judgement values (L-T13) are in the tools,
-# no run of it is configured (``L_PENDING``).
+# (``check_gate_l``); its judgement values state the 8 GiB allotment at S's
+# absolute limits (L-T13, ``judge.L_JUDGEMENT``).
 CAMPAIGN_L = "r110-l"
 L_RECORD = "2026-12-25, L approved"
 RUN_ID_L = re.compile(r"r110-l-(lm[12]|lcap1|l1)-([0-9]{8}T[0-9]{6}Z)")
 L_LABELS = {"lm1": "m1", "lm2": "m2", "lcap1": "cap1", "l1": "s1"}
 L_MAX_RUNS = 4
-L_PENDING = "r110-l's judgement values (L-T13) are not in these tools yet (r110-l-plan.md §7)"
+# D20 (r110-l-plan.md §2): the published v0.4.0 archive r110-c7's S1 Passed
+# on, and the binary in it (r110-next-plan.md §15, 2026-12-20).
+L_BINARY = {"kind": "published-archive", "commit": "ec27c6e578304913933375c957ae3b49b20dd2f2",
+            "sha256": "81f9a528e95672063998918b5ee2982d19129e076b677f172de06c6ac395a948",
+            "archive_sha256": "8677a633102f3b453baf6c781217460626df2740fb10001adf0268ad1bdbd312"}
 RUN_IDS = {CAMPAIGN: RUN_ID, CAMPAIGN4: RUN_ID4, CAMPAIGN5: RUN_ID5, CAMPAIGN6: RUN_ID6, CAMPAIGN7: RUN_ID7,
            CAMPAIGN_L: RUN_ID_L}
 # The campaigns with their own M, up to two CAPs and S1 (r110-c5's slots;
@@ -1129,6 +1133,13 @@ def validate(cfg, error):
     j = cfg["judgement"]
     if j.get("shard_bytes_per_object") != want_j["shard_bytes_per_object"]:
         error(f"judgement.shard_bytes_per_object: {want_j['shard_bytes_per_object']} (§12.1), stated")
+    if campaign_of(rid) == CAMPAIGN_L:
+        # D11 (r110-l-plan.md §7, L-T13): the 8 GiB allotment judged at S's
+        # absolute limits, both stated.
+        want_j.update(judge.L_JUDGEMENT)
+        for name, v in judge.L_JUDGEMENT.items():
+            if j.get(name) != v:
+                error(f"judgement.{name}: {v} (r110-l-plan.md D11), stated")
     for name, v in j.items():
         if want_j.get(name) != v:
             error(f"judgement value {name}={v}: the plan's is {want_j.get(name)}")
@@ -1171,15 +1182,18 @@ def validate(cfg, error):
               f"({cap})")
     if campaign_of(rid) == CAMPAIGN_L:
         _validate_l(cfg, k, error)
-        error(L_PENDING)
 
 
 def _validate_l(cfg, k, error):
-    """r110-l's own (r110-l-plan.md §6, §7 L-T6): the private FoundationDB's
-    memory and cache pinned, its trace limit (LM's r110-c7's, LCAP1's and
-    L1's the configuration's, within ``FDB_MAX_LOGS_RANGE``), and the
-    planned attempts within the approved limit."""
+    """r110-l's own (r110-l-plan.md §6, §7 L-T6): D20's binary
+    (``L_BINARY``), the private FoundationDB's memory and cache pinned, its
+    trace limit (LM's r110-c7's, LCAP1's and L1's the configuration's,
+    within ``FDB_MAX_LOGS_RANGE``), and the planned attempts within the
+    approved limit."""
     from . import remote
+    for name, v in L_BINARY.items():
+        if cfg["binary"].get(name) != v:
+            error(f"binary.{name}: {v} (D20, r110-l-plan.md §2)")
     for name, v in SCALE_L["fdb"].items():
         if cfg.get(name) != v:
             error(f"{name}: {v} (r110-l-plan.md §6)")

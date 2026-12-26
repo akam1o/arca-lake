@@ -5044,3 +5044,58 @@ judging rule, value, gate row or record of any campaign changes.
    fallback to a snapshot before the stream pinned tighter; the pin's
    limits and the values printed at the cap stated in its docstring; C2's
    entry changes the cap's value only).
+
+### 2026-12-26, L-T13: r110-l's judgement values at 8 GiB; r110-l configured (no run)
+
+[r110-l-plan.md](r110-l-plan.md) D11 and §7, L-T13
+([r110-l-design.md](r110-l-design.md) §5.4). No judging rule, value, gate
+row or record of any other campaign changes.
+
+1. **D11 in the judge** (`judge.LIMITS_BASIS`, `judge.L_JUDGEMENT`,
+   `judge.limits_basis`): C4's and C2's fractions are taken of S's 1 GiB.
+   r110-l's judgement states the 8 GiB allotment and that basis
+   (`allotment_bytes` 8 GiB, `limits_basis_bytes` 1 GiB); S's states
+   neither (1 GiB, no basis); the judge (`judge`, `judge_m`, `c4`, `c2`)
+   refuses any other combination. At L: C4 10.7 MB/h and 107 MB per node
+   (not 85.9 MB/h and 859 MB); C2's reclaimable within max(2 segments,
+   10 % of the node's allocated bytes up to 1 GiB), that is 2 segments
+   (134 MB), S's limit (S's allocated bytes are within 1 GiB). S's C2 is
+   unchanged: 10 % of the allocated bytes as sampled.
+2. **The configuration** (`campaign.validate`): every r110-l run states
+   both values (refused otherwise); another campaign's stating either is
+   refused as before. `L_PENDING` is removed: r110-l's configurations
+   validate.
+3. **D20 in the tools** (`campaign.L_BINARY`, beyond L-T13's text): every
+   r110-l run's binary is D20's, the published v0.4.0 archive (sha256
+   `8677a633…d312`), its binary (`81f9a528…a948`) and commit `ec27c6e5…`
+   (§15 2026-12-20). r110-c6 and r110-c7 pinned it by their approvals
+   only; without `L_PENDING` an r110-l configuration of any binary would
+   have validated, and `build-candidate` (no approval) builds an
+   unpublished candidate on the load host.
+4. **Still no host contact without an approval**: `check` is offline;
+   `preflight`, `run`, `collect` and `teardown` stop at the approval;
+   `init-ledger`, `close` and `repair-orphan-sidecar` are local;
+   `rejudge` is r110-c6's CAP only; `build-candidate` refuses D20's
+   archive. No host is contacted until the tools are pinned at a merged
+   commit and r110-l-plan.md §8's preconditions hold.
+5. **Tests** (`tests/test_l.py`): every run validates with the values;
+   each value missing or changed, and either value in another campaign,
+   refused; D20's binary only; C4 and C2 at S's bytes with 8 GiB-scale
+   nodes (each case also at S's values, unchanged); every other
+   combination refused by each entry point; no command reaching a host
+   unapproved, each refusal's reason checked. The tests that expected
+   `L_PENDING` now expect each configuration to validate. The D19 check
+   asked with the whole run's duration, now tested directly: since L-T9
+   capped the deadline at 5,400 s no command line can show it, and its
+   mutation entry had survived. Mutation entries for each; every
+   `test_l` and `test_l_gate` entry run again (all killed but that one,
+   now killed).
+6. **Reviewed independently once:** no blocking finding (D11 exact; nothing
+   else in the tools scales with the allotment to loosen a judgement; no
+   path to a host opened; the D20 pin consistent with the published
+   archive's other checks). The should-fix finding (this entry) and the
+   NITs addressed (C2's code and comment; `judge_m` refusing too; the two
+   8 GiB values pinned equal; each command's refusal reason checked). The
+   reviewer notes that `min(allocated, 1 GiB)` never decides at L (the
+   limit is 2 segments either way); kept as the plan's formula, with no
+   mutation entry for it.
