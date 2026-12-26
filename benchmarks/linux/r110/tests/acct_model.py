@@ -64,8 +64,13 @@ class Model:
     """Build a run with the load methods, then ``run(until)``."""
 
     def __init__(self, seed=0, reclaim_pass_s=1.0, reconcile_pass_s=2.0, gc_pass_s=1.0, read_s=(0.01, 1.0),
-                 rc_retires=True):
+                 rc_retires=True, snapshot_cap=None, snapshot_check=None):
         self.rng = random.Random(seed)
+        # The snapshot as H counts it (``ops::gc::queue_counts``; L-T10): each
+        # range up to ``snapshot_cap`` (truncated above it), the shardless
+        # generations among the first ``snapshot_check`` of the queue only;
+        # None: uncapped.
+        self.snapshot_cap, self.snapshot_check = snapshot_cap, snapshot_check
         # Whether a reconciliation removal retires a record the reclaim then
         # counts (False: it removes a shard with no live record, as r110-c6
         # CAP1's 31 removals behaved).
@@ -250,13 +255,21 @@ class Model:
             else:
                 # Generations whose write has begun by now (the load's are
                 # built ahead of their time).
-                q = sum(1 for g in self.gens.values() if g.state == "retiring")
+                queue = sorted((g for g in self.gens.values() if g.state == "retiring"),
+                               key=lambda g: (g.retired, g.gid))
+                q = len(queue)
                 # Retired with no chunk record (nothing appended): GC
                 # retires no record of theirs.
-                sl = sum(1 for g in self.gens.values() if g.state == "retiring" and not (g.appended and g.nodes))
+                checked = queue if self.snapshot_check is None else queue[:min(self.snapshot_check,
+                                                                              self.snapshot_cap or q)]
+                sl = sum(1 for g in checked if not (g.appended and g.nodes))
                 p = sum(1 for g in self.gens.values() if g.state == "pending" and g.born <= self.now)
-                self.snapshot = {"retired": q, "pending": p, "shardless": sl, "truncated": 0, "started": self.now - 0.01,
-                                 "finished": self.now}
+                cap = self.snapshot_cap
+                trunc = int(cap is not None and (q > cap or p > cap))
+                if cap is not None:
+                    q, p = min(q, cap), min(p, cap)
+                self.snapshot = {"retired": q, "pending": p, "shardless": sl, "truncated": trunc,
+                                 "started": self.now - 0.01, "finished": self.now}
             self.running["gc"] = 0.0
         self._later(t + self.gc_pass_s, end)
 

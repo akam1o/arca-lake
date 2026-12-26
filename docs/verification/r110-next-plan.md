@@ -4982,3 +4982,65 @@ run changes; no other campaign's value, gate row or record changes.
    takes in D19's window; S's T4 entry renamed for its floor). This entry
    records the decisions, as the reviewer asked; the trace treatment of
    (b) and (c) above is the one implemented.
+
+### 2026-12-26, L-T10: the GC snapshot and the backlog gauge at L's sizes (no run)
+
+[r110-l-plan.md](r110-l-plan.md) §7, L-T10 ([r110-l-design.md](r110-l-design.md)
+§5.5, "Two product limits"). No tool's code changes; tests only. No
+judging rule, value, gate row or record of any campaign changes.
+
+1. **H's limits** (`crates/controller/src/process.rs`,
+   `crates/metadata/src/ops/gc.rs`; the same in v0.4.0, D20's candidate):
+   the GC snapshot counts each range (retired, pending) up to 10,000, the
+   counts clamped there and `truncated` set above it, the shardless
+   generations among the first 256 of the queue only (a lower bound); the
+   backlog gauge counts up to 200,000 retired entries, exact below it, a
+   lower bound at it, with no exported sign that it was reached. At L a
+   steady delete rate before a base holds about 60,000 entries in their
+   600 s grace (D1 and stage 5 at 100/s), so snapshots there are truncated.
+2. **What the tools already do** (read again for L-T10):
+   - **Bases on an untruncated snapshot**: the cohort accounting takes only
+     the leader's snapshots not truncated (`accounting.Bound`); a base takes
+     any earlier one finished before it, the events and failures since it
+     subtracted, so an older snapshot only lowers the bound, never raises
+     it; with none, no bound (not evaluable). The M points'
+     `driver._snapshot_quiet` (r110-l among `OWN_M`) needs a snapshot read
+     after the wait with nothing retired or pending and not truncated. The
+     shardless count, a lower bound, subtracts less.
+   - **The gauge as a lower bound**: every read of
+     `arca_controller_gc_backlog` is a test against 0 (the driver's quiet
+     point, `campaign.derive_r_b`'s M points, a CAP base, the judge's C1a,
+     C1b and C2), which the cap leaves exact; a value at the cap is never
+     read as a quantity (C2 only reports it).
+   - So L-T10 needs no change of the tools at O1's placement and S's stage
+     shape (the bases follow quiet points); whether H's 10,000 cap is
+     raised stays D9 (kept).
+3. **Tests**: the accounting model (`tests/acct_model.py`) counts its
+   snapshot as H does when asked (each range clamped to a cap, truncated
+   above it, the shardless generations among the first of the queue
+   only; off by default, every earlier test unchanged);
+   `test_accounting.SnapshotCap` at a cap of 100 (the model's scale):
+   streams of deletes truncating the snapshots before the base, up to it
+   and through the whole run, and shardless failures beyond the check:
+   never above the truth, no truncated snapshot ever taken (with one
+   taken, the bound rises above the truth: 813 records counted where none
+   was reclaimed); `test_l.GcLimits` pins H's caps and clamping from its
+   source and every read of the gauge to its test against 0 (a product
+   change of either, or another read, fails it and needs this reviewed
+   again); each site's own test with the gauge at exactly 200,000 (the
+   driver's stage-3 wait, a CAP base, C2's baseline, an M point). Mutation
+   entries: the gauge at its cap read as quiet at each of the four sites,
+   each killed by its site's test; every existing cohort-accounting entry
+   run again with the new tests (all killed).
+4. **Reviewed independently once:** the finding confirmed (no tool
+   change needed; no place where a truncated snapshot or the gauge as a
+   quantity could matter at L's sizes; the model's snapshot as H's
+   `queue_counts`); the reviewer notes the gauge can reach its cap at L
+   (GC at 44–80 generations/s against 100 deletes/s, a stage-5 backlog of
+   about 150,000–420,000), which tests against 0 read exactly. Its
+   should-fix finding addressed (three of the four mutation entries were
+   killed only by the source pin: each now by a behaviour test at
+   200,000), and the NITs (the model's shardless check exercised; the
+   fallback to a snapshot before the stream pinned tighter; the pin's
+   limits and the values printed at the cap stated in its docstring; C2's
+   entry changes the cap's value only).

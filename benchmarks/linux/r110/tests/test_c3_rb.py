@@ -275,6 +275,10 @@ class Derivation(unittest.TestCase):
         samples[-1]["values"]["arca_controller_gc_backlog"]["value"] = 3
         with self.assertRaisesRegex(c3.Underived, "GC backlog"):
             c3.derive_r_b(self.cfg, tl, samples, res)
+        # At H's cap (L-T10: at least 200,000, never empty).
+        samples[-1]["values"]["arca_controller_gc_backlog"]["value"] = 200_000
+        with self.assertRaisesRegex(c3.Underived, "GC backlog"):
+            c3.derive_r_b(self.cfg, tl, samples, res)
 
     def test_the_smokes_objects_before_point_0(self):
         # Records left before point 0 count on the node (the reserve holds

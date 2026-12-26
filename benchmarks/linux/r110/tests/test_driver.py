@@ -497,6 +497,12 @@ class Engine(EngineBase):
         self.assertEqual((c.steps, res["stop"]["stage"]), ([], "1"))
 
     def test_a_stage_that_never_meets_its_exit_ends_at_its_maximum(self):
+        # The gauge at H's cap too (L-T10: at least 200,000, never quiet).
+        c = FakeCluster(self.cfg, common.FakeClock())
+        c.backlog = 200_000
+        ev = driver.Evidence(os.path.join(self.dir, "evidence-cap"), self.cfg["run_id"])
+        res = driver.Run(self.cfg, c, ev, c.clock, poll_s=15).execute()
+        self.assertEqual((res["stop"]["reason"], res["stop"]["stage"]), ("stage-exit", "3"))
         c = FakeCluster(self.cfg, self.clock)
         c.backlog = 5  # stage 3 waits for 0
         res, ev = self.go(c)
@@ -796,6 +802,8 @@ class C2(unittest.TestCase):
     def test_d1_not_finished_at_the_baseline_is_inconclusive(self):
         self.assertEqual(self.c2(d1_pending=True)["outcome"], judge.INCONCLUSIVE)
         self.assertEqual(self.c2(gc_backlog=3)["outcome"], judge.INCONCLUSIVE)
+        # The gauge at H's cap (L-T10): at least 200,000, never quiet.
+        self.assertEqual(self.c2(gc_backlog=200_000)["outcome"], judge.INCONCLUSIVE)
 
     def test_probe_puts_raise_the_bar_for_available(self):
         """Available up by exactly half the decrease passes without probes
