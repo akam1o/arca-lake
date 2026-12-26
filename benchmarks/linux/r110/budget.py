@@ -62,6 +62,12 @@ CEILINGS = {
                   "max_body_bytes": 256 << 20, "max_live": 20_000, "run_seconds": 4 * 3600},
     "r110-c3-s": {"rate_per_s": 20.0, "burst": 5, "concurrency": 4, "max_attempts": 500_000,
                   "max_body_bytes": 1 << 30, "max_live": 138_000, "run_seconds": 15 * 3600},
+    # R-110's step L (docs/verification/r110-l-plan.md §3, §4; LM's bytes the
+    # maintainer's decision of 2026-12-26): LM, and LCAP1 and L1.
+    "r110-l-m": {"rate_per_s": 100.0, "burst": 25, "concurrency": 32, "max_attempts": 600_000,
+                 "max_body_bytes": 1 << 30, "max_live": 200_000, "run_seconds": 6 * 3600},
+    "r110-l-s": {"rate_per_s": 100.0, "burst": 25, "concurrency": 32, "max_attempts": 3_900_000,
+                 "max_body_bytes": 2 << 30, "max_live": 1_320_000, "run_seconds": 20 * 3600},
     # A rehearsal of M's stages (r110-next-plan.md §13.1, §15 "Rehearsal of
     # M's stages"): the host-smoke envelope, never a run of the campaign.
     "r110-rh-m": {"rate_per_s": 20.0, "burst": 5, "concurrency": 4, "max_attempts": 2_000,

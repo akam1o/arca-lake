@@ -4679,3 +4679,75 @@ verdict changes: every helper gives what it gave, on the same records.
    `churn_windows` and `hold_ledger_complete`, pairs recorded twice and
    irregular records in the tests), and two mutation entries that could
    not change a result (memory only) removed.
+
+### 2026-12-26, L-T6: r110-l's values in the tools (no run)
+
+[r110-l-plan.md](r110-l-plan.md) §7, L-T6, with LM's values the plan left
+open decided by the maintainer on 2026-12-26: r110-c3's M ten times (fill1
+99,999, fill2 100,000, bulk deletes 70,000, churn 600 s; at most 2 × 10⁵
+objects, 10⁵ deletes and a live set of 2 × 10⁵), its logical bytes at most
+1 GiB (planned about 0.21 GB), L's stage maxima under its 6 h, every one of
+its steps at 100/s. No value of another campaign moves; no judging rule
+changes (C4's and C2's values at 8 GiB are L-T13's).
+
+1. **Keyed by campaign** (`campaign.SCALES`, `scale`): r110-l's settings
+   (the allotment 8 GiB), the re-approval band [850,000, 1,100,000], the
+   fractions' ceilings at R_b 1.1 × 10⁶ (L0 660,000, D1 41,250, stage 4
+   660,000, L1 330,000, live set 1,320,000), LM's work and maxima, the stage
+   maxima (r110-l-design.md §5.3: 30, 30, 180, 330, 300, 100 and 390 min),
+   the run maxima (LM 6 h, LCAP1 and L1 20 h), the test directories'
+   extra (8 GiB: 46 GiB with the four allotments and the 6 GiB
+   FoundationDB cap) and the steps' rates; every other campaign keeps
+   r110-next-plan.md's (`SCALE_S`).
+2. **The budget's limits** (`budget.CEILINGS`): `r110-l-m` (100/s, burst
+   25, concurrency 32, 6 × 10⁵ attempts, 1 GiB, live set 2 × 10⁵, 6 h) and
+   `r110-l-s` for LCAP1 and L1 (100/s, burst 25, concurrency 32, 3.9 × 10⁶
+   attempts, 2 GiB, live set 1.32 × 10⁶, 20 h).
+3. **The steps' rates**, until now literals of the driver: r110-l's stage 3
+   fill, stage 4's D1 and stage 5's deletes at 100/s, the fill to the
+   refusal at 50/s, LM's steps at 100/s; every other campaign's as before
+   (20/s and 10/s).
+4. **The private FoundationDB**: r110-l's configurations pin
+   `fdb_memory` 3GiB and `fdb_cache_memory` 1GiB (§6). Its trace limit:
+   LM's r110-c7's 2GiB; LCAP1's and L1's the configuration's
+   `fdb_max_logs`, from 2GiB to 6 GiB and never above the configuration's
+   FoundationDB directory cap, never on LM;
+   whether it holds the whole run's traces at LM's M7 with the data in the
+   cap is the gate's before LCAP1 (§5, row 6; L-T8).
+5. **D19's hours**: the driver refuses `run` of an r110-l run outside
+   06:45Z to 08:30Z (both ends included), or whose maximum, drain and
+   collection (with the command line's collection deadline) would end after
+   06:30Z the next day, before the approval, the slot and any host
+   contact; the preflight is not limited.
+6. **The attempt model** (r110-l-design.md §5.2, `planned_attempts`): S's
+   and CAP's 3 L0 + 3 × stage 4's maximum − L1, plus the smoke (1,020), the
+   hold (3,600), the probes (360), the churn's PUTs, DELETEs and verified
+   deletes (3 × 27,000) and the baseline probe over the run's maximum (one
+   GET per 5 s); M's fills, deletes and every key verified with the same
+   fixed parts but the hold and the probes. At the planning R_b 1,023,400:
+   3,477,600 (the plan's 3.46 × 10⁶); at the band's top 3,730,380, within
+   3.9 × 10⁶ with about 4.5 % for retries; LM 484,340, within 6 × 10⁵. An
+   r110-l configuration whose limit is below its planned attempts is
+   refused.
+7. **Still refused**: every r110-l configuration, after all of the checks
+   above, with `L_PENDING` (now naming L-T13 and L-T8), and LCAP1's and
+   L1's claims and the gate as before (L-T8).
+8. **Tests** (`tests/test_l.py`): L's values at the planning R_b and the
+   band's ends; each value refused when it is not L's (the allotment, LM's
+   work, the fractions, the limits, the stage maxima, the test directories,
+   the FoundationDB's memory, cache and traces, the planned attempts); the
+   steps' rates of L and of r110-c7; D19's window and the driver's refusal;
+   the FoundationDB's command line. Mutation entries for each.
+9. **The guard and the sentinel** keep the data floor max(10 GiB, 20 %)
+   for `r110-l-m` and `r110-l-s` as for r110-c3's (`guard.FREE_FLOORS`).
+10. **Left to later changes**: the gate's S constants and CAP's row 11
+   limits (`cap.LIMITS`: 15 h, stage 5's 9,000 s) are L-T8's (LCAP1's row 11
+   is computed there, never with them); C4's and C2's values at 8 GiB
+   L-T13's; the collection's deadline and minimums and the evidence cap
+   L-T9's. The driver's "allotments plus 3 GiB" check is the 0.2.0
+   campaign's only and never applies to r110-l.
+11. **Reviewed independently once:** two blocking findings fixed (the
+   guard's floor for r110-l's limits; the rates of the deletes the driver
+   sends untested), the should-fix ones addressed (L's ceilings pinned by a
+   test, D19 with the run's end, the trace limit within the directory's
+   cap, row 11 recorded as L-T8's), one duplicated mutation entry removed.
