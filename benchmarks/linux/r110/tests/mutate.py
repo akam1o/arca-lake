@@ -1270,6 +1270,15 @@ muts = [
  ("L-T13: D20's binary not pinned", 'r110/campaign.py', '    for name, v in L_BINARY.items():\n        if cfg["binary"].get(name) != v:', '    for name, v in ():\n        if cfg["binary"].get(name) != v:', 'test_l'),
  ("L-T13: D20's archive not pinned", 'r110/campaign.py', '            "archive_sha256": "8677a633102f3b453baf6c781217460626df2740fb10001adf0268ad1bdbd312"}', '}', 'test_l'),
  ("L-T13: an unpublished candidate for L", 'r110/campaign.py', 'L_BINARY = {"kind": "published-archive", "commit"', 'L_BINARY = {"commit"', 'test_l'),
+ # L-T14: the ledger's group commit (LM1's fills at about 53/s).
+ ("L-T14: a write returning before its sync", 'r110/ledger.py', '            while self._synced < mine:', '            while False:', 'test_load'),
+ ("L-T14: a line not flushed before the sync", 'r110/ledger.py', '                self._f.write(line)\n                self._f.flush()\n            except', '                self._f.write(line)\n            except', 'test_load'),
+ ("L-T14: a failed sync not failing the writer", 'r110/ledger.py', '                if err is not None:\n                    self._failed', '                if False:\n                    self._failed', 'test_load'),
+ ("L-T14: a waiter going on after a failed sync", 'r110/ledger.py', '                if self._failed:\n                    raise LedgerFailure(self._failed)\n                if self._syncing:', '                if self._syncing:', 'test_load'),
+ ("L-T14: the syncs not shared", 'r110/ledger.py', '                self._syncing, upto = True, self._written', '                self._syncing, upto = True, mine', 'test_load'),
+ ("L-T14: two syncs at once", 'r110/ledger.py', '                if self._syncing:\n                    self._synced_cv.wait()\n                    continue', '                if False:\n                    self._synced_cv.wait()\n                    continue', 'test_load'),
+ ("L-T14: a success after a failure during the sync", 'r110/ledger.py', '            # a failure.\n            if self._failed:\n                raise LedgerFailure(self._failed)\n', '            # a failure.\n', 'test_load'),
+ ("L-T14: close not waiting for the sync", 'r110/ledger.py', '            while self._syncing:\n                self._synced_cv.wait()\n            try:\n                self._f.close()', '            try:\n                self._f.close()', 'test_load'),
 ]
 
 # Entries whose removal makes the code under test wait for ever: their

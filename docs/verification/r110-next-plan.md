@@ -5163,3 +5163,45 @@ preflight; only the operator's own areas under `~/r110-dev/` touched.
    Next per r110-l-plan.md §4: LM2 only after an LM1 not Complete, its
    approval naming LM1; LCAP1 only after an LM Complete. Nothing is run
    before the user decides.
+
+### 2026-12-28, L-T14: the load's ledger by group commit (no run)
+
+The user's decision of 2026-12-28 after LM1 (above): fix the ledger
+before LM2. LM1's fills ran at about 53/s against the step's 100/s: the
+load's ledger wrote, flushed and fsynced each record under one lock, so
+the 32 workers' fsyncs ran one at a time (two per operation). Each
+operation waited a median 0.19 s for its intent (p99 0.3 s; the request
+0.034 s; at stage 6's 5/s, 0.002 s). A simulation with LM1's fsync
+(9.4 ms, the request 34 ms, 32 workers) gives 44 ops/s before, 402 after.
+
+1. **The change** (`ledger.Ledger.write`): each line written and flushed
+   in order under the lock, as before (the file ends at a line's end when
+   the lock is free, as the verification's size read needs); the fsync
+   shared: one writer at a time syncs, outside the lock, every line
+   flushed before it began, and the others wait for a sync that covers
+   theirs. A write still returns only once its line is fsynced; a failed
+   sync or write fails every waiting and later write, and a write whose
+   line was made durable while the ledger failed fails too (never a
+   success after a failure); `close` waits for a sync in progress. A
+   killed process still leaves at most its last line torn; a crash of the
+   host or VM may lose the lines flushed but not yet synced (up to one per
+   writer), read as a clean prefix (module docstring).
+2. **No other change:** no judging rule, value, gate row or record of any
+   campaign; the records and their order as before. The tools' tree
+   changes for every campaign; r110-l's pin moves from `636b2e80` with a
+   `pin_changes` entry naming this record (the product and D20's binary
+   unchanged).
+3. **Tests** (`tests/test_load.py` `GroupCommit`): every write durable
+   before it returns, with 32 writers sharing syncs; one sync covering all
+   31 lines flushed during the first; one writer syncing each line; a
+   failed sync failing its writers and every later write; no success after
+   a failure during a sync; `close` waiting for the sync. Mutation entries
+   "L-T14: …" (8); every `ledger.py` entry (36) killed; the full suite
+   passes but the two known macOS-only `FinalStops` tests.
+4. **Reviewed independently once:** no blocking finding (the
+   condition/lock handling, the fsync outside the lock, the
+   verification's size read and the record order sound; nothing else in
+   the load serializes each operation below 100/s at 32 workers). The
+   should-fix findings addressed (no success after a failure; `close`'s
+   wait tested; the crash behaviour stated) and two NITs (the line built
+   outside the lock; a redundant wake-up removed).
