@@ -5205,3 +5205,31 @@ operation waited a median 0.19 s for its intent (p99 0.3 s; the request
    should-fix findings addressed (no success after a failure; `close`'s
    wait tested; the crash behaviour stated) and two NITs (the line built
    outside the lock; a redundant wake-up removed).
+
+### 2026-12-28, r110-l: before LM2 (record only)
+
+No run, no preflight; only the operator's own area on HOST_C touched.
+
+1. **Tools pinned again:** main `a6940c7b` (#268, L-T14, CI passing),
+   `tools_sha256`
+   `3caf90afbe3b93b49d9381ffa848d7f37b4e64b01c49d719ebfbe083d1109b0d`,
+   from a `git archive` of the commit in HOST_C's
+   `~/r110-dev/r110-l-operator/tools-a6940c7b`, checked by the wrapper
+   `run-driver-a6940c7b.sh` (LM1's, with the commit and pin changed). The
+   old pin `7ed01e63…` stays for LM1's record.
+2. **LM2** `r110-l-lm2-20261227T170603Z`: LM1's configuration with its
+   run ID and paths only (sha256 `86bb2ef0…6690`); `check` passed on
+   HOST_C. The approval (slot 2, anchor seq 4 `2f83fca3…d84f`, LM1's
+   verdict; window 2026-12-29 06:00Z to 2026-12-30 06:00Z; sha256
+   `4ed8a014…3457`) names LM1 in its `rerun` (cause: the probe's stop
+   during the shared storage's stall, the fills at about 53/s; change:
+   L-T14 only; hypothesis: the fills at 100/s, M4 measured, a stall can
+   still stop the run) and the tools' change in `pin_changes` (from
+   `7ed01e63…`, this section's L-T14 record). LM1's evidence holds the
+   same rerun record (`rerun-record.json`, sha256 `e434eed9…a985`), as
+   r110-c6 CAP1's did for CAP2. The approval checked offline by the
+   driver's function (inside and outside its window) and against the
+   ledger by the claim's own checks without writing it (anchor, slot 2,
+   the rerun record, the pin change; refused without `pin_changes`).
+   Written by the coordinator under the plan's approval, not a per-run
+   approval: the user confirms again before LM2's preflight and run.
