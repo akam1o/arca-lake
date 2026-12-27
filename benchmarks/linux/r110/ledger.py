@@ -7,6 +7,13 @@ is flushed and ``fsync``ed before the code it describes goes on (an
 read). A record that cannot be written raises ``LedgerFailure``; the load
 then stops (reason ``ledger-failure``) and sends nothing more.
 
+Concurrent writers share their fsyncs (L-T14, group commit): each line is
+written and flushed in order under the lock, and a writer returns once a
+sync begun after its flush has succeeded. A killed process leaves at most
+its last line torn (the flushes are serialized); a crash of the host or VM
+may lose the lines flushed but not yet synced (up to one per writer),
+which the reader takes as a clean prefix, as the filesystem keeps one.
+
 Records:
 
 - ``intent``: run, operation, attempt, key, op (PUT, DELETE, GET, LIST),
@@ -73,6 +80,15 @@ class Ledger:
         os.close(fd)
         self._f = opener(path, "a")
         self._op = 0
+        # Group commit (L-T14): each line written and flushed under the
+        # lock (the file always ends at a line's end when it is free), its
+        # fsync shared. One writer at a time syncs every line flushed before
+        # it began, outside the lock; the others wait for a sync that covers
+        # theirs. ``_written`` counts the lines flushed, ``_synced`` those
+        # made durable.
+        self._synced_cv = threading.Condition(self._lock)
+        self._written = self._synced = 0
+        self._syncing = False
 
     def next_operation(self):
         with self._lock:
@@ -80,22 +96,51 @@ class Ledger:
             return self._op
 
     def write(self, rec):
-        """Append ``rec`` durably, or raise ``LedgerFailure`` (and keep
-        failing: a ledger that failed once is not written again)."""
-        rec = dict(rec, run=self.run_id)
+        """Append ``rec`` durably (fsynced before it returns), or raise
+        ``LedgerFailure`` (and keep failing: a ledger that failed once is not
+        written again)."""
+        line = _line(dict(rec, run=self.run_id))
         with self._lock:
             if self._failed:
                 raise LedgerFailure(self._failed)
             try:
-                self._f.write(_line(rec))
+                self._f.write(line)
                 self._f.flush()
-                os.fsync(self._f.fileno())
             except (OSError, ValueError) as e:
                 self._failed = f"ledger write failed: {e}"
                 raise LedgerFailure(self._failed) from e
+            self._written += 1
+            mine = self._written
+            while self._synced < mine:
+                if self._failed:
+                    raise LedgerFailure(self._failed)
+                if self._syncing:
+                    self._synced_cv.wait()
+                    continue
+                self._syncing, upto = True, self._written
+                self._lock.release()
+                try:
+                    os.fsync(self._f.fileno())
+                    err = None
+                except (OSError, ValueError) as e:
+                    err = e
+                finally:
+                    self._lock.acquire()
+                    self._syncing = False
+                    self._synced_cv.notify_all()
+                if err is not None:
+                    self._failed = f"ledger write failed: {err}"
+                    raise LedgerFailure(self._failed) from err
+                self._synced = max(self._synced, upto)
+            # Durable, but the ledger failed meanwhile: never a success after
+            # a failure.
+            if self._failed:
+                raise LedgerFailure(self._failed)
 
     def close(self):
         with self._lock:
+            while self._syncing:
+                self._synced_cv.wait()
             try:
                 self._f.close()
             except OSError:

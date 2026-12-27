@@ -485,6 +485,158 @@ class NoResume(Base):
             ledger.Ledger(os.path.join(self.dir, "ledger.jsonl"), "run-t")
 
 
+class GroupCommit(unittest.TestCase):
+    """L-T14: the ledger's lines share their fsync (LM1 ran its fills at
+    about 53/s, each line waiting for the one before it to be synced), and
+    every write still returns only once its line is durable."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "ledger.jsonl")
+        self.lg = ledger.Ledger(self.path, "r")
+        self.addCleanup(self.lg.close)
+        self.durable, self.calls, self.failing = 0, 0, set()
+        self.lock = threading.Lock()
+        self.gate = None
+
+    def fsync(self, fd):
+        # What is in the file when the sync starts is what it makes durable.
+        with self.lock:
+            self.calls += 1
+            n = self.calls
+        if n == 1 and self.gate:
+            self.gate()
+        size = os.fstat(fd).st_size
+        time.sleep(0.01)
+        if n in self.failing:
+            raise OSError(5, "Input/output error")
+        with self.lock:
+            self.durable = max(self.durable, size)
+
+    def write_all(self, threads, per):
+        errors, late = [], []
+
+        def run(t):
+            for i in range(per):
+                mark = f"t{t}-{i}"
+                try:
+                    self.lg.write({"type": "intent", "op_id": t * per + i, "key": mark})
+                except ledger.LedgerFailure as e:
+                    errors.append(str(e))
+                    return
+                with open(self.path, "rb") as f:
+                    durable = f.read(self.durable)
+                if f'"key":"{mark}"'.encode() not in durable:
+                    late.append(mark)
+        ts = [threading.Thread(target=run, args=(t,)) for t in range(threads)]
+        with mock.patch.object(ledger.os, "fsync", self.fsync):
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        return errors, late
+
+    def test_every_write_durable_before_it_returns_and_the_syncs_shared(self):
+        errors, late = self.write_all(32, 10)
+        self.assertEqual((errors, late), ([], []))
+        recs, torn = ledger.read(self.path)
+        self.assertIsNone(torn)
+        self.assertEqual(sorted(r["op_id"] for r in recs), list(range(320)))
+        # One writer at a time: never more syncs than writes, and with 32
+        # writers waiting on a 10 ms sync, far fewer.
+        self.assertLess(self.calls, 320 // 4, self.calls)
+
+    def test_one_sync_covers_every_line_flushed_before_it(self):
+        # The first sync held until the 31 other lines are flushed: the next
+        # sync, by whichever writer, makes all 31 durable.
+        def gate():
+            end = time.monotonic() + 10
+            while self.lg._written < 32 and time.monotonic() < end:
+                time.sleep(0.001)
+        self.gate = gate
+        errors, late = self.write_all(32, 1)
+        self.assertEqual((errors, late, self.calls), ([], [], 2))
+
+    def test_no_success_after_a_failure_during_a_sync(self):
+        # While the first line's sync runs, another write fails at its
+        # flush: the first line is durable, yet its writer fails too.
+        class Broken:
+            def write(self, _):
+                raise OSError(28, "No space left on device")
+
+            def close(self):
+                pass
+
+        other = []
+
+        def gate():
+            real, self.lg._f = self.lg._f, Broken()
+            self.addCleanup(real.close)
+            t = threading.Thread(target=lambda: other.append(self.raises(lambda: self.lg.write({"op_id": 2}))))
+            t.start()
+            t.join()
+        self.gate = gate
+        errors, late = self.write_all(1, 1)
+        self.assertEqual(other, [True])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("No space left", errors[0])
+        self.assertEqual([r["op_id"] for r in ledger.read(self.path)[0]], [0])
+
+    def raises(self, f):
+        try:
+            f()
+        except ledger.LedgerFailure:
+            return True
+        return False
+
+    def test_close_waits_for_the_sync(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def gate():
+            entered.set()
+            release.wait(10)
+        self.gate = gate
+        out = {}
+        a = threading.Thread(target=lambda: out.update(a=self.raises(lambda: self.lg.write({"op_id": 1}))))
+        with mock.patch.object(ledger.os, "fsync", self.fsync):
+            a.start()
+            self.assertTrue(entered.wait(10))
+            b = threading.Thread(target=lambda: out.update(b=self.raises(lambda: self.lg.write({"op_id": 2}))))
+            b.start()
+            end = time.monotonic() + 10
+            while self.lg._written < 2 and time.monotonic() < end:
+                time.sleep(0.001)
+            c = threading.Thread(target=self.lg.close)
+            c.start()
+            c.join(0.2)
+            self.assertTrue(c.is_alive(), "close() did not wait for the sync")
+            release.set()
+            for t in (a, b, c):
+                t.join(10)
+        # The first line synced before the close. The second's writer, woken
+        # with the close, either syncs it before the close or finds the
+        # ledger closed and fails: never a success without its sync.
+        self.assertFalse(out["a"])
+        self.assertEqual(self.calls, 1 if out["b"] else 2, out)
+
+    def test_one_writer_syncs_each_line(self):
+        errors, late = self.write_all(1, 5)
+        self.assertEqual((errors, late, self.calls), ([], [], 5))
+
+    def test_a_failed_sync_fails_its_writers_and_every_later_write(self):
+        self.failing = {1}
+        errors, late = self.write_all(8, 5)
+        # Each writer stopped at its first write: none returned undurable,
+        # none went on after the failure, though later syncs would succeed.
+        self.assertEqual(late, [])
+        self.assertEqual(len(errors), 8)
+        self.assertTrue(all("Input/output error" in e for e in errors), errors)
+        self.assertEqual(self.calls, 1)
+        with self.assertRaises(ledger.LedgerFailure):
+            self.lg.write({"type": "intent", "op_id": 99})
+
+
 class LedgerSafety(Base):
     def test_an_attempt_without_an_outcome_is_both_states(self):
         recs = [{"type": "intent", "op_id": 1, "attempt": 1, "key": "k", "op": "PUT", "version": 1, "sha256": "a"},
