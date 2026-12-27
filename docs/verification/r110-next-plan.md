@@ -5130,3 +5130,36 @@ preflight; only the operator's own areas under `~/r110-dev/` touched.
    approval: the user confirms again before LM1's preflight and run. D19's
    hours, as the tools apply them to every r110-l run, put LM1's start
    between 06:45Z and 08:30Z.
+
+### 2026-12-27, r110-l: LM1 Incomplete (record only)
+
+1. **LM1** `r110-l-lm1-20261226T160109Z`: preflight 06:10Z, 24 checks
+   passed (slot 1, seq 2); launched 06:46Z with `--log-cap 256M
+   --log-total-cap 3G`. **Incomplete** (verdict in the ledger, result
+   sha256 `e2f5c09d…0369`): the load stopped itself in stage 6 by the
+   baseline probe's rule (§6.2) at 08:37:40Z, after 563 s of the churn's
+   600 s. Stages 3 to 5 complete: 100,000 + 100,000 PUTs and 70,000
+   DELETEs, every one acknowledged, none refused. M1 (shard bytes 1,536,
+   within 1 %), M2, M7, M8 and M9 measured; M3 to M6 not (the stop). No
+   finding; the evidence complete at the first collection (344 MB, none
+   capped); operator memory 462 MB.
+2. **The probe's stop: a stall of the shared storage** (R14; evidence
+   only, D17a). The probe's GET at 08:37:32.96Z timed out after 5 s
+   (`unknown`); churn PUTs took 5.9 s and 3.7 s; everything else in the
+   minute before answered in 0.01 to 0.3 s. `hostio`: from 08:37:28Z
+   HOST_A's root disk (no test load) and HOST_B's root and data disks
+   slowed together (await 2 ms → 70 to 430 ms; HOST_B's data disk from
+   about 700 to 30 to 100 writes/s) to 08:38:49Z; HOST_C barely. Two
+   earlier slow intervals in the run (06:49:03–06:49:23Z,
+   07:23:42–07:23:55Z) stopped nothing. D19's start avoids the stall near
+   06:37Z only, as the plan states.
+3. **The rate (R3), an observation:** the fills ran at about 53 PUTs/s
+   (stage 3: 1,901 s; stage 4: 1,885 s), not the step's 100/s; the
+   deletes at about 80/s. The load waited 0.4 s in all on the rate in
+   stage 3 and nothing on concurrency or refusals; HOST_B's CPUs were
+   51 to 70 % idle, its data disk 59 % (stage 3) and 94 % (stage 4)
+   busy. The limit is not established (M4 not measured).
+4. LM1's run directory on HOST_B is kept; it is removed only after asking.
+   Next per r110-l-plan.md §4: LM2 only after an LM1 not Complete, its
+   approval naming LM1; LCAP1 only after an LM Complete. Nothing is run
+   before the user decides.
