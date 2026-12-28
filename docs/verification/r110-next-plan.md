@@ -5233,3 +5233,36 @@ No run, no preflight; only the operator's own area on HOST_C touched.
    the rerun record, the pin change; refused without `pin_changes`).
    Written by the coordinator under the plan's approval, not a per-run
    approval: the user confirms again before LM2's preflight and run.
+
+### 2026-12-28, r110-l: the check before LCAP1 read on LM1's evidence; the operator's row (diagnostic, record only)
+
+Offline, read only on HOST_C (LM1's evidence, tools `a6940c7b`); no run,
+no decision. LM1 is Incomplete, so this is no check: it reads LM1 as if
+Complete, its span to the drain's end (2.37 h; no stage 7), against a
+trial LCAP1 configuration (L's values at LM1's R_b, `fdb_max_logs` 4 GiB,
+the FoundationDB directory cap 6 GiB).
+
+1. **The rows:** R_b 1,023,352 (in L's band); rows 6, T, 7, B3, E, C and 10
+   (about 4.7 GB against about 5.3 GB) pass; M4, 11 and 12 not evaluable
+   (LM1's rate, no stage 7); **OP fails: 5.82 GB against 2.5 GiB**, LM1's
+   462 MB times 12.6 (L's 3.48 × 10⁶ planned attempts over LM1's
+   276,057).
+2. **The recorded figure counts the driver twice:** `operator_memory` adds
+   `RUSAGE_CHILDREN`'s peak (215 MB) to the driver's own (247 MB). On
+   Linux a child's peak includes the parent's pages at its fork, so every
+   `ssh` the driver starts counts the driver's size then (on HOST_C: a
+   300 MB process starting `true` gives a 311 MB children's peak). The
+   driver's own peak alone, scaled the same, is 3.11 GB: still above.
+3. **What grows, measured at L's sizes** (LM1's records repeated in memory,
+   nothing written): imports 14–29 MB; the samples as the driver keeps them
+   for 20 h (110,050) about 760 MB; the ledger as `ledger.Records` for L's
+   attempts (6.95 × 10⁶ lines) about 285 MB; one pass over it (count,
+   acknowledged) to a peak of 1.29 GB. At LM1's sizes the same parts are
+   about 160 MB of the driver's 247 MB; the judge at L and the rest were
+   not measured. This is near the 1.3 GB the 2.5 GiB limit was set on
+   (2026-12-26 entry); the row's form scales the whole peak, its fixed part
+   included, by the attempts.
+4. **Open, for the maintainer:** the row and its 2.5 GiB were fixed before
+   LM and are not changed after it by the plan; as written, a Complete LM2
+   would end the campaign at this row. Nothing is changed by this record;
+   LM2's preparation (above) stands.
